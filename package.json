@@ -1,0 +1,1 @@
+{"name":"form-3d-studio","version":"0.1.0","private":true,"scripts":{"build":"node build.js","test":"node test.js"},"engines":{"node":">=22"}}

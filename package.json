@@ -1,1 +1,23 @@
-{"name":"form-3d-studio","version":"0.1.0","private":true,"scripts":{"build":"node build.js","test":"node test.js"},"engines":{"node":">=22"}}
+{
+  "name": "form-3d-studio",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "個人専用のスマホ中心 3D 制作環境（パラメトリック生成・検証・STL/GLB 出力）",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env server/index.js",
+    "dev": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env --watch server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/*.test.js\"",
+    "build": "node --disable-warning=ExperimentalWarning scripts/build.js",
+    "e2e": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"e2e/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

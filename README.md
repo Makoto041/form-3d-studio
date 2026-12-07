@@ -45,7 +45,7 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 
 設計の考え方は [docs/architecture.md](docs/architecture.md)、Docker・Tailscale Serve・実 API の有効化手順は [docs/deploy.md](docs/deploy.md)。
 
-画面の見た目と情報設計は [DESIGN.md](DESIGN.md) が必須仕様。修正前後の画面は [docs/ui-review/2026-12-07](docs/ui-review/2026-12-07/README.md) にある（Chromium による模擬で、実機の画像ではない）。
+画面の見た目と情報設計は [DESIGN.md](DESIGN.md)（v2）と参照画像 [docs/design-reference.html](docs/design-reference.html) が必須仕様。参照画像との比較と各状態の画面は [docs/ui-review/2026-12-07-v2](docs/ui-review/2026-12-07-v2/README.md)、その前の見直しは [docs/ui-review/2026-12-07](docs/ui-review/2026-12-07/README.md) にある（どちらも Chromium による模擬で、実機の画像ではない）。
 
 ## AI と課金
 
@@ -60,7 +60,7 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 
 - **実 API**: Claude API アダプタは偽クライアントでのテストのみ。実際の応答・料金・付帯クレジットの適用範囲は未確認。
 - **iPhone 実機**: 確認は Chromium での iPhone 相当画面のみ。Safari / ホーム画面追加後の動作、共有シートでの STL 保存、キーボード表示時のレイアウト（模擬でのみ確認）、実機での文字組みと描画性能は未確認。
-- **見た目の承認**: UI は DESIGN.md に沿って作り直したが、最終的な見た目の確認は本人が行う。テストの合格はデザインの品質を示さない。
+- **見た目の承認**: UI は DESIGN.md（v2）の参照画像に合わせて組み直したが、最終的な見た目の確認は本人が行う。テストの合格はデザインの品質を示さない。
 - **実機印刷**: 未実施。Bambu Lab X2D の造形範囲は暫定値（256 mm 立方、`FORM_PRINTER_BUILD_MM` で変更可）。
 - **自宅サーバー / Tailscale Serve**: 手順は用意したが未実施。Docker イメージのビルドと起動は開発環境で確認済み。
 - **メッシュ検証の限界**: 自己交差、厳密な最小肉厚、サポート要否、反り、水密性は検査していない。基本検証 OK は印刷の成功を保証しない。印刷前に Bambu Studio で確認すること。

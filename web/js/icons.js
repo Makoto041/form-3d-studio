@@ -1,0 +1,32 @@
+// 線だけの単色アイコン（24px 格子）。色は文字色を引き継ぎ、意味は必ずボタン側の aria-label で伝える。
+const NS = 'http://www.w3.org/2000/svg';
+
+const PATHS = {
+  collection: ['M4.75 4.75h5.5v5.5h-5.5z', 'M13.75 4.75h5.5v5.5h-5.5z', 'M4.75 13.75h5.5v5.5h-5.5z', 'M13.75 13.75h5.5v5.5h-5.5z'],
+  more: ['M5.5 12h.01', 'M12 12h.01', 'M18.5 12h.01'],
+  send: ['M12 19V5.5', 'M6.25 11.25 12 5.5l5.75 5.75'],
+  reset: ['M5 4.75v4.5h4.5', 'M5.4 9.25A7.25 7.25 0 1 1 4.75 12'],
+  close: ['M6.5 6.5l11 11', 'M17.5 6.5l-11 11'],
+  trash: ['M5 7.25h14', 'M9.75 7.25V5h4.5v2.25', 'M6.75 7.25l.8 11.75h8.9l.8-11.75', 'M10.25 10.75v5', 'M13.75 10.75v5'],
+  check: ['M5.5 12.5l4.25 4.25L18.5 7.75'],
+  chevron: ['M9.5 6.5 15 12l-5.5 5.5'],
+};
+
+export function icon(name) {
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', `i i-${name}`);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  for (const d of PATHS[name] || []) {
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+/** HTML 側の data-icon="名前" にアイコンを差し込む。 */
+export function hydrateIcons(root = document) {
+  for (const el of root.querySelectorAll('[data-icon]')) el.prepend(icon(el.dataset.icon));
+}

@@ -1,12 +1,18 @@
 // 実メッシュの WebGL ビューア（依存なし）。試作 01 のレンダラを引き継ぎ、
-// 透視投影・ピンチズーム・折り目つき法線・造形プレートの目安表示・コンテキスト復帰を足している。
+// 透視投影・ピンチズーム・折り目つき法線・接地影・コンテキスト復帰を足している。
+// 表示するのは常に実際のメッシュで、画像やレンダリング済みの絵に差し替えることはない。
 
 const VERTEX = `
 attribute vec3 pos;
 attribute vec3 normal;
 uniform vec3 center;
-uniform float yaw, pitch, dist, focal, aspect, near, far;
+uniform vec2 foot;
+uniform float yaw, pitch, dist, focal, aspect, near, far, shift;
 varying vec3 n;
+varying vec3 wn;
+varying vec3 vp;
+varying vec3 lp;
+varying vec2 uv;
 vec3 rot(vec3 v) {
   float a = cos(yaw), b = sin(yaw), d = cos(pitch), e = sin(pitch);
   vec3 q = vec3(a * v.x - b * v.y, b * v.x + a * v.y, v.z);
@@ -16,24 +22,66 @@ vec3 rot(vec3 v) {
 void main() {
   vec3 q = rot(pos - center);
   float z = q.z - dist;
-  gl_Position = vec4(focal / aspect * q.x, focal * q.y, (far + near) / (near - far) * z + 2.0 * far * near / (near - far), -z);
+  gl_Position = vec4(focal / aspect * q.x, focal * q.y - shift * z, (far + near) / (near - far) * z + 2.0 * far * near / (near - far), -z);
   n = rot(normal);
+  wn = normal;
+  vp = vec3(q.x, q.y, z);
+  lp = pos - center;
+  uv = (pos.xy - center.xy) / foot;
 }`;
 
+// mode 0: 単色の線（技術表示の方眼） / 1: メッシュ / 2: 接地影
+// メッシュは線形空間で計算する: 上からの環境光（空と床の照り返し）+ 左上のキーライト + 弱い補助光。
+// つや消しの樹脂を想定し、ハイライトはごく弱くしている。
+// 器の内側は、縁からの深さと開口の広さに応じて暗くする（環境光の遮蔽の近似。形状そのものは変えない）。
 const FRAGMENT = `
 precision mediump float;
 varying vec3 n;
+varying vec3 wn;
+varying vec3 vp;
+varying vec3 lp;
+varying vec2 uv;
 uniform vec3 color;
-uniform float lit;
+uniform vec3 ext;
+uniform float mode, power, fade;
 void main() {
-  vec3 a = normalize(n);
-  float l = 0.42 + 0.46 * max(0.0, dot(a, normalize(vec3(-0.5, 0.7, 1.0)))) + 0.14 * max(0.0, dot(a, normalize(vec3(0.8, 0.2, 0.5))));
-  gl_FragColor = vec4(color * mix(1.0, l, lit), 1.0);
+  if (mode < 0.5) { gl_FragColor = vec4(color, 1.0); return; }
+  if (mode > 1.5) {
+    // 底面の輪郭（円〜角丸四角）からの距離。1.0 が輪郭。
+    float d = pow(pow(abs(uv.x), power) + pow(abs(uv.y), power), 1.0 / power);
+    float a = (0.13 * (1.0 - smoothstep(0.72, 1.85, d)) + 0.17 * (1.0 - smoothstep(0.9, 1.16, d))) * fade;
+    gl_FragColor = vec4(color, a);
+    return;
+  }
+  vec3 N = normalize(n);
+  vec3 V = normalize(-vp);
+  vec3 W = normalize(wn);
+  vec3 base = pow(color, vec3(2.2));
+  // 内側を向いた壁と、縁より下にある上向きの面（内底）を「内側」とみなす。
+  float inward = clamp(-dot(normalize(W.xy + 1e-4), normalize(lp.xy + 1e-4)), 0.0, 1.0) * (1.0 - abs(W.z));
+  float floorIn = smoothstep(0.5, 0.9, W.z) * (1.0 - step(ext.z * 0.97, lp.z));
+  float inside = max(inward, floorIn);
+  float depth = (ext.z - lp.z) / min(ext.x, ext.y);
+  float ao = mix(1.0, max(0.4, 1.0 / (1.0 + 0.8 * depth)), inside);
+  // 外側は床に近いほどわずかに暗くする（接地感）。
+  ao *= mix(mix(0.84, 1.0, smoothstep(0.0, 0.2, (lp.z + ext.z) / (2.0 * ext.z))), 1.0, inside);
+  vec3 ambient = mix(vec3(0.21, 0.195, 0.17), vec3(0.47, 0.47, 0.46), W.z * 0.5 + 0.5);
+  vec3 key = normalize(vec3(-0.5, 0.72, 0.62));
+  vec3 fill = normalize(vec3(0.78, 0.12, 0.5));
+  float kd = max(0.0, dot(N, key));
+  float fd = max(0.0, dot(N, fill));
+  float spec = pow(max(0.0, dot(N, normalize(key + V))), 22.0) * 0.045;
+  vec3 lin = base * (ambient * ao + kd * vec3(0.66, 0.645, 0.61) * mix(1.0, ao, 0.55) + fd * 0.17 * ao) + spec * ao;
+  gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
 }`;
 
-const BACKGROUND = [0.910, 0.898, 0.855];
-const FOV = 32 * Math.PI / 180;
+// ステージの地色（DESIGN.md の #EAE7DF）。CSS の --stage と同じ色にする。
+const BACKGROUND = [234 / 255, 231 / 255, 223 / 255];
+const SHADOW = [0.2, 0.185, 0.15];
+const GRID = [0.79, 0.775, 0.73];
+const FOV = 30 * Math.PI / 180;
 const CREASE_COS = Math.cos(50 * Math.PI / 180);
+const FIT = 0.7; // モデルの外接円柱が、ステージの縦横のうち窮屈な方に占める割合（残りが余白）
 
 function hexToRgb(hex) {
   const n = parseInt(hex.slice(1), 16);
@@ -94,9 +142,35 @@ function plateLines(size) {
   return new Float32Array(lines);
 }
 
-export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
-  const DEFAULT_VIEW = { yaw: 0.6, pitch: 0.5, zoom: 1 };
+/**
+ * 底面の輪郭を「超楕円」で近似する。底面の頂点が外接長方形の角にどれだけ近いかから指数を決める
+ * （円なら 2、角ばるほど大きい）。接地影の形にだけ使う。
+ */
+function footprint(mesh, min, max) {
+  const cx = (min[0] + max[0]) / 2;
+  const cy = (min[1] + max[1]) / 2;
+  const hx = Math.max(1e-3, (max[0] - min[0]) / 2);
+  const hy = Math.max(1e-3, (max[1] - min[1]) / 2);
+  let reach = 0;
+  let bx = 1e-3;
+  let by = 1e-3;
+  for (const p of mesh.v) {
+    if (p[2] > min[2] + 0.01) continue;
+    bx = Math.max(bx, Math.abs(p[0] - cx));
+    by = Math.max(by, Math.abs(p[1] - cy));
+  }
+  for (const p of mesh.v) {
+    if (p[2] > min[2] + 0.01) continue;
+    reach = Math.max(reach, Math.hypot((p[0] - cx) / bx, (p[1] - cy) / by) / Math.SQRT2);
+  }
+  const power = reach > 0 && reach < 1 ? Math.max(2, Math.min(8, -1 / Math.log2(reach))) : 2;
+  return { half: [hx, hy], power, z: min[2] };
+}
+
+export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = () => {} } = {}) {
+  const DEFAULT_VIEW = { yaw: 0.62, pitch: 0.4, zoom: 1 };
   const view = { ...DEFAULT_VIEW };
+  let technical = false; // 造形範囲の方眼を出す「技術表示」。既定は切。
   let gl = null;
   let program = null;
   let uniforms = {};
@@ -124,9 +198,9 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
     gl.useProgram(program);
     uniforms = {};
-    for (const name of ['center', 'yaw', 'pitch', 'dist', 'focal', 'aspect', 'near', 'far', 'color', 'lit']) uniforms[name] = gl.getUniformLocation(program, name);
+    for (const name of ['center', 'foot', 'yaw', 'pitch', 'dist', 'focal', 'aspect', 'near', 'far', 'shift', 'color', 'ext', 'mode', 'power', 'fade']) uniforms[name] = gl.getUniformLocation(program, name);
     attributes = { pos: gl.getAttribLocation(program, 'pos'), normal: gl.getAttribLocation(program, 'normal') };
-    buffers = { pos: gl.createBuffer(), normal: gl.createBuffer(), plate: gl.createBuffer() };
+    buffers = { pos: gl.createBuffer(), normal: gl.createBuffer(), plate: gl.createBuffer(), shadow: gl.createBuffer() };
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE); // メッシュは閉じていて外向きなので、裏面は描かない
     upload();
@@ -138,15 +212,25 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, buffers.plate);
     gl.bufferData(gl.ARRAY_BUFFER, plate, gl.STATIC_DRAW);
     if (!current) return;
+    // 接地影を描く床の四角形（底面の高さ、外形の 2.2 倍）。上から見て反時計回り。
+    const [cx, cy] = current.center;
+    const { half: [hx, hy], z } = current.foot;
+    const [sx, sy] = [hx * 2.2, hy * 2.2];
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.shadow);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      cx - sx, cy - sy, z, cx + sx, cy - sy, z, cx + sx, cy + sy, z,
+      cx - sx, cy - sy, z, cx + sx, cy + sy, z, cx - sx, cy + sy, z,
+    ]), gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffers.pos);
     gl.bufferData(gl.ARRAY_BUFFER, current.data.positions, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffers.normal);
     gl.bufferData(gl.ARRAY_BUFFER, current.data.normals, gl.DYNAMIC_DRAW);
   }
 
-  function draw() {
+  /** @param {boolean} objectOnly 影と方眼を省いてメッシュだけを描く（probe 用） */
+  function draw(objectOnly = false) {
     if (!gl || gl.isContextLost()) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const ratio = Math.min(window.devicePixelRatio || 1, 3);
     const w = Math.max(1, Math.round(canvas.clientWidth * ratio));
     const h = Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
@@ -156,26 +240,71 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
     if (!current) return;
 
     const aspect = w / h;
-    const half = Math.min(FOV / 2, Math.atan(Math.tan(FOV / 2) * aspect)); // 縦長画面では横の画角が狭い
-    const dist = current.radius / Math.sin(half) * 1.08 / view.zoom;
+    // モデル全体が余白つきで収まる距離を決める。中心軸まわりの外接円柱で測るので、
+    // 水平に回しても大きさが変わらず、平たい形（トレー・受け皿）も小さくなりすぎない。
+    const focal = 1 / Math.tan(FOV / 2);
+    const cp = Math.cos(view.pitch);
+    const sp = Math.sin(view.pitch);
+    const corners = []; // 視点座標 [x, y, z]（z は手前が正）
+    for (const z of [-current.ext[2], current.ext[2]]) {
+      for (const y of [-current.reach, current.reach]) corners.push([0, cp * z + sp * y, sp * z - cp * y]);
+      corners.push([current.reach, cp * z, sp * z]);
+    }
+    let fit = 0;
+    let front = 0;
+    for (const [x, y, z] of corners) {
+      fit = Math.max(fit, z + focal * Math.abs(y) / FIT, z + focal / aspect * x / FIT);
+      front = Math.max(front, z);
+    }
+    const dist = Math.max(fit / view.zoom, front + 1);
+    // 透視投影では手前と奥で上下の見え方が偏るので、見かけの中心をステージの中央へ寄せる。
+    let low = Infinity;
+    let high = -Infinity;
+    for (const [, y, z] of corners) {
+      const v = focal * y / (dist - z);
+      low = Math.min(low, v);
+      high = Math.max(high, v);
+    }
     gl.uniform3fv(uniforms.center, current.center);
+    gl.uniform2fv(uniforms.foot, current.foot.half);
     gl.uniform1f(uniforms.yaw, view.yaw);
     gl.uniform1f(uniforms.pitch, view.pitch);
     gl.uniform1f(uniforms.dist, dist);
-    gl.uniform1f(uniforms.focal, 1 / Math.tan(FOV / 2));
+    gl.uniform1f(uniforms.focal, focal);
+    gl.uniform1f(uniforms.shift, -(low + high) / 2);
     gl.uniform1f(uniforms.aspect, aspect);
     gl.uniform1f(uniforms.near, Math.max(1, dist - current.radius * 4));
     gl.uniform1f(uniforms.far, dist + current.radius * 8);
 
-    // 造形プレートの目安（32mm 方眼）
     gl.disableVertexAttribArray(attributes.normal);
     gl.vertexAttrib3f(attributes.normal, 0, 0, 1);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffers.plate);
     gl.enableVertexAttribArray(attributes.pos);
-    gl.vertexAttribPointer(attributes.pos, 3, gl.FLOAT, false, 0, 0);
-    gl.uniform3f(uniforms.color, 0.80, 0.79, 0.74);
-    gl.uniform1f(uniforms.lit, 0);
-    gl.drawArrays(gl.LINES, 0, plate.length / 3);
+    if (!objectOnly) {
+      gl.depthMask(false); // 床の表現は奥行きを書かない（後から描くメッシュが必ず手前に来る）
+      if (technical) {
+        // 造形プレートの目安（32mm 方眼）
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.plate);
+        gl.vertexAttribPointer(attributes.pos, 3, gl.FLOAT, false, 0, 0);
+        gl.uniform3fv(uniforms.color, GRID);
+        gl.uniform1f(uniforms.mode, 0);
+        gl.drawArrays(gl.LINES, 0, plate.length / 3);
+      }
+      // 接地影。真横より下から見上げると不自然なので、視点が低いほど薄くする。
+      const fade = Math.max(0, Math.min(1, Math.sin(view.pitch) / 0.18));
+      if (fade > 0) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.shadow);
+        gl.vertexAttribPointer(attributes.pos, 3, gl.FLOAT, false, 0, 0);
+        gl.uniform3fv(uniforms.color, SHADOW);
+        gl.uniform1f(uniforms.mode, 2);
+        gl.uniform1f(uniforms.power, current.foot.power);
+        gl.uniform1f(uniforms.fade, fade);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.disable(gl.BLEND);
+      }
+      gl.depthMask(true);
+    }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, buffers.pos);
     gl.vertexAttribPointer(attributes.pos, 3, gl.FLOAT, false, 0, 0);
@@ -183,7 +312,8 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
     gl.enableVertexAttribArray(attributes.normal);
     gl.vertexAttribPointer(attributes.normal, 3, gl.FLOAT, false, 0, 0);
     gl.uniform3fv(uniforms.color, current.color);
-    gl.uniform1f(uniforms.lit, 1);
+    gl.uniform3fv(uniforms.ext, current.ext);
+    gl.uniform1f(uniforms.mode, 1);
     gl.drawArrays(gl.TRIANGLES, 0, current.data.count);
   }
 
@@ -196,10 +326,19 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
   // --- 操作: 1 本指で回転、2 本指でピンチズーム、ホイールでズーム、ダブルタップで視点リセット ---
   const pointers = new Map();
   let pinch = 0;
+  let moved = false;
   const clampView = () => {
     view.pitch = Math.max(-0.6, Math.min(1.5, view.pitch));
     view.zoom = Math.max(0.5, Math.min(4, view.zoom));
+    notify();
   };
+  /** 視点が既定から動いたか戻ったかを、変わったときだけ知らせる（「視点を戻す」の出し分け用）。 */
+  function notify() {
+    const now = Math.abs(view.yaw - DEFAULT_VIEW.yaw) > 1e-3 || Math.abs(view.pitch - DEFAULT_VIEW.pitch) > 1e-3 || Math.abs(view.zoom - DEFAULT_VIEW.zoom) > 1e-3;
+    if (now === moved) return;
+    moved = now;
+    onViewChange(moved);
+  }
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, [e.clientX, e.clientY]);
@@ -247,6 +386,7 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
 
   function resetView() {
     Object.assign(view, DEFAULT_VIEW);
+    notify();
     requestDraw();
   }
 
@@ -256,6 +396,11 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
   return {
     available,
     resetView,
+    /** 技術表示（造形範囲の方眼）の入切。 */
+    setTechnical(on) {
+      technical = Boolean(on);
+      requestDraw();
+    },
     setPlate(size) {
       plate = plateLines(size);
       upload();
@@ -267,7 +412,10 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
       for (const p of mesh.v) for (let i = 0; i < 3; i++) { if (p[i] < min[i]) min[i] = p[i]; if (p[i] > max[i]) max[i] = p[i]; }
       const center = min.map((x, i) => (x + max[i]) / 2);
       const radius = Math.hypot(...max.map((x, i) => x - min[i])) / 2;
-      current = { data: meshToBuffers(mesh), color: hexToRgb(colorHex), center, radius };
+      const ext = max.map((x, i) => Math.max(1e-3, (x - min[i]) / 2));
+      let reach = 1e-3; // 中心軸から最も遠い頂点までの水平距離
+      for (const p of mesh.v) reach = Math.max(reach, Math.hypot(p[0] - center[0], p[1] - center[1]));
+      current = { data: meshToBuffers(mesh), color: hexToRgb(colorHex), center, radius, ext, reach, foot: footprint(mesh, min, max) };
       upload();
       requestDraw();
     },
@@ -276,10 +424,10 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
       current.color = hexToRgb(colorHex);
       requestDraw();
     },
-    /** テスト・診断用: いま描いた画像のうち背景でない画素数と、画像全体のチェックサムを返す。 */
+    /** テスト・診断用: メッシュだけを描き、背景でない画素数と画像全体のチェックサムを返す（影と方眼は含めない）。 */
     probe() {
       if (!gl) return null;
-      draw();
+      draw(true);
       const { width, height } = canvas;
       const pixels = new Uint8Array(width * height * 4);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -290,7 +438,8 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
         if (Math.abs(pixels[i] - bg[0]) + Math.abs(pixels[i + 1] - bg[1]) + Math.abs(pixels[i + 2] - bg[2]) > 24) covered++;
         checksum = (checksum * 31 + pixels[i] + pixels[i + 1] * 3 + pixels[i + 2] * 7) >>> 0;
       }
-      return { width, height, covered, coverage: covered / (width * height), checksum, triangles: current ? current.data.count / 3 : 0, view: { ...view } };
+      requestDraw(); // 通常の表示（影つき）へ戻す
+      return { width, height, covered, coverage: covered / (width * height), checksum, triangles: current ? current.data.count / 3 : 0, view: { ...view }, technical };
     },
   };
 }

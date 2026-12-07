@@ -9,7 +9,8 @@
     "dev": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env --watch server/index.js",
     "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/*.test.js\"",
     "build": "node --disable-warning=ExperimentalWarning scripts/build.js",
-    "e2e": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"e2e/*.test.js\""
+    "e2e": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"e2e/*.test.js\"",
+    "shots": "node --disable-warning=ExperimentalWarning scripts/screenshots.js"
   },
   "engines": {
     "node": ">=22.13"

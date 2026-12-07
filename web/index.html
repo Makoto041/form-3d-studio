@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f5f2eb">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="FORM">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles.css">
+<title>FORM / 3D Studio</title>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <strong class="brand">FORM</strong>
+    <button class="work-name" id="work-name" type="button" title="名前を変更"></button>
+    <span class="chip" id="provider-chip">接続中</span>
+    <button class="ghost" id="open-library" type="button">作品</button>
+  </header>
+
+  <section class="stage" aria-label="3D プレビュー">
+    <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大。"></canvas>
+    <p class="stage-fallback" id="webgl-fallback" hidden>この端末では 3D 表示（WebGL）が使えません。寸法編集と STL 出力は使えます。</p>
+    <div class="stage-info">
+      <span class="chip" id="dims-chip"></span>
+      <span class="chip" id="save-chip"></span>
+    </div>
+    <div class="stage-tools">
+      <button class="tool" id="undo" type="button" aria-label="元に戻す">↶</button>
+      <button class="tool" id="redo" type="button" aria-label="やり直す">↷</button>
+      <button class="tool" id="reset-view" type="button" aria-label="視点を戻す">⌖</button>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="編集パネル">
+    <button role="tab" id="tab-chat" data-tab="chat" aria-controls="panel-chat" type="button">チャット</button>
+    <button role="tab" id="tab-dims" data-tab="dims" aria-controls="panel-dims" type="button">寸法</button>
+    <button role="tab" id="tab-material" data-tab="material" aria-controls="panel-material" type="button">素材・色</button>
+    <button role="tab" id="tab-quality" data-tab="quality" aria-controls="panel-quality" type="button">検証</button>
+    <button role="tab" id="tab-history" data-tab="history" aria-controls="panel-history" type="button">履歴</button>
+  </nav>
+
+  <main class="panels">
+    <section class="panel panel-chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+      <div class="messages" id="messages" aria-live="polite"></div>
+      <div class="suggestions" id="suggestions"></div>
+      <form class="composer" id="composer">
+        <textarea id="prompt" rows="1" maxlength="500" placeholder="例: 直径15cmの鉢が入る鉢カバー" aria-label="AI への指示" enterkeyhint="send"></textarea>
+        <button class="primary" id="send" type="submit">送信</button>
+      </form>
+    </section>
+
+    <section class="panel" id="panel-dims" role="tabpanel" aria-labelledby="tab-dims" hidden>
+      <div class="segmented" id="type-switch" role="group" aria-label="形状の種類"></div>
+      <div class="chips" id="presets"></div>
+      <p class="notice error" id="dims-error" role="alert" hidden></p>
+      <div class="controls" id="controls"></div>
+    </section>
+
+    <section class="panel" id="panel-material" role="tabpanel" aria-labelledby="tab-material" hidden>
+      <h2>素材</h2>
+      <div class="materials" id="materials" role="radiogroup" aria-label="素材"></div>
+      <h2>色</h2>
+      <div class="swatches" id="swatches" role="radiogroup" aria-label="色"></div>
+      <p class="muted small">色は表示と GLB 出力に使います。STL は色を持ちません。素材は重さの推定と肉厚の目安に使います。</p>
+    </section>
+
+    <section class="panel" id="panel-quality" role="tabpanel" aria-labelledby="tab-quality" hidden>
+      <div id="quality"></div>
+    </section>
+
+    <section class="panel" id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <div id="history"></div>
+    </section>
+  </main>
+
+  <footer class="actions">
+    <button class="primary" id="save" type="button">保存</button>
+    <button id="export-stl" type="button">STL 出力</button>
+    <button id="export-glb" type="button">GLB</button>
+  </footer>
+</div>
+
+<dialog class="sheet" id="library" aria-labelledby="library-title">
+  <header class="sheet-head">
+    <h2 id="library-title">作品</h2>
+    <button class="ghost" id="close-library" type="button">閉じる</button>
+  </header>
+  <button class="primary wide" id="new-work" type="button">＋ 新しい作品</button>
+  <div class="work-list" id="work-list"></div>
+</dialog>
+
+<dialog class="sheet small-sheet" id="rename" aria-labelledby="rename-title">
+  <form id="rename-form">
+    <h2 id="rename-title">作品名</h2>
+    <input id="rename-input" type="text" maxlength="60" autocomplete="off" aria-label="作品名">
+    <div class="row">
+      <button class="ghost" id="rename-cancel" type="button">キャンセル</button>
+      <button class="primary" type="submit">変更</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="sheet small-sheet" id="confirm" aria-labelledby="confirm-text">
+  <p id="confirm-text"></p>
+  <div class="row">
+    <button class="ghost" id="confirm-cancel" type="button">キャンセル</button>
+    <button class="primary" id="confirm-ok" type="button">OK</button>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,144 @@
+// SQLite 永続化（Node 組み込みの node:sqlite。追加依存なし）。
+// 作品 (works) と、その版 (versions) を保持する。版は追記のみで、過去の版は書き換えない。
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const MIGRATIONS = [
+  `CREATE TABLE works (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE versions (
+     id TEXT PRIMARY KEY,
+     work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+     seq INTEGER NOT NULL,
+     spec_json TEXT NOT NULL,
+     source TEXT NOT NULL CHECK (source IN ('ai', 'manual', 'restore')),
+     prompt TEXT,
+     reply TEXT,
+     created_at TEXT NOT NULL,
+     UNIQUE (work_id, seq)
+   );
+   CREATE TABLE usage (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     at TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     model TEXT NOT NULL,
+     input_tokens INTEGER NOT NULL,
+     output_tokens INTEGER NOT NULL,
+     cost_usd REAL NOT NULL,
+     estimated INTEGER NOT NULL DEFAULT 0,
+     status TEXT NOT NULL
+   );
+   CREATE INDEX usage_at ON usage(at);`,
+];
+
+export const MAX_VERSIONS_RETURNED = 100;
+
+export function openDb(file) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('PRAGMA foreign_keys = ON');
+  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+  const current = db.prepare('PRAGMA user_version').get().user_version;
+  for (let i = current; i < MIGRATIONS.length; i++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[i]);
+      db.exec(`PRAGMA user_version = ${i + 1}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  return db;
+}
+
+const versionRow = (r) => ({ id: r.id, seq: r.seq, spec: JSON.parse(r.spec_json), source: r.source, prompt: r.prompt, reply: r.reply, createdAt: r.created_at });
+
+export class WorkStore {
+  constructor(db, now = () => new Date()) {
+    this.db = db;
+    this.now = now;
+  }
+
+  #transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  list() {
+    return this.db.prepare(
+      `SELECT w.id, w.name, w.created_at, w.updated_at,
+              (SELECT COUNT(*) FROM versions v WHERE v.work_id = w.id) AS version_count,
+              (SELECT spec_json FROM versions v WHERE v.work_id = w.id ORDER BY seq DESC LIMIT 1) AS spec_json
+       FROM works w ORDER BY w.updated_at DESC, w.rowid DESC`,
+    ).all().map((r) => {
+      const spec = JSON.parse(r.spec_json);
+      return { id: r.id, name: r.name, type: spec.type, color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
+    });
+  }
+
+  get(id) {
+    const work = this.db.prepare('SELECT * FROM works WHERE id = ?').get(id);
+    if (!work) return null;
+    const versions = this.db.prepare('SELECT * FROM versions WHERE work_id = ? ORDER BY seq DESC LIMIT ?').all(id, MAX_VERSIONS_RETURNED).map(versionRow);
+    return { id: work.id, name: work.name, createdAt: work.created_at, updatedAt: work.updated_at, versions };
+  }
+
+  getVersion(workId, versionId) {
+    const row = versionId
+      ? this.db.prepare('SELECT * FROM versions WHERE work_id = ? AND id = ?').get(workId, versionId)
+      : this.db.prepare('SELECT * FROM versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
+    return row ? versionRow(row) : null;
+  }
+
+  create({ spec, source, prompt = null, reply = null }) {
+    const id = randomUUID();
+    const at = this.now().toISOString();
+    this.#transaction(() => {
+      this.db.prepare('INSERT INTO works (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(id, spec.name, at, at);
+      this.#insertVersion(id, 1, { spec, source, prompt, reply }, at);
+    });
+    return this.get(id);
+  }
+
+  addVersion(id, { spec, source, prompt = null, reply = null }) {
+    const at = this.now().toISOString();
+    const done = this.#transaction(() => {
+      const work = this.db.prepare('SELECT id FROM works WHERE id = ?').get(id);
+      if (!work) return false;
+      const seq = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM versions WHERE work_id = ?').get(id).next;
+      this.#insertVersion(id, seq, { spec, source, prompt, reply }, at);
+      this.db.prepare('UPDATE works SET name = ?, updated_at = ? WHERE id = ?').run(spec.name, at, id);
+      return true;
+    });
+    return done ? this.get(id) : null;
+  }
+
+  #insertVersion(workId, seq, { spec, source, prompt, reply }, at) {
+    this.db.prepare('INSERT INTO versions (id, work_id, seq, spec_json, source, prompt, reply, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), workId, seq, JSON.stringify(spec), source, prompt, reply, at);
+  }
+
+  rename(id, name) {
+    const result = this.db.prepare('UPDATE works SET name = ?, updated_at = ? WHERE id = ?').run(name, this.now().toISOString(), id);
+    return result.changes ? this.get(id) : null;
+  }
+
+  delete(id) {
+    return this.db.prepare('DELETE FROM works WHERE id = ?').run(id).changes > 0;
+  }
+}

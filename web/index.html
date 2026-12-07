@@ -66,16 +66,17 @@
 
   <!-- 詳細: ステージを見たまま調整できるよう、会話の領域だけを覆う下部シート。 -->
   <section class="details" id="details" role="dialog" aria-labelledby="details-title" hidden>
+    <!-- 項目の切り替えが、そのまま見出しを兼ねる（操作までの余白を減らす）。 -->
     <header class="details-head">
-      <div><p class="label">Edit</p><h2 id="details-title" tabindex="-1">詳細</h2></div>
+      <h2 id="details-title" tabindex="-1">詳細</h2>
+      <div class="section-tabs" role="tablist" aria-label="詳細の項目">
+        <button role="tab" id="tab-dims" data-tab="dims" aria-controls="panel-dims" type="button">寸法</button>
+        <button role="tab" id="tab-material" data-tab="material" aria-controls="panel-material" type="button">色・素材</button>
+        <button role="tab" id="tab-quality" data-tab="quality" aria-controls="panel-quality" type="button">検証</button>
+        <button role="tab" id="tab-history" data-tab="history" aria-controls="panel-history" type="button">履歴</button>
+      </div>
       <button class="link" id="close-details" type="button">完了</button>
     </header>
-    <div class="section-tabs" role="tablist" aria-label="詳細の項目">
-      <button role="tab" id="tab-dims" data-tab="dims" aria-controls="panel-dims" type="button">寸法</button>
-      <button role="tab" id="tab-material" data-tab="material" aria-controls="panel-material" type="button">素材・色</button>
-      <button role="tab" id="tab-quality" data-tab="quality" aria-controls="panel-quality" type="button">検証</button>
-      <button role="tab" id="tab-history" data-tab="history" aria-controls="panel-history" type="button">履歴</button>
-    </div>
     <div class="details-body">
       <section class="panel" id="panel-dims" role="tabpanel" aria-labelledby="tab-dims">
         <div class="choice-row">
@@ -91,10 +92,10 @@
       </section>
 
       <section class="panel" id="panel-material" role="tabpanel" aria-labelledby="tab-material" hidden>
-        <h3 id="material-label">素材</h3>
-        <div class="materials" id="materials" role="radiogroup" aria-labelledby="material-label"></div>
         <h3 id="color-label">色</h3>
         <div class="swatches" id="swatches" role="radiogroup" aria-labelledby="color-label"></div>
+        <h3 id="material-label">素材</h3>
+        <div class="materials" id="materials" role="radiogroup" aria-labelledby="material-label"></div>
         <p class="fine">色は表示と GLB の書き出しに使います。STL は色を持ちません。素材は重さの推定と肉厚の目安に使います。</p>
       </section>
 
@@ -110,25 +111,25 @@
 </div>
 
 <!-- 保存と書き出しは 1 つの入口にまとめる。STL / GLB はこの中の選択肢。 -->
-<dialog class="sheet" id="output" aria-labelledby="output-title">
+<dialog class="sheet" id="output" aria-label="保存・書き出し">
   <header class="sheet-head">
-    <div><p class="label">Output</p><h2 id="output-title">保存・書き出し</h2></div>
+    <h2 id="output-title">Output</h2>
     <button class="icon-button" id="close-output" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
   <p class="sheet-status" id="output-status"></p>
   <button class="primary wide" id="save" type="button">保存</button>
   <div class="rows">
-    <button class="row-button" id="export-stl" type="button"><span><b>STL を書き出す</b><small>印刷用。色は含みません</small></span></button>
-    <button class="row-button" id="export-glb" type="button"><span><b>GLB を書き出す</b><small>色つき。表示の確認用</small></span></button>
+    <button class="row-button" id="export-stl" type="button" data-icon-after="download"><span><b>STL を書き出す</b><small>印刷用。色は含みません</small></span></button>
+    <button class="row-button" id="export-glb" type="button" data-icon-after="download"><span><b>GLB を書き出す</b><small>色つき。表示の確認用</small></span></button>
   </div>
-  <p class="sheet-quality"><span id="output-quality"></span> <button class="link" id="output-quality-open" type="button">検証を見る</button></p>
-  <p class="fine">書き出すのは、いま表示している設計です。検証は印刷の成功を保証しません。印刷前に Bambu Studio で確認してください。</p>
+  <p class="sheet-quality"><span id="output-quality"></span> <button class="link minor" id="output-quality-open" type="button">検証を見る</button></p>
+  <p class="fine">検証は印刷の成功を保証しません。印刷前に Bambu Studio で確認してください。</p>
 </dialog>
 
 <!-- 制作メモ: 会話の全文。既定の画面には最新の 1 件だけを出す。 -->
-<dialog class="sheet" id="notes" aria-labelledby="notes-title">
+<dialog class="sheet" id="notes" aria-label="制作メモ">
   <header class="sheet-head">
-    <div><p class="label">Studio note</p><h2 id="notes-title">制作メモ</h2></div>
+    <h2 id="notes-title">Studio note</h2>
     <button class="icon-button" id="close-notes" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
   <div class="conversation" id="messages" role="log" aria-label="会話"></div>
@@ -139,8 +140,12 @@
   <div class="rows">
     <button class="row-button" id="undo" type="button">元に戻す</button>
     <button class="row-button" id="redo" type="button">やり直す</button>
+  </div>
+  <div class="rows">
     <button class="row-button" id="menu-reset-view" type="button">視点を戻す</button>
-    <button class="row-button" id="toggle-technical" type="button" aria-pressed="false"><span><b>技術表示</b><small>造形範囲の方眼を表示</small></span></button>
+    <button class="row-button" id="toggle-technical" type="button" aria-pressed="false"><span><b>技術表示</b><small>造形範囲の方眼を表示</small></span><span class="row-state" id="technical-state">オフ</span></button>
+  </div>
+  <div class="rows">
     <button class="row-button" id="menu-rename" type="button">名前を変更</button>
     <button class="row-button" id="menu-new" type="button">新しい作品</button>
   </div>

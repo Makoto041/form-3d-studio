@@ -8,6 +8,7 @@ const PATHS = {
   reset: ['M5 4.75v4.5h4.5', 'M5.4 9.25A7.25 7.25 0 1 1 4.75 12'],
   close: ['M6.5 6.5l11 11', 'M17.5 6.5l-11 11'],
   trash: ['M5 7.25h14', 'M9.75 7.25V5h4.5v2.25', 'M6.75 7.25l.8 11.75h8.9l.8-11.75', 'M10.25 10.75v5', 'M13.75 10.75v5'],
+  download: ['M12 4.75v10', 'M7.75 10.75 12 15l4.25-4.25', 'M5.5 19.25h13'],
   check: ['M5.5 12.5l4.25 4.25L18.5 7.75'],
   chevron: ['M9.5 6.5 15 12l-5.5 5.5'],
   // 調整（つまみ 2 本）: 形と寸法の編集
@@ -29,7 +30,8 @@ export function icon(name) {
   return svg;
 }
 
-/** HTML 側の data-icon="名前" にアイコンを差し込む。 */
+/** HTML 側の data-icon="名前"（先頭）/ data-icon-after="名前"（末尾）にアイコンを差し込む。 */
 export function hydrateIcons(root = document) {
   for (const el of root.querySelectorAll('[data-icon]')) el.prepend(icon(el.dataset.icon));
+  for (const el of root.querySelectorAll('[data-icon-after]')) el.append(icon(el.dataset.iconAfter));
 }

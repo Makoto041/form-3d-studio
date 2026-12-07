@@ -49,7 +49,7 @@ void main() {
   if (mode > 1.5) {
     // 底面の輪郭（円〜角丸四角）からの距離。1.0 が輪郭。
     float d = pow(pow(abs(uv.x), power) + pow(abs(uv.y), power), 1.0 / power);
-    float a = (0.075 * (1.0 - smoothstep(0.7, 1.7, d)) + 0.15 * (1.0 - smoothstep(0.88, 1.1, d))) * fade;
+    float a = (0.035 * (1.0 - smoothstep(0.8, 1.45, d)) + 0.1 * (1.0 - smoothstep(0.9, 1.08, d))) * fade;
     gl_FragColor = vec4(color, a);
     return;
   }
@@ -62,18 +62,22 @@ void main() {
   float floorIn = smoothstep(0.5, 0.9, W.z) * (1.0 - step(ext.z * 0.97, lp.z));
   float inside = max(inward, floorIn);
   float depth = (ext.z - lp.z) / min(ext.x, ext.y);
-  float ao = mix(1.0, max(0.7, 1.0 / (1.0 + 0.3 * depth)), inside);
+  float ao = mix(1.0, max(0.8, 1.0 / (1.0 + 0.2 * depth)), inside);
   // 外側は床に近いほどわずかに暗くする（接地感）。
   ao *= mix(mix(0.84, 1.0, smoothstep(0.0, 0.2, (lp.z + ext.z) / (2.0 * ext.z))), 1.0, inside);
-  vec3 ambient = mix(vec3(0.17, 0.165, 0.155), vec3(0.38, 0.38, 0.375), W.z * 0.5 + 0.5);
-  vec3 key = normalize(vec3(-0.66, 0.6, 0.5));
+  vec3 ambient = mix(vec3(0.24, 0.235, 0.225), vec3(0.44, 0.44, 0.435), W.z * 0.5 + 0.5);
+  vec3 key = normalize(vec3(-0.52, 0.6, 0.6));
   vec3 fill = normalize(vec3(0.8, 0.1, 0.45));
-  float kd = max(0.0, dot(N, key));
+  // 面光源のように回り込ませ（半ランバート寄り）、明暗の境目をやわらかくする。内側は壁どうしの照り返しでさらに均す。
+  float kd = max(0.0, (dot(N, key) + 0.18) / 1.18);
+  kd = mix(kd, 0.5, inside * 0.2);
+  // 縁の上面は、上からの光を受けて細く明るく見える。
+  float lip = smoothstep(0.5, 0.9, W.z) * step(ext.z * 0.97, lp.z);
   float fd = max(0.0, dot(N, fill));
   float spec = pow(max(0.0, dot(N, normalize(key + V))), 22.0) * 0.045;
   // 器の内側は、壁どうしの照り返しで外側より少し明るく見える（淡い色ほど強い）。
-  float bounce = inside * 0.22 * dot(base, vec3(0.3333));
-  vec3 lin = base * (ambient * ao + bounce + kd * vec3(0.86, 0.85, 0.83) * mix(1.0, ao, 0.5) + fd * 0.09 * ao) + spec * ao;
+  float bounce = inside * 0.2 * dot(base, vec3(0.3333));
+  vec3 lin = base * (ambient * ao + bounce + lip * 0.45 + kd * vec3(0.72, 0.715, 0.695) * mix(1.0, ao, 0.5) + fd * 0.02 * ao) + spec * ao;
   gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
 }`;
 

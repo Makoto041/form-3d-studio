@@ -39,6 +39,12 @@ test('既定のモデルの色は中間調の無彩色に近い（参照画像�
   assert.ok(Math.max(r, g, b) - Math.min(r, g, b) <= 24, `彩度が高い: ${defaultSpec('planter').color}`);
   assert.ok(r > 150 && r < 210, `明るさが中間調でない: ${defaultSpec('planter').color}`);
   assert.equal(COLORS[0].hex, defaultSpec('planter').color); // 色の一覧の先頭が既定
+  // 無彩色として選ぶ色（チャコール・グレー）に緑みを持たせない
+  for (const id of ['charcoal', 'gray']) {
+    const hex = COLORS.find((color) => color.id === id).hex;
+    const channels = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    assert.ok(Math.max(...channels) - Math.min(...channels) <= 6, `${id} に色みがある: ${hex}`);
+  }
 });
 
 test('文字と背景のコントラストは WCAG AA（4.5:1）以上、形で見分ける線とフォーカスの輪は 3:1 以上', () => {
@@ -47,6 +53,7 @@ test('文字と背景のコントラストは WCAG AA（4.5:1）以上、形で�
     ['muted', 'paper', 4.5],
     // キャンバス上の小さな文字は、グラデーションの最も濃い側でも読める色にする
     ['muted-stage', 'stage-a', 4.5], ['muted-stage', 'stage-b', 4.5],
+    ['quiet-stage', 'stage-a', 4.5], ['quiet-stage', 'stage-b', 4.5],
     ['error', 'paper', 4.5],
     // 暗い入力欄: 入力した文字・プレースホルダー、明るい送信ボタンの上の矢印
     ['on-dark', 'composer', 7], ['on-dark-muted', 'composer', 4.5], ['ink', 'on-dark', 7], ['muted', 'on-dark', 4.5],

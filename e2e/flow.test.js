@@ -152,7 +152,7 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.equal(await mark(page, '#object-mark'), 'Object / 001');
     assert.equal(await mark(page, '#version-mark'), 'Draft');
     assert.equal(await page.locator('#work-name').innerText(), 'Spiral');
-    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA ストーン');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー • PLA ストーン');
     assert.equal(await page.locator('#spec-line').innerText(), 'Ø 208 × H 190 mm');
     // 会話がまだ無いときは「制作メモ」の中で例を見せ、始まったら消える
     assert.match(await page.locator('#note').innerText(), /どんな形/);
@@ -162,6 +162,7 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     await page.locator('#close-notes').tap();
 
     // 1. 指示 → モック生成
+    const stageBefore = await page.locator('#view').boundingBox();
     const reply = await say(page, '直径15cmの鉢が入る鉢カバー、色はセージ');
     assert.match(reply, /逆算/);
     assert.equal(await page.locator('.empty').count(), 0);
@@ -170,9 +171,13 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.equal(state.spec.params.diameter, 165);
     assert.equal(state.spec.color, '#788a6e');
     assert.equal(await page.locator('#spec-line').innerText(), 'Ø 165 × H 190 mm');
-    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA セージ');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー • PLA セージ');
     // 既定の画面には最新の返答だけを出し、全文は「制作メモ」で読める
     assert.match(await page.locator('#note').innerText(), /^変更しました: 外径 208mm → 165mm/);
+    // 長い返答（補足の行つき）でもメモは 2 行までで、キャンバスの大きさを変えない
+    const noteLines = await page.locator('#note').evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+    assert.ok(noteLines <= 2, `メモが ${noteLines} 行ある`);
+    assert.deepEqual(await page.locator('#view').boundingBox(), stageBefore);
     await page.locator('#open-notes').tap();
     assert.equal(await page.locator('.msg.user:visible').innerText(), '直径15cmの鉢が入る鉢カバー、色はセージ');
     assert.match(await page.locator('.msg.assistant:visible').innerText(), /逆算/);
@@ -263,7 +268,7 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     await page.getByRole('radio', { name: 'PETG' }).tap();
     assert.equal(await page.getByRole('radio', { name: 'PETG' }).getAttribute('aria-checked'), 'true');
     await closeDetails(page);
-    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PETG セージ');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー • PETG セージ');
     await saveFromSheet(page, 2);
     assert.equal(await mark(page, '#version-mark'), 'V.02');
     await openDetails(page, 'history');
@@ -361,7 +366,7 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     assert.deepEqual([state.spec.type, state.spec.params.width, state.spec.params.depth, state.spec.params.height], ['tray', 200, 90, 22]);
     assert.ok((await probe(page)).coverage > 0.03);
     assert.equal(await page.locator('#spec-line').innerText(), 'W 200 × D 90 × H 22 mm');
-    assert.deepEqual([await page.locator('#work-name').innerText(), await page.locator('#subtitle').innerText()], ['Tray', 'トレー · PLA テラコッタ']);
+    assert.deepEqual([await page.locator('#work-name').innerText(), await page.locator('#subtitle').innerText()], ['Tray', 'トレー • PLA テラコッタ']);
     assert.equal(await mark(page, '#object-mark'), `Object / ${String(number + 1).padStart(3, '0')}`); // 未保存の作品は、保存したら付く次の番号
     assert.equal(await mark(page, '#version-mark'), 'Draft');
     const trayStl = await exportFromSheet(page, 'stl');
@@ -733,6 +738,7 @@ test('画面構成: 詳細シートとメニューはキーボードでも操作
     assert.equal(await active(), 'open-menu');
     assert.equal((await formState(page)).technical, true);
     assert.equal(await page.locator('#toggle-technical').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('#technical-state').textContent(), 'オン'); // 入・切が文字で見える
     assert.equal((await probe(page)).checksum, plain.checksum); // 方眼は表示だけで、メッシュの描画は同じ
     await page.reload();
     await page.waitForFunction(() => window.__form?.state().online === true);

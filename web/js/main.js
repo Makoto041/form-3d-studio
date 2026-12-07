@@ -280,7 +280,7 @@ function renderHeader() {
   $('version-mark').setAttribute('aria-label', seq ? `保存した版 ${seq}` : '未保存の下書き');
   $('work-name').textContent = title;
   $('work-name').setAttribute('aria-label', `${title}。作品名を変更`);
-  $('subtitle').textContent = `${SHAPES[spec.type].label} · ${MATERIALS[spec.material].label}${color ? ` ${color.label}` : ''}`;
+  $('subtitle').textContent = `${SHAPES[spec.type].label} • ${MATERIALS[spec.material].label}${color ? ` ${color.label}` : ''}`;
   $('spec-line').textContent = sizeText(spec);
   $('save-state').textContent = saveStateText();
   $('undo').disabled = !state.undo.length;
@@ -300,10 +300,15 @@ function renderHeader() {
     ai.textContent = provider.billable ? '実API' : 'モック応答';
     detail.textContent = provider.billable
       ? `AI: ${provider.model}（実 API）。今月の利用は $${budget.spentUsd.toFixed(2)} / $${budget.monthlyBudgetUsd} です。`
-      : `AI: モック応答です。実際の AI は呼ばず、決まった規則で指示を解釈します。${provider.reason}`;
+      : 'AI: モック応答。実際の AI は呼ばず、決まった規則で指示を解釈します。';
   }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
+}
+
+// 寸法の値は数字を主役にし、単位は小さく添える（キャンバスの「Ø 208 × H 190 mm」と同じ書き方）。
+function showValue(field, value) {
+  $(`o-${field.key}`).replaceChildren(String(value), field.unit ? h('small', {}, field.unit) : '');
 }
 
 function renderViewer() {
@@ -329,7 +334,7 @@ function renderControls() {
       input.addEventListener('input', () => {
         const value = snap(Number(input.value), field);
         const candidate = validateSpec({ ...state.spec, params: { ...state.spec.params, [field.key]: value } });
-        $(`o-${field.key}`).textContent = `${value}${field.unit}`;
+        showValue(field, value);
         if (!candidate.ok) {
           // 成立しない組み合わせは適用しない。直前の有効な形を表示したまま理由を示す。
           $('dims-error').textContent = candidate.errors.map((e) => e.message).join(' ') + '（この値は適用していません）';
@@ -357,7 +362,7 @@ function renderControls() {
   renderPressed();
   for (const field of shape.fields) {
     $(`p-${field.key}`).value = state.spec.params[field.key];
-    $(`o-${field.key}`).textContent = `${state.spec.params[field.key]}${field.unit}`;
+    showValue(field, state.spec.params[field.key]);
   }
 }
 
@@ -509,7 +514,8 @@ function renderNote() {
     note.textContent = EMPTY_NOTE;
   } else {
     note.className = `note-text ${latest.role}`;
-    note.replaceChildren(...[latest.role === 'error' && h('b', {}, 'エラー'), latest.text].filter(Boolean));
+    // 2 行に収めるため、改行（補足の行）は空白でつなぐ。行ごとの全文は「制作メモ」で読める。
+    note.replaceChildren(...[latest.role === 'error' && h('b', {}, 'エラー'), latest.text.replace(/\s*\n+\s*/g, ' ')].filter(Boolean));
     const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
     if (latest.retry) action = ['もう一度試す', () => sendPrompt(latest.retry)];
     else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
@@ -841,8 +847,7 @@ function setTechnical(on) {
   viewer?.setTechnical(on);
   const button = $('toggle-technical');
   button.setAttribute('aria-pressed', String(on));
-  button.querySelector('.i')?.remove();
-  if (on) button.append(icon('check'));
+  $('technical-state').textContent = on ? 'オン' : 'オフ';
 }
 
 function bind() {

@@ -19,7 +19,7 @@
 6. 変更は小さなブランチ/PRに分け、テスト結果・既知の制約を記載。計画だけで終わらずコードを実装。不要な依存や過剰な構成を避ける。
 
 ## 開発コマンドと構成（実装済み）
-- `npm start`（モックで起動）/ `npm test` / `npm run build` は依存インストール不要。`npm ci && npm run e2e` で iPhone 相当画面の通しテスト。
+- `npm start`（モックで起動）/ `npm test` / `npm run build` は依存インストール不要。`npm ci && npm run e2e` で iPhone 相当画面の通しテスト、`npm run shots` で UI レビュー用の画像（模擬）を撮る。
 - `shared/` は形状エンジン・設計スキーマ・検証・STL/GLB・モック解釈（ブラウザとサーバーで共用）、`server/` は API・SQLite・予算・プロバイダー、`web/` は PWA。
 - 設計の理由は docs/architecture.md、デプロイと実 API の有効化手順・未検証チェックリストは docs/deploy.md。
 

@@ -45,7 +45,7 @@ try {
     await page.goto(server.url);
     await page.waitForFunction(() => window.__form?.state().online === true);
     await shot('01-start');
-    await say('直径15cmの鉢が入る鉢カバー、色はセージ');
+    await say('直径15cmの鉢が入る鉢カバー');
     await shot('02-normal');
     await page.locator('#open-notes').tap();
     await shot('02b-notes');
@@ -115,7 +115,7 @@ try {
     await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
     await say('200x90x22のペントレー テラコッタ');
     await shot('12-tray');
-    await say('この鉢に合う受け皿、色はアイボリー');
+    await say('この鉢に合う受け皿、色はホワイト');
     await shot('13-saucer');
     await say('鉢カバーにして、直径100mm 高さ100mm チャコール');
     await page.waitForFunction(() => window.__form.state().quality !== null);

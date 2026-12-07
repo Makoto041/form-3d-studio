@@ -1,5 +1,7 @@
-// AI 利用量の計測と停止。実 API を呼ぶ前に必ず check() を通し、呼んだ後は必ず record() する。
-// 判定は「記録済みの支出 + これから起こり得る最大支出」で行うので、上限を超える呼び出しは始まらない。
+// AI 利用量の計測と停止。実 API を呼ぶ前に必ず reserve() で最大コストを書き込み、呼んだ後に settle() で実費へ直す。
+// 判定は「記録済みの支出（未精算の予約を含む）+ これから起こり得る最大支出」で行うので、上限を超える呼び出しは始まらない。
+// 予約は呼び出しの前に SQLite へ書くため、応答を待つ間にプロセスが止まっても、その呼び出しは最大コストで計上されたまま残る
+// （過小計上して次の有料呼び出しを通すことがない）。
 import { AppError } from './errors.js';
 
 export function costUsd(usage, price) {
@@ -41,6 +43,31 @@ export class Budget {
     }
   }
 
+  /**
+   * 実 API を呼ぶ前の予約。上限の確認と、最大コストの書き込みを 1 つのトランザクションで行う。
+   * @returns {number} 予約の ID（settle に渡す）
+   */
+  reserve({ provider, model, worstCaseUsd }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.check(worstCaseUsd);
+      const { lastInsertRowid } = this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)')
+        .run(this.now().toISOString(), provider, model, worstCaseUsd, 'reserved');
+      this.db.exec('COMMIT');
+      return Number(lastInsertRowid);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。 */
+  settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
+    this.db.prepare('UPDATE usage SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?')
+      .run(inputTokens, outputTokens, cost, estimated ? 1 : 0, status, id);
+  }
+
+  /** 予約を伴わない記録（課金されないモックの利用）。 */
   record({ provider, model, inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
     this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(this.now().toISOString(), provider, model, inputTokens, outputTokens, cost, estimated ? 1 : 0, status);

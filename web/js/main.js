@@ -48,16 +48,21 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 
-/** savedJson は最後に保存した設計（JSON 文字列）。現在の設計と違えば「未保存」。 */
-function emptyWork() {
-  return { id: null, versions: [], savedJson: null };
+/**
+ * savedJson は最後に保存した設計（JSON 文字列）。現在の設計と違えば「未保存」。
+ * startJson は、まだ保存していない作品を「始めた時点」の設計。これと同じ間だけ、失う内容が無いとみなす
+ * （分からないときは null = 失う内容があるものとして扱う）。
+ */
+function emptyWork(startSpec = null) {
+  return { id: null, versions: [], savedJson: null, startJson: startSpec ? JSON.stringify(startSpec) : null };
 }
 
+const initialSpec = defaultSpec('planter');
 const state = {
-  spec: defaultSpec('planter'),
+  spec: initialSpec,
   // 編集中の作品。履歴のスナップショットはこのオブジェクトを参照で共有するので、
   // 保存で id や版が増えても「元に戻す」で保存前の状態（未保存扱い）へ巻き戻らない。
-  work: emptyWork(),
+  work: emptyWork(initialSpec),
   pendingAi: null, // 最後の保存以降に AI が行った変更（保存時に版へ記録する）
   lastSource: 'manual',
   messages: [],
@@ -75,6 +80,11 @@ const state = {
 };
 
 const isDirty = () => JSON.stringify(state.spec) !== state.work.savedJson;
+/**
+ * 破棄すると失われる内容があるか。保存済みの作品は最後の保存との差、未保存の作品は始めた時点の設計との差で決める。
+ * 「元に戻す」の履歴の有無では決めない（再読み込みで復元した下書きは履歴を持たないが、内容はある）。
+ */
+const hasUnsavedWork = () => (state.work.id ? isDirty() : JSON.stringify(state.spec) !== state.work.startJson);
 const printer = () => state.health?.printer || DEFAULT_PRINTER;
 const formatDate = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -207,7 +217,7 @@ function writeDraft() {
   draftTimer = 0;
   try {
     localStorage.setItem(DRAFT_KEY, JSON.stringify({
-      spec: state.spec, workId: state.work.id, savedJson: state.work.savedJson, pendingAi: state.pendingAi,
+      spec: state.spec, workId: state.work.id, savedJson: state.work.savedJson, startJson: state.work.startJson, pendingAi: state.pendingAi,
       lastSource: state.lastSource,
       messages: state.messages.filter((m) => m.role !== 'pending').slice(-40).map((m) => ({ role: m.role, text: m.text })),
     }));
@@ -228,6 +238,7 @@ function loadDraft() {
     state.work = emptyWork();
     state.work.id = typeof draft.workId === 'string' ? draft.workId : null;
     state.work.savedJson = state.work.id && typeof draft.savedJson === 'string' ? draft.savedJson : null;
+    state.work.startJson = !state.work.id && typeof draft.startJson === 'string' ? draft.startJson : null;
     state.pendingAi = draft.pendingAi && typeof draft.pendingAi === 'object' ? draft.pendingAi : null;
     state.lastSource = ['ai', 'manual', 'restore'].includes(draft.lastSource) ? draft.lastSource : 'manual';
     state.messages = Array.isArray(draft.messages)
@@ -603,21 +614,23 @@ async function sendPrompt(text) {
   if (!prompt || state.busy) return;
   state.busy = true;
   syncSend();
-  state.messages = state.messages.filter((m) => !(m.role === 'error' && m.retry === prompt));
+  state.messages = state.messages.filter((m) => m.retry !== prompt);
   addMessage('user', prompt);
+  // 返答は「送信した時点の作品と設計」に対するもの。待つ間に作品を開き直したり設計を変えたりした場合は適用しない。
+  const basis = { work: state.work, spec: state.spec };
   state.messages.push({ role: 'pending', text: '考えています…' });
   renderMessages();
 
   let result = null;
   let failure = null;
   try {
-    result = await api.generate(prompt, state.spec);
+    result = await api.generate(prompt, basis.spec);
     reachable();
   } catch (error) {
     if (error instanceof ApiError && error.code === 'offline') {
       // サーバーに届かないときは、端末内の同じ決定論的ルールで処理して作業を止めない。
       state.online = false;
-      const local = interpret(prompt, state.spec);
+      const local = interpret(prompt, basis.spec);
       result = { ...local, reply: `${local.reply}\n（サーバーに接続できないため、端末内の簡易解釈で処理しました）` };
     } else {
       failure = error instanceof ApiError ? error.message : '生成に失敗しました。';
@@ -632,6 +645,12 @@ async function sendPrompt(text) {
     return;
   }
   if (result.budget && state.health) state.health.budget = result.budget;
+  if (state.work !== basis.work || state.spec !== basis.spec) {
+    // 別の作品や、編集後の設計へ古い返答を重ねない（別の作品の版として保存されるのを防ぐ）。
+    addMessage('system', '返答を待つ間に作品または設計が変わったため、この返答は適用していません。', { retry: prompt });
+    renderHeader();
+    return;
+  }
   const applied = result.changed && applySpec(result.spec, { source: 'ai', prompt, reply: result.reply });
   addMessage('assistant', result.reply, applied ? { rev: revision } : {});
   renderHeader();
@@ -730,7 +749,7 @@ async function exportModel(kind) {
 // ---------------------------------------------------------------- コレクション
 
 async function confirmDiscard() {
-  if (!isDirty() || (!state.work.id && !state.undo.length)) return true;
+  if (!hasUnsavedWork()) return true;
   return confirmDialog('保存していない変更があります。破棄して続けますか？', '破棄する');
 }
 
@@ -799,9 +818,9 @@ async function deleteWork(work) {
 
 async function newWork() {
   if (!(await confirmDiscard())) return;
+  const spec = { ...defaultSpec(state.spec.type), material: state.spec.material, color: state.spec.color };
   Object.assign(state, {
-    spec: { ...defaultSpec(state.spec.type), material: state.spec.material, color: state.spec.color },
-    work: emptyWork(), pendingAi: null, lastSource: 'manual', undo: [], redo: [],
+    spec, work: emptyWork(spec), pendingAi: null, lastSource: 'manual', undo: [], redo: [],
     messages: [],
   });
   if ($('collection').open) $('collection').close();
@@ -972,7 +991,7 @@ async function start() {
   const restored = loadDraft();
   setTab('dims');
   render();
-  if (restored && isDirty()) toast('前回の下書きを復元しました。');
+  if (restored && hasUnsavedWork()) toast('前回の下書きを復元しました。');
 
   // テスト・診断用の読み取り専用フック。
   window.__form = {

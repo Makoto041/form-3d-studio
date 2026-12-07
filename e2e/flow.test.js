@@ -756,6 +756,112 @@ test('画面構成: 詳細シートとメニューはキーボードでも操作
   }
 });
 
+test('未保存データの保護: 再読み込みで復元した下書きも、破棄の前に確認を挟む', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page } = await openApp(context);
+    // 何も変えていない最初の状態は、確認なしで新しい作品にできる
+    await page.locator('#open-menu').tap();
+    await page.locator('#menu-new').tap();
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false);
+
+    await say(page, '高さを150mmに');
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('form-studio-draft-v2') || 'null')?.spec.params.height === 150);
+    await page.reload();
+    await page.waitForFunction(() => window.__form?.state().online === true);
+    assert.equal((await formState(page)).spec.params.height, 150); // 下書きが復元されている（「元に戻す」の履歴は無い）
+    assert.equal(await page.locator('#undo').isDisabled(), true);
+
+    // 新しい作品: 確認が出て、キャンセルすれば下書きは残る
+    await page.locator('#open-menu').tap();
+    await page.locator('#menu-new').tap();
+    assert.match(await page.locator('#confirm-text').innerText(), /保存していない変更/);
+    await page.locator('#confirm-cancel').tap();
+    assert.equal((await formState(page)).spec.params.height, 150);
+
+    // 保存済みの作品を開くときも同じ（このテスト用サーバーには先のテストの作品が残っている。無ければ作る）
+    await page.locator('#open-collection').tap();
+    await page.waitForFunction(() => document.querySelector('#work-list .work, #work-list p:not(:empty)') && !/読み込み中/.test(document.getElementById('work-list').textContent));
+    if (await page.locator('.work').count()) {
+      await page.locator('.work .open').first().tap();
+      assert.match(await page.locator('#confirm-text').innerText(), /保存していない変更/);
+      await page.locator('#confirm-cancel').tap();
+      assert.equal((await formState(page)).workId, null);
+      assert.equal((await formState(page)).spec.params.height, 150);
+    }
+    await page.locator('#close-collection').tap();
+    // 再読み込みをもう一度しても、下書きは上書きされずに残っている
+    await page.reload();
+    await page.waitForFunction(() => window.__form?.state().online === true);
+    assert.equal((await formState(page)).spec.params.height, 150);
+  } finally {
+    await context.close();
+  }
+});
+
+test('AI の返答は送信した時点の作品と設計にだけ適用する（待つ間に別の作品を開いても、その作品を書き換えない）', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    // 作品 A（高さ 150）と作品 B（高さ 120）を保存する
+    await say(page, '高さを150mmに');
+    await saveFromSheet(page, 1);
+    const idA = (await formState(page)).workId;
+    await page.locator('#open-menu').tap();
+    await page.locator('#menu-new').tap();
+    await page.waitForFunction(() => window.__form.state().workId === null);
+    await say(page, '高さを120mmに');
+    await saveFromSheet(page, 1);
+    const idB = (await formState(page)).workId;
+    assert.notEqual(idA, idB);
+
+    // B で生成を始め、返答を止めておく
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/generate', async (route) => { await gate; await route.fallback(); });
+    await page.fill('#prompt', '高さを200mmに');
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().busy);
+
+    // 返答を待つ間に、コレクションから A を開く（A は B の次に新しい）
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work.current');
+    await page.locator('.work:not(.current) .open').first().tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, idA);
+
+    release();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    await page.unroute('**/api/generate');
+    // A は書き換わらず、保存済みのまま。返答は適用されなかったことが文字で分かり、やり直せる
+    let state = await formState(page);
+    assert.deepEqual([state.workId, state.spec.params.height, state.dirty], [idA, 150, false]);
+    assert.match(await page.locator('#note').innerText(), /適用していません/);
+    assert.equal(await page.locator('#note-action').innerText(), 'もう一度試す');
+    await page.locator('#note-action').tap();
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 200 && !window.__form.state().busy);
+    state = await formState(page);
+    assert.deepEqual([state.workId, state.dirty], [idA, true]);
+
+    // 返答を待つ間に設計を変えた場合（元に戻す）も、古い返答で上書きしない
+    let release2;
+    const gate2 = new Promise((resolve) => { release2 = resolve; });
+    await page.route('**/api/generate', async (route) => { await gate2; await route.fallback(); });
+    await page.fill('#prompt', '高さを100mmに');
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().busy);
+    await page.locator('#open-menu').tap();
+    await page.locator('#undo').tap();
+    assert.equal((await formState(page)).spec.params.height, 150);
+    release2();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    assert.equal((await formState(page)).spec.params.height, 150);
+    assert.match(await page.locator('#note').innerText(), /適用していません/);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('画面構成: 検証の注意や問題は既定の画面に現れ、問題があれば書き出しを止める', async () => {
   // 造形範囲を小さく設定したサーバーで「造形範囲に収まらない」状態を作る。
   const small = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:', FORM_PRINTER_BUILD_MM: '120,120,120' }, { log: () => {} });

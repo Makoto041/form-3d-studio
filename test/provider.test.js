@@ -5,7 +5,7 @@ import { loadConfig } from '../server/config.js';
 import { resolveProvider, createProvider } from '../server/providers/index.js';
 import { buildSystemPrompt, createAnthropicProvider } from '../server/providers/anthropic.js';
 import { AppError } from '../server/errors.js';
-import { costUsd } from '../server/budget.js';
+import { Budget, costUsd } from '../server/budget.js';
 import { defaultSpec } from '../shared/spec.js';
 
 const REAL = { FORM_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-ant-dummy-for-tests' };
@@ -213,6 +213,37 @@ test('予算: 利用量が不明な失敗は最大コストで、課金されな
     assert.equal((await app.call('POST', '/api/generate', { prompt: 'x' })).status, 502);
     assert.equal(app.budget.status().spentUsd, 0);
     assert.equal(app.budget.status().requestsToday, 1); // 失敗の連打も回数上限に数える
+  } finally { await app.close(); }
+});
+
+test('予算: 実 API を呼ぶ前に最大コストを予約し、応答後に実費へ精算する。応答前に止まっても予約は残る', async () => {
+  const env = { ...REAL, FORM_AI_MONTHLY_BUDGET_USD: '0.5' };
+  const ai = loadConfig(env).ai;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const client = fakeClient(async () => { await gate; return aiReply(); });
+  const provider = await createAnthropicProvider(ai, { client, errors });
+  const app = await startTestApp({ env, provider });
+  try {
+    const worst = provider.worstCaseUsd(null);
+    const pending = app.call('POST', '/api/generate', { prompt: 'x' });
+    while (client.calls.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    // 送信した時点で、最大コストの予約が DB にある（プロセスがここで止まっても計上は残る）
+    let rows = app.db.prepare('SELECT * FROM usage').all();
+    assert.deepEqual(rows.map((row) => [row.status, row.cost_usd, row.estimated]), [['reserved', worst, 1]]);
+    // 再起動後を模して、同じ DB を別の Budget で読む: 未精算の予約も支出と回数に数える
+    const restarted = new Budget(app.db, ai);
+    assert.equal(restarted.status().spentUsd, Number(worst.toFixed(6)));
+    assert.equal(restarted.status().requestsToday, 1);
+    assert.throws(() => restarted.reserve({ provider: 'anthropic', model: ai.model, worstCaseUsd: 0.5 }), (error) => error.code === 'budget_exceeded');
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM usage').get().n, 1); // 断った予約は行を残さない
+    release();
+    assert.equal((await pending).status, 200);
+    // 応答後は同じ行が実費に置き換わる（二重に計上しない）
+    rows = app.db.prepare('SELECT * FROM usage').all();
+    const actual = costUsd({ inputTokens: 1200, outputTokens: 300 }, ai.price);
+    assert.deepEqual(rows.map((row) => [row.status, row.cost_usd, row.estimated, row.input_tokens]), [['ok', actual, 0, 1200]]);
+    assert.ok(actual < worst);
   } finally { await app.close(); }
 });
 

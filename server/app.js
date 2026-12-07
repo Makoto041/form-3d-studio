@@ -171,23 +171,25 @@ export async function createApp({ config, works, budget, provider, providerReaso
     generating = true;
     try {
       const worstCase = provider.billable ? provider.worstCaseUsd(current) : 0;
-      if (provider.billable) budget.check(worstCase);
-
       const price = provider.billable ? config.ai.price : null;
       const base = { provider: provider.name, model: provider.model };
+      // 課金される呼び出しは、送信する前に最大コストを予約として書き込む（上限の確認と同じトランザクション）。
+      // 応答を待つ間にプロセスが止まっても、予約は最大コストのまま残り、再起動後の上限判定に効く。
+      const reservation = provider.billable ? budget.reserve({ ...base, worstCaseUsd: worstCase }) : null;
+      const settle = (entry) => (reservation === null ? budget.record({ ...base, ...entry }) : budget.settle(reservation, entry));
       let result;
       try {
         result = await provider.generate({ prompt: body.prompt.trim(), spec: current });
       } catch (error) {
         const extra = error instanceof AppError ? error.extra : {};
-        if (extra.usage) budget.record({ ...base, ...extra.usage, costUsd: costUsd(extra.usage, price), status: error.code });
+        if (extra.usage) settle({ ...extra.usage, costUsd: costUsd(extra.usage, price), status: error.code });
         // 利用量が不明な失敗は、最大コストを使ったものとして記録する（過小計上しない）。
-        else if (provider.billable && extra.billed !== 'none') budget.record({ ...base, costUsd: worstCase, estimated: true, status: error.code || 'error' });
-        else budget.record({ ...base, status: error.code || 'error' });
+        else if (provider.billable && extra.billed !== 'none') settle({ costUsd: worstCase, estimated: true, status: error.code || 'error' });
+        else settle({ status: error.code || 'error' });
         throw error instanceof AppError ? error : new AppError(500, 'generate_failed', '生成に失敗しました。もう一度試してください。');
       }
       const cost = costUsd(result.usage, price);
-      budget.record({ ...base, ...result.usage, costUsd: cost, status: 'ok' });
+      settle({ ...result.usage, costUsd: cost, status: 'ok' });
 
       // プロバイダーの出力は信頼しない。構造を厳格に検証し、実際にメッシュが成立することまで確認する。
       const normalized = normalizeSpec(result.spec);

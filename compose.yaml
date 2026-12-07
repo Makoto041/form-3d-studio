@@ -1,0 +1,21 @@
+# 自宅サーバー用。ホストのループバック (127.0.0.1) にだけ公開し、
+# iPhone からは Tailscale Serve 経由（tailnet 内のみ）で開く。docs/deploy.md を参照。
+services:
+  studio:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - form-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  form-data:

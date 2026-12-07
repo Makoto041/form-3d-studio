@@ -1,0 +1,36 @@
+// サーバーの起動。設定 → DB → プロバイダー → HTTP の順に組み立てる。
+import http from 'node:http';
+import path from 'node:path';
+import { loadConfig } from './config.js';
+import { openDb, WorkStore } from './db.js';
+import { Budget } from './budget.js';
+import { createProvider } from './providers/index.js';
+import { createApp } from './app.js';
+
+export async function startServer(env = process.env, { log = (entry) => console.log(JSON.stringify(entry)) } = {}) {
+  const config = loadConfig(env);
+  const db = openDb(env.FORM_DB_FILE || path.join(config.dataDir, 'form-studio.sqlite'));
+  const { provider, use, reason } = await createProvider(config.ai);
+  const handler = await createApp({ config, works: new WorkStore(db), budget: new Budget(db, config.ai), provider, providerReason: reason, log });
+  const server = http.createServer(handler);
+  server.requestTimeout = Math.max(120000, config.ai.timeoutMs * (config.ai.maxRetries + 1) + 30000);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.port, config.host, resolve);
+  });
+  const { port } = server.address();
+  log({ level: 'info', message: `FORM / 3D Studio: http://${config.host}:${port}`, provider: use, reason });
+  return {
+    port,
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => {
+      server.close(() => { db.close(); resolve(); });
+      server.closeAllConnections();
+    }),
+  };
+}
+
+if (import.meta.main ?? process.argv[1] === new URL(import.meta.url).pathname) {
+  const running = await startServer();
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => running.close().then(() => process.exit(0)));
+}

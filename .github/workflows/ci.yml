@@ -1,11 +1,19 @@
-name: Build and test
+name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    # 依存のインストールなしで動く（鍵・外部 API 不要）。
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -15,5 +23,17 @@ jobs:
           node-version: '22'
       - run: npm test
       - run: npm run build
-      - run: node --check model.js && node --check app.js
-      - run: test -s index.html && test -s sample-planter.stl
+
+  e2e:
+    # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e

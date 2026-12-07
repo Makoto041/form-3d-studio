@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f6f4ef">
+<meta name="theme-color" content="#faf9f6">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -16,13 +16,12 @@
 <title>FORM / 3D Studio</title>
 </head>
 <body>
-<!-- 画面の主役は 3D ステージ。その下に作品名・寸法、会話、入力欄だけを置き、
-     寸法・素材・検証・履歴は「詳細」、保存と書き出しは 1 つのシートにまとめている（DESIGN.md）。 -->
+<!-- 画面の構成は DESIGN.md（v2）の参照画像に合わせている:
+     ヘッダー / キャンバス（実メッシュ。作品名・版・寸法を重ねる） / 下部ドック（最新のメモ・入力欄・保存と書き出し）。
+     形・寸法・素材・検証・履歴は「詳細」、会話の全文は「制作メモ」、保存と書き出しは 1 つのシートにまとめる。 -->
 <div class="app" id="app" data-mode="studio">
   <header class="topbar">
-    <span class="wordmark">FORM</span>
-    <span class="doc-title" id="doc-title"></span>
-    <span class="ai-state" id="ai-state">接続中</span>
+    <span class="wordmark" role="img" aria-label="form">form<i>.</i></span>
     <button class="icon-button" id="open-collection" type="button" aria-label="コレクション" data-icon="collection"></button>
     <button class="icon-button" id="open-menu" type="button" aria-label="メニュー" aria-haspopup="dialog" data-icon="more"></button>
   </header>
@@ -30,27 +29,39 @@
   <section class="stage" aria-label="3D プレビュー">
     <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大、ダブルタップで視点を戻します。"></canvas>
     <p class="stage-fallback" id="webgl-fallback" hidden>この端末では 3D 表示（WebGL）が使えません。寸法の編集と書き出しは使えます。</p>
-    <button class="icon-button stage-reset" id="reset-view" type="button" aria-label="視点を戻す" data-icon="reset" hidden></button>
-  </section>
-
-  <main class="studio" id="studio">
-    <div class="caption">
+    <!-- キャンバスに重ねる文字はすべて実データ（作品の番号・版・名前・形と素材・寸法）。 -->
+    <div class="stage-head">
+      <p class="kicker"><span id="object-mark"></span><span id="version-mark"></span></p>
       <h1><button class="title" id="work-name" type="button"></button></h1>
-      <p class="spec">
-        <span id="spec-line"></span>
+      <p class="subtitle" id="subtitle"></p>
+    </div>
+    <div class="stage-foot">
+      <div class="stage-info">
         <button class="note" id="quality-note" type="button" hidden></button>
-      </p>
-      <div class="caption-actions">
-        <button class="link" id="open-details" type="button" aria-haspopup="dialog" aria-controls="details">詳細</button>
-        <button class="link" id="open-output" type="button" aria-haspopup="dialog">保存・書き出し</button>
-        <span class="state" id="save-state"></span>
+        <p class="dims" id="spec-line"></p>
+      </div>
+      <div class="stage-tools">
+        <button class="icon-button" id="reset-view" type="button" aria-label="視点を戻す" data-icon="reset"></button>
+        <button class="icon-button" id="open-details" type="button" aria-label="形と寸法を編集" aria-haspopup="dialog" aria-controls="details" data-icon="adjust"></button>
       </div>
     </div>
-    <div class="conversation" id="messages" role="log" aria-live="polite" aria-label="会話"></div>
+  </section>
+
+  <main class="dock" id="studio">
+    <div class="dock-head">
+      <h2 class="label"><span class="label-text">Studio note</span><span class="ai-inline" id="ai-inline"></span></h2>
+      <button class="link" id="note-action" type="button" hidden></button>
+      <button class="link" id="open-notes" type="button" aria-haspopup="dialog">制作メモ</button>
+    </div>
+    <p class="note-text" id="note" role="status" aria-live="polite"></p>
     <form class="composer" id="composer">
-      <textarea id="prompt" rows="1" maxlength="500" placeholder="どんな形にしますか" aria-label="AI への指示" enterkeyhint="send"></textarea>
+      <textarea id="prompt" rows="1" maxlength="500" placeholder="形や雰囲気を伝える…" aria-label="AI への指示" enterkeyhint="send"></textarea>
       <button class="send" id="send" type="submit" aria-label="送信" data-icon="send" disabled></button>
     </form>
+    <div class="dock-foot">
+      <p class="status"><span id="ai-state">接続中</span><span id="save-state"></span></p>
+      <button class="quiet" id="open-output" type="button" aria-haspopup="dialog" data-icon="bookmark">保存・書き出し</button>
+    </div>
   </main>
 
   <!-- 詳細: ステージを見たまま調整できるよう、会話の領域だけを覆う下部シート。 -->
@@ -112,6 +123,15 @@
   </div>
   <p class="sheet-quality"><span id="output-quality"></span> <button class="link" id="output-quality-open" type="button">検証を見る</button></p>
   <p class="fine">書き出すのは、いま表示している設計です。検証は印刷の成功を保証しません。印刷前に Bambu Studio で確認してください。</p>
+</dialog>
+
+<!-- 制作メモ: 会話の全文。既定の画面には最新の 1 件だけを出す。 -->
+<dialog class="sheet" id="notes" aria-labelledby="notes-title">
+  <header class="sheet-head">
+    <h2 id="notes-title">制作メモ</h2>
+    <button class="icon-button" id="close-notes" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
+  <div class="conversation" id="messages" role="log" aria-label="会話"></div>
 </dialog>
 
 <dialog class="sheet" id="menu" aria-label="メニュー">

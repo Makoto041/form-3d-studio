@@ -75,13 +75,15 @@ void main() {
   gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
 }`;
 
-// ステージの地色（DESIGN.md の #EAE7DF）。CSS の --stage と同じ色にする。
-const BACKGROUND = [234 / 255, 231 / 255, 223 / 255];
+// 背景は描かない（透明）。キャンバスの地は CSS のグラデーション（.stage）で、メッシュと影だけを重ねる。
 const SHADOW = [0.2, 0.185, 0.15];
 const GRID = [0.79, 0.775, 0.73];
 const FOV = 30 * Math.PI / 180;
 const CREASE_COS = Math.cos(50 * Math.PI / 180);
-const FIT = 0.7; // モデルの外接円柱が、ステージの縦横のうち窮屈な方に占める割合（残りが余白）
+// モデルの外接円柱を収める枠。幅はキャンバス幅に対する割合、縦は重ねた文字や操作を除いた領域で決める。
+// 値は CSS（.stage の --fit-width / --fit-top / --fit-bottom）から読むので、画面の状態ごとに CSS だけで変えられる。
+const FIT_WIDTH = 0.68;
+const FIT_HEIGHT = 0.94; // 縦の領域のうちモデルが占めてよい割合（残りが余白）
 
 function hexToRgb(hex) {
   const n = parseInt(hex.slice(1), 16);
@@ -167,7 +169,7 @@ function footprint(mesh, min, max) {
   return { half: [hx, hy], power, z: min[2] };
 }
 
-export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = () => {} } = {}) {
+export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
   const DEFAULT_VIEW = { yaw: 0.62, pitch: 0.4, zoom: 1 };
   const view = { ...DEFAULT_VIEW };
   let technical = false; // 造形範囲の方眼を出す「技術表示」。既定は切。
@@ -189,7 +191,7 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
   }
 
   function init() {
-    gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+    gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: true });
     if (!gl) { onUnavailable(); return false; }
     program = gl.createProgram();
     gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX));
@@ -235,13 +237,20 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
     const h = Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.viewport(0, 0, w, h);
-    gl.clearColor(...BACKGROUND, 1);
+    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!current) return;
 
     const aspect = w / h;
-    // モデル全体が余白つきで収まる距離を決める。中心軸まわりの外接円柱で測るので、
+    // モデル全体が収まる距離を決める。中心軸まわりの外接円柱で測るので、
     // 水平に回しても大きさが変わらず、平たい形（トレー・受け皿）も小さくなりすぎない。
+    const style = getComputedStyle(canvas);
+    const css = (name, fallback) => { const v = parseFloat(style.getPropertyValue(name)); return Number.isFinite(v) ? v : fallback; };
+    const cssHeight = Math.max(1, canvas.clientHeight);
+    const top = css('--fit-top', 0);
+    const bottom = css('--fit-bottom', 0);
+    const fitWidth = css('--fit-width', FIT_WIDTH);
+    const room = Math.max(0.25, (cssHeight - top - bottom) / cssHeight) * FIT_HEIGHT; // 縦に使える割合
     const focal = 1 / Math.tan(FOV / 2);
     const cp = Math.cos(view.pitch);
     const sp = Math.sin(view.pitch);
@@ -250,28 +259,44 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
       for (const y of [-current.reach, current.reach]) corners.push([0, cp * z + sp * y, sp * z - cp * y]);
       corners.push([current.reach, cp * z, sp * z]);
     }
+    // 見かけの上下の範囲（NDC）。透視投影では手前と奥で偏るので、距離ごとに測り直す。
+    const span = (d) => {
+      let low = Infinity;
+      let high = -Infinity;
+      for (const [, y, z] of corners) {
+        const v = focal * y / (d - z);
+        low = Math.min(low, v);
+        high = Math.max(high, v);
+      }
+      return [low, high];
+    };
     let fit = 0;
     let front = 0;
-    for (const [x, y, z] of corners) {
-      fit = Math.max(fit, z + focal * Math.abs(y) / FIT, z + focal / aspect * x / FIT);
+    for (const [x, , z] of corners) {
+      fit = Math.max(fit, z + focal / aspect * x / fitWidth);
       front = Math.max(front, z);
     }
-    const dist = Math.max(fit / view.zoom, front + 1);
-    // 透視投影では手前と奥で上下の見え方が偏るので、見かけの中心をステージの中央へ寄せる。
-    let low = Infinity;
-    let high = -Infinity;
-    for (const [, y, z] of corners) {
-      const v = focal * y / (dist - z);
-      low = Math.min(low, v);
-      high = Math.max(high, v);
+    fit = Math.max(fit, front + 1);
+    const tall = (d) => { const [low, high] = span(d); return (high - low) / 2 > room; };
+    if (tall(fit)) {
+      // 幅で決めた距離では縦に収まらないときだけ、収まる距離まで下がる（二分法）。
+      let near = fit;
+      let far = fit * 2;
+      while (tall(far) && far < fit * 64) far *= 2;
+      for (let i = 0; i < 24; i++) { const mid = (near + far) / 2; if (tall(mid)) near = mid; else far = mid; }
+      fit = far;
     }
+    const dist = Math.max(fit / view.zoom, front + 1);
+    const [low, high] = span(dist);
+    // 見かけの中心を、文字や操作を除いた領域の中央へ寄せる。
+    const shift = -(low + high) / 2 + (bottom - top) / cssHeight;
     gl.uniform3fv(uniforms.center, current.center);
     gl.uniform2fv(uniforms.foot, current.foot.half);
     gl.uniform1f(uniforms.yaw, view.yaw);
     gl.uniform1f(uniforms.pitch, view.pitch);
     gl.uniform1f(uniforms.dist, dist);
     gl.uniform1f(uniforms.focal, focal);
-    gl.uniform1f(uniforms.shift, -(low + high) / 2);
+    gl.uniform1f(uniforms.shift, shift);
     gl.uniform1f(uniforms.aspect, aspect);
     gl.uniform1f(uniforms.near, Math.max(1, dist - current.radius * 4));
     gl.uniform1f(uniforms.far, dist + current.radius * 8);
@@ -293,7 +318,8 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
       const fade = Math.max(0, Math.min(1, Math.sin(view.pitch) / 0.18));
       if (fade > 0) {
         gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        // キャンバスは透明なので、色は乗算済みアルファで、アルファは影の濃さそのままで合成する。
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.bindBuffer(gl.ARRAY_BUFFER, buffers.shadow);
         gl.vertexAttribPointer(attributes.pos, 3, gl.FLOAT, false, 0, 0);
         gl.uniform3fv(uniforms.color, SHADOW);
@@ -326,19 +352,10 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
   // --- 操作: 1 本指で回転、2 本指でピンチズーム、ホイールでズーム、ダブルタップで視点リセット ---
   const pointers = new Map();
   let pinch = 0;
-  let moved = false;
   const clampView = () => {
     view.pitch = Math.max(-0.6, Math.min(1.5, view.pitch));
     view.zoom = Math.max(0.5, Math.min(4, view.zoom));
-    notify();
   };
-  /** 視点が既定から動いたか戻ったかを、変わったときだけ知らせる（「視点を戻す」の出し分け用）。 */
-  function notify() {
-    const now = Math.abs(view.yaw - DEFAULT_VIEW.yaw) > 1e-3 || Math.abs(view.pitch - DEFAULT_VIEW.pitch) > 1e-3 || Math.abs(view.zoom - DEFAULT_VIEW.zoom) > 1e-3;
-    if (now === moved) return;
-    moved = now;
-    onViewChange(moved);
-  }
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, [e.clientX, e.clientY]);
@@ -386,7 +403,6 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
 
   function resetView() {
     Object.assign(view, DEFAULT_VIEW);
-    notify();
     requestDraw();
   }
 
@@ -424,22 +440,33 @@ export function createViewer(canvas, { onUnavailable = () => {}, onViewChange = 
       current.color = hexToRgb(colorHex);
       requestDraw();
     },
-    /** テスト・診断用: メッシュだけを描き、背景でない画素数と画像全体のチェックサムを返す（影と方眼は含めない）。 */
+    /** テスト・診断用: メッシュだけを描き、メッシュが載った画素数・その外接枠・画像全体のチェックサムを返す（影と方眼は含めない）。 */
     probe() {
       if (!gl) return null;
       draw(true);
       const { width, height } = canvas;
       const pixels = new Uint8Array(width * height * 4);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-      const bg = BACKGROUND.map((c) => Math.round(c * 255));
       let covered = 0;
       let checksum = 0;
+      const box = [width, height, -1, -1]; // メッシュが載った画素の外接枠 [左, 上, 右, 下]（上が 0）
       for (let i = 0; i < pixels.length; i += 4) {
-        if (Math.abs(pixels[i] - bg[0]) + Math.abs(pixels[i + 1] - bg[1]) + Math.abs(pixels[i + 2] - bg[2]) > 24) covered++;
+        if (pixels[i + 3] > 127) {
+          covered++;
+          const x = (i / 4) % width;
+          const y = height - 1 - Math.floor(i / 4 / width);
+          if (x < box[0]) box[0] = x;
+          if (y < box[1]) box[1] = y;
+          if (x > box[2]) box[2] = x;
+          if (y > box[3]) box[3] = y;
+        }
         checksum = (checksum * 31 + pixels[i] + pixels[i + 1] * 3 + pixels[i + 2] * 7) >>> 0;
       }
+      // CSS ピクセルでの外接枠（キャンバス左上が原点）。画面上の占める幅や位置の確認に使う。
+      const scale = canvas.clientWidth / width;
+      const bounds = covered ? { left: box[0] * scale, top: box[1] * scale, right: (box[2] + 1) * scale, bottom: (box[3] + 1) * scale } : null;
       requestDraw(); // 通常の表示（影つき）へ戻す
-      return { width, height, covered, coverage: covered / (width * height), checksum, triangles: current ? current.data.count / 3 : 0, view: { ...view }, technical };
+      return { width, height, covered, coverage: covered / (width * height), bounds, checksum, triangles: current ? current.data.count / 3 : 0, view: { ...view }, technical };
     },
   };
 }

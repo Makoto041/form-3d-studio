@@ -1,6 +1,6 @@
 // 受入条件の通し確認: iPhone 相当の画面で 指示 → モック生成 → 実メッシュ回転 → 修正 → 保存 → STL 出力。
 // 鍵・外部通信・自宅サーバーなしで動く（サーバーは一時ポート、DB はメモリ上）。
-// 画面構成（DESIGN.md）の受入条件もここで確かめる。見た目の良し悪しは自動テストでは判定できない。
+// 画面構成（DESIGN.md v2）の受入条件もここで確かめる。見た目の良し悪しは自動テストでは判定できない。
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -40,8 +40,12 @@ async function say(page, text) {
   await page.fill('#prompt', text);
   await page.click('#send');
   await page.waitForFunction((n) => document.querySelectorAll('.msg.assistant').length > n && !window.__form.state().busy, before);
-  return page.locator('.msg.assistant').last().innerText();
+  // 会話の全文は「制作メモ」のシート内にある（閉じていても中身は読める）。
+  return page.locator('.msg.assistant').last().evaluate((el) => el.textContent);
 }
+
+/** キャンバスに重ねた小さな英字（CSS で大文字にしている）の元の文字列。 */
+const mark = (page, id) => page.locator(id).evaluate((el) => el.textContent);
 
 /** 実際のタッチ入力（1 本指ドラッグ）を送る。 */
 async function touchDrag(page, from, to) {
@@ -66,7 +70,7 @@ async function pinch(page, center, from, to) {
   await cdp.detach();
 }
 
-/** ステージの高さが変わるアニメーション（詳細の開閉・キーボード）が終わるのを待つ。 */
+/** キャンバスの高さの変化（詳細の開閉・キーボード・メモの行数）が落ち着くのを待つ。 */
 async function settle(page) {
   await page.waitForFunction(() => new Promise((resolve) => {
     const height = () => document.getElementById('view').getBoundingClientRect().height;
@@ -135,17 +139,27 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
   try {
     const { page, problems } = await openApp(context);
 
-    // 既定の画面: 横にはみ出さず、ステージ・作品名・入力欄が見えている
+    // 既定の画面: 横にはみ出さず、キャンバス・作品名・最新のメモ・入力欄が見えている
     const layout = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, width: window.innerWidth, height: window.innerHeight }));
     assert.equal(layout.scroll, layout.width);
     assert.deepEqual(await overflowing(page), []);
-    for (const id of ['#view', '#work-name', '#open-details', '#open-output', '#prompt', '#send']) {
+    for (const id of ['#view', '#work-name', '#open-details', '#reset-view', '#note', '#open-notes', '#open-output', '#prompt', '#send']) {
       const box = await page.locator(id).boundingBox();
       assert.ok(box && box.y >= 0 && box.y + box.height <= layout.height + 1, `${id} が画面内にない`);
     }
     assert.match(await page.locator('#ai-state').innerText(), /モック/);
-    // 会話がまだ無いときは例を見せ、始まったら消える
-    assert.equal(await page.locator('.empty .link').count(), 3);
+    // キャンバスに重ねた文字は実データ: 未保存の 1 点目、模様の呼び名、形と素材と色、寸法
+    assert.equal(await mark(page, '#object-mark'), 'Object / 001');
+    assert.equal(await mark(page, '#version-mark'), 'Draft');
+    assert.equal(await page.locator('#work-name').innerText(), 'Spiral');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA アイボリー');
+    assert.equal(await page.locator('#spec-line').innerText(), 'Ø 208 × H 190 mm');
+    // 会話がまだ無いときは「制作メモ」の中で例を見せ、始まったら消える
+    assert.match(await page.locator('#note').innerText(), /どんな形/);
+    assert.equal(await page.locator('#note-action').isVisible(), false);
+    await page.locator('#open-notes').tap();
+    assert.equal(await page.locator('.empty .link:visible').count(), 3);
+    await page.locator('#close-notes').tap();
 
     // 1. 指示 → モック生成
     const reply = await say(page, '直径15cmの鉢が入る鉢カバー、色はセージ');
@@ -155,15 +169,22 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.equal(state.spec.type, 'planter');
     assert.equal(state.spec.params.diameter, 165);
     assert.equal(state.spec.color, '#788a6e');
-    assert.match(await page.locator('#spec-line').innerText(), /Ø165 × 190 mm · PLA/);
+    assert.equal(await page.locator('#spec-line').innerText(), 'Ø 165 × H 190 mm');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA セージ');
+    // 既定の画面には最新の返答だけを出し、全文は「制作メモ」で読める
+    assert.match(await page.locator('#note').innerText(), /^変更しました: 外径 208mm → 165mm/);
+    await page.locator('#open-notes').tap();
+    assert.equal(await page.locator('.msg.user:visible').innerText(), '直径15cmの鉢が入る鉢カバー、色はセージ');
+    assert.match(await page.locator('.msg.assistant:visible').innerText(), /逆算/);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#notes').evaluate((el) => el.open), false);
 
     // 2. 実メッシュが WebGL で描画されている
     const first = await probe(page);
     assert.ok(first.triangles > 20000, `三角形数 ${first.triangles}`);
     assert.ok(first.coverage > 0.08 && first.coverage < 0.9, `描画面積 ${first.coverage}`);
 
-    // 3. 指で回転すると視点と描画結果が変わる。視点を動かしたときだけ「視点を戻す」が現れる
-    assert.equal(await page.locator('#reset-view').isVisible(), false);
+    // 3. 指で回転すると視点と描画結果が変わり、「視点を戻す」で元の視点に戻る
     const canvas = await page.locator('#view').boundingBox();
     const center = { x: canvas.x + canvas.width / 2, y: canvas.y + canvas.height / 2 };
     await touchDrag(page, center, { x: center.x + 90, y: center.y + 30 });
@@ -177,23 +198,25 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.ok(zoomed.coverage > rotated.coverage);
     await page.locator('#reset-view').tap();
     assert.deepEqual((await probe(page)).view, first.view);
-    assert.equal(await page.locator('#reset-view').isVisible(), false);
+    assert.equal((await probe(page)).checksum, first.checksum);
 
-    // 4. 言葉で修正。直前の変更は会話の中から取り消せる
+    // 4. 言葉で修正。直前の変更は最新のメモの横から取り消せる
     assert.match(await say(page, '高さを20mm高くして'), /高さ 190mm → 210mm/);
     assert.equal((await formState(page)).spec.params.height, 210);
     assert.notEqual((await probe(page)).checksum, first.checksum);
-    await page.locator('.msg.assistant .link', { hasText: '元に戻す' }).tap();
+    assert.equal(await page.locator('#note-action').innerText(), '元に戻す');
+    await page.locator('#note-action').tap();
     assert.equal((await formState(page)).spec.params.height, 190);
-    await page.locator('.msg.assistant .link', { hasText: 'やり直す' }).tap();
+    assert.equal(await page.locator('#note-action').innerText(), 'やり直す');
+    await page.locator('#note-action').tap();
     assert.equal((await formState(page)).spec.params.height, 210);
 
-    // 5. 詳細シートの寸法スライダーで修正（ステージは見えたまま）
+    // 5. 詳細シートの寸法スライダーで修正（キャンバスは見えたまま）
     await openDetails(page, 'dims');
     assert.equal((await formState(page)).mode, 'details');
     const stage = await page.locator('#view').boundingBox();
-    assert.ok(stage.height > 150, `詳細を開いている間のステージの高さ ${stage.height}`);
-    assert.equal(await page.locator('#prompt').isVisible(), true);
+    assert.ok(stage.height > 150, `詳細を開いている間のキャンバスの高さ ${stage.height}`);
+    assert.ok((await probe(page)).coverage > 0.08);
     assert.equal(await page.locator('#studio').evaluate((el) => el.inert), true);
     await page.locator('#p-wall').fill('3');
     await page.locator('#p-wall').dispatchEvent('change');
@@ -215,12 +238,12 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     await page.locator('#rename-input').fill('Planter 01');
     await page.locator('#rename-form button[type=submit]').tap();
     assert.equal(await page.locator('#work-name').innerText(), 'Planter 01');
-    assert.equal(await page.locator('#doc-title').innerText(), 'Planter 01');
 
     // 6. 保存 → 履歴
     assert.match(await page.locator('#save-state').innerText(), /未保存/);
     assert.match(await saveFromSheet(page, 1), /v1 として保存しました/);
-    assert.match(await page.locator('#save-state').innerText(), /保存済み v1/);
+    assert.equal(await page.locator('#save-state').innerText(), '保存済み');
+    assert.deepEqual([await mark(page, '#object-mark'), await mark(page, '#version-mark')], ['Object / 001', 'V.01']);
     // 保存後に「元に戻す」をしても作品との紐付けは保たれる（重複した作品を作らない）
     const savedId = (await formState(page)).workId;
     await page.locator('#open-menu').tap();
@@ -240,8 +263,9 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     await page.getByRole('radio', { name: 'PETG' }).tap();
     assert.equal(await page.getByRole('radio', { name: 'PETG' }).getAttribute('aria-checked'), 'true');
     await closeDetails(page);
-    assert.match(await page.locator('#spec-line').innerText(), /PETG/);
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PETG セージ');
     await saveFromSheet(page, 2);
+    assert.equal(await mark(page, '#version-mark'), 'V.02');
     await openDetails(page, 'history');
     assert.equal(await page.locator('.version').count(), 2);
     assert.match(await page.locator('.version').last().innerText(), /v1[\s\S]*AI[\s\S]*高さを20mm高くして/);
@@ -286,6 +310,8 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.equal(state.spec.params.height, 210);
     assert.equal(state.spec.material, 'PETG');
     assert.equal(state.dirty, false);
+    await page.waitForFunction(() => document.getElementById('object-mark').textContent === 'Object / 001');
+    assert.equal(await mark(page, '#version-mark'), 'V.02');
 
     // 10. コレクション（独立した画面）から開き直せる / 削除は確認を挟む
     await page.locator('#open-collection').tap();
@@ -312,6 +338,9 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     await say(page, '鉢カバーを作って');
     await saveFromSheet(page, 1);
     const plantId = (await formState(page)).workId;
+    // 通し番号は保存した順（このテスト用サーバーには、先のテストで保存した作品も残っている）
+    const number = Number((await mark(page, '#object-mark')).replace('Object / ', ''));
+    assert.ok(number >= 1);
 
     assert.match(await say(page, 'この鉢に合う受け皿を作って'), /受け皿/);
     let state = await formState(page);
@@ -323,7 +352,10 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     state = await formState(page);
     assert.deepEqual([state.spec.type, state.spec.params.width, state.spec.params.depth, state.spec.params.height], ['tray', 200, 90, 22]);
     assert.ok((await probe(page)).coverage > 0.03);
-    assert.match(await page.locator('#spec-line').innerText(), /200 × 90 × 22 mm/);
+    assert.equal(await page.locator('#spec-line').innerText(), 'W 200 × D 90 × H 22 mm');
+    assert.deepEqual([await page.locator('#work-name').innerText(), await page.locator('#subtitle').innerText()], ['Tray', 'トレー · PLA テラコッタ']);
+    assert.equal(await mark(page, '#object-mark'), `Object / ${String(number + 1).padStart(3, '0')}`); // 未保存の作品は、保存したら付く次の番号
+    assert.equal(await mark(page, '#version-mark'), 'Draft');
     const extent = stlExtent((await exportFromSheet(page, 'stl')).data);
     assert.ok(extent.size.every((value, k) => Math.abs(value - [200, 90, 22][k]) < 1e-3), `STL の外形 ${extent.size}`);
 
@@ -355,6 +387,7 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     state = await formState(page);
     assert.equal(state.spec.type, 'planter');
     assert.equal(state.workId, plantId);
+    assert.deepEqual([await mark(page, '#object-mark'), await mark(page, '#version-mark')], [`Object / ${String(number).padStart(3, '0')}`, 'V.01']);
 
     // 模様のプリセットは実際の設計値を変え、選択状態が分かる
     await openDetails(page, 'dims');
@@ -362,6 +395,8 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     assert.equal((await formState(page)).spec.params.ribs, 0);
     assert.equal(await page.locator('#presets [data-preset=plain]').getAttribute('aria-pressed'), 'true');
     assert.equal(await page.locator('#presets [data-preset=spiral]').getAttribute('aria-pressed'), 'false');
+    await closeDetails(page);
+    assert.equal(await page.locator('#work-name').innerText(), 'Plain'); // 見出しは実際の模様に追従する
     assert.deepEqual(problems, []);
   } finally {
     await context.close();
@@ -412,14 +447,21 @@ test('エラーと復旧: サーバーがエラーを返したら設計を変え
     const before = (await formState(page)).spec;
     await page.fill('#prompt', '高さを150mmに');
     await page.click('#send');
-    await page.waitForSelector('.msg.error');
-    assert.match(await page.locator('.msg.error').innerText(), /エラー[\s\S]*予算の上限/); // 色だけでなく文字でも示す
+    await page.waitForSelector('#note.error');
+    assert.match(await page.locator('#note').innerText(), /エラー[\s\S]*予算の上限/); // 色だけでなく文字でも示す
     assert.deepEqual((await formState(page)).spec, before);
+    // 制作メモにも同じ内容が残る
+    await page.locator('#open-notes').tap();
+    assert.match(await page.locator('.msg.error:visible').innerText(), /エラー[\s\S]*予算の上限/);
+    await page.locator('#close-notes').tap();
 
     fail = false;
-    await page.locator('.msg.error button').tap();
-    await page.waitForFunction(() => window.__form.state().spec.params.height === 150);
+    assert.equal(await page.locator('#note-action').innerText(), 'もう一度試す');
+    await page.locator('#note-action').tap();
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
     assert.equal(await page.locator('.msg.error').count(), 0);
+    assert.match(await page.locator('#note').innerText(), /高さ 190mm → 150mm/);
+    assert.equal(await page.locator('#note-action').innerText(), '元に戻す');
   } finally {
     await context.close();
   }
@@ -456,46 +498,81 @@ test('PWA: マニフェストとアイコンが配信され、Service Worker 登
   }
 });
 
-// ---------------------------------------------------------------- 画面構成の受入条件（DESIGN.md）
+// ---------------------------------------------------------------- 画面構成の受入条件（DESIGN.md v2）
 
 const VIEWPORTS = [[390, 844], [430, 932], [320, 568]];
+const boxOf = (page, selector) => page.locator(selector).boundingBox();
 
-test('画面構成: 既定の画面は主役（ステージ）と主操作 1 つに絞られ、どの画面サイズでも横にはみ出さない', async () => {
+test('画面構成: 参照画像の構成（ヘッダー / 実メッシュが主役のキャンバス / 下部ドック）で、どの画面サイズでも横にはみ出さない', async () => {
   for (const [width, height] of VIEWPORTS) {
     const context = await browser.newContext({ ...iphone, viewport: { width, height }, screen: { width, height } });
     try {
       const { page, problems } = await openApp(context);
-      await say(page, '直径15cmの鉢が入る鉢カバー、色はセージ');
       const label = `${width}x${height}`;
+      const tall = height >= 800;
+
+      // --- 起動直後（参照画像と同じ状態） ---
+      const bar = await boxOf(page, '.topbar');
+      const stage = await boxOf(page, '.stage');
+      const dock = await boxOf(page, '.dock');
+      assert.equal(bar.height, tall ? 68 : 52, `${label}: ヘッダーの高さ`);
+      assert.ok(Math.abs(stage.y - bar.height) < 0.5 && Math.abs(stage.width - width) < 0.5, `${label}: キャンバスは枠なしの全幅`);
+      assert.ok(Math.abs(dock.y + dock.height - height) < 0.5 && Math.abs(stage.y + stage.height - dock.y) < 0.5, `${label}: ドックは最下部`);
+      const ratio = stage.height / height;
+      // キャンバスは画面のおよそ 60%（背の低い画面では入力欄を優先して 50% 強）
+      assert.ok(tall ? ratio >= 0.585 && ratio <= 0.65 : ratio >= 0.5, `${label}: キャンバスの割合 ${ratio.toFixed(3)}`);
+
+      // 実メッシュが主役: 幅のおよそ 68% を占め、重ねた文字や操作と重ならず、左右の中央にある
+      const hero = (await probe(page)).bounds;
+      const head = await boxOf(page, '#subtitle');
+      const foot = await boxOf(page, '#spec-line');
+      const share = (hero.right - hero.left) / width;
+      assert.ok(tall ? share >= 0.6 && share <= 0.7 : share >= 0.35 && share <= 0.7, `${label}: メッシュの幅の割合 ${share.toFixed(3)}`);
+      assert.ok(Math.abs((hero.left + hero.right) / 2 - width / 2) < 3, `${label}: メッシュが中央にない`);
+      assert.ok(stage.y + hero.top >= head.y + head.height, `${label}: メッシュが見出しに重なっている`);
+      assert.ok(stage.y + hero.bottom <= foot.y + 12, `${label}: メッシュが寸法の行に重なっている`);
+      assert.equal((await probe(page)).technical, false); // 方眼は既定で切
+
+      // キャンバスの地はグラデーションで、WebGL は背景を塗らない（メッシュの外は透明）
+      assert.match(await page.locator('.stage').evaluate((el) => getComputedStyle(el).backgroundImage), /radial-gradient/);
+
+      // ドック: 余白 22px、暗い入力欄（角丸 21px）に明るい 44px の送信ボタン
+      const composer = await boxOf(page, '#composer');
+      assert.ok(Math.abs(composer.x - 22) < 0.5 && Math.abs(composer.x + composer.width - (width - 22)) < 0.5, `${label}: 入力欄の左右の余白`);
+      assert.deepEqual(await page.locator('#composer').evaluate((el) => {
+        const style = getComputedStyle(el);
+        const send = getComputedStyle(document.getElementById('send'));
+        return [style.backgroundColor, style.borderTopLeftRadius, send.backgroundColor, send.width, send.height];
+      }), ['rgb(37, 38, 35)', '21px', 'rgb(250, 249, 246)', '44px', '44px']);
+      if (width === 390) {
+        // 参照画像（390×844）と同じ位置
+        assert.deepEqual([stage.y, stage.height, dock.y, composer.y, composer.height], [68, 505, 573, 709, 59]);
+      }
+
+      await say(page, '直径15cmの鉢が入る鉢カバー、色はセージ');
+      await settle(page);
 
       // 常設のタブ・候補チップ・同格の保存/出力ボタンを置かない
       assert.equal(await page.locator('[role=tab]:visible').count(), 0, `${label}: 既定の画面にタブがある`);
-      assert.equal(await page.locator('.empty:visible, .suggestions:visible').count(), 0, `${label}: 候補が常設されている`);
+      assert.equal(await page.locator('.empty:visible, .suggestions:visible, .msg:visible').count(), 0, `${label}: 候補や会話の全文が常設されている`);
       assert.equal(await page.locator('#save:visible, #export-stl:visible, #export-glb:visible').count(), 0, `${label}: 保存・出力ボタンが常設されている`);
-      // 塗りの主操作は「送信」だけ（文字を入れるまでは控えめに無効表示）
       assert.equal(await page.locator('.primary:visible').count(), 0, `${label}: 塗りのボタンが既定の画面にある`);
+      // 送信は文字を入れるまで無効
       assert.equal(await page.locator('#send').isDisabled(), true);
       await page.fill('#prompt', 'もう少し高く');
       assert.equal(await page.locator('#send').isDisabled(), false);
       await page.fill('#prompt', '');
 
-      // ステージは見えている高さのおよそ 45〜55%
-      const stage = await page.locator('.stage').boundingBox();
-      const ratio = stage.height / height;
-      assert.ok(ratio >= 0.44 && ratio <= 0.56, `${label}: ステージの割合 ${ratio.toFixed(3)}`);
-      assert.equal((await probe(page)).technical, false); // 方眼は既定で切
+      // 返答が長くても、キャンバスは半分以上を保つ
+      const after = (await boxOf(page, '.stage')).height / height;
+      assert.ok(tall ? after >= 0.55 : after >= 0.5, `${label}: 返答後のキャンバスの割合 ${after.toFixed(3)}`);
 
-      // 上部バーは 1 行。作品名・寸法・入口・入力欄が画面内に収まる
-      const bar = await page.locator('.topbar').boundingBox();
-      assert.ok(bar.height <= 56, `${label}: 上部バーの高さ ${bar.height}`);
-      for (const id of ['#open-collection', '#open-menu', '#work-name', '#spec-line', '#open-details', '#open-output', '#save-state', '#prompt', '#send']) {
-        const box = await page.locator(id).boundingBox();
+      // 作品名・寸法・入口・最新のメモ・入力欄が画面内に収まる
+      for (const id of ['#open-collection', '#open-menu', '#work-name', '#spec-line', '#reset-view', '#open-details', '#note', '#note-action', '#open-notes', '#prompt', '#send', '#ai-state', '#save-state', '#open-output']) {
+        const box = await boxOf(page, id);
         assert.ok(box && box.x >= 0 && box.x + box.width <= width + 0.5 && box.y >= 0 && box.y + box.height <= height + 0.5, `${label}: ${id} が画面内にない`);
       }
-      // 最新の返答が見えている
-      const reply = await page.locator('.msg.assistant').last().boundingBox();
-      const log = await page.locator('#messages').boundingBox();
-      assert.ok(reply.y + reply.height <= log.y + log.height + 1, `${label}: 最新の返答が会話欄からはみ出している`);
+      assert.match(await page.locator('#note').innerText(), /^変更しました/);
 
       // 各画面で横にはみ出す要素が無い
       assert.deepEqual(await overflowing(page), [], `${label}: 既定の画面`);
@@ -504,7 +581,7 @@ test('画面構成: 既定の画面は主役（ステージ）と主操作 1 つ
         assert.deepEqual(await overflowing(page), [], `${label}: 詳細 ${tab}`);
       }
       await closeDetails(page);
-      for (const [opener, closer] of [['#open-output', '#close-output'], ['#open-collection', '#close-collection']]) {
+      for (const [opener, closer] of [['#open-notes', '#close-notes'], ['#open-output', '#close-output'], ['#open-collection', '#close-collection']]) {
         await page.locator(opener).tap();
         assert.deepEqual(await overflowing(page), [], `${label}: ${opener}`);
         await page.locator(closer).tap();
@@ -528,7 +605,7 @@ test('画面構成: 既定の画面は主役（ステージ）と主操作 1 つ
   }
 });
 
-test('画面構成: キーボード表示中（模擬）もステージ・最新の返答・入力欄が見え、設計は失われない', async () => {
+test('画面構成: キーボード表示中（模擬）もキャンバス・最新のメモ・入力欄が見え、設計は失われない', async () => {
   const context = await browser.newContext({ ...iphone, viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 } });
   try {
     const { page } = await openApp(context);
@@ -544,15 +621,20 @@ test('画面構成: キーボード表示中（模擬）もステージ・最新
     });
     await settle(page);
     assert.equal(await page.locator('#app').evaluate((el) => el.classList.contains('keyboard')), true);
-    for (const id of ['.topbar', '#view', '#prompt', '#send']) {
+    for (const id of ['.topbar', '#view', '#work-name', '#note', '#prompt', '#send']) {
       const box = await page.locator(id).boundingBox();
       assert.ok(box && box.y >= 0 && box.y + box.height <= visible + 0.5, `${id} が見えている範囲にない`);
     }
-    assert.ok((await page.locator('#view').boundingBox()).height >= 120, 'ステージが潰れている');
-    const reply = await page.locator('.msg.assistant').last().boundingBox();
-    assert.ok(reply.y + reply.height <= visible + 0.5, '最新の返答が隠れている');
-    assert.equal(await page.locator('#doc-title').innerText(), '鉢カバー'); // 作品名は上部バーに残る
-    assert.ok((await probe(page)).coverage > 0.05);
+    assert.ok((await page.locator('#view').boundingBox()).height >= 180, 'キャンバスが潰れている');
+    assert.match(await page.locator('#note').innerText(), /^変更しました/);
+    // 下の行（保存・書き出しと状態）は畳むが、モックであることは見出しの横に出し続ける
+    assert.equal(await page.locator('#open-output').isVisible(), false);
+    assert.match(await page.locator('#ai-inline').innerText(), /モック/);
+    const shrunk = await probe(page);
+    assert.ok(shrunk.coverage > 0.05);
+    const name = await page.locator('#work-name').boundingBox();
+    const canvas = await page.locator('#view').boundingBox();
+    assert.ok(canvas.y + shrunk.bounds.top >= name.y + name.height - 8, 'メッシュが作品名に重なっている');
 
     await say(page, '高さを20mm高くして');
     assert.equal((await formState(page)).spec.params.height, before.params.height + 20);
@@ -560,7 +642,49 @@ test('画面構成: キーボード表示中（模擬）もステージ・最新
     await page.evaluate(() => { delete window.visualViewport.height; window.visualViewport.dispatchEvent(new Event('resize')); });
     await settle(page);
     assert.equal(await page.locator('#app').evaluate((el) => el.classList.contains('keyboard')), false);
-    assert.ok((await page.locator('.stage').boundingBox()).height / 844 >= 0.44);
+    assert.ok((await page.locator('.stage').boundingBox()).height / 844 >= 0.55);
+    assert.equal(await page.locator('#open-output').isVisible(), true);
+    assert.match(await page.locator('#ai-state').innerText(), /モック/);
+  } finally {
+    await context.close();
+  }
+});
+
+test('画面構成: Safari のツールバーで低くなった画面（390×664）でも主役を保ち、キーボード中（模擬）はヘッダーと見出しを畳む', async () => {
+  const context = await browser.newContext({ ...iphone }); // iPhone 14 の Safari 内の表示領域は 390×664
+  try {
+    const { page } = await openApp(context);
+    const size = await page.evaluate(() => [window.innerWidth, window.innerHeight]);
+    assert.deepEqual(size, [390, 664]);
+    const stage = await boxOf(page, '.stage');
+    assert.ok(stage.height / 664 >= 0.55, `キャンバスの割合 ${(stage.height / 664).toFixed(3)}`);
+    const hero = (await probe(page)).bounds;
+    assert.ok((hero.right - hero.left) / 390 >= 0.4, `メッシュの幅 ${hero.right - hero.left}`);
+    assert.ok(stage.y + hero.top >= (await boxOf(page, '#subtitle')).y + 18, 'メッシュが見出しに重なっている');
+    assert.deepEqual(await overflowing(page), []);
+
+    await say(page, '高さを150mmに');
+    await page.locator('#prompt').focus();
+    const visible = await page.evaluate(() => {
+      const height = window.innerHeight - 300;
+      Object.defineProperty(window.visualViewport, 'height', { configurable: true, get: () => height });
+      window.visualViewport.dispatchEvent(new Event('resize'));
+      return height;
+    });
+    await settle(page);
+    assert.equal(await page.locator('#app').evaluate((el) => el.classList.contains('tight')), true);
+    assert.equal(await page.locator('.topbar').isVisible(), false);
+    assert.equal(await page.locator('#work-name').isVisible(), false);
+    for (const id of ['#view', '#spec-line', '#note', '#note-action', '#prompt', '#send']) {
+      const box = await boxOf(page, id);
+      assert.ok(box && box.y >= 0 && box.y + box.height <= visible + 0.5, `${id} が見えている範囲にない`);
+    }
+    assert.ok((await boxOf(page, '#view')).height >= 140, 'キャンバスが潰れている');
+    assert.ok((await probe(page)).coverage > 0.05);
+    assert.match(await page.locator('#ai-inline').innerText(), /モック/);
+    await page.evaluate(() => { delete window.visualViewport.height; window.visualViewport.dispatchEvent(new Event('resize')); });
+    await settle(page);
+    assert.equal(await page.locator('.topbar').isVisible(), true);
     assert.equal(await page.locator('#work-name').isVisible(), true);
   } finally {
     await context.close();

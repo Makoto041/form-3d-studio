@@ -1,9 +1,10 @@
 // 画面本体。状態 (state) を 1 か所に持ち、変更のたびに必要な部分を描き直す。
 // state.spec は常に検証済みの設計だけを保持する（不正な値は入口で弾く）。
 //
-// 画面の構成（DESIGN.md）:
-//   既定の画面 … 3D ステージ / 作品名と寸法 / 会話 / 入力欄。主操作は「送信」だけ。
-//   詳細シート … 寸法・素材と色・検証・履歴。ステージを見たまま調整する。
+// 画面の構成（DESIGN.md v2 と docs/design-reference.html）:
+//   既定の画面 … ヘッダー / キャンバス（実メッシュに作品名・版・寸法を重ねる） / 下部ドック（最新のメモ・入力欄）。
+//   詳細シート … 形・寸法・素材と色・検証・履歴。キャンバスを見たまま調整する。
+//   制作メモ … 会話の全文。既定の画面には最新の 1 件だけを出す。
 //   保存・書き出し … 保存と STL / GLB を 1 つのシートにまとめる。
 //   メニュー … 元に戻す・やり直す・視点・技術表示・名前の変更・新しい作品。
 //   コレクション … 保存した作品の一覧（独立した画面）。
@@ -20,12 +21,16 @@ import { interpret } from '/shared/interpret.js';
 const DRAFT_KEY = 'form-studio-draft-v2';
 const PREFS_KEY = 'form-studio-prefs-v1';
 const HISTORY_LIMIT = 50;
-// 会話がまだ無いときだけ見せる例（常設の候補チップは置かない）。
+// 会話がまだ無いときに「制作メモ」の中で見せる例（常設の候補チップは置かない）。
 const EXAMPLES = ['直径15cmの鉢が入る鉢カバー', 'この鉢に合う受け皿', '200×90×22 のペントレー'];
 const TABS = ['dims', 'material', 'quality', 'history'];
 const SOURCE_LABEL = { ai: 'AI', manual: '手動', restore: '復元' };
 const LEVEL_MARK = { ok: '✓', warn: '!', error: '×' };
 const LEVEL_WORD = { ok: 'OK', warn: '注意', error: '問題' };
+const EMPTY_NOTE = '言葉で伝えると、形が変わります。\n次はどんな形にしましょうか。';
+// 名前を付けていない作品の見出しに使う英字の呼び名（模様のプリセット → 形の種類の順に当てはめる）。
+const STYLE_TITLE = { spiral: 'Spiral', flute: 'Flute', plain: 'Plain' };
+const TYPE_TITLE = { planter: 'Planter', tray: 'Tray', saucer: 'Saucer' };
 
 const $ = (id) => document.getElementById(id);
 
@@ -65,6 +70,7 @@ const state = {
   busy: false,
   online: null,
   health: null,
+  catalog: null, // 保存済み作品の [{ id, createdAt }]。作品の通し番号（OBJECT / 001）に使う。未取得なら null
   controlsType: null,
 };
 
@@ -74,7 +80,28 @@ const formatDate = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'nume
 
 function sizeText(spec) {
   const p = spec.params;
-  return spec.type === 'tray' ? `${p.width} × ${p.depth} × ${p.height} mm` : `Ø${p.diameter} × ${p.height} mm`;
+  return spec.type === 'tray' ? `W ${p.width} × D ${p.depth} × H ${p.height} mm` : `Ø ${p.diameter} × H ${p.height} mm`;
+}
+
+const presetActive = (preset) => Object.entries(preset.params).every(([key, value]) => state.spec.params[key] === value);
+
+/**
+ * キャンバスに出す見出し。名前を付けた作品はその名前。既定の名前（＝形の種類名）のままなら、
+ * 下の行と重複しないよう、いまの模様や形の呼び名を出す。データ（spec.name）は変えない。
+ */
+function displayTitle(spec) {
+  const shape = SHAPES[spec.type];
+  if (spec.name !== shape.label) return spec.name;
+  const preset = shape.presets.find((candidate) => STYLE_TITLE[candidate.id] && presetActive(candidate));
+  return STYLE_TITLE[preset?.id] ?? TYPE_TITLE[spec.type] ?? spec.name;
+}
+
+/** 作品の通し番号（保存した順）。未保存の作品は、保存したときに付く番号。一覧が未取得なら null。 */
+function objectNumber() {
+  if (!state.catalog) return null;
+  const mine = state.catalog.find((work) => work.id === state.work.id);
+  if (!mine) return state.work.id ? null : state.catalog.length + 1;
+  return 1 + state.catalog.filter((work) => work.createdAt < mine.createdAt || (work.createdAt === mine.createdAt && work.id < mine.id)).length;
 }
 
 // ---------------------------------------------------------------- 通知・確認
@@ -234,20 +261,28 @@ function render() {
 function saveStateText() {
   if (!state.work.id) return '未保存';
   if (isDirty()) return '未保存の変更';
-  return `保存済み v${state.work.versions[0]?.seq ?? ''}`;
+  return '保存済み';
 }
 
 function renderHeader() {
   const { spec } = state;
-  $('doc-title').textContent = spec.name;
-  $('work-name').textContent = spec.name;
-  $('work-name').setAttribute('aria-label', `作品名「${spec.name}」を変更`);
-  $('spec-line').textContent = `${sizeText(spec)} · ${MATERIALS[spec.material].label}`;
+  // キャンバスに重ねる文字はすべて実データから作る。
+  const number = objectNumber();
+  const seq = state.work.id ? state.work.versions[0]?.seq : null;
+  const title = displayTitle(spec);
+  const color = COLORS.find((candidate) => candidate.hex === spec.color);
+  $('object-mark').textContent = number ? `Object / ${String(number).padStart(3, '0')}` : 'Object';
+  $('version-mark').textContent = seq ? `V.${String(seq).padStart(2, '0')}` : 'Draft';
+  $('version-mark').setAttribute('aria-label', seq ? `保存した版 ${seq}` : '未保存の下書き');
+  $('work-name').textContent = title;
+  $('work-name').setAttribute('aria-label', `${title}。作品名を変更`);
+  $('subtitle').textContent = `${SHAPES[spec.type].label} · ${MATERIALS[spec.material].label}${color ? ` ${color.label}` : ''}`;
+  $('spec-line').textContent = sizeText(spec);
   $('save-state').textContent = saveStateText();
   $('undo').disabled = !state.undo.length;
   $('redo').disabled = !state.redo.length;
 
-  // AI の状態は上部バーに小さな文字で出す。モックであることは常に明示する。
+  // AI の状態はドックの隅に小さな文字で出す。モックであることは常に明示する。
   const ai = $('ai-state');
   const detail = $('ai-detail');
   if (state.online === null) {
@@ -264,14 +299,13 @@ function renderHeader() {
       : `AI: モック応答です。実際の AI は呼ばず、決まった規則で指示を解釈します。${provider.reason}`;
   }
   ai.title = detail.textContent;
+  $('ai-inline').textContent = ai.textContent;
 }
 
 function renderViewer() {
   if (!viewer?.available) return;
   viewer.setMesh(buildMesh(state.spec, 'preview'), state.spec.color);
 }
-
-const presetActive = (preset) => Object.entries(preset.params).every(([key, value]) => state.spec.params[key] === value);
 
 function renderControls() {
   const shape = SHAPES[state.spec.type];
@@ -442,28 +476,51 @@ function restoreVersion(version) {
 // ---------------------------------------------------------------- 会話
 
 function renderMessages() {
+  renderNote();
   const root = $('messages');
   if (!state.messages.length) {
     // 最初だけ、何を言えばよいかの例を見せる。会話が始まれば消える。
     root.replaceChildren(h('div', { class: 'empty' },
-      h('p', {}, 'たとえば、こんな指示から。'),
-      ...EXAMPLES.map((text) => h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(text) }, text))));
+      h('p', {}, 'まだメモはありません。たとえば、こんな指示から。'),
+      ...EXAMPLES.map((text) => h('button', { type: 'button', class: 'link', onclick: () => { $('notes').close(); sendPrompt(text); } }, text))));
     return;
   }
-  const last = state.messages.length - 1;
-  root.replaceChildren(...state.messages.map((message, index) => {
-    // 直前の AI の変更にだけ、その場で取り消せる入口を出す。
-    const marked = index === last && message.rev !== undefined;
-    const canUndo = marked && topRev(state.undo) === message.rev;
-    const canRedo = marked && topRev(state.redo) === message.rev;
-    return h('div', { class: `msg ${message.role}` },
-      message.role === 'error' && h('span', { class: 'msg-label' }, 'エラー'),
-      message.text,
-      message.retry && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'),
-      canUndo && h('button', { type: 'button', class: 'link inline', onclick: undo }, '元に戻す'),
-      canRedo && h('button', { type: 'button', class: 'link inline', onclick: redo }, 'やり直す'));
-  }));
-  root.scrollTop = root.scrollHeight;
+  root.replaceChildren(...state.messages.map((message) => h('div', { class: `msg ${message.role}` },
+    message.role === 'error' && h('span', { class: 'msg-label' }, 'エラー'),
+    message.text,
+    message.retry && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
+  if ($('notes').open) $('notes').scrollTop = $('notes').scrollHeight;
+}
+
+/**
+ * ドックに出す最新のメモ（自分の発言を除いた最後の 1 件）と、それに対する操作 1 つ。
+ * 操作は必要なときだけ出す: 失敗 → もう一度試す / 直前の AI の変更 → 元に戻す・やり直す。
+ */
+function renderNote() {
+  const note = $('note');
+  const latest = state.messages.findLast((message) => message.role !== 'user');
+  let action = null;
+  if (!latest) {
+    note.className = 'note-text';
+    note.textContent = EMPTY_NOTE;
+  } else {
+    note.className = `note-text ${latest.role}`;
+    note.replaceChildren(...[latest.role === 'error' && h('b', {}, 'エラー'), latest.text].filter(Boolean));
+    const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
+    if (latest.retry) action = ['もう一度試す', () => sendPrompt(latest.retry)];
+    else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
+    else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
+  }
+  const button = $('note-action');
+  button.hidden = !action;
+  button.textContent = action?.[0] ?? '';
+  button.onclick = action?.[1] ?? null;
+}
+
+function openNotes() {
+  const dialog = $('notes');
+  dialog.showModal();
+  dialog.scrollTop = dialog.scrollHeight; // 最新のメモが見える位置から始める
 }
 
 // ---------------------------------------------------------------- 詳細シート
@@ -600,6 +657,7 @@ async function save() {
     const version = { spec: state.spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
     const { work } = state.work.id ? await api.addVersion(state.work.id, version) : await api.createWork(version);
     Object.assign(state.work, { id: work.id, versions: work.versions, savedJson: JSON.stringify(state.spec) });
+    if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
     state.pendingAi = null;
     state.lastSource = 'manual';
     reachable();
@@ -670,6 +728,7 @@ async function openCollection() {
   try {
     const { works } = await api.listWorks();
     reachable();
+    state.catalog = works.map(({ id, createdAt }) => ({ id, createdAt }));
     $('collection-count').textContent = works.length ? `${works.length} 点` : '';
     $('work-list').replaceChildren(...(works.length ? works.map((work) => h('div', { class: work.id === state.work.id ? 'work current' : 'work' },
       h('button', { type: 'button', class: 'open', onclick: () => openWork(work.id) },
@@ -733,6 +792,17 @@ async function newWork() {
   render();
 }
 
+/** 作品の通し番号のために、保存済み作品の一覧を読み込む。失敗しても番号を出さないだけで、ほかは動く。 */
+async function loadCatalog() {
+  try {
+    const { works } = await api.listWorks();
+    state.catalog = works.map(({ id, createdAt }) => ({ id, createdAt }));
+  } catch {
+    state.catalog = null;
+  }
+  renderHeader();
+}
+
 /** 下書きが指す作品の版一覧を読み込む。作品が消えていたら未保存の新規作品として扱う。 */
 async function reconnectWork() {
   if (!state.work.id) return;
@@ -781,6 +851,10 @@ function bind() {
       setTab(TABS[(TABS.indexOf(state.tab) + step + TABS.length) % TABS.length], { focus: true });
     });
   }
+
+  // 制作メモ
+  $('open-notes').addEventListener('click', openNotes);
+  $('close-notes').addEventListener('click', () => $('notes').close());
 
   // 保存・書き出し
   $('open-output').addEventListener('click', openOutput);
@@ -831,7 +905,7 @@ function bind() {
   });
   prompt.addEventListener('input', () => {
     prompt.style.height = '';
-    prompt.style.height = `${Math.min(prompt.scrollHeight + 2, 120)}px`;
+    prompt.style.height = `${Math.min(prompt.scrollHeight, 120)}px`;
     syncSend();
   });
 
@@ -853,16 +927,16 @@ function bind() {
   window.addEventListener('offline', () => { state.online = false; renderHeader(); });
 
   // ソフトウェアキーボードが出ている間は、見えている高さに画面を合わせる。
-  // ステージを縮めて会話と入力欄を残し、設計（state）には触れない。
+  // キャンバスを縮めて最新のメモと入力欄を残し、設計（state）には触れない。
   if (window.visualViewport) {
     const fit = () => {
       const app = $('app');
       const keyboard = window.innerHeight - visualViewport.height > 120;
       app.classList.toggle('keyboard', keyboard);
+      app.classList.toggle('tight', keyboard && visualViewport.height < 430);
       if (keyboard) {
         app.style.setProperty('--app-h', `${visualViewport.height}px`);
         window.scrollTo(0, 0);
-        $('messages').scrollTop = $('messages').scrollHeight;
       } else {
         app.style.removeProperty('--app-h');
       }
@@ -875,7 +949,6 @@ function bind() {
 async function start() {
   viewer = createViewer($('view'), {
     onUnavailable: () => { $('webgl-fallback').hidden = false; $('view').hidden = true; },
-    onViewChange: (moved) => { $('reset-view').hidden = !moved; },
   });
   bind();
   loadPrefs();
@@ -895,7 +968,10 @@ async function start() {
     probe: () => viewer?.probe() ?? null,
   };
 
-  if (await checkHealth()) await reconnectWork();
+  if (await checkHealth()) {
+    await reconnectWork();
+    await loadCatalog();
+  }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 

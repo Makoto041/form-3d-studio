@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { COLORS, defaultSpec } from '../shared/spec.js';
 
 const css = fs.readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
 const token = (name) => {
@@ -31,6 +32,13 @@ test('配色は DESIGN.md v2 の色を使い、緑を基調にしない', () => 
   const uses = css.split('\n').filter((line) => line.includes('var(--violet)'));
   assert.ok(uses.length > 0);
   for (const line of uses) assert.match(line, /outline:|\.wordmark i/, `紫の用途が広がっている: ${line.trim()}`);
+});
+
+test('既定のモデルの色は中間調の無彩色に近い（参照画像のつや消しの石色。緑やベージュに寄せない）', () => {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(defaultSpec('planter').color.slice(i, i + 2), 16));
+  assert.ok(Math.max(r, g, b) - Math.min(r, g, b) <= 24, `彩度が高い: ${defaultSpec('planter').color}`);
+  assert.ok(r > 150 && r < 210, `明るさが中間調でない: ${defaultSpec('planter').color}`);
+  assert.equal(COLORS[0].hex, defaultSpec('planter').color); // 色の一覧の先頭が既定
 });
 
 test('文字と背景のコントラストは WCAG AA（4.5:1）以上、形で見分ける線とフォーカスの輪は 3:1 以上', () => {

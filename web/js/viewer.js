@@ -49,7 +49,7 @@ void main() {
   if (mode > 1.5) {
     // 底面の輪郭（円〜角丸四角）からの距離。1.0 が輪郭。
     float d = pow(pow(abs(uv.x), power) + pow(abs(uv.y), power), 1.0 / power);
-    float a = (0.13 * (1.0 - smoothstep(0.72, 1.85, d)) + 0.17 * (1.0 - smoothstep(0.9, 1.16, d))) * fade;
+    float a = (0.075 * (1.0 - smoothstep(0.7, 1.7, d)) + 0.15 * (1.0 - smoothstep(0.88, 1.1, d))) * fade;
     gl_FragColor = vec4(color, a);
     return;
   }
@@ -62,16 +62,18 @@ void main() {
   float floorIn = smoothstep(0.5, 0.9, W.z) * (1.0 - step(ext.z * 0.97, lp.z));
   float inside = max(inward, floorIn);
   float depth = (ext.z - lp.z) / min(ext.x, ext.y);
-  float ao = mix(1.0, max(0.4, 1.0 / (1.0 + 0.8 * depth)), inside);
+  float ao = mix(1.0, max(0.7, 1.0 / (1.0 + 0.3 * depth)), inside);
   // 外側は床に近いほどわずかに暗くする（接地感）。
   ao *= mix(mix(0.84, 1.0, smoothstep(0.0, 0.2, (lp.z + ext.z) / (2.0 * ext.z))), 1.0, inside);
-  vec3 ambient = mix(vec3(0.21, 0.195, 0.17), vec3(0.47, 0.47, 0.46), W.z * 0.5 + 0.5);
-  vec3 key = normalize(vec3(-0.5, 0.72, 0.62));
-  vec3 fill = normalize(vec3(0.78, 0.12, 0.5));
+  vec3 ambient = mix(vec3(0.17, 0.165, 0.155), vec3(0.38, 0.38, 0.375), W.z * 0.5 + 0.5);
+  vec3 key = normalize(vec3(-0.66, 0.6, 0.5));
+  vec3 fill = normalize(vec3(0.8, 0.1, 0.45));
   float kd = max(0.0, dot(N, key));
   float fd = max(0.0, dot(N, fill));
   float spec = pow(max(0.0, dot(N, normalize(key + V))), 22.0) * 0.045;
-  vec3 lin = base * (ambient * ao + kd * vec3(0.66, 0.645, 0.61) * mix(1.0, ao, 0.55) + fd * 0.17 * ao) + spec * ao;
+  // 器の内側は、壁どうしの照り返しで外側より少し明るく見える（淡い色ほど強い）。
+  float bounce = inside * 0.22 * dot(base, vec3(0.3333));
+  vec3 lin = base * (ambient * ao + bounce + kd * vec3(0.86, 0.85, 0.83) * mix(1.0, ao, 0.5) + fd * 0.09 * ao) + spec * ao;
   gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
 }`;
 

@@ -83,16 +83,20 @@ function sizeText(spec) {
   return spec.type === 'tray' ? `W ${p.width} × D ${p.depth} × H ${p.height} mm` : `Ø ${p.diameter} × H ${p.height} mm`;
 }
 
-const presetActive = (preset) => Object.entries(preset.params).every(([key, value]) => state.spec.params[key] === value);
+const presetActive = (preset, spec = state.spec) => Object.entries(preset.params).every(([key, value]) => spec.params[key] === value);
+
+const AUTO_TITLES = new Set([...Object.values(STYLE_TITLE), ...Object.values(TYPE_TITLE)]);
+/** 自分で名前を付けていない作品か（名前が形の種類名のまま、または下の自動の呼び名のまま）。 */
+const isAutoNamed = (spec) => spec.name === SHAPES[spec.type].label || AUTO_TITLES.has(spec.name);
 
 /**
- * キャンバスに出す見出し。名前を付けた作品はその名前。既定の名前（＝形の種類名）のままなら、
- * 下の行と重複しないよう、いまの模様や形の呼び名を出す。データ（spec.name）は変えない。
+ * 作品の見出し。名前を付けた作品はその名前。付けていない間は、下の行（形の種類）と重複しないよう、
+ * いまの模様や形の呼び名を出す。保存・書き出しのときは、この見出しがそのまま作品名・ファイル名になる
+ * （画面で見ている名前と、コレクションやファイルの名前を食い違わせない）。
  */
 function displayTitle(spec) {
-  const shape = SHAPES[spec.type];
-  if (spec.name !== shape.label) return spec.name;
-  const preset = shape.presets.find((candidate) => STYLE_TITLE[candidate.id] && presetActive(candidate));
+  if (!isAutoNamed(spec)) return spec.name;
+  const preset = SHAPES[spec.type].presets.find((candidate) => STYLE_TITLE[candidate.id] && presetActive(candidate, spec));
   return STYLE_TITLE[preset?.id] ?? TYPE_TITLE[spec.type] ?? spec.name;
 }
 
@@ -654,9 +658,12 @@ async function save() {
   const button = $('save');
   button.disabled = true;
   try {
-    const version = { spec: state.spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
+    // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
+    const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
+    const version = { spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
     const { work } = state.work.id ? await api.addVersion(state.work.id, version) : await api.createWork(version);
-    Object.assign(state.work, { id: work.id, versions: work.versions, savedJson: JSON.stringify(state.spec) });
+    state.spec = spec;
+    Object.assign(state.work, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
     state.pendingAi = null;
     state.lastSource = 'manual';
@@ -698,8 +705,9 @@ async function exportModel(kind) {
       toast('問題が見つかったため、書き出しを中止しました。検証の内容を確認してください。', 'error');
       return;
     }
-    const data = kind === 'stl' ? toStl(mesh) : toGlb(mesh, { color: spec.color, name: spec.name });
-    const filename = safeFileName(spec.name, kind);
+    const title = displayTitle(spec);
+    const data = kind === 'stl' ? toStl(mesh) : toGlb(mesh, { color: spec.color, name: title });
+    const filename = safeFileName(title, kind);
     const outcome = await deliverFile(filename, data, kind === 'stl' ? 'model/stl' : 'model/gltf-binary');
     if (outcome === 'cancelled') return;
     $('output').close();
@@ -729,13 +737,16 @@ async function openCollection() {
     const { works } = await api.listWorks();
     reachable();
     state.catalog = works.map(({ id, createdAt }) => ({ id, createdAt }));
+    // 通し番号は保存した順（メイン画面の OBJECT / 001 と同じ番号）。並びはサーバーが返す更新順のまま。
+    const order = [...works].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1)).map((work) => work.id);
     $('collection-count').textContent = works.length ? `${works.length} 点` : '';
     $('work-list').replaceChildren(...(works.length ? works.map((work) => h('div', { class: work.id === state.work.id ? 'work current' : 'work' },
       h('button', { type: 'button', class: 'open', onclick: () => openWork(work.id) },
-        h('i', { bg: work.color }),
+        h('span', { class: 'label' }, String(order.indexOf(work.id) + 1).padStart(3, '0')),
         h('span', {},
-          h('b', {}, work.name),
-          h('small', {}, [SHAPES[work.type]?.label ?? work.type, `${work.versionCount} 版`, formatDate(work.updatedAt), work.id === state.work.id && '編集中'].filter(Boolean).join(' · ')))),
+          h('b', { class: 'work-title' }, work.name),
+          h('small', {}, [SHAPES[work.type]?.label ?? work.type, `${work.versionCount} 版`, formatDate(work.updatedAt), work.id === state.work.id && '編集中'].filter(Boolean).join(' · '))),
+        h('i', { bg: work.color })),
       h('button', { type: 'button', class: 'icon-button delete', 'aria-label': `${work.name} を削除`, onclick: () => deleteWork(work) }, icon('trash')),
     )) : [h('p', {}, '保存した作品はまだありません。')]));
   } catch (error) {
@@ -820,7 +831,7 @@ async function reconnectWork() {
 // ---------------------------------------------------------------- 起動
 
 function openRename() {
-  $('rename-input').value = state.spec.name;
+  $('rename-input').value = displayTitle(state.spec);
   $('rename').showModal();
   $('rename-input').select();
 }

@@ -19,6 +19,8 @@ export const MATERIALS = Object.freeze({
 export const MATERIAL_IDS = Object.freeze(Object.keys(MATERIALS));
 
 export const COLORS = Object.freeze([
+  // 既定色。色みの少ない石のような灰色（つや消しの試作品を想定）。
+  { id: 'stone', label: 'ストーン', hex: '#b9b4a8', words: ['ストーン', 'stone'] },
   { id: 'ivory', label: 'アイボリー', hex: '#d4c7ab', words: ['アイボリー', 'ivory', '生成り', 'クリーム'] },
   { id: 'white', label: 'ホワイト', hex: '#f1f0ec', words: ['ホワイト', 'white', '白'] },
   { id: 'charcoal', label: 'チャコール', hex: '#3d4540', words: ['チャコール', 'charcoal', '黒', 'ブラック', 'black'] },

@@ -67,7 +67,7 @@
   <!-- 詳細: ステージを見たまま調整できるよう、会話の領域だけを覆う下部シート。 -->
   <section class="details" id="details" role="dialog" aria-labelledby="details-title" hidden>
     <header class="details-head">
-      <h2 id="details-title" tabindex="-1">詳細</h2>
+      <div><p class="label">Edit</p><h2 id="details-title" tabindex="-1">詳細</h2></div>
       <button class="link" id="close-details" type="button">完了</button>
     </header>
     <div class="section-tabs" role="tablist" aria-label="詳細の項目">
@@ -112,7 +112,7 @@
 <!-- 保存と書き出しは 1 つの入口にまとめる。STL / GLB はこの中の選択肢。 -->
 <dialog class="sheet" id="output" aria-labelledby="output-title">
   <header class="sheet-head">
-    <h2 id="output-title">保存・書き出し</h2>
+    <div><p class="label">Output</p><h2 id="output-title">保存・書き出し</h2></div>
     <button class="icon-button" id="close-output" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
   <p class="sheet-status" id="output-status"></p>
@@ -128,13 +128,14 @@
 <!-- 制作メモ: 会話の全文。既定の画面には最新の 1 件だけを出す。 -->
 <dialog class="sheet" id="notes" aria-labelledby="notes-title">
   <header class="sheet-head">
-    <h2 id="notes-title">制作メモ</h2>
+    <div><p class="label">Studio note</p><h2 id="notes-title">制作メモ</h2></div>
     <button class="icon-button" id="close-notes" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
   <div class="conversation" id="messages" role="log" aria-label="会話"></div>
 </dialog>
 
 <dialog class="sheet" id="menu" aria-label="メニュー">
+  <p class="label sheet-label">Menu</p>
   <div class="rows">
     <button class="row-button" id="undo" type="button">元に戻す</button>
     <button class="row-button" id="redo" type="button">やり直す</button>
@@ -147,13 +148,14 @@
 </dialog>
 
 <!-- コレクションは独立した画面として開く（編集画面と並べない）。 -->
-<dialog class="view" id="collection" aria-labelledby="collection-title">
+<dialog class="view" id="collection" aria-label="コレクション">
   <header class="view-head">
     <button class="icon-button" id="close-collection" type="button" aria-label="閉じる" data-icon="close"></button>
     <button class="link" id="new-work" type="button">新しい作品</button>
   </header>
-  <h2 id="collection-title">コレクション</h2>
-  <p class="fine" id="collection-count"></p>
+  <p class="label">Objects</p>
+  <h2 class="display" id="collection-title">Collection</h2>
+  <p class="subtitle" id="collection-count"></p>
   <div class="work-list" id="work-list"></div>
 </dialog>
 

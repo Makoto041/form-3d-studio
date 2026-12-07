@@ -152,7 +152,7 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     assert.equal(await mark(page, '#object-mark'), 'Object / 001');
     assert.equal(await mark(page, '#version-mark'), 'Draft');
     assert.equal(await page.locator('#work-name').innerText(), 'Spiral');
-    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA アイボリー');
+    assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー · PLA ストーン');
     assert.equal(await page.locator('#spec-line').innerText(), 'Ø 208 × H 190 mm');
     // 会話がまだ無いときは「制作メモ」の中で例を見せ、始まったら消える
     assert.match(await page.locator('#note').innerText(), /どんな形/);
@@ -336,8 +336,16 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
   try {
     const { page, problems } = await openApp(context);
     await say(page, '鉢カバーを作って');
-    await saveFromSheet(page, 1);
+    // 名前を付けていない作品は、見出しに出ている呼び名のまま保存され、コレクションと書き出しのファイル名も同じになる
+    assert.match(await saveFromSheet(page, 1), /「Spiral」を v1 として保存しました/);
+    assert.equal((await formState(page)).spec.name, 'Spiral');
+    assert.equal((await formState(page)).dirty, false);
+    assert.equal((await exportFromSheet(page, 'stl')).download.suggestedFilename(), 'Spiral.stl');
     const plantId = (await formState(page)).workId;
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work');
+    assert.match(await page.locator('.work', { hasText: '編集中' }).innerText(), /Spiral[\s\S]*鉢カバー · 1 版/);
+    await page.locator('#close-collection').tap();
     // 通し番号は保存した順（このテスト用サーバーには、先のテストで保存した作品も残っている）
     const number = Number((await mark(page, '#object-mark')).replace('Object / ', ''));
     assert.ok(number >= 1);
@@ -356,7 +364,9 @@ test('形状の切り替え（受け皿・トレー）は新しい作品にな�
     assert.deepEqual([await page.locator('#work-name').innerText(), await page.locator('#subtitle').innerText()], ['Tray', 'トレー · PLA テラコッタ']);
     assert.equal(await mark(page, '#object-mark'), `Object / ${String(number + 1).padStart(3, '0')}`); // 未保存の作品は、保存したら付く次の番号
     assert.equal(await mark(page, '#version-mark'), 'Draft');
-    const extent = stlExtent((await exportFromSheet(page, 'stl')).data);
+    const trayStl = await exportFromSheet(page, 'stl');
+    assert.equal(trayStl.download.suggestedFilename(), 'Tray.stl');
+    const extent = stlExtent(trayStl.data);
     assert.ok(extent.size.every((value, k) => Math.abs(value - [200, 90, 22][k]) < 1e-3), `STL の外形 ${extent.size}`);
 
     // 成立しない寸法の組み合わせは適用されず、理由が表示され、スライダーが有効な値へ戻る

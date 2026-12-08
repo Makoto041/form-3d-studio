@@ -15,9 +15,9 @@ async function run() {
     try {
       await loadKernel();
       const design = buildDesign(job.spec, 'export', { measure: true });
-      self.postMessage({ json: job.json, report: reportDesign(job.spec, job.printer, design) });
+      self.postMessage({ json: job.json, key: job.key, report: reportDesign(job.spec, job.printer, design) });
     } catch (error) {
-      self.postMessage({ json: job.json, error: String(error?.message ?? error) });
+      self.postMessage({ json: job.json, key: job.key, error: String(error?.message ?? error) });
     }
     await new Promise((resolve) => setTimeout(resolve, 0)); // 計算中に届いた依頼を受け取る
   }

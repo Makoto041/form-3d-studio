@@ -677,7 +677,9 @@ function currentReport() {
 
 let reportWorker = null;
 let reportWorkerBroken = false;
-let reportPending = null; // 計算を頼んである設計（JSON）
+let reportPending = null; // 計算を頼んである内容（設計とプリンター設定の組）
+/** 検証の依頼を区別する鍵。設計が同じでも、プリンター設定（造形範囲・ノズル）が変われば結果は変わる。 */
+const reportKey = (json) => `${JSON.stringify(printer())}\n${json}`;
 
 /** 検証用の形を作れなかったときの結果。書き出しはできない。 */
 const failedReport = (message) => ({
@@ -686,9 +688,10 @@ const failedReport = (message) => ({
   disclaimer: '検証を完了できなかったため、書き出しを止めています。',
 });
 
-function finishReport(json, report) {
-  if (reportPending === json) reportPending = null;
-  if (JSON.stringify(state.spec) !== json) { scheduleQuality(); return; } // 待つ間に設計が変わった: いまの設計で取り直す
+function finishReport(json, report, key) {
+  if (reportPending === key) reportPending = null;
+  // 待つ間に設計かプリンター設定が変わった: いまの内容で取り直す（古い設定での結果を表示しない）
+  if (JSON.stringify(state.spec) !== json || key !== reportKey(json)) { scheduleQuality(); return; }
   state.quality = { json, report };
   renderQuality();
 }
@@ -703,12 +706,13 @@ function measureHere(spec) {
 }
 
 function requestReport(spec, json) {
-  if (reportPending === json) return;
+  const key = reportKey(json);
+  if (reportPending === key) return;
   if (!reportWorkerBroken && typeof Worker === 'function') {
     try {
       if (!reportWorker) {
         reportWorker = new Worker('/js/quality-worker.js', { type: 'module' });
-        reportWorker.onmessage = ({ data }) => finishReport(data.json, data.report ?? failedReport(data.error));
+        reportWorker.onmessage = ({ data }) => finishReport(data.json, data.report ?? failedReport(data.error), data.key);
         reportWorker.onerror = () => {
           // モジュール形式の Worker を使えない環境では、この画面のスレッドで計算する。
           reportWorkerBroken = true;
@@ -717,16 +721,16 @@ function requestReport(spec, json) {
           scheduleQuality();
         };
       }
-      reportPending = json;
-      reportWorker.postMessage({ json, spec, printer: printer() });
+      reportPending = key;
+      reportWorker.postMessage({ json, key, spec, printer: printer() });
       return;
     } catch {
       reportWorkerBroken = true;
     }
   }
   if (state.kernel !== 'ready') return; // 形状カーネルの準備ができたら、描き直しのときにもう一度呼ばれる
-  reportPending = json;
-  setTimeout(() => finishReport(json, measureHere(spec)), 0);
+  reportPending = key;
+  setTimeout(() => finishReport(json, measureHere(spec), key), 0);
 }
 
 function scheduleQuality() {
@@ -1364,7 +1368,8 @@ function bind() {
   $('rename-cancel').addEventListener('click', () => $('rename').close());
   $('rename-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const name = $('rename-input').value.trim().slice(0, NAME_MAX);
+    // 文字数で切るとき、絵文字など 2 単位で 1 文字になる字を半分に割らない。
+    const name = $('rename-input').value.trim().slice(0, NAME_MAX).replace(/[\uD800-\uDBFF]$/, '');
     if (name && name !== state.spec.name) applySpec({ ...state.spec, name });
     $('rename').close();
   });

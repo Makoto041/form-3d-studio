@@ -429,3 +429,39 @@ test('形状カーネルを読み込めない場合: 加工のない形は表示
     assert.equal(await page.locator('#view').evaluate((el) => el.classList.contains('stale')), true);
   } finally { await context.close(); }
 });
+
+test('検証はプリンター設定ごとにやり直す: 設定が届く前に頼んだ結果を、届いたあとの表示に使い回さない', async () => {
+  // 造形範囲の小さいプリンターを設定したサーバー。Duo（外寸 152mm）は収まらない。
+  const small = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:', FORM_PRINTER_BUILD_MM: '120,120,120' }, { log: () => {} });
+  // 通信を横取りして順序を固定するので、Service Worker は使わない
+  const context = await browser.newContext({ ...iphone, serviceWorkers: 'block' });
+  try {
+    const page = await context.newPage();
+    await page.goto(small.url);
+    await page.waitForFunction(() => window.__form?.state().online === true && window.__form.state().kernel === 'ready');
+    await page.locator('#open-collection').tap();
+    await page.locator('[data-sample=duo]').tap();
+    await page.waitForFunction(() => window.__form.state().spec.name === 'Duo');
+    assert.equal(await quality(page), 'error', '設定が届いたあとに開いた作品は、その設定で検証される');
+    await say(page, '高さを 130mm に'); // 下書きとして端末に残す
+
+    // 再読み込み後、サーバーの設定が届く前（既定の 256mm 角）に検証が頼まれるよう、設定の応答を止めておく。
+    // 検証用の Worker が作られた（= 既定の設定で頼んだ）あとで応答を通し、古い設定での「問題なし」が表示に残らないことを確かめる。
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/health', async (route) => { await held; await route.continue(); });
+    const requested = page.waitForEvent('worker');
+    await page.reload();
+    await requested;
+    assert.notEqual((await formState(page)).online, true, '設定はまだ届いていない');
+    release();
+    await page.waitForFunction(() => window.__form?.state().online === true && window.__form.state().spec.name === 'Duo');
+    assert.equal(body(await formState(page)).form.height, 130);
+    assert.equal(await quality(page), 'error');
+    await page.locator('#open-output').tap();
+    assert.deepEqual(await page.locator('#export-stl, #export-3mf, #export-glb').evaluateAll((els) => els.map((el) => el.disabled)), [true, true, true]);
+  } finally {
+    await context.close();
+    await small.close();
+  }
+});

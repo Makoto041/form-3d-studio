@@ -4,7 +4,7 @@
 import { COLORS, MATERIAL_IDS } from '../spec.js';
 import { kindOf } from './describe.js';
 import { SURFACE_PRESETS } from './edit.js';
-import { FEATURES, PROFILE_MAX_POINTS } from './schema.js';
+import { FEATURES, PROFILE_MAX_POINTS, defaultPart } from './schema.js';
 import { profileCurve } from './shape.js';
 import { upgradeSpec } from './upgrade.js';
 
@@ -263,9 +263,20 @@ export function planFromPrompt(prompt, current, archetypes) {
     [/ねじれ|ひねり|ツイスト/, (p) => [patterned ? `${p}.surface.twist` : `${p}.form.twist`]],
     [/傾き|傾斜/, (p) => [`${p}.form.leanX`]],
   ];
-  const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], model.parts.find((part) => part.id === path.split('.')[0]));
+  // 受け皿は、この指示の中で追加・削除されることがある。寸法の対象と基準値は「この指示を反映した後」の部品から決める
+  // （追加前の一覧だけを見ると、「受け皿を追加、受け皿の高さを 20mm に」が本体の高さを変えてしまう）。
+  const partChange = changes.findLast((change) => change.op === 'part' && change.role === 'saucer');
+  const saucerAfter = partChange ? (partChange.enabled ? saucer() ?? defaultPart('saucer') : null) : saucer();
+  const partAt = (id) => (saucerAfter && id === saucerAfter.id ? saucerAfter : model.parts.find((part) => part.id === id));
+  const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], partAt(path.split('.')[0]));
   for (const clause of rest.split(CLAUSE_BREAK)) {
-    const target = /受け皿|ソーサー/.test(clause) && saucer() ? 'saucer' : main.id;
+    const aboutSaucer = /受け皿|ソーサー/.test(clause);
+    // 受け皿が無い（この指示で削除する）のに「受け皿の高さ」などと指定された節は、本体へ回さずに適用しない。
+    if (aboutSaucer && !saucerAfter && /(?:受け皿|ソーサー)の/.test(clause)) {
+      assumptions.push('受け皿が無いため、受け皿への寸法の指定は適用していません。');
+      continue;
+    }
+    const target = aboutSaucer && saucerAfter ? saucerAfter.id : main.id;
     let remaining = clause;
     for (const [word, resolve] of WORDS) {
       const re = new RegExp(`(?:${word.source})\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*${NUMBER}\\s*(?:ほど|くらい|ぐらい|だけ)?\\s*(${UP}|${DOWN})?`);

@@ -9,7 +9,7 @@ import { buildModel } from '../shared/model/build.js';
 import { applyChanges, diffModels } from '../shared/model/edit.js';
 import { planFromPrompt } from '../shared/model/interpret.js';
 import { applyPlan, validatePlan } from '../shared/model/plan.js';
-import { ARCHETYPES, getSample } from '../shared/model/samples.js';
+import { ARCHETYPES, getArchetype, getSample } from '../shared/model/samples.js';
 import { upgradeSpec } from '../shared/model/upgrade.js';
 import { buildMesh, defaultSpec } from '../shared/spec.js';
 
@@ -303,4 +303,40 @@ test('差分とプラン: 名前の変更も変更点として数える。変更
   assert.equal(changed.converted, true);
   assert.ok(changed.changes.some((change) => /高さ 8mm → 10mm/.test(change.text)));
   assert.ok(changed.notes.some((note) => /高さを 8mm から 10mm に調整/.test(note)));
+});
+
+test('モック: 受け皿を追加する指示と同時の寸法指定は、受け皿に適用する（本体へ回さない）', () => {
+  const planter = structuredClone(getArchetype('planter').model);
+  const bodyHeight = planter.parts[0].form.height;
+  const parts = (prompt, current) => {
+    const r = respond(prompt, current);
+    return { body: r.spec.parts.find((part) => !part.fit), saucer: r.spec.parts.find((part) => part.role === 'saucer') ?? null, reply: r.reply, spec: r.spec };
+  };
+  // 追加と寸法を同じ指示で
+  const added = parts('受け皿を追加、受け皿の高さを20mmに', planter);
+  assert.equal(added.body.form.height, bodyHeight, '本体の高さは変わらない');
+  assert.equal(added.saucer.form.height, 20);
+  assert.equal(checkDesign(added.spec), null);
+  // 相対指定（基準は、追加される受け皿の既定値 16mm）と、肉厚・すき間
+  const relative = parts('受け皿を追加して、受け皿の高さを 4mm 高く、受け皿の肉厚を 2.4mm に', planter);
+  assert.deepEqual([relative.body.form.height, relative.saucer.form.height, relative.saucer.form.wall], [bodyHeight, 20, 2.4]);
+  assert.equal(relative.body.form.wall, planter.parts[0].form.wall);
+  // 本体と受け皿を別々の節で指定する
+  const both = parts('高さを150mmに、受け皿を追加、受け皿の高さを18mmに', planter);
+  assert.deepEqual([both.body.form.height, both.saucer.form.height], [150, 18]);
+  // すでに受け皿がある設計では、従来どおり受け皿だけが変わる
+  const duo = sample('duo');
+  const edited = parts('受け皿の高さを22mmに', duo);
+  assert.deepEqual([edited.body.form.height, edited.saucer.form.height], [duo.parts.find((part) => !part.fit).form.height, 22]);
+  // 受け皿を削除する指示の中の「受け皿の高さ」は、本体へ回さず、適用しないことを伝える
+  const removed = parts('受け皿を削除、受け皿の高さを20mmに', duo);
+  assert.equal(removed.saucer, null);
+  assert.equal(removed.body.form.height, duo.parts.find((part) => !part.fit).form.height);
+  assert.match(removed.reply, /受け皿が無いため/);
+  // 受け皿を外しつつ本体の寸法を変える指示は、本体に適用する
+  const bodyOnly = parts('受け皿をなしにして高さを150mmに', duo);
+  assert.deepEqual([bodyOnly.saucer, bodyOnly.body.form.height], [null, 150]);
+  // プランの順序: 部品の追加が、その部品への設定より前にある
+  const { plan } = planFromPrompt('受け皿を追加、受け皿の高さを20mmに', planter, Object.fromEntries(ARCHETYPES.map((archetype) => [archetype.id, archetype.model])));
+  assert.deepEqual(plan.changes, [{ op: 'part', role: 'saucer', enabled: true }, { op: 'set', path: 'saucer.form.height', value: 20 }]);
 });

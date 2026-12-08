@@ -1,11 +1,11 @@
 // サーバー API の薄いクライアント。失敗は ApiError に統一し、code で分岐できるようにする。
-export class ApiError extends Error {
-  constructor(code, message, status = 0) {
-    super(message);
-    this.code = code;
-    this.status = status;
-  }
-}
+// プレビュー版（config.js の BACKEND が 'local'）では、同じ窓口を端末内の実装（local-backend.js）が満たす。
+import { ApiError } from './api-error.js';
+import { BACKEND } from './config.js';
+import { createLocalBackend, installModelLinks } from './local-backend.js';
+import { deliverFile, safeFileName } from './deliver.js';
+
+export { ApiError };
 
 async function request(method, path, body, timeoutMs = 20000) {
   let response;
@@ -33,7 +33,7 @@ async function request(method, path, body, timeoutMs = 20000) {
   return data;
 }
 
-export const api = {
+const server = {
   health: () => request('GET', '/api/health', undefined, 6000),
   // AI 呼び出しはサーバー側のタイムアウト × 再試行より長く待つ。
   generate: (prompt, spec) => request('POST', '/api/generate', { prompt, spec }, 180000),
@@ -44,3 +44,14 @@ export const api = {
   deleteWork: (id) => request('DELETE', `/api/works/${id}`),
   modelUrl: (id, versionId, ext) => `/api/works/${id}/model.${ext}?version=${versionId}`,
 };
+
+function createLocal() {
+  const local = createLocalBackend({ storage: window.localStorage });
+  // 画面からの知らせは main.js が 'form-notice' を受けて通知に出す。
+  const notify = (text, kind) => window.dispatchEvent(new CustomEvent('form-notice', { detail: { text, kind } }));
+  installModelLinks(document, local, (file) => deliverFile(safeFileName(file.name, file.ext), file.data, file.type), notify);
+  return local;
+}
+
+// どちらを使うかは配信物で決まる（通信の失敗では切り替わらない）。
+export const api = BACKEND === 'local' ? createLocal() : server;

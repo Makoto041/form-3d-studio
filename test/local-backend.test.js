@@ -1,0 +1,256 @@
+// プレビュー版（サーバーなし）の裏側。偽の保存領域で、サーバーと同じ契約（版の番号・並び・検証・エラーコード）を確かめる。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { MODEL_LINK, STORE_KEY, createLocalBackend, installModelLinks, parseModelLink } from '../web/js/local-backend.js';
+import { ApiError } from '../web/js/api-error.js';
+import { startTestApp } from './helpers.js';
+import { defaultSpec } from '../shared/spec.js';
+
+/** localStorage と同じ getItem / setItem を持つ偽物。quota を超える書き込みは例外にする。 */
+function fakeStorage({ quota = Infinity } = {}) {
+  const items = new Map();
+  return {
+    items,
+    getItem: (key) => (items.has(key) ? items.get(key) : null),
+    setItem(key, value) {
+      if (String(value).length > quota) throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+      items.set(key, String(value));
+    },
+  };
+}
+
+function setup(options = {}) {
+  const storage = options.storage ?? fakeStorage(options);
+  let tick = 0;
+  const backend = createLocalBackend({ storage, now: options.now ?? (() => new Date(Date.UTC(2026, 11, 8, 0, 0, tick++))) });
+  return { storage, backend };
+}
+
+const version = (spec, extra = {}) => ({ spec, source: 'manual', ...extra });
+const rejects = (promise, code) => assert.rejects(promise, (error) => error instanceof ApiError && error.code === code, `code ${code}`);
+
+test('プレビュー版: health はモックであること・課金が無いこと・端末に保存することを返す', async () => {
+  const { backend } = setup();
+  const health = await backend.health();
+  assert.equal(health.provider.name, 'mock');
+  assert.equal(health.provider.billable, false);
+  assert.equal(health.storage, 'device');
+  assert.match(health.notice, /モック応答/);
+  assert.match(health.notice, /実際の AI は呼ばず/);
+  assert.match(health.notice, /この端末/);
+  assert.match(health.notice, /同期しません/);
+  assert.deepEqual(health.printer.build, [256, 256, 256]);
+  assert.deepEqual([health.budget.spentUsd, health.budget.monthlyBudgetUsd], [0, 0]);
+});
+
+test('プレビュー版: 指示の解釈はサーバーのモックと同じ結果になり、通信をしない', async (t) => {
+  const { backend } = setup();
+  const app = await startTestApp();
+  const realFetch = globalThis.fetch;
+  try {
+    const cases = [
+      ['直径15cmの鉢が入る鉢カバー、色はセージ', null],
+      ['高さを20mm高くして', defaultSpec('planter')],
+      ['200x90x22のペントレー テラコッタ', defaultSpec('planter')],
+      ['高さを500mmに', defaultSpec('planter')], // 範囲に合わせた調整の注記も同じ
+      ['いい感じにして', defaultSpec('saucer')], // 解釈できない指示は変更なし
+    ];
+    const expected = [];
+    for (const [prompt, spec] of cases) expected.push((await app.call('POST', '/api/generate', spec ? { prompt, spec } : { prompt })).data);
+    // ここから先は、通信しようとしたら失敗させる
+    globalThis.fetch = () => { throw new Error('プレビュー版は通信しない'); };
+    t.after(() => { globalThis.fetch = realFetch; });
+    for (const [index, [prompt, spec]] of cases.entries()) {
+      const local = await backend.generate(prompt, spec);
+      for (const key of ['reply', 'spec', 'changed', 'provider', 'model']) assert.deepEqual(local[key], expected[index][key], `${prompt}: ${key}`);
+      assert.deepEqual(local.usage, { inputTokens: 0, outputTokens: 0, costUsd: 0 });
+    }
+    await rejects(backend.generate('   ', null), 'invalid_request');
+    await rejects(backend.generate('あ'.repeat(501), null), 'invalid_request');
+    await rejects(backend.generate('高さを150mmに', { ...defaultSpec(), type: 'unknown' }), 'invalid_spec');
+  } finally {
+    globalThis.fetch = realFetch;
+    await app.close();
+  }
+});
+
+test('プレビュー版: 作成 → 版の追加 → 取得 → 一覧 → 削除。版の番号は最大 + 1、並びは更新が新しい順', async () => {
+  const { backend, storage } = setup();
+  const spec = defaultSpec('planter');
+  const a = (await backend.createWork(version(spec, { source: 'ai', prompt: '鉢カバー', reply: '作りました。' }))).work;
+  assert.match(a.id, /^[0-9a-f-]{36}$/);
+  assert.equal(a.name, spec.name);
+  assert.deepEqual(a.versions.map((v) => [v.seq, v.source, v.prompt, v.reply]), [[1, 'ai', '鉢カバー', '作りました。']]);
+
+  const b = (await backend.createWork(version(defaultSpec('tray')))).work;
+  const taller = { ...spec, name: '玄関の鉢', params: { ...spec.params, height: 150 } };
+  const a2 = (await backend.addVersion(a.id, version(taller))).work;
+  assert.deepEqual(a2.versions.map((v) => v.seq), [2, 1]); // 新しい版が先
+  assert.equal(a2.name, '玄関の鉢'); // 作品名は最新の版の名前
+  assert.equal(a2.versions[0].spec.params.height, 150);
+  assert.equal(a2.versions[1].spec.params.height, spec.params.height); // 過去の版は書き換えない
+  assert.ok(a2.updatedAt > a2.createdAt);
+
+  const got = (await backend.getWork(a.id)).work;
+  assert.deepEqual(got, a2);
+  const list = (await backend.listWorks()).works;
+  assert.deepEqual(list.map((w) => [w.id, w.name, w.type, w.versionCount]), [[a.id, '玄関の鉢', 'planter', 2], [b.id, defaultSpec('tray').name, 'tray', 1]]);
+  assert.deepEqual(Object.keys(list[0]).sort(), ['color', 'createdAt', 'id', 'material', 'name', 'type', 'updatedAt', 'versionCount']);
+
+  // 保存先は 1 つのキーで、ほかの端末やサーバーへは何も送らない（保存領域の中身だけが変わる）
+  assert.deepEqual([...storage.items.keys()], [STORE_KEY]);
+  // 作り直した裏側（再読み込み後）からも同じ内容が読める
+  const reloaded = createLocalBackend({ storage });
+  assert.deepEqual((await reloaded.getWork(a.id)).work, a2);
+
+  assert.deepEqual(await backend.deleteWork(b.id), { ok: true });
+  assert.deepEqual((await backend.listWorks()).works.map((w) => w.id), [a.id]);
+  await rejects(backend.deleteWork(b.id), 'not_found');
+  await rejects(backend.getWork(b.id), 'not_found');
+  await rejects(backend.addVersion(b.id, version(spec)), 'not_found');
+  await rejects(backend.getWork('../../etc/passwd'), 'not_found');
+});
+
+test('プレビュー版: 版の番号は、途中の版が欠けていても重複しない（最大 + 1）', async () => {
+  const { backend, storage } = setup();
+  const spec = defaultSpec();
+  const { work } = await backend.createWork(version(spec));
+  await backend.addVersion(work.id, version(spec));
+  await backend.addVersion(work.id, version(spec));
+  // v2 だけが失われた状態を作る
+  const data = JSON.parse(storage.getItem(STORE_KEY));
+  data.works[0].versions = data.works[0].versions.filter((v) => v.seq !== 2);
+  storage.setItem(STORE_KEY, JSON.stringify(data));
+  const next = (await backend.addVersion(work.id, version(spec))).work;
+  assert.deepEqual(next.versions.map((v) => v.seq), [4, 3, 1]);
+});
+
+test('プレビュー版: 不正な設計・未知の項目・不正な source は保存しない（サーバーと同じ検証）', async () => {
+  const { backend, storage } = setup();
+  const spec = defaultSpec();
+  await rejects(backend.createWork(version({ ...spec, params: { ...spec.params, height: 99999 } })), 'invalid_spec');
+  await rejects(backend.createWork(version({ ...spec, type: 'teapot' })), 'invalid_spec');
+  await rejects(backend.createWork({ spec, source: 'robot' }), 'invalid_request');
+  await rejects(backend.createWork({ spec, source: 'manual', admin: true }), 'invalid_request');
+  await rejects(backend.createWork({ spec, source: 'manual', prompt: 'あ'.repeat(501) }), 'invalid_request');
+  await rejects(backend.createWork(null), 'invalid_request');
+  assert.equal(storage.items.size, 0); // 何も書き込まれていない
+  const { work } = await backend.createWork(version(spec));
+  await rejects(backend.addVersion(work.id, version({ ...spec, material: 'gold' })), 'invalid_spec');
+  assert.equal((await backend.getWork(work.id)).work.versions.length, 1);
+});
+
+test('プレビュー版: 保存領域がいっぱいのときは理由を返し、保存済みのデータを壊さない', async () => {
+  const storage = fakeStorage();
+  const { backend } = setup({ storage });
+  const spec = defaultSpec();
+  const { work } = await backend.createWork(version(spec));
+  const before = storage.getItem(STORE_KEY);
+  storage.setItem = () => { throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' }); };
+  await assert.rejects(backend.addVersion(work.id, version(spec)), (error) => error instanceof ApiError && error.code === 'storage_full' && /保存領域/.test(error.message) && /削除/.test(error.message));
+  await rejects(backend.createWork(version(spec)), 'storage_full');
+  assert.equal(storage.getItem(STORE_KEY), before);
+  assert.equal((await backend.getWork(work.id)).work.versions.length, 1); // 失敗した版は見えない
+});
+
+test('プレビュー版: 保存領域を読めないときは、起動の確認（health）で分かる', async () => {
+  const storage = { getItem() { throw new Error('SecurityError'); }, setItem() { throw new Error('SecurityError'); } };
+  const { backend } = setup({ storage });
+  await rejects(backend.health(), 'storage_unavailable');
+  await rejects(backend.listWorks(), 'storage_unavailable');
+});
+
+test('プレビュー版: 壊れたデータは捨てずに退避し、読める作品はそのまま使える', async () => {
+  // 全体が JSON として読めない: 別のキーへ退避して、空の状態で続ける
+  const raw = '{"works": [こわれている';
+  const broken = fakeStorage();
+  broken.setItem(STORE_KEY, raw);
+  const first = setup({ storage: broken });
+  assert.deepEqual((await first.backend.listWorks()).works, []);
+  assert.deepEqual((await first.backend.listWorks()).works, []); // 何度読んでも、退避は 1 回だけ
+  await first.backend.health();
+  const backups = [...broken.items.keys()].filter((key) => key.startsWith(`${STORE_KEY}.corrupt-`));
+  assert.equal(backups.length, 1);
+  assert.equal(broken.getItem(backups[0]), raw);
+  await first.backend.createWork(version(defaultSpec()));
+  assert.equal((await first.backend.listWorks()).works.length, 1);
+  assert.equal(broken.getItem(backups[0]), raw); // 退避したデータは保存後も残る
+
+  // 退避もできないときは、上書きせずに止める
+  const full = fakeStorage();
+  full.setItem(STORE_KEY, 'not json');
+  full.setItem = () => { throw new Error('quota'); };
+  await rejects(setup({ storage: full }).backend.listWorks(), 'storage_corrupt');
+  assert.equal(full.getItem(STORE_KEY), 'not json');
+
+  // 一部の作品だけが壊れている: 読める作品は使え、壊れた分は書き込みのあとも残る
+  const { backend, storage } = setup();
+  const good = (await backend.createWork(version(defaultSpec()))).work;
+  const data = JSON.parse(storage.getItem(STORE_KEY));
+  const damaged = [{ id: 'x', name: 42 }, { ...data.works[0], id: '11111111-1111-4111-8111-111111111111', versions: [] }, 'ごみ'];
+  data.works.push(...damaged);
+  storage.setItem(STORE_KEY, JSON.stringify(data));
+  assert.deepEqual((await backend.listWorks()).works.map((w) => w.id), [good.id]);
+  await rejects(backend.getWork('11111111-1111-4111-8111-111111111111'), 'not_found');
+  await backend.addVersion(good.id, version(defaultSpec()));
+  const after = JSON.parse(storage.getItem(STORE_KEY));
+  assert.deepEqual(after.damaged, damaged);
+  assert.deepEqual(after.works.map((w) => w.id), [good.id]);
+
+  // 版の設計が古い・不正でも一覧は落ちない（開くときに画面側が validateSpec で弾く）
+  const odd = JSON.parse(storage.getItem(STORE_KEY));
+  odd.works[0].versions.push({ id: 'v', seq: 9, spec: { type: 'teapot' }, source: 'manual', prompt: null, reply: null, createdAt: '2026-12-08T00:00:00.000Z' });
+  storage.setItem(STORE_KEY, JSON.stringify(odd));
+  assert.equal((await backend.listWorks()).works[0].type, 'teapot');
+  assert.throws(() => backend.modelFile(good.id, 'v', 'stl'), (error) => error.code === 'invalid_spec'); // 不正な設計は書き出さない
+});
+
+test('プレビュー版: 保存済みの版の書き出しは、サーバーの出力と同じバイト列になる', async () => {
+  const { backend } = setup();
+  const app = await startTestApp();
+  try {
+    const spec = { ...defaultSpec('tray'), name: 'ペン皿' };
+    const local = (await backend.createWork(version(spec))).work;
+    const remote = (await app.call('POST', '/api/works', version(spec))).data.work;
+    for (const ext of ['stl', 'glb']) {
+      const file = backend.modelFile(local.id, local.versions[0].id, ext);
+      const served = await app.call('GET', `/api/works/${remote.id}/model.${ext}?version=${remote.versions[0].id}`);
+      assert.equal(file.name, 'ペン皿-v1');
+      assert.equal(file.type, served.headers.get('content-type'));
+      assert.ok(Buffer.from(file.data).equals(served.data), `${ext} の内容がサーバーと違う`);
+    }
+    assert.throws(() => backend.modelFile(local.id, local.versions[0].id, 'exe'), (error) => error.code === 'invalid_request');
+    assert.throws(() => backend.modelFile(local.id, '22222222-2222-4222-8222-222222222222', 'stl'), (error) => error.code === 'not_found');
+  } finally { await app.close(); }
+});
+
+test('プレビュー版: 履歴の書き出しリンクは端末内の生成に差し替わり、失敗は理由を知らせる', async () => {
+  const { backend } = setup();
+  const { work } = await backend.createWork(version(defaultSpec()));
+  const href = backend.modelUrl(work.id, work.versions[0].id, 'stl');
+  assert.ok(href.startsWith(MODEL_LINK));
+  assert.deepEqual(parseModelLink(href), { id: work.id, versionId: work.versions[0].id, ext: 'stl' });
+  assert.deepEqual(parseModelLink(`https://preview.example/${href}`), { id: work.id, versionId: work.versions[0].id, ext: 'stl' });
+  for (const bad of ['#form-model/../../x.stl', `${MODEL_LINK}${work.id}/${work.versions[0].id}.exe`, '/api/works/x/model.stl', '#other']) assert.equal(parseModelLink(bad), null);
+
+  // 画面（document）の代わりに、クリックの受け口だけを持つ偽物を使う
+  let onClick = null;
+  const doc = { addEventListener: (type, handler) => { assert.equal(type, 'click'); onClick = handler; } };
+  const delivered = [];
+  const notices = [];
+  installModelLinks(doc, backend, async (file) => { delivered.push(file); }, (text, kind) => notices.push([text, kind]));
+  const click = (link) => {
+    const event = { prevented: false, preventDefault() { this.prevented = true; }, target: { closest: () => link } };
+    return Promise.resolve(onClick(event)).then(() => event.prevented);
+  };
+  assert.equal(await click({ getAttribute: () => href }), true);
+  assert.deepEqual(delivered.map((file) => [file.name, file.ext, file.type, file.data.byteLength > 84]), [[`${defaultSpec().name}-v1`, 'stl', 'model/stl', true]]);
+  // ほかのリンクには手を出さない
+  assert.equal(await click(null), false);
+  assert.equal(await click({ getAttribute: () => '#form-model/not-a-model' }), false);
+  // 消えた作品のリンク: 既定の動作は止め、理由を知らせる
+  await backend.deleteWork(work.id);
+  assert.equal(await click({ getAttribute: () => href }), true);
+  assert.deepEqual(notices, [['作品が見つかりません。', 'error']]);
+  assert.equal(delivered.length, 1);
+});

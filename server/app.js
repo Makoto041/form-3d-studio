@@ -9,7 +9,7 @@ import { costUsd } from './budget.js';
 import { readImage } from './image.js';
 import { NAME_MAX, PROMPT_MAX } from '../shared/spec.js';
 import { composeReply } from '../shared/assistant.js';
-import { buildDesign, checkDesign, isModel, normalizeDesign, validateDesign } from '../shared/design.js';
+import { buildDesign, checkDesign, isModel, normalizeDesign, reportDesign, validateDesign } from '../shared/design.js';
 import { inspectMesh } from '../shared/geometry/inspect.js';
 import { toGlb, toStl } from '../shared/geometry/export.js';
 import { to3mf } from '../shared/geometry/threemf.js';
@@ -137,7 +137,8 @@ function versionInput(body) {
   onlyKeys(body, ['spec', 'source', 'prompt', 'reply']);
   if (!SOURCES.includes(body.source)) throw new AppError(400, 'invalid_request', `source は ${SOURCES.join(' / ')} のいずれかです。`);
   const spec = requireSpec(body.spec);
-  const problem = checkDesign(spec);
+  // 保存の入口では、実際に書き出す解像度でも組み立てて確かめる（表示では成立し、出力で破綻する設計を保存させない）。
+  const problem = checkDesign(spec, { thorough: true });
   if (problem) throw new AppError(400, 'invalid_spec', problem);
   return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000) };
 }
@@ -226,7 +227,7 @@ export async function createApp({ config, works, budget, provider, providerReaso
       if (candidate !== null && candidate !== undefined) {
         const normalized = normalizeDesign(candidate);
         if (!normalized.ok) throw invalid();
-        const problem = checkDesign(normalized.spec);
+        const problem = checkDesign(normalized.spec, { thorough: true });
         if (problem) throw new AppError(502, 'ai_invalid_output', `AI の出力からは形を作れませんでした。現在の形は変更していません。（${problem}）`);
         spec = normalized.spec;
         notes = normalized.notes;
@@ -262,13 +263,20 @@ export async function createApp({ config, works, budget, provider, providerReaso
     if (!version) throw new AppError(404, 'not_found', '指定の版が見つかりません。');
     const spec = requireSpec(version.spec);
     let design;
-    try { design = buildDesign(spec, 'export'); } catch { throw new AppError(500, 'invalid_mesh', 'この版からメッシュを生成できなかったため、出力を中止しました。'); }
+    try { design = buildDesign(spec, 'export', { measure: true }); } catch { throw new AppError(500, 'invalid_mesh', 'この版からメッシュを生成できなかったため、出力を中止しました。'); }
     if (!design.parts.every((part) => inspectMesh(part.mesh).valid)) throw new AppError(500, 'invalid_mesh', 'メッシュの基本検証に失敗したため、出力を中止しました。');
+    // 画面の品質レポートと同じ判定を、サーバーでも必ず通す（API を直接呼んでも、止めるべき設計は書き出せない）。
+    const report = reportDesign(spec, config.printer, design);
+    if (!report.exportable) {
+      const blocking = report.blocking ?? [];
+      throw new AppError(422, 'not_exportable', `品質レポートに「問題」があるため、出力を中止しました${blocking.length ? `（${blocking.join('、')}）` : ''}。設計を直してから書き出してください。`, { blocking });
+    }
     // STL と 3MF は造形用（部品を並べた姿勢）、GLB は表示用（組み立てた姿勢）。
     const data = ext === 'stl' ? toStl(design.plate)
       : ext === 'glb' ? toGlb(design.display, { color: spec.color, name: spec.name })
         : await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title: spec.name });
-    const filename = `${spec.name}-v${version.seq}.${ext}`;
+    // 名前に対になっていないサロゲートが紛れていても、ファイル名の符号化で落ちないようにする。
+    const filename = `${spec.name}-v${version.seq}.${ext}`.toWellFormed();
     return {
       data: Buffer.from(data),
       headers: {

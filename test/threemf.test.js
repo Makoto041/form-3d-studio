@@ -48,6 +48,36 @@ test('3MF: 単位 mm・部品ごとの object・build item を持ち、読み戻
   assert.deepEqual(Buffer.from(await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title: 'Duo <&> "test"' })), Buffer.from(buffer), '同じ設計から同じファイル');
 });
 
+test('3MF: 行を分割して書き出しても、1 本の文字列として組み立てた場合と同じ XML になる（大きなメッシュ）', async () => {
+  // 分割の境目（4096 行ごと）を何度もまたぐ大きさ。値は決定論的に作る
+  const mesh = { v: [], f: [] };
+  for (let i = 0; i < 9001; i++) mesh.v.push([i * 0.1234567, -i / 7, (i % 13) + 0.00004]);
+  for (let i = 0; i < 12345; i++) mesh.f.push([i % 9001, (i + 1) % 9001, (i + 2) % 9001]);
+  const objects = [{ name: '大きい <1>', mesh }, { name: '小さい', mesh: { v: mesh.v.slice(0, 3), f: [[0, 1, 2]] }, offset: [10, 20.5, 0] }];
+  const { xml } = read3mf(await to3mf(objects, { title: '行の分割' }));
+  const n = (x) => String(Number(x.toFixed(4)));
+  const expected = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<model unit="millimeter" xml:lang="ja" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+    ' <metadata name="Title">行の分割</metadata>',
+    ' <metadata name="Application">FORM 3D Studio</metadata>',
+    ' <resources>',
+    ...objects.flatMap((object, index) => [
+      `  <object id="${index + 1}" type="model" name="${object.name.replace('<', '&lt;').replace('>', '&gt;')}">`, '   <mesh>', '    <vertices>',
+      ...object.mesh.v.map(([x, y, z]) => `     <vertex x="${n(x)}" y="${n(y)}" z="${n(z)}"/>`),
+      '    </vertices>', '    <triangles>',
+      ...object.mesh.f.map(([a, b, c]) => `     <triangle v1="${a}" v2="${b}" v3="${c}"/>`),
+      '    </triangles>', '   </mesh>', '  </object>',
+    ]),
+    ' </resources>', ' <build>',
+    '  <item objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+    '  <item objectid="2" transform="1 0 0 0 1 0 0 0 1 10 20.5 0"/>',
+    ' </build>', '</model>', '',
+  ].join('\n');
+  assert.equal(xml.length, expected.length);
+  assert.equal(xml, expected);
+});
+
 const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 /** 寸法だけを差し替えた PNG / JPEG の先頭部分（中身の検査は寸法までなので、これで足りる）。 */
 function pngOf(width, height) {

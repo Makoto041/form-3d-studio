@@ -84,35 +84,64 @@ const escapeXml = (text) => String(text).replace(/[<>&"']/g, (ch) => ({ '<': '&l
 const coordinate = (x) => String(Number(x.toFixed(4)));
 
 /**
+ * 行を少しずつバイト列へ変換してためる。三角形が数十万ある設計でも、全行の配列や 1 本の巨大な文字列を作らない。
+ * 出力は「各行 + 改行」で、まとめて連結した場合と同じバイト列になる。
+ */
+function lineWriter(batch = 4096) {
+  const encoder = new TextEncoder();
+  const chunks = [];
+  let pending = [];
+  let size = 0;
+  const flush = () => {
+    if (!pending.length) return;
+    const bytes = encoder.encode(pending.join('\n') + '\n');
+    chunks.push(bytes);
+    size += bytes.length;
+    pending = [];
+  };
+  return {
+    line(...lines) { for (const line of lines) pending.push(line); if (pending.length >= batch) flush(); },
+    bytes() {
+      flush();
+      const out = new Uint8Array(size);
+      let at = 0;
+      for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
+      return out;
+    },
+  };
+}
+
+/**
  * @param {{name: string, mesh: {v: number[][], f: number[][]}, offset?: number[]}[]} objects mm 単位、Z が上
  * @param {{title?: string}} options
  * @returns {Promise<ArrayBuffer>}
  */
 export async function to3mf(objects, { title = 'FORM model' } = {}) {
-  const lines = [
+  const out = lineWriter();
+  out.line(
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<model unit="millimeter" xml:lang="ja" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
     ` <metadata name="Title">${escapeXml(title)}</metadata>`,
     ' <metadata name="Application">FORM 3D Studio</metadata>',
     ' <resources>',
-  ];
+  );
   objects.forEach((object, index) => {
-    lines.push(`  <object id="${index + 1}" type="model" name="${escapeXml(object.name)}">`, '   <mesh>', '    <vertices>');
-    for (const [x, y, z] of object.mesh.v) lines.push(`     <vertex x="${coordinate(x)}" y="${coordinate(y)}" z="${coordinate(z)}"/>`);
-    lines.push('    </vertices>', '    <triangles>');
-    for (const [a, b, c] of object.mesh.f) lines.push(`     <triangle v1="${a}" v2="${b}" v3="${c}"/>`);
-    lines.push('    </triangles>', '   </mesh>', '  </object>');
+    out.line(`  <object id="${index + 1}" type="model" name="${escapeXml(object.name)}">`, '   <mesh>', '    <vertices>');
+    for (const [x, y, z] of object.mesh.v) out.line(`     <vertex x="${coordinate(x)}" y="${coordinate(y)}" z="${coordinate(z)}"/>`);
+    out.line('    </vertices>', '    <triangles>');
+    for (const [a, b, c] of object.mesh.f) out.line(`     <triangle v1="${a}" v2="${b}" v3="${c}"/>`);
+    out.line('    </triangles>', '   </mesh>', '  </object>');
   });
-  lines.push(' </resources>', ' <build>');
+  out.line(' </resources>', ' <build>');
   objects.forEach((object, index) => {
     const [x, y, z] = object.offset ?? [0, 0, 0];
-    lines.push(`  <item objectid="${index + 1}" transform="1 0 0 0 1 0 0 0 1 ${coordinate(x)} ${coordinate(y)} ${coordinate(z)}"/>`);
+    out.line(`  <item objectid="${index + 1}" transform="1 0 0 0 1 0 0 0 1 ${coordinate(x)} ${coordinate(y)} ${coordinate(z)}"/>`);
   });
-  lines.push(' </build>', '</model>', '');
+  out.line(' </build>', '</model>');
   const encoder = new TextEncoder();
   return zip([
     { name: '[Content_Types].xml', data: encoder.encode('<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>\n') },
     { name: '_rels/.rels', data: encoder.encode('<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>\n') },
-    { name: '3D/3dmodel.model', data: encoder.encode(lines.join('\n')) },
+    { name: '3D/3dmodel.model', data: out.bytes() },
   ]);
 }

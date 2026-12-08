@@ -36,6 +36,41 @@ const MIGRATIONS = [
      status TEXT NOT NULL
    );
    CREATE INDEX usage_at ON usage(at);`,
+  // 自由造形（外部で作られたメッシュ）。設計データ（works / versions）とは別の表に持ち、互いに変換しない。
+  // mesh_originals は生成されたままのバイト列（内容のハッシュが主キー。書き換えない）。
+  // mesh_assets は「元のメッシュ + 来歴 + 決定論的な操作の一覧」の文書。gen_jobs は生成 1 回ぶんの記録（費用と冪等キー）。
+  `CREATE TABLE mesh_originals (
+     sha256 TEXT PRIMARY KEY,
+     format TEXT NOT NULL,
+     data BLOB NOT NULL,
+     created_at TEXT NOT NULL
+   );
+   CREATE TABLE mesh_assets (
+     id TEXT PRIMARY KEY,
+     original_sha256 TEXT NOT NULL REFERENCES mesh_originals(sha256),
+     doc_json TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE gen_jobs (
+     id TEXT PRIMARY KEY,
+     idempotency_key TEXT NOT NULL UNIQUE,
+     provider TEXT NOT NULL,
+     tier TEXT NOT NULL,
+     model TEXT,
+     status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+     prompt TEXT NOT NULL,
+     has_image INTEGER NOT NULL DEFAULT 0,
+     estimated_usd REAL NOT NULL DEFAULT 0,
+     cost_usd REAL NOT NULL DEFAULT 0,
+     cost_estimated INTEGER NOT NULL DEFAULT 0,
+     asset_id TEXT REFERENCES mesh_assets(id),
+     note TEXT,
+     error_code TEXT,
+     error_message TEXT,
+     created_at TEXT NOT NULL,
+     finished_at TEXT
+   );`,
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;

@@ -145,9 +145,9 @@ function versionInput(body) {
 
 /**
  * @param {{config: object, works: import('./db.js').WorkStore, budget: import('./budget.js').Budget,
- *          provider: object, providerReason: string, log?: (entry: object) => void}} deps
+ *          provider: object, providerReason: string, genApi?: Function|null, log?: (entry: object) => void}} deps
  */
-export async function createApp({ config, works, budget, provider, providerReason, log = () => {} }) {
+export async function createApp({ config, works, budget, provider, providerReason, genApi = null, log = () => {} }) {
   await loadKernel(); // 穴・仕切り・部品の実測に使う形状カーネル（同梱の WASM）。以降の形状処理は同期で呼べる
   const serviceWorker = await buildServiceWorker();
   const allowedHosts = new Set(['localhost', '127.0.0.1', '[::1]', ...config.allowedHosts]);
@@ -300,6 +300,11 @@ export async function createApp({ config, works, budget, provider, providerReaso
         printer: config.printer,
         limits: { promptMax: PROMPT_MAX, nameMax: NAME_MAX },
       });
+    }
+    // 自由造形（外部で作られたメッシュ）の API は server/gen/ に分けてある。ここでは同一オリジンの確認と入出力だけを受け持つ。
+    if (genApi && pathname.startsWith('/api/gen/')) {
+      const out = await genApi({ method, pathname, readJson: (limit) => readJson(req, limit) });
+      return out.data ? send(res, out.status, out.data, out.headers) : sendJson(res, out.status, out.json);
     }
     if (pathname === '/api/generate' && method === 'POST') return sendJson(res, 200, await generate(await readJson(req, MAX_BODY_WITH_IMAGE)));
     if (pathname === '/api/works' && method === 'GET') return sendJson(res, 200, { works: works.list() });

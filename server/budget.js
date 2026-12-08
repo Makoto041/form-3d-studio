@@ -32,6 +32,12 @@ export class Budget {
     };
   }
 
+  /** この方式が今月使った額（未精算の予約を含む）。方式ごとの上限の判定に使う。 */
+  providerSpentUsd(provider) {
+    const month = this.now().toISOString().slice(0, 7);
+    return this.db.prepare('SELECT COALESCE(SUM(cost_usd), 0) AS total FROM usage WHERE provider = ? AND substr(at, 1, 7) = ?').get(provider, month).total;
+  }
+
   /** @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む） */
   check(worstCaseUsd) {
     const s = this.status();
@@ -47,10 +53,14 @@ export class Budget {
    * 実 API を呼ぶ前の予約。上限の確認と、最大コストの書き込みを 1 つのトランザクションで行う。
    * @returns {number} 予約の ID（settle に渡す）
    */
-  reserve({ provider, model, worstCaseUsd }) {
+  reserve({ provider, model, worstCaseUsd, providerCapUsd }) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.check(worstCaseUsd);
+      // 方式ごとの上限（指定されたときだけ）。全体の予算に余裕があっても、1 つの有料の方式が使いすぎないようにする。
+      if (providerCapUsd !== undefined && this.providerSpentUsd(provider) + worstCaseUsd > providerCapUsd) {
+        throw new AppError(402, 'provider_cap_exceeded', `この生成方式の今月の上限（$${providerCapUsd}）に達するため、実行しませんでした。`);
+      }
       const { lastInsertRowid } = this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)')
         .run(this.now().toISOString(), provider, model, worstCaseUsd, 'reserved');
       this.db.exec('COMMIT');

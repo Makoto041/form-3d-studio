@@ -5,13 +5,18 @@ import { openDb, WorkStore } from '../server/db.js';
 import { Budget } from '../server/budget.js';
 import { createApp } from '../server/app.js';
 import { createMockProvider } from '../server/providers/mock.js';
+import { createGenProviders } from '../server/gen/registry.js';
+import { GenJobs } from '../server/gen/jobs.js';
+import { createGenApi } from '../server/gen/api.js';
 
-export async function startTestApp({ env = {}, provider = createMockProvider(), now } = {}) {
+export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], now } = {}) {
   const config = loadConfig(env);
   const db = openDb(':memory:');
   const budget = new Budget(db, config.ai, now);
   const logs = [];
-  const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', log: (entry) => logs.push(entry) });
+  // genProviders: 追加の生成方式（有料の方式の規則を確かめるための偽物。実際の通信はしない）。
+  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), now });
+  const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', genApi: createGenApi({ jobs }), log: (entry) => logs.push(entry) });
   const server = http.createServer(handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -36,7 +41,7 @@ export async function startTestApp({ env = {}, provider = createMockProvider(), 
     }).on('error', reject).end();
   });
   return {
-    base, port, config, db, budget, logs, call, raw,
+    base, port, config, db, budget, jobs, logs, call, raw,
     close: () => new Promise((resolve) => { server.close(() => { db.close(); resolve(); }); server.closeAllConnections(); }),
   };
 }

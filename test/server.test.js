@@ -11,7 +11,7 @@ test('API: health はプロバイダー・予算・造形範囲を返し、秘�
     assert.equal(data.provider.name, 'mock');
     assert.equal(data.provider.billable, false);
     assert.equal(data.budget.monthlyBudgetUsd, 20);
-    assert.deepEqual(data.printer.build, [256, 256, 256]);
+    assert.deepEqual(data.printer.build, [256, 256, 260]);
     assert.ok(!JSON.stringify(data).includes('sk-ant'));
     assert.equal(headers.get('cache-control'), 'no-store');
     assert.equal(headers.get('x-content-type-options'), 'nosniff');

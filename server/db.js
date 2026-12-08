@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { kindLabel } from '../shared/design.js';
 
 const MIGRATIONS = [
   `CREATE TABLE works (
@@ -87,7 +88,7 @@ export class WorkStore {
        FROM works w ORDER BY w.updated_at DESC, w.rowid DESC`,
     ).all().map((r) => {
       const spec = JSON.parse(r.spec_json);
-      return { id: r.id, name: r.name, type: spec.type, color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
+      return { id: r.id, name: r.name, type: spec.type ?? null, kind: kindLabel(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
     });
   }
 

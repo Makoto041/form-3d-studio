@@ -793,6 +793,72 @@ test('画面構成: Safari のツールバーで低くなった画面（390×664
   }
 });
 
+test('数値入力: キーボード表示中（模擬）も、すべての寸法の入力欄が 4 つの画面で見えている範囲に残る', async () => {
+  // 実機のキーボードは使えないため、visualViewport の高さだけを縮めて同じ経路を通す（高さは各画面の日本語キーボード相当）。
+  const KEYBOARD = { '390x844': 336, '430x932': 346, '390x664': 254, '320x568': 253 };
+  const raise = (page, keyboard) => page.evaluate((keyboard) => {
+    const height = window.innerHeight - keyboard;
+    Object.defineProperty(window.visualViewport, 'height', { configurable: true, get: () => height });
+    window.visualViewport.dispatchEvent(new Event('resize'));
+    return height;
+  }, keyboard);
+  const lower = (page) => page.evaluate(() => { delete window.visualViewport.height; window.visualViewport.dispatchEvent(new Event('resize')); });
+  for (const [width, height] of VIEWPORTS) {
+    const label = `${width}x${height}`;
+    const context = await browser.newContext({ ...iphone, viewport: { width, height }, screen: { width, height } });
+    try {
+      const { page, problems } = await openApp(context);
+      await openDetails(page, 'dims');
+      const stageBefore = (await boxOf(page, '.stage')).height;
+      const ids = await page.evaluate(() => [...document.querySelectorAll('.control .value')].map((button) => button.id));
+      assert.ok(ids.length >= 6, `${label}: 寸法の行が足りない`);
+      for (const id of ids) {
+        await page.locator(`#${id}`).scrollIntoViewIfNeeded();
+        await page.locator(`#${id}`).tap(); // 入力欄に変わってフォーカスが入る → そのあとでキーボードが出る
+        const visible = await raise(page, KEYBOARD[label]);
+        await settle(page);
+        const input = await boxOf(page, '.value-input');
+        const body = await boxOf(page, '.details-body');
+        assert.ok(input, `${label} ${id}: 入力欄が無い`);
+        assert.ok(input.y >= body.y - 0.5 && input.y + input.height <= Math.min(visible, body.y + body.height) + 0.5,
+          `${label} ${id}: 入力欄 ${Math.round(input.y)}〜${Math.round(input.y + input.height)} が見えている範囲（シート ${Math.round(body.y)}〜、高さ ${visible}）にない`);
+        assert.ok(input.x >= 0 && input.x + input.width <= width + 0.5, `${label} ${id}: 入力欄が横にはみ出している`);
+        // 何の値を打っているか（項目名）と、確定して閉じる操作も見えている
+        const name = await page.locator(`#${id}`).evaluate((button) => {
+          const box = button.closest('.control').querySelector('label').getBoundingClientRect();
+          return { y: box.y, bottom: box.bottom };
+        });
+        assert.ok(name.y >= body.y - 0.5 && name.bottom <= visible + 0.5, `${label} ${id}: 項目名が見えている範囲にない`);
+        const close = await boxOf(page, '#close-details');
+        assert.ok(close.y >= 0 && close.y + close.height <= visible + 0.5, `${label} ${id}: 「完了」が見えている範囲にない`);
+        // AI の入力欄が代わりに出てこない
+        assert.equal(await page.locator('#prompt').isVisible(), false, `${label} ${id}: AI の入力欄が出ている`);
+        await page.locator('.value-input').press('Escape');
+        await lower(page);
+        await settle(page);
+      }
+      // 見えている入力欄に打った値が、そのまま設計に入る
+      await page.locator('#o-height').scrollIntoViewIfNeeded();
+      await page.locator('#o-height').tap();
+      await raise(page, KEYBOARD[label]);
+      await settle(page);
+      await page.locator('.value-input').fill('152');
+      await page.locator('.value-input').press('Enter');
+      assert.equal((await formState(page)).spec.params.height, 152);
+      // キーボードを閉じると、詳細シートの元の配置（キャンバスの高さ）に戻る
+      await lower(page);
+      await settle(page);
+      assert.equal(await page.locator('#app').evaluate((el) => el.classList.contains('keyboard')), false);
+      assert.equal((await boxOf(page, '.stage')).height, stageBefore);
+      assert.ok((await probe(page)).coverage > 0.02, `${label}: キャンバスが戻っていない`);
+      assert.deepEqual(await overflowing(page), []);
+      assert.deepEqual(problems, []);
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 test('画面構成: 詳細シートとメニューはキーボードでも操作でき、フォーカスが元の場所へ戻る', async () => {
   const context = await browser.newContext({ ...iphone });
   try {

@@ -1396,6 +1396,15 @@ function bind() {
   window.addEventListener('online', checkHealth);
   window.addEventListener('offline', () => { state.online = false; renderHeader(); });
 
+  // 数値を入力している行（項目名・入力欄・範囲の説明・スライダー）を、詳細シートの見えている範囲へ送る。
+  // キーボードが出て見える高さが変わったあとに呼ぶ（出る前の位置合わせだけでは、行がキーボードの下に残る）。
+  const keepEntryVisible = () => requestAnimationFrame(() => {
+    const input = document.activeElement;
+    if (!input?.classList?.contains('value-input')) return;
+    (input.closest('.control') ?? input).scrollIntoView({ block: 'nearest' });
+    window.scrollTo(0, 0);
+  });
+
   // ソフトウェアキーボードが出ている間は、見えている高さに画面を合わせる。
   // キャンバスを縮めて最新のメモと入力欄を残し、設計（state）には触れない。
   if (window.visualViewport) {
@@ -1410,6 +1419,7 @@ function bind() {
       } else {
         app.style.removeProperty('--app-h');
       }
+      keepEntryVisible();
     };
     visualViewport.addEventListener('resize', fit);
     visualViewport.addEventListener('scroll', () => { if ($('app').classList.contains('keyboard')) window.scrollTo(0, 0); });

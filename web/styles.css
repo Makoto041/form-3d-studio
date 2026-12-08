@@ -352,6 +352,18 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 /* 見えている高さがごく小さいとき（main.js が .tight を付ける）は、ヘッダーと見出しも畳んでモデルを残す。 */
 .app.keyboard.tight .topbar, .app.keyboard.tight .stage-head { display: none; }
 .app.keyboard.tight .stage { --fit-top: 6px; --fit-bottom: 42px; }
+/* 詳細シートで数値を入力している間は、キャンバスを縮めて（低い画面では畳んで）シートを見えている高さに収める。
+   入力中の行はキーボードの上に残り（main.js が行をシートの中で見える位置へ送る）、AI の入力欄は出さない。 */
+@media (max-width: 899px) {
+  .app.keyboard[data-mode="details"] { grid-template-rows: auto minmax(0, 150px) minmax(0, 1fr); }
+  .app.keyboard.tight[data-mode="details"] { grid-template-rows: auto 0 minmax(0, 1fr); }
+  /* ヘッダーを畳むと自動配置の行が繰り上がるので、キャンバスの行を明示する */
+  .app.keyboard.tight[data-mode="details"] .stage { grid-row: 2; visibility: hidden; }
+  .app.keyboard.tight[data-mode="details"] .details { margin-top: 0; border-radius: 0; box-shadow: none; }
+  .app.keyboard[data-mode="details"] .stage-foot { bottom: 14px; }
+}
+.app.keyboard[data-mode="details"] .dock { visibility: hidden; }
+.app.keyboard[data-mode="details"] .details-body { padding-bottom: 14px; }
 
 /* ---------- 制作メモ（会話の全文） ---------- */
 .conversation { display: flex; flex-direction: column; gap: 12px; min-height: 30dvh; padding: 6px 0 10px; }

@@ -44,14 +44,53 @@ try {
 
     await page.goto(server.url);
     await page.waitForFunction(() => window.__form?.state().online === true);
-    await shot('01-start');
-    await say('直径15cmの鉢が入る鉢カバー');
+    await shot('01-start'); // 初回: 回転・拡大の手がかりが出ている
+    // 空の状態: 保存した作品が無いときの作品一覧
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.empty-state');
+    await shot('00-collection-empty');
+    await page.locator('#close-collection').tap();
+    // 返答待ち: 応答を止めて、待っているあいだの画面を撮る
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/generate', async (route) => { await gate; await route.fallback(); });
+    await page.fill('#prompt', '直径15cmの鉢が入る鉢カバー、色はセージ');
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().busy);
+    await shot('02a-pending');
+    release();
+    await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length > 0 && !window.__form.state().busy);
+    await page.unroute('**/api/generate');
     await shot('02-normal');
     await page.locator('#open-notes').tap();
     await shot('02b-notes');
     await page.locator('#close-notes').tap();
+    // 取り消したあと: 古い返答ではなく、いまの形との違いを出す
+    await page.locator('#note-action').tap();
+    await shot('02c-undone');
+    await page.locator('#note-action').tap();
+    // キーボード操作のフォーカス表示（Tab で移動）
+    await page.locator('#open-collection').focus();
+    await page.keyboard.press('Tab');
+    await shot('16-focus');
+    await page.evaluate(() => document.activeElement?.blur());
+    // 全画面プレビュー（背の低い画面では入口がメニューの中にある）
+    if (await page.locator('#open-preview').isVisible()) await page.locator('#open-preview').tap();
+    else { await page.locator('#open-menu').tap(); await page.locator('#menu-preview').tap(); }
+    await shot('17-preview');
+    await page.locator('#close-preview').tap();
     await details('dims');
     await shot('03-details-dims');
+    // 数値入力: 値を押すと入力欄になる（数字のキーボードは実機でのみ出る）→ 範囲外は理由を出して戻す
+    await page.locator('#o-height').tap();
+    await page.locator('.value-input').fill('152');
+    await shot('03b-dims-input');
+    await page.locator('.value-input').fill('999');
+    await page.locator('.value-input').press('Enter');
+    await shot('03c-dims-invalid');
+    await page.locator('#o-height').tap();
+    await page.locator('.value-input').fill('190');
+    await page.locator('.value-input').press('Enter');
     await details('material');
     await shot('04-details-material');
     await details('quality');
@@ -63,6 +102,22 @@ try {
     await page.locator('#save').tap();
     await page.waitForFunction(() => window.__form.state().workId && !window.__form.state().dirty);
     await shot('07b-export-saved');
+    // 書き出しの結果はシートに残る（ファイル名・大きさ・面の数・どの版の形か）
+    await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
+    await page.waitForSelector('#output-result:not([hidden])');
+    await shot('07c-export-done');
+    await page.locator('#close-output').tap();
+    // 保存の失敗（サーバーに届かない）: 理由と次の手がシートに残る
+    await say('高さを200mmに');
+    await page.route('**/api/works/**', (route) => route.abort('connectionrefused'));
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForSelector('#output-status[role=alert]');
+    await shot('07d-save-failed');
+    await page.unroute('**/api/works/**');
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => !window.__form.state().dirty);
+    await page.waitForFunction(() => window.__form.state().online === true);
     await page.locator('#close-output').tap();
     await details('history');
     await shot('06-details-history');
@@ -96,25 +151,54 @@ try {
       status: 402, contentType: 'application/json',
       body: JSON.stringify({ error: { code: 'budget_exceeded', message: '今月の AI 予算の上限に達するため、AI 生成を停止しました。' } }),
     }));
+    // 予算の上限での停止: 再試行は出さず、次にできることを示す
     await page.fill('#prompt', '高さを150mmに');
     await page.click('#send');
     await page.waitForSelector('#note.error');
     await shot('09-error');
+    await page.locator('#open-notes').tap();
+    await shot('09a-error-notes');
+    await page.locator('#close-notes').tap();
     await page.unroute('**/api/generate');
+    // 一時的な失敗: 再試行できる
+    await page.route('**/api/generate', (route) => route.fulfill({
+      status: 500, contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'ai_error', message: 'AI の応答を取得できませんでした。' } }),
+    }));
+    await page.fill('#prompt', '高さを150mmに');
+    await page.click('#send');
+    await page.waitForFunction(() => document.getElementById('note-action').textContent === 'もう一度試す');
+    await shot('09b-error-retry');
+    await page.unroute('**/api/generate');
+    await page.locator('#note-action').tap();
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => !window.__form.state().dirty);
+    await page.locator('#close-output').tap();
+    // 2 点目（トレー）も保存して、一覧に実メッシュのサムネイルを並べる
+    await say('200x90x22のペントレー テラコッタ');
+    await shot('12-tray');
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().workId && !window.__form.state().dirty);
+    await page.locator('#close-output').tap();
 
     await page.locator('#open-collection').tap();
-    await page.waitForSelector('.work');
+    await page.waitForFunction(() => document.querySelectorAll('.work .thumb img').length === document.querySelectorAll('.work').length && document.querySelectorAll('.work').length > 0);
     await shot('10-collection');
+    await page.locator('.work .more').first().tap();
+    await shot('10b-work-actions');
+    await page.locator('#work-delete').tap();
+    await shot('10c-delete-confirm');
+    await page.locator('#confirm-cancel').tap();
+    if (await page.locator('#work-actions').evaluate((el) => el.open)) await page.locator('#close-work-actions').tap();
     await page.locator('#close-collection').tap();
     await page.locator('#open-menu').tap();
     await shot('11-menu');
     await page.keyboard.press('Escape');
 
     // ほかの形と、検証に注意があるときの既定の画面
-    await page.locator('#note-action').tap();
-    await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
-    await say('200x90x22のペントレー テラコッタ');
-    await shot('12-tray');
     await say('この鉢に合う受け皿、色はホワイト');
     await shot('13-saucer');
     await say('鉢カバーにして、直径100mm 高さ100mm チャコール');

@@ -338,6 +338,8 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 /* ---------- キーボード表示中: 見えている高さに合わせ、キャンバスを縮めて入力欄を残す ---------- */
 .app.keyboard .stage { --fit-top: 60px; --fit-bottom: 50px; }
 .app.keyboard .kicker, .app.keyboard .subtitle { display: none; }
+/* 入力中はモデルが小さくなるので、回転の手がかりを重ねない（閉じればまた出る） */
+.app.keyboard .hint { display: none; }
 .app.keyboard .stage-head { padding-top: 6px; }
 .app.keyboard .stage { --title-size: 28px; }
 .app.keyboard .title { margin-top: 0; }
@@ -417,7 +419,7 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 /* 値は数字を主役にしたボタン。点線の下線で「押して数値を入力できる」ことを示す */
 .value { min-width: 44px; min-height: 44px; margin-bottom: -10px; padding: 0 0 0 12px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; text-decoration: underline dotted var(--line-strong); text-decoration-thickness: 1.5px; text-underline-offset: 5px; }
 .value small { display: inline-block; margin-left: 3px; font-size: 12px; font-weight: 400; color: var(--muted); }
-.value-edit { display: flex; align-items: baseline; justify-content: flex-end; gap: 3px; min-height: 44px; margin-bottom: -10px; padding-top: 6px; }
+.value-edit { display: flex; align-items: baseline; justify-content: flex-end; gap: 8px; min-height: 44px; margin-bottom: -10px; padding-top: 6px; }
 .value-edit small { font-size: 12px; color: var(--muted); }
 .value-input { width: 5.2em; padding: 3px 2px; border: 0; border-bottom: 1.5px solid var(--ink); border-radius: 0; background: var(--surface); text-align: right; font-size: 16px; /* 16px 未満だと iOS が拡大する */ font-weight: 600; font-variant-numeric: tabular-nums; }
 .value-input:focus { outline: 2px solid var(--focus); outline-offset: 2px; }

@@ -232,6 +232,8 @@ test('課金プロバイダー経由の修正: 変更操作に書かれた値だ
     assert.deepEqual(data.spec, expected);
     assert.equal(data.changes.length, 1);
     assert.match(data.changes[0], /輪郭/);
+    // 返答には、AI 自身の説明とは別に、実際の差分を添える
+    assert.match(data.reply, /^上を少し絞りました。\n変更点: 輪郭（高さ:太さ）.*ほかの値は変えていません。/);
   } finally { await app.close(); }
 
   // 何も変えないプランでは、旧形式の作品を勝手に新形式へ変換しない

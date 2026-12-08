@@ -2,7 +2,7 @@
 // 同じ呼び出しで扱えるようにする。画面とサーバーは、できるだけここだけを使う。
 import { inspectMesh } from './geometry/inspect.js';
 import { assembledMesh, buildModel, needsKernel, placedMesh, plateMesh } from './model/build.js';
-import { describeModel, modelKindLabel } from './model/describe.js';
+import { describeModel, kindOf, modelKindLabel } from './model/describe.js';
 import { modelReport } from './model/report.js';
 import { MODEL_VERSION } from './model/schema.js';
 import { checkModel, normalizeModel, validateModel } from './model/validate.js';
@@ -16,6 +16,8 @@ export const validateDesign = (input) => (isModel(input) ? validateModel(input) 
 export const normalizeDesign = (input) => (isModel(input) ? normalizeModel(input) : normalizeSpec(input));
 export const describeDesign = (spec) => (isModel(spec) ? describeModel(spec) : describeSpec(spec));
 export const kindLabel = (spec) => (isModel(spec) ? modelKindLabel(spec) : SHAPES[spec.type]?.label ?? spec.type);
+/** 種類の識別子（version 1 は形状の種類、version 2 は形から判定した種類）。 */
+export const designKind = (spec) => (isModel(spec) ? kindOf(spec) : spec.type);
 /** この設計のメッシュ生成に形状カーネル（WASM）が要るか。要る場合は先に loadKernel() を待つ。 */
 export const designNeedsKernel = (spec, { measure = false } = {}) => isModel(spec) && (measure || needsKernel(spec));
 

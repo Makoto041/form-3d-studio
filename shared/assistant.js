@@ -20,8 +20,11 @@ export const usesModel = (prompt, current) => (current ? isModel(current) : fals
 /** プランの適用結果から返答文を組み立てる（モック・実 API で共通）。 */
 export function composeReply({ applied, plan, unsupported = [], lead = null }) {
   const lines = [];
-  if (lead) lines.push(lead);
-  else if (applied.created) lines.push(`${describeModel(applied.spec)}を作成しました。`);
+  if (lead) {
+    lines.push(lead);
+    // AI 自身の説明とは別に、実際に変わった値（適用前後の差分）を必ず添える。
+    if (!applied.created && applied.changes.length) lines.push(`変更点: ${applied.changes.map((change) => change.text).join('、')}。ほかの値は変えていません。`);
+  } else if (applied.created) lines.push(`${describeModel(applied.spec)}を作成しました。`);
   else if (applied.changes.length) lines.push(`変更しました: ${applied.changes.map((change) => change.text).join('、')}。ほかの値は変えていません。`);
   if (applied.converted && applied.changes.length) lines.push('この指示は旧形式では表せないため、新しい造形エンジンの設計に変換しました（形は近似です。変換前の版は履歴に残ります）。');
   for (const assumption of plan.intent.assumptions ?? []) lines.push(`前提: ${assumption}`);

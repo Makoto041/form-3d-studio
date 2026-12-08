@@ -2,7 +2,7 @@
 import { respond } from '../../shared/assistant.js';
 
 /** 参考画像を受け取ったときに必ず添える文言。モックは画像を解析しない（解析したかのように振る舞わない）。 */
-export const MOCK_IMAGE_NOTE = '参考画像は受け取りましたが、モック応答では画像を解析していません（文章の指示だけを反映しました）。実際の AI を接続すると、輪郭や模様を読み取って設計値に変換します。';
+export const MOCK_IMAGE_NOTE = '参考画像は受け取りましたが、モック応答では画像を解析していません（文章の指示だけを反映しました）。画像の読み取りは実際の AI を接続したときの機能で、実 API での動作は未検証です。';
 
 export function createMockProvider() {
   return {

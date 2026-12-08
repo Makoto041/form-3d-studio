@@ -222,6 +222,34 @@ export const insetPolar = (radii, widths) => offsetPolar(radii, widths, -1);
 /** 外側へのオフセット。受け皿の輪郭を本体の足元から作るときに使う。 */
 export const outsetPolar = (radii, widths) => offsetPolar(radii, widths, 1);
 
+const FIT_AROUND = 180;
+const FIT_UP = 32;
+
+/**
+ * ゆらぎのある断面は、半軸どおりの大きさにならない（向きによって基準の楕円より内側に入る）。
+ * 最も太い断面の幅・奥行きが form.width・form.depth になるよう、半軸 axes を書き換える。
+ * 測るのは断面そのもの（ひねり・傾きを掛ける前の向き）。解像度は表示・書き出しの品質によらず一定にして、
+ * プレビューと書き出しで同じ形になるようにする。寸法は半軸に比例するので、数回で収束する。
+ */
+function fitSection(form, axes, section, stops) {
+  const target = [form.width, form.depth];
+  for (let round = 0; round < 8; round++) {
+    const lo = [Infinity, Infinity];
+    const hi = [-Infinity, -Infinity];
+    for (const t of stops) {
+      for (let i = 0; i < FIT_AROUND; i++) {
+        const phi = TAU * i / FIT_AROUND;
+        const r = section(phi, t);
+        const p = [r * Math.cos(phi), r * Math.sin(phi)];
+        for (const k of [0, 1]) { if (p[k] < lo[k]) lo[k] = p[k]; if (p[k] > hi[k]) hi[k] = p[k]; }
+      }
+    }
+    const size = [hi[0] - lo[0], hi[1] - lo[1]];
+    if (Math.abs(size[0] - target[0]) < 0.004 && Math.abs(size[1] - target[1]) < 0.004) return;
+    for (const k of [0, 1]) axes[k] *= target[k] / size[k];
+  }
+}
+
 /**
  * 部品の曲面を評価する関数群と、輪の列を返す。
  * @param {object} part 設計モデルの部品
@@ -234,6 +262,7 @@ export function partGeometry(part, quality = 'export', outline = null) {
   const { around: N, up: M } = resolutionFor(part, quality);
   const scale = profileCurve(part.profile);
   const fitted = outline !== null;
+  const axes = [form.width / 2, form.depth / 2]; // 断面の半軸（ゆらぎがあるときは、下で断面の実寸に合わせ込む）
   const tFloor = form.base / H;
   const organic = fitted ? () => 1 : organicField(form);
   const twist = fitted ? 0 : rad(form.twist);
@@ -250,17 +279,22 @@ export function partGeometry(part, quality = 'export', outline = null) {
     const reference = scale(tFloor);
     section = (phi, t) => lookup(phi) * scale(t) / reference;
   } else {
-    const a = form.width / 2;
-    const b = form.depth / 2;
+    // 輪郭は相対値。最も太い位置が幅・奥行きになる（PCHIP は制御点の間で行き過ぎないので、最大は制御点にある）。
+    const peak = Math.max(...part.profile.map((point) => point.scale));
     section = (phi, t) => {
       const sq = form.squareness + (form.squarenessTop - form.squareness) * t;
-      return superellipse(a, b, sq, phi) * organic(phi, t) * scale(t);
+      return superellipse(axes[0], axes[1], sq, phi) * organic(phi, t) * scale(t) / peak;
     };
   }
 
   const centre = (z) => { const t = z / H; return [lean[0] * t * t, lean[1] * t * t]; };
   /** 模様なしの外形（基準面）。 */
   const nominal = (theta, z) => { const t = z / H; return section(theta - twist * t, t); };
+  if (!fitted && form.organic > 0) {
+    const stops = new Set(part.profile.map((point) => point.at));
+    for (let j = 0; j <= FIT_UP; j++) stops.add(j / FIT_UP);
+    fitSection(form, axes, section, [...stops]);
+  }
   const carve = (theta, z, radius) => {
     if (!patterned) return 0;
     const t = z / H;

@@ -160,17 +160,29 @@ test('モック: 指示例を、設計意図つきの変更として反映する
   assert.equal(r.changed, true);
   assert.equal(r.plan.start, 'planter');
   let body = r.spec.parts[0];
-  assert.ok(body.form.width >= 190 && body.form.width <= 200, '6 号鉢（直径約 180mm）が入る外幅');
-  assert.ok(body.profile.at(-1).scale < Math.max(...body.profile.map((p) => p.scale)), '口元をわずかに絞る');
+  const widest = (part) => Math.max(...part.profile.map((p) => p.scale));
+  /** 高さ at（制御点）での外径。幅は最も太い位置の実寸で、輪郭は相対値。 */
+  const outerAt = (part, index) => part.form.width * part.profile.at(index).scale / widest(part);
+  assert.ok(body.profile.at(-1).scale < widest(body), '口元をわずかに絞る');
+  const mouthInner = outerAt(body, -1) - 2 * body.form.wall;
+  assert.ok(mouthInner >= 186 && mouthInner <= 192, `絞った口でも 6 号鉢（直径約 180mm）が入る: 内径 ${mouthInner}`);
+  assert.equal(body.form.width, 203);
   assert.match(r.reply, /前提: 6 号鉢を直径約 180mm とみなし/);
   assert.match(r.reply, /釉薬の質感や光沢は形では表せません/);
   let current = r.spec;
 
-  // 「上部を少し絞って、下部を膨らませて。」: 輪郭だけが変わる
+  // 「上部を少し絞って、下部を膨らませて。」: 輪郭が変わり、最も太い位置が変わるぶんだけ幅・奥行きが追従する。
+  // 指示していない高さ（足元・肩）の実寸は変わらない。
   r = say('上部を少し絞って、下部を膨らませて。', current);
-  assert.deepEqual([...new Set(changedPaths(current, r.spec).map((path) => path.split('.').slice(0, 3).join('.')))], ['parts.0.profile']);
-  assert.ok(r.spec.parts[0].profile.at(-1).scale < current.parts[0].profile.at(-1).scale);
-  assert.ok(r.spec.parts[0].profile[1].scale > current.parts[0].profile[1].scale);
+  assert.deepEqual([...new Set(changedPaths(current, r.spec).map((path) => (path.startsWith('parts.0.profile') ? 'parts.0.profile' : path)))].sort(),
+    ['parts.0.form.depth', 'parts.0.form.width', 'parts.0.profile']);
+  assert.ok(outerAt(r.spec.parts[0], -1) < outerAt(current.parts[0], -1) - 5, '口が細くなる');
+  assert.ok(outerAt(r.spec.parts[0], 1) > outerAt(current.parts[0], 1) + 5, '胴が太くなる');
+  for (const index of [0, 2]) assert.ok(Math.abs(outerAt(r.spec.parts[0], index) - outerAt(current.parts[0], index)) < 1, `触れていない高さ（制御点 ${index}）の太さは変わらない`);
+  assert.equal(r.spec.parts[0].form.width, Math.round(203 * widest(r.spec.parts[0])));
+  assert.match(r.reply, /変更点: |変更しました: /);
+  assert.match(r.reply, /本体の幅|幅 203mm → 221mm/);
+  assert.match(r.reply, /指示していない高さの太さを保つため/);
   assert.match(r.reply, /ほかの値は変えていません/);
   current = r.spec;
 

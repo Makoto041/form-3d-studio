@@ -585,14 +585,16 @@ function buildModelControls() {
     nodes.push(
       C(`${base}.surface.kind`, '模様', SURFACE_KINDS),
       sliders(S(`${base}.form.width`), S(`${base}.form.depth`), S(`${base}.form.height`)),
-      group('profile', '輪郭', `${part.profile.length} 点`, sliders(...profile())),
+      group('profile', '輪郭', `${part.profile.length} 点`, sliders(...profile()),
+        h('p', { class: 'fine' }, '太さは相対値です。いちばん太い位置が、上の幅・奥行きの寸法になります。')),
       patterned && group('pattern', '模様の細部', null,
         sliders(S(`${base}.surface.count`), S(`${base}.surface.depth`), S(`${base}.surface.twist`)),
         C(`${base}.surface.fade`, '消え方', SURFACE_FIELDS.find((field) => field.key === 'fade').options)),
       group('section', '断面', null, sliders(
         S(`${base}.form.squareness`, null, percent), S(`${base}.form.squarenessTop`, null, percent),
         S(`${base}.form.organic`, null, percent), S(`${base}.form.seed`),
-        S(`${base}.form.twist`), S(`${base}.form.leanX`), S(`${base}.form.leanY`))),
+        S(`${base}.form.twist`), S(`${base}.form.leanX`), S(`${base}.form.leanY`)),
+        h('p', { class: 'fine' }, 'ひねりや傾きを加えると、占める範囲は幅・奥行きより広がることがあります（キャンバスの寸法は実測です）。')),
       group('wall', '厚みと底', null,
         sliders(S(`${base}.form.wall`), S(`${base}.form.base`), S(`${base}.form.chamfer`)),
         C(`${base}.form.inner`, '内側')),

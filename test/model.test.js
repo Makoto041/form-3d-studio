@@ -176,6 +176,62 @@ test('項目の上下限: どの値を端まで動かしても、正しいメッ
   if (process.env.FORM_TEST_VERBOSE) console.log({ probes, rejected, reasons: [...reasons] });
 });
 
+test('寸法: 幅・奥行き・高さは、最も太い断面の実寸になる（輪郭の倍率やゆらぎがあっても）', () => {
+  const size = (model, quality) => {
+    const { min, max } = buildModel(model, { quality }).parts[0].bounds;
+    return max.map((value, k) => value - min[k]);
+  };
+  const vase = () => structuredClone(ARCHETYPES.find((archetype) => archetype.id === 'vase').model);
+  // 模様・ひねり・傾きのない形: 外形は指定どおり（曲面を多角形で近似するぶんの誤差だけ）
+  const plain = [
+    ['輪郭が 1 を超える倍率を含む', (form, part) => { part.profile = [{ at: 0, scale: 0.7 }, { at: 0.4, scale: 1.3 }, { at: 1, scale: 0.9 }]; }],
+    ['輪郭がどこも 1 に届かない', (form, part) => { part.profile = [{ at: 0, scale: 0.4 }, { at: 1, scale: 0.6 }]; }],
+    ['ゆらぎ', (form) => Object.assign(form, { organic: 0.3, seed: 5 })],
+    ['楕円のゆらぎ', (form) => Object.assign(form, { width: 180, depth: 90, organic: 0.22, seed: 41 })],
+    ['角ばった断面', (form) => Object.assign(form, { width: 150, depth: 110, squareness: 0.9, squarenessTop: 0.3 })],
+    ['円のひねり', (form) => Object.assign(form, { twist: 120 })],
+    ['すべて', (form, part) => { Object.assign(form, { width: 140, depth: 96, organic: 0.2, seed: 7, squareness: 0.4 }); part.profile = [{ at: 0, scale: 0.6 }, { at: 0.3, scale: 1.2 }, { at: 0.7, scale: 0.5 }, { at: 1, scale: 0.8 }]; }],
+  ];
+  for (const [label, change] of plain) {
+    const model = vase();
+    change(model.parts[0].form, model.parts[0]);
+    assert.equal(validateModel(model).ok, true, label);
+    const { width, depth, height } = model.parts[0].form;
+    for (const quality of ['preview', 'export']) {
+      const [x, y, z] = size(model, quality);
+      const tolerance = quality === 'preview' ? 0.15 : 0.08;
+      assert.ok(Math.abs(x - width) < tolerance && Math.abs(y - depth) < tolerance, `${label}（${quality}）: 指定 ${width} × ${depth}、実寸 ${x.toFixed(3)} × ${y.toFixed(3)}`);
+      assert.ok(Math.abs(z - height) < 1e-9, label);
+    }
+  }
+  // 傾きは口の中心を動かす量。外形が占める範囲は、そのぶんだけ広がる（それ以上には広がらない）
+  const leaning = vase();
+  Object.assign(leaning.parts[0].form, { leanX: 30, leanY: -18 });
+  const [lx, ly] = size(leaning, 'export');
+  assert.ok(lx >= 120 - 0.08 && lx <= 150 + 0.08 && ly >= 120 - 0.08 && ly <= 138 + 0.08, `傾き: ${lx.toFixed(3)} × ${ly.toFixed(3)}`);
+  // 楕円をひねると、占める範囲は長いほうの寸法まで広がりうる（断面そのものは指定どおり）
+  const twisted = vase();
+  Object.assign(twisted.parts[0].form, { width: 180, depth: 90, twist: 75 });
+  twisted.parts[0].profile = [{ at: 0, scale: 1 }, { at: 1, scale: 1 }];
+  const [tx, ty] = size(twisted, 'export');
+  assert.ok(Math.abs(tx - 180) < 0.08 && ty > 90 && ty < 180, `ひねり: ${tx.toFixed(3)} × ${ty.toFixed(3)}`);
+  // 模様は内側へ彫るだけ: 指定した寸法を超えず、足りないのは彫りの深さまで
+  for (const { id, model } of SAMPLES.filter((entry) => entry.id !== 'organic')) {
+    const { width, depth, height } = model.parts[0].form;
+    const carved = model.parts[0].surface.kind === 'none' ? 0 : model.parts[0].surface.depth;
+    const [x, y, z] = size(model, 'export');
+    assert.ok(x <= width + 0.08 && y <= depth + 0.08, `${id}: 指定を超えない（${x.toFixed(3)} × ${y.toFixed(3)}）`);
+    assert.ok(x >= width - 2 * carved - 0.08 && y >= depth - 2 * carved - 0.08, `${id}: 指定 ${width} × ${depth}、実寸 ${x.toFixed(3)} × ${y.toFixed(3)}`);
+    assert.ok(Math.abs(z - height) < 1e-9, id);
+  }
+  // 大きさを変える操作（幅・奥行き・高さ・傾きを同じ比率で変える）は、実寸をその比率で変える
+  const organic = sample('organic');
+  const before = size(organic, 'export');
+  for (const key of ['width', 'depth', 'height', 'leanX', 'leanY']) organic.parts[0].form[key] *= 0.5;
+  const after = size(organic, 'export');
+  for (const k of [0, 1, 2]) assert.ok(Math.abs(after[k] / before[k] - 0.5) < 0.002, `軸 ${k}: ${after[k] / before[k]}`);
+});
+
 test('成立しない設計は ModelError で理由を返す（壊れたメッシュを返さない）', () => {
   const cases = [
     [setAt(setAt(sample('spiral'), 'body.form.chamfer', 6), 'body.form.base', 2), /面取り/],

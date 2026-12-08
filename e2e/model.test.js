@@ -140,7 +140,8 @@ test('iPhone 相当（新しい設計モデル）: 指示 → 生成 → 回転 
     assert.equal(state.spec.version, 2);
     assert.ok(body(state).profile.length >= 3);
     assert.equal(await page.locator('#subtitle').innerText(), '鉢カバー • PLA ストーン');
-    assert.match(await page.locator('#spec-line').innerText(), /^Ø 19\d × H 17\d mm$/);
+    assert.equal(await page.locator('#spec-line').innerText(), 'Ø 203 × H 171 mm'); // 実測。幅 203mm（最も太い位置）と一致する
+    assert.deepEqual([body(state).form.width, body(state).form.height], [203, 171]);
     const drawn = await probe(page);
     assert.ok(drawn.coverage > 0.15 && drawn.triangles > 5000, `実メッシュが描かれている: ${JSON.stringify({ coverage: drawn.coverage, triangles: drawn.triangles })}`);
 
@@ -154,7 +155,10 @@ test('iPhone 相当（新しい設計モデル）: 指示 → 生成 → 回転 
     await say(page, '上部を少し絞って、下部を膨らませて。');
     state = await formState(page);
     assert.notDeepEqual(body(state).profile, before.profile);
-    assert.deepEqual({ ...body(state), profile: null }, { ...before, profile: null }, '輪郭以外は変わらない');
+    // 胴を膨らませたぶん、最も太い位置の寸法（幅・奥行き）が増える。それ以外の値は変わらない
+    assert.deepEqual([body(state).form.width, body(state).form.depth], [221, 221]);
+    assert.deepEqual({ ...body(state), profile: null, form: { ...body(state).form, width: 0, depth: 0 } }, { ...before, profile: null, form: { ...before.form, width: 0, depth: 0 } });
+    assert.equal(await page.locator('#spec-line').innerText(), 'Ø 221 × H 171 mm');
     assert.equal(await page.locator('#note-action').innerText(), '元に戻す');
     const ribs = await say(page, '縦のリブを滑らかな曲線にして。');
     assert.match(ribs, /模様 なし → リブ/);

@@ -76,24 +76,21 @@ export function planFromPrompt(prompt, current, archetypes) {
   const set = (path, value) => { changes.push({ op: 'set', path, value }); };
   const touched = () => new Set(changes.filter((c) => c.op === 'set').map((c) => c.path));
 
-  // 2. 「6 号」: 号数 × 3cm が鉢の直径
+  // 2. 「6 号」: 号数 × 3cm が鉢の直径。幅は輪郭と模様が決まってから（下の 5b）口の寸法に合わせて決める。
   const go = /(\d+(?:\.\d+)?)\s*号/.exec(text);
-  if (go) {
-    const pot = Number(go[1]) * 30;
-    if (kindOf(model) === 'planter') {
-      const width = Math.round(pot + 8 + 2 * (main.form.wall + (main.surface.kind === 'none' ? 0 : main.surface.depth)));
-      set(`${main.id}.form.width`, width); set(`${main.id}.form.depth`, width); set(`${main.id}.form.height`, Math.round(pot * 0.95));
-      assumptions.push(`${go[1]} 号鉢を直径約 ${pot}mm とみなし、内側に入るよう外幅 ${width}mm・高さ ${Math.round(pot * 0.95)}mm にしました（鉢の実寸は製品で異なります）。`);
-    } else {
-      set(`${main.id}.form.width`, pot); set(`${main.id}.form.depth`, pot); set(`${main.id}.form.height`, Math.round(pot * 0.9));
-      assumptions.push(`${go[1]} 号を口の直径約 ${pot}mm とみなしました。`);
-    }
+  const sized = go ? { pot: Number(go[1]) * 30, width: { op: 'set', path: `${main.id}.form.width`, value: 0 }, depth: { op: 'set', path: `${main.id}.form.depth`, value: 0 } } : null;
+  if (sized) {
+    const cover = kindOf(model) === 'planter';
+    changes.push(sized.width, sized.depth);
+    set(`${main.id}.form.height`, Math.round(sized.pot * (cover ? 0.95 : 0.9)));
     summary.push(`${go[1]} 号の大きさ`);
   }
 
   // 3. 質感の言葉。形で表せるぶんだけを反映し、表せないことは前提に書く。
+  let profile = main.profile; // この指示を反映した後の輪郭
   if (/陶器|セラミック|磁器|焼き物|高級感|上品|エレガント/.test(text) && main.form.height > 60) {
-    changes.push({ op: 'profile', part: main.id, points: [{ at: 0, scale: 0.78 }, { at: 0.4, scale: 0.97 }, { at: 0.8, scale: 1 }, { at: 1, scale: 0.95 }] });
+    profile = [{ at: 0, scale: 0.78 }, { at: 0.4, scale: 0.97 }, { at: 0.8, scale: 1 }, { at: 1, scale: 0.95 }];
+    changes.push({ op: 'profile', part: main.id, points: profile });
     set(`${main.id}.form.inner`, 'smooth');
     set(`${main.id}.form.chamfer`, Math.min(2, main.form.base - 0.5));
     assumptions.push('陶器らしさは、ゆるく膨らんで口元をわずかに絞る輪郭と、なめらかな内側で表しました（釉薬の質感や光沢は形では表せません）。');
@@ -137,7 +134,19 @@ export function planFromPrompt(prompt, current, archetypes) {
     }
     if (label) { profileEdited = true; summary.push(`${label}を${narrow ? '絞る' : '膨らませる'}`); }
   }
-  if (profileEdited) changes.push({ op: 'profile', part: main.id, points });
+  const widest = (list) => Math.max(...list.map((point) => point.scale));
+  if (profileEdited) {
+    changes.push({ op: 'profile', part: main.id, points });
+    profile = points;
+    // 輪郭は相対値で、最も太い位置が幅・奥行きになる。最も太い位置が変わるときは、触れていない高さの太さが
+    // 変わらないよう、幅・奥行きを同じ比率で合わせる（変更点として表示される）。
+    const ratio = widest(points) / widest(main.profile);
+    if (!sized && Math.abs(ratio - 1) > 1e-6) {
+      set(`${main.id}.form.width`, Math.round(main.form.width * ratio));
+      set(`${main.id}.form.depth`, Math.round(main.form.depth * ratio));
+      assumptions.push('幅・奥行きは最も太い位置の寸法です。指示していない高さの太さを保つため、輪郭に合わせて幅・奥行きも変えました。');
+    }
+  }
 
   // 5. 模様
   const smoothRibs = /(リブ|溝|模様|筋|ライン).*(滑らか|なめらか|曲線|カーブ|流れ)/.test(text);
@@ -149,6 +158,19 @@ export function planFromPrompt(prompt, current, archetypes) {
     assumptions.push('「曲線」は、リブの断面をなめらかにし、ゆるくひねる（24°）形と解釈しました。');
   } else if (/スパイラル|らせん|螺旋/.test(text) && Math.abs(preset.twist) < 10) set(`${main.id}.surface.twist`, 45);
   if (/まっすぐ|ストレート|ひねりなし|ねじれなし/.test(text)) { set(`${main.id}.surface.twist`, 0); set(`${main.id}.form.twist`, 0); }
+
+  // 5b. 号数からの寸法: 口（輪郭の上端）の外径を決め、最も太い位置の幅に直す。
+  if (sized) {
+    const cover = kindOf(model) === 'planter';
+    const carved = (pattern ?? main.surface.kind) === 'none' ? 0 : preset.depth;
+    // 鉢カバーは、中の鉢が口から入るよう、左右 4mm ずつのゆとり・肉厚・模様の深さを足す。鉢そのものは口の直径を号数に合わせる。
+    const mouth = cover ? sized.pot + 8 + 2 * (main.form.wall + carved) : sized.pot;
+    const width = Math.ceil(mouth * widest(profile) / profile.at(-1).scale);
+    sized.width.value = sized.depth.value = width;
+    assumptions.push(cover
+      ? `${go[1]} 号鉢を直径約 ${sized.pot}mm とみなし、口から入るよう口の外径を約 ${Math.round(mouth)}mm（最も太い位置で ${width}mm）、高さを ${Math.round(sized.pot * 0.95)}mm にしました（鉢の実寸は製品で異なります）。`
+      : `${go[1]} 号を口の直径約 ${sized.pot}mm とみなしました${width > mouth ? `（最も太い位置で ${width}mm）` : ''}。`);
+  }
 
   // 6. かたちの性格
   if (/非対称|アシンメトリ|左右で違/.test(text)) {

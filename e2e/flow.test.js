@@ -500,6 +500,13 @@ test('PWA: マニフェストとアイコンが配信され、Service Worker 登
     assert.equal((await formState(page)).spec.params.height, 150); // 下書きから復元
     assert.ok((await probe(page)).coverage > 0.08); // オフラインでも実メッシュを描画
     assert.match(await say(page, 'もう少し高く'), /端末内の簡易解釈/);
+    // 形状カーネル（WebAssembly）もキャッシュから読み込め、加工のある形をオフラインで作れる
+    await page.waitForFunction(() => window.__form.state().kernel === 'ready');
+    assert.match(await say(page, '排水穴のある植木鉢を作って'), /端末内の簡易解釈/);
+    const offline = await formState(page);
+    assert.ok(offline.spec.version === 2 && offline.spec.parts[0].features.drain);
+    assert.ok((await probe(page)).coverage > 0.08);
+    assert.equal(await page.locator('#stage-note').isVisible(), false);
     // オフラインで起動した後に接続が戻れば、そのまま保存できる
     await context.setOffline(false);
     await page.locator('#open-output').tap();

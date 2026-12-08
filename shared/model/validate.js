@@ -141,15 +141,23 @@ export const normalizeModel = (input) => read(input, true);
  * 穴・仕切り・切り欠きを含むモデルではカーネルが必要（未初期化なら例外）。
  * @returns {string|null} 成立しない理由。成立するなら null
  */
-export function checkModel(model) {
+export function checkModel(model, { thorough = false } = {}) {
   try {
-    const result = buildModel(model, { quality: 'preview' });
-    for (const part of result.parts) {
-      if (!inspectMesh(part.mesh).valid) return `${part.label}から正しいメッシュを生成できませんでした。`;
+    // 表示用と出力用では分割の細かさが違い、片方だけ成立しないことがある。
+    // 保存・生成の入口（thorough）では、実際に書き出す解像度でも組み立てて検査する。
+    for (const quality of thorough ? ['preview', 'export'] : ['preview']) {
+      const result = buildModel(model, { quality });
+      for (const part of result.parts) {
+        if (inspectMesh(part.mesh).valid) continue;
+        return quality === 'preview' ? `${part.label}から正しいメッシュを生成できませんでした。`
+          : `${part.label}から、書き出し用の正しいメッシュを生成できませんでした。模様・加工の寸法を少し変えると解消することがあります。`;
+      }
     }
     return null;
   } catch (error) {
     if (error instanceof ModelError) return error.message;
+    // 入力の組み合わせによる計算の破綻（スタック・メモリ）は、設計の問題として返す。プログラムの誤りは隠さない。
+    if (error instanceof RangeError) return 'この組み合わせは細かすぎて形を計算できません。模様の数やねじれを小さくしてください。';
     throw error;
   }
 }

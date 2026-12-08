@@ -13,10 +13,16 @@ const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); retu
 
 export const CHAMFER_RUN = 0.6;
 
+// cells は、モデル全体で使ってよい格子の数（周方向 × 高さ方向の合計）。三角形はおよそその 4 倍になる。
+// 値の組み合わせ（細かい模様 × 大きなひねり × 複数部品）で三角形が際限なく増えないようにする上限で、
+// 超える分は build.js が部品ごとの割り当てに直し、ここで分割を粗くする（形は拒否しない）。
 export const RESOLUTION = {
-  preview: { around: 96, up: 40, perPeriod: 6, maxAround: 384, maxUp: 120 },
-  export: { around: 192, up: 96, perPeriod: 10, maxAround: 720, maxUp: 320 },
+  preview: { around: 96, up: 40, perPeriod: 6, maxAround: 384, maxUp: 120, cells: 30000 },
+  export: { around: 192, up: 96, perPeriod: 10, maxAround: 720, maxUp: 320, cells: 72000 },
 };
+const MIN_PER_PERIOD = 4;
+/** 外形の半径の下限 (mm)。これを下回る高さがあると、輪が裏返る・針のように細くなる。 */
+export const MIN_OUTER_RADIUS = 4;
 
 /** 種から決まる擬似乱数（mulberry32）。Math.random は使わない。 */
 function prng(seed) {
@@ -148,8 +154,17 @@ function diamondDisplacement(surface, theta, t) {
   return -surface.depth * env * (1 - Math.sqrt(a * b));
 }
 
-/** 周方向・高さ方向の分割数。模様の周期が頂点に乗るよう、周方向は count の倍数にそろえる。 */
-function resolutionFor(part, quality) {
+/** 合わせる部品（受け皿）の壁の厚み。模様は外側へ足した厚みに彫るので、彫りの深さぶん厚く取る。 */
+export function fitWall(part) {
+  const patterned = part.surface.kind !== 'none' && part.surface.depth > 0;
+  return part.form.wall + (patterned ? part.surface.depth : 0);
+}
+
+/**
+ * 周方向・高さ方向の分割数。模様の周期が頂点に乗るよう、周方向は count の倍数にそろえる。
+ * cells（この部品が使ってよい格子の数）を超えるときは、高さ方向 → 周方向の順に粗くし、capped を立てる。
+ */
+export function resolutionFor(part, quality, cells = (RESOLUTION[quality] ?? RESOLUTION.export).cells) {
   const res = RESOLUTION[quality] ?? RESOLUTION.export;
   const { surface, form } = part;
   let around = res.around;
@@ -162,9 +177,19 @@ function resolutionFor(part, quality) {
     if (around % surface.count) around = surface.count * Math.max(4, Math.floor(res.maxAround / surface.count));
   }
   if (patterned && surface.kind === 'waves') up = Math.max(up, surface.count * res.perPeriod);
+  const plain = up; // ひねり・波の細かさを足す前の、高さだけで決まる分割
   const turn = Math.abs(form.twist) + (patterned ? Math.abs(surface.twist) : 0);
-  up = Math.max(up, Math.ceil(turn / (quality === 'preview' ? 6 : 2.5)));
-  return { around, up: Math.min(res.maxUp, up) };
+  up = Math.min(res.maxUp, Math.max(up, Math.ceil(turn / (quality === 'preview' ? 6 : 2.5))));
+  if (around * up <= cells) return { around, up, capped: false };
+  const periodic = patterned && surface.kind !== 'waves';
+  up = Math.max(Math.min(up, plain), Math.floor(cells / around));
+  if (around * up > cells) {
+    around = periodic
+      ? surface.count * Math.max(MIN_PER_PERIOD, Math.floor(cells / up / surface.count))
+      : Math.max(48, Math.floor(cells / up));
+  }
+  if (around * up > cells) up = Math.max(8, Math.floor(cells / around));
+  return { around, up, capped: true };
 }
 
 /**
@@ -184,6 +209,15 @@ function offsetPolar(radii, widths, sign) {
     px[i] = radii[i] * ex[i];
     py[i] = radii[i] * ey[i];
   }
+  // 頂点の円の半径は、その頂点自身の幅と、両隣の辺の幅（両端の平均）のうち最大のもの。
+  // 辺ごとの帯（ずらした直線 + 両端の円）の和集合になるので、幅が頂点ごとに違っても、
+  // 直線と円のすき間から元の輪郭へ突き抜ける方向が残らない。
+  const round = new Array(n);
+  for (let k = 0; k < n; k++) {
+    const before = widths[(k - 1 + n) % n];
+    const after = widths[(k + 1) % n];
+    round[k] = Math.max(widths[k], (before + widths[k]) / 2, (widths[k] + after) / 2);
+  }
   const out = new Array(n);
   const reach = Math.floor(n / 4);
   for (let i = 0; i < n; i++) {
@@ -193,7 +227,7 @@ function offsetPolar(radii, widths, sign) {
       const m = (k + 1) % n;
       // 頂点 k を中心とする円
       const b = px[k] * ex[i] + py[k] * ey[i];
-      const disc = b * b - (radii[k] * radii[k] - widths[k] * widths[k]);
+      const disc = b * b - (radii[k] * radii[k] - round[k] * round[k]);
       if (disc >= 0) {
         const r = b + sign * Math.sqrt(disc);
         if (sign < 0 ? (b > 0 && r < best) : r > best) best = r;
@@ -256,10 +290,10 @@ function fitSection(form, axes, section, stops) {
  * @param {'preview'|'export'} quality
  * @param {{radii: number[]}|null} outline 他の部品に合わせる場合の「空洞の床の輪郭」（極座標の表）
  */
-export function partGeometry(part, quality = 'export', outline = null) {
+export function partGeometry(part, quality = 'export', outline = null, cells = undefined) {
   const { form, surface } = part;
   const H = form.height;
-  const { around: N, up: M } = resolutionFor(part, quality);
+  const { around: N, up: M, capped } = resolutionFor(part, quality, cells);
   const scale = profileCurve(part.profile);
   const fitted = outline !== null;
   const axes = [form.width / 2, form.depth / 2]; // 断面の半軸（ゆらぎがあるときは、下で断面の実寸に合わせ込む）
@@ -271,10 +305,12 @@ export function partGeometry(part, quality = 'export', outline = null) {
   const surfaceTwist = twist + (patterned && surface.kind !== 'diamond' ? rad(surface.twist) : 0);
 
   // 合わせる部品は、床の高さで空洞の輪郭が outline に一致するよう、外形を逆算する。
+  // 模様があるときは、彫りの深さぶん壁を外へ厚く取り、空洞には彫り込まない（相手とのすき間を模様で減らさない）。
+  const thick = fitted ? fitWall(part) : form.wall;
   let section;
   if (fitted) {
     const slope = (scale(Math.min(1, tFloor + 0.01)) - scale(Math.max(0, tFloor - 0.01))) / (0.02 * H) / scale(tFloor);
-    const widths = outline.radii.map((r) => form.wall * Math.sqrt(1 + ((r + form.wall) * slope) ** 2));
+    const widths = outline.radii.map((r) => thick * Math.sqrt(1 + ((r + thick) * slope) ** 2));
     const lookup = polarLookup(outsetPolar(outline.radii, widths));
     const reference = scale(tFloor);
     section = (phi, t) => lookup(phi) * scale(t) / reference;
@@ -305,8 +341,14 @@ export function partGeometry(part, quality = 'export', outline = null) {
   const chamfer = (z) => (z < form.chamfer ? CHAMFER_RUN * (form.chamfer - z) : 0);
 
   // 高さの分割。底・面取りの上端・床の高さは必ず輪に含める。
+  // 輪郭の制御点（最も太い・細い位置）も含める。含めないと、鋭い山の頂点が輪の間に落ちて、
+  // 表示用と書き出し用で外寸が食い違う。
   const marks = new Set([0, H, form.base]);
   if (form.chamfer > 0) marks.add(form.chamfer);
+  for (const point of part.profile) {
+    const z = H * point.at;
+    if ([...marks].every((mark) => Math.abs(mark - z) > 0.05)) marks.add(z);
+  }
   for (let j = 1; j < M; j++) {
     const z = H * j / M;
     if ([...marks].every((mark) => Math.abs(mark - z) > 0.05)) marks.add(z);
@@ -321,6 +363,7 @@ export function partGeometry(part, quality = 'export', outline = null) {
   const cavity = [];
   const problems = [];
   let minCavity = Infinity;
+  let minOuter = Infinity;
   let floor = null;
   for (const z of levels) {
     const [cx, cy] = centre(z);
@@ -332,6 +375,7 @@ export function partGeometry(part, quality = 'export', outline = null) {
       base[i] = nominal(theta, z);
       carved[i] = carve(theta, z, base[i]);
       const r = base[i] + carved[i] - chamfer(z);
+      if (r < minOuter) minOuter = r;
       ring[i] = [cx + r * cos[i], cy + r * sin[i], z];
     }
     outer.push(ring);
@@ -348,7 +392,7 @@ export function partGeometry(part, quality = 'export', outline = null) {
     for (let i = 0; i < N; i++) {
       const theta = TAU * i / N;
       const slope = (nominal(theta, z1) - nominal(theta, z0) + (bx - ax) * cos[i] + (by - ay) * sin[i]) / (z1 - z0);
-      widths[i] = form.wall * Math.min(2, Math.sqrt(1 + slope * slope));
+      widths[i] = thick * Math.min(2, Math.sqrt(1 + slope * slope));
       if (Math.abs(base[i] - base[0]) > 1e-9 || Math.abs(widths[i] - widths[0]) > 1e-9) round = false;
     }
     const inset = round ? base.map((r, i) => r - widths[i]) : insetPolar(base, widths);
@@ -356,7 +400,7 @@ export function partGeometry(part, quality = 'export', outline = null) {
     const inner = new Array(N);
     const radii = new Array(N);
     for (let i = 0; i < N; i++) {
-      const r = form.inner === 'smooth' ? inset[i] - deepest : inset[i] + carved[i];
+      const r = fitted ? inset[i] : form.inner === 'smooth' ? inset[i] - deepest : inset[i] + carved[i];
       radii[i] = r;
       if (r < minCavity) minCavity = r;
       inner[i] = [cx + r * cos[i], cy + r * sin[i], z];
@@ -364,9 +408,12 @@ export function partGeometry(part, quality = 'export', outline = null) {
     cavity.push(inner);
     if (floor === null) floor = { z, centre: [cx, cy], radii };
   }
+  // 底の厚みの中（空洞より下）でも、外形の半径が正で、ある程度の太さを保つこと。
+  // 足元が細い輪郭に深い模様や大きな面取りを重ねると、半径が 0 以下になって輪が裏返る（自己交差する）。
+  if (!(minOuter >= MIN_OUTER_RADIUS)) problems.unshift(`足元が細くなりすぎます（模様や面取りを引くと、外形の半径が ${MIN_OUTER_RADIUS}mm を下回る高さがあります）。幅・奥行きか輪郭の太さを大きくするか、模様の深さ・面取りを小さくしてください。`);
   if (!(minCavity >= 4)) problems.push('内側の空間がほとんど残りません。幅・奥行きを大きくするか、肉厚や模様の深さを小さくしてください。');
 
-  return { N, H, levels, outer, cavity, floor, top: { centre: centre(H), outer: outer.at(-1), cavity: cavity.at(-1) }, nominal, centre, problems };
+  return { N, H, levels, outer, cavity, floor, capped, top: { centre: centre(H), outer: outer.at(-1), cavity: cavity.at(-1) }, nominal, centre, problems };
 }
 
 /**

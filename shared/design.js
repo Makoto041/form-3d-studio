@@ -21,10 +21,16 @@ export const designKind = (spec) => (isModel(spec) ? kindOf(spec) : spec.type);
 /** この設計のメッシュ生成に形状カーネル（WASM）が要るか。要る場合は先に loadKernel() を待つ。 */
 export const designNeedsKernel = (spec, { measure = false } = {}) => isModel(spec) && (measure || needsKernel(spec));
 
-/** 形として成立しない理由（成立するなら null）。 */
-export function checkDesign(spec) {
-  if (isModel(spec)) return checkModel(spec);
-  return inspectMesh(buildMesh(spec, 'preview')).valid ? null : 'この設計からは正しいメッシュを生成できません。';
+/**
+ * 形として成立しない理由（成立するなら null）。
+ * thorough = 保存・生成の入口用。表示用に加えて、実際に書き出す解像度でも組み立てて検査する（そのぶん遅い）。
+ */
+export function checkDesign(spec, { thorough = false } = {}) {
+  if (isModel(spec)) return checkModel(spec, { thorough });
+  for (const quality of thorough ? ['preview', 'export'] : ['preview']) {
+    if (!inspectMesh(buildMesh(spec, quality)).valid) return 'この設計からは正しいメッシュを生成できません。';
+  }
+  return null;
 }
 
 /**

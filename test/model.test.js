@@ -356,9 +356,14 @@ test('品質レポート: 実測・推定・未検証を区別し、造形範囲
   const tight = modelReport(duo, { name: 'tight', build: [200, 200, 150], nozzle: 0.4 });
   assert.equal(tight.exportable, true);
   assert.equal(tight.checks.find((check) => check.id === 'build').level, 'warn');
-  // 薄すぎる壁はノズル径から判定する
+  // 薄い壁はノズル径から判定する: 2 周分に足りなければ注意、1 本分に足りなければ問題（書き出しを止める）
   const thin = modelReport(setAt(sample('pebble'), 'body.form.wall', 1.2), { ...DEFAULT_PRINTER, nozzle: 0.8 });
-  assert.equal(thin.checks.find((check) => check.id === 'wall').level, 'error');
+  assert.equal(thin.checks.find((check) => check.id === 'wall').level, 'warn');
+  assert.equal(thin.exportable, true);
+  const tooThin = modelReport(setAt(sample('pebble'), 'body.form.wall', 1.2), { ...DEFAULT_PRINTER, nozzle: 1.4 });
+  assert.equal(tooThin.checks.find((check) => check.id === 'wall').level, 'error');
+  assert.equal(tooThin.exportable, false);
+  assert.deepEqual(tooThin.blocking, ['最小肉厚（標本）']);
   // 張り出しのある形は警告になる（実測）
   const organic = modelReport(sample('organic'), DEFAULT_PRINTER);
   assert.equal(organic.checks.find((check) => check.id === 'overhang').level, 'warn');

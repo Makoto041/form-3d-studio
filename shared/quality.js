@@ -58,6 +58,8 @@ export function qualityReport(spec, mesh, printer = DEFAULT_PRINTER) {
   return {
     level,
     exportable: m.valid && fits,
+    // 旧形式の肉厚は設定値と一次近似（実測ではない）なので、書き出しを止めるのはメッシュの不正と造形範囲だけ。
+    blocking: checks.filter((c) => c.level === 'error' && ['closed', 'degenerate', 'volume', 'build'].includes(c.id)).map((c) => c.label),
     checks,
     metrics: {
       dimensions: m.dimensions.map((d) => fmt(d)),

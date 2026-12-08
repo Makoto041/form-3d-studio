@@ -6,12 +6,13 @@
 import { loftCup, loftSolid } from '../geometry/loft.js';
 import { fromManifold, kernel, kernelReady, scope, toManifold } from '../kernel.js';
 import { FEATURE_KINDS, ROLES } from './schema.js';
-import { CHAMFER_RUN, footprintLevels, outsetPolar, partGeometry, profileCurve } from './shape.js';
+import { CHAMFER_RUN, RESOLUTION, fitWall, footprintLevels, outsetPolar, partGeometry, profileCurve, resolutionFor } from './shape.js';
 
 const TAU = Math.PI * 2;
 const PLATE_GAP = 8; // プレート上で部品を並べる間隔 (mm)
 const WALL_SAMPLES = 1500;
 const WALL_REACH = 40; // 肉厚の標本でレイを飛ばす距離 (mm)
+const WALL_FACING = 0.9; // 肉厚として数える、向かい合う面の法線の内積の下限
 const WELD = 0.001; // これより近い頂点は同じ点として整理する (mm)。造形の分解能より 2 桁小さい
 
 /** 形として成立しない組み合わせ（利用者に伝える文言を持つ）。 */
@@ -34,10 +35,31 @@ const extent = (ring, axis) => {
   return [lo, hi];
 };
 
+/** 輪（[x, y, z] の列）の、点 c から最も近い頂点までの水平距離。 */
+function nearest(ring, [cx, cy]) {
+  let best = Infinity;
+  for (const p of ring) { const d = Math.hypot(p[0] - cx, p[1] - cy); if (d < best) best = d; }
+  return best;
+}
+
+/** 仕切り板の中心線の位置（X に並ぶ列の境目と、Y に並ぶ行の境目）。 */
+function dividerLines(part, g) {
+  const { columns, rows } = part.features.dividers;
+  const [xlo, xhi] = extent(g.cavity[0], 0);
+  const [ylo, yhi] = extent(g.cavity[0], 1);
+  const xs = [];
+  const ys = [];
+  for (let k = 1; k < columns; k++) xs.push(xlo + (xhi - xlo) * k / columns);
+  for (let k = 1; k < rows; k++) ys.push(ylo + (yhi - ylo) * k / rows);
+  return { xs, ys, span: [xhi - xlo, yhi - ylo] };
+}
+
 function drainHoles(part, g, track) {
   const { Manifold } = kernel();
   const { count, diameter, spread } = part.features.drain;
-  const reach = Math.min(...g.floor.radii);
+  // 穴を開けてよいのは、内側の床と外側の平らな底（面取り・絞りの内側）の両方に収まる範囲。
+  // 内側の床だけで決めると、底がすぼまった形や大きな面取りで、穴が斜めの面を破って壁を薄くする。
+  const reach = Math.min(Math.min(...g.floor.radii), nearest(g.outer[0], g.floor.centre));
   const ring = spread * reach;
   const onRing = count === 1 ? 0 : count % 2 ? count - 1 : count;
   if (onRing) {
@@ -48,6 +70,17 @@ function drainHoles(part, g, track) {
   const [cx, cy] = g.floor.centre;
   const centres = count === 1 || count % 2 ? [[cx, cy]] : [];
   for (let k = 0; k < onRing; k++) centres.push([cx + ring * Math.cos(TAU * k / onRing), cy + ring * Math.sin(TAU * k / onRing)]);
+  if (part.features.dividers) {
+    // 仕切り板の真下に隠れる穴は、水の通り道にならない。板の両側のどちらかに 1.5mm 以上開いていること。
+    const { xs, ys } = dividerLines(part, g);
+    const half = part.features.dividers.thickness / 2;
+    const open = (centre, line) => Math.max(line - half - (centre - diameter / 2), centre + diameter / 2 - (line + half));
+    for (const [x, y] of centres) {
+      if (xs.some((line) => open(x, line) < 1.5) || ys.some((line) => open(y, line) < 1.5)) {
+        throw new ModelError('排水穴が仕切りの真下に隠れます。穴の数・広がり・直径か、仕切りの列・行・厚さを変えてください。', part.id);
+      }
+    }
+  }
   const segments = Math.max(24, Math.round(diameter * 4));
   const holes = centres.map(([x, y]) => track(track(Manifold.cylinder(part.form.base + 2, diameter / 2, diameter / 2, segments)).translate(x, y, -1)));
   return track(Manifold.union(holes));
@@ -71,10 +104,35 @@ function gripNotches(part, g, track) {
   const { Manifold } = kernel();
   const { width, depth } = part.features.grips;
   const H = part.form.height;
-  const [cx, cy] = g.top.centre;
-  const [ylo, yhi] = extent(g.top.cavity, 1);
-  if (width > 0.7 * (yhi - ylo)) throw new ModelError('持ち手の切り欠きが縁に対して広すぎます。幅を小さくしてください。', part.id);
+  const [, cy] = g.top.centre;
   if (depth > H - part.form.base - 2) throw new ModelError('持ち手の切り欠きが深すぎます。深さを小さくしてください。', part.id);
+  // 切り欠きが通る高さ（縁から深さぶん下まで）の輪をすべて調べる。縁の輪郭だけで決めると、
+  // 傾いた形や口のすぼまった形で、下のほうの壁を切り残す。
+  const from = H - depth - 1e-6;
+  const span = { narrow: Infinity, left: [Infinity, -Infinity], right: [Infinity, -Infinity] };
+  const band = width / 2 + 0.5;
+  g.levels.forEach((z, j) => {
+    if (z < from && (g.levels[j + 1] ?? H) < from) return; // 切り欠きの底より下（底をまたぐ 1 段は含める）
+    const outer = g.outer[j];
+    const cavity = g.cavity[j - (g.outer.length - g.cavity.length)];
+    if (!cavity) return;
+    const [ylo, yhi] = extent(cavity, 1);
+    span.narrow = Math.min(span.narrow, yhi - ylo);
+    const [mx] = g.centre(z);
+    for (const [ring, inner] of [[outer, false], [cavity, true]]) {
+      for (const [x, y] of ring) {
+        if (Math.abs(y - cy) > band) continue;
+        const side = x >= mx ? span.right : span.left;
+        // 右の壁: 内側の面の最小 x 〜 外側の面の最大 x（左は逆）
+        if (x >= mx) { if (inner) side[0] = Math.min(side[0], x); else side[1] = Math.max(side[1], x); }
+        else if (inner) side[1] = Math.max(side[1], x); else side[0] = Math.min(side[0], x);
+      }
+    }
+  });
+  if (width > 0.7 * span.narrow) throw new ModelError('持ち手の切り欠きが縁に対して広すぎます。幅を小さくしてください。', part.id);
+  if (![...span.left, ...span.right].every(Number.isFinite) || cy - band < extent(g.top.cavity, 1)[0] || cy + band > extent(g.top.cavity, 1)[1]) {
+    throw new ModelError('持ち手の切り欠きを入れる壁が見つかりません。傾きやひねりを小さくするか、切り欠きを浅くしてください。', part.id);
+  }
   // U 字: 底を楕円弧で丸め、縁の上まで抜く（上向きに開いているのでオーバーハングにならない）。
   const rise = Math.min(depth, width / 2);
   const zc = H - depth + rise;
@@ -85,10 +143,9 @@ function gripNotches(part, g, track) {
     polygon.push([cy + (width / 2) * Math.cos(a), zc + rise * Math.sin(a)]);
   }
   polygon.push([cy + width / 2, H + 1], [cy - width / 2, H + 1]);
-  const [xlo, xhi] = extent(g.top.outer, 0);
-  const [ilo, ihi] = extent(g.top.cavity, 0);
-  const right = track(toManifold(prismAlongX(polygon, cx + (ihi - cx) * 0.5, xhi + 5)));
-  const left = track(toManifold(prismAlongX(polygon, xlo - 5, cx + (ilo - cx) * 0.5)));
+  // 壁の内側の面より 1mm 内から、外側の面の 5mm 外まで（仕切りの端もここで一緒に切れる）。
+  const right = track(toManifold(prismAlongX(polygon, span.right[0] - 1, span.right[1] + 5)));
+  const left = track(toManifold(prismAlongX(polygon, span.left[0] - 5, span.left[1] + 1)));
   return track(Manifold.union([right, left]));
 }
 
@@ -96,23 +153,19 @@ function dividerWalls(part, g, track) {
   const { Manifold } = kernel();
   const { columns, rows, thickness, height } = part.features.dividers;
   const { base } = part.form;
-  const [xlo, xhi] = extent(g.cavity[0], 0);
-  const [ylo, yhi] = extent(g.cavity[0], 1);
-  const cell = (span, n) => (span - (n - 1) * thickness) / n;
-  if (cell(xhi - xlo, columns) < 8 || cell(yhi - ylo, rows) < 8) throw new ModelError('仕切りの区画が狭すぎます（1 区画 8mm 未満）。列・行を減らすか、仕切りを薄くしてください。', part.id);
+  const { xs, ys, span } = dividerLines(part, g);
+  const cell = (length, n) => (length - (n - 1) * thickness) / n;
+  if (cell(span[0], columns) < 8 || cell(span[1], rows) < 8) throw new ModelError('仕切りの区画が狭すぎます（1 区画 8mm 未満）。列・行を減らすか、仕切りを薄くしてください。', part.id);
   if (columns === 1 && rows === 1) return null;
   const sink = Math.min(0.6, base / 2); // 底へ少し沈めて、床と確実に一体化させる
   const tall = sink + height * (part.form.height - base);
-  const reach = 2 * Math.max(...g.outer.flat().map((p) => Math.hypot(p[0], p[1]))) + 10;
+  // 頂点を引数に展開しない（Math.max(...数十万点) は処理系の引数の上限を超えて例外になる）。
+  let far = 0;
+  for (const ring of g.outer) for (const p of ring) { const d = Math.hypot(p[0], p[1]); if (d > far) far = d; }
+  const reach = 2 * far + 10;
   const slabs = [];
-  for (let k = 1; k < columns; k++) {
-    const x = xlo + (xhi - xlo) * k / columns;
-    slabs.push(track(track(Manifold.cube([thickness, reach, tall], true)).translate(x, 0, base - sink + tall / 2)));
-  }
-  for (let k = 1; k < rows; k++) {
-    const y = ylo + (yhi - ylo) * k / rows;
-    slabs.push(track(track(Manifold.cube([reach, thickness, tall], true)).translate(0, y, base - sink + tall / 2)));
-  }
+  for (const x of xs) slabs.push(track(track(Manifold.cube([thickness, reach, tall], true)).translate(x, 0, base - sink + tall / 2)));
+  for (const y of ys) slabs.push(track(track(Manifold.cube([reach, thickness, tall], true)).translate(0, y, base - sink + tall / 2)));
   // 外形の内側だけを残す。壁に食い込む形で重なるので、和を取ると壁と一体になる。
   const envelope = track(toManifold(loftSolid(g.outer)));
   return track(track(Manifold.union(slabs)).intersect(envelope));
@@ -152,9 +205,10 @@ function sampleWall(solid, mesh) {
     const end = centre.map((x, k) => x - n[k] * WALL_REACH);
     samples++;
     for (const hit of solid.rayCast(origin, end)) {
-      // 向かい合う面（法線がおおむね逆向き）だけを肉厚として数える。稜線の刃先は除く。
+      // ほぼ平行に向かい合う面（法線のなす角が約 26° 以内）だけを肉厚として数える。
+      // 縁や切り欠きの角のように 2 面が斜めに交わる稜線（くさび形の刃先）は、壁の薄さではないので除く。
       const facing = -(hit.normal[0] * n[0] + hit.normal[1] * n[1] + hit.normal[2] * n[2]);
-      if (facing < 0.5) continue;
+      if (facing < WALL_FACING) continue;
       const thickness = Math.hypot(hit.position[0] - centre[0], hit.position[1] - centre[1], hit.position[2] - centre[2]);
       if (thickness < min) { min = thickness; at = centre; }
       break;
@@ -163,8 +217,8 @@ function sampleWall(solid, mesh) {
   return { min: Number.isFinite(min) ? min : null, at, samples, reach: WALL_REACH };
 }
 
-function buildPart(part, quality, outline, measure) {
-  const g = partGeometry(part, quality, outline);
+function buildPart(part, quality, outline, measure, cells) {
+  const g = partGeometry(part, quality, outline, cells);
   if (g.problems.length) throw new ModelError(g.problems[0], part.id);
   const { wall, base, chamfer } = part.form;
   // 面取りの斜面と空洞の角との距離が、肉厚・底厚の薄いほうを下回らないこと。
@@ -173,17 +227,19 @@ function buildPart(part, quality, outline, measure) {
   if (part.form.base > part.form.height - 3) throw new ModelError('底厚が高さに対して厚すぎます。', part.id);
   const shell = loftCup(g.outer, g.cavity);
   const featured = FEATURE_KINDS.some((kind) => part.features[kind]);
-  if (!featured && !measure) return { geometry: g, mesh: shell, metrics: null };
+  if (!featured && !measure) return { geometry: g, mesh: shell, metrics: null, coarse: g.capped };
   if (!kernelReady()) throw new Error('形状カーネルが初期化されていません（先に loadKernel() を待ってください）。');
 
   return scope((track) => {
     let solid = track(toManifold(shell));
-    if (part.features.drain) solid = track(solid.subtract(drainHoles(part, g, track)));
-    if (part.features.grips) solid = track(solid.subtract(gripNotches(part, g, track)));
+    // 足す加工（仕切り）を先に、削る加工（排水穴・切り欠き）を後にする。
+    // 逆の順だと、仕切りが開けた穴をふさぎ、切り欠きの中に仕切りの端が残る。
     if (part.features.dividers) {
       const walls = dividerWalls(part, g, track);
       if (walls) solid = track(solid.add(walls));
     }
+    if (part.features.drain) solid = track(solid.subtract(drainHoles(part, g, track)));
+    if (part.features.grips) solid = track(solid.subtract(gripNotches(part, g, track)));
     // ブーリアン演算の交線には、単精度へ落とすと 1 点に潰れるほど近い頂点が残ることがある。
     // カーネルの simplify（許容差は立体の精度と同じ）で面積ゼロの面を取り除く。
     if (featured) solid = track(solid.simplify(WELD));
@@ -201,7 +257,7 @@ function buildPart(part, quality, outline, measure) {
       for (const piece of pieces) piece.delete();
       metrics = { volume: solid.volume(), area: solid.surfaceArea(), genus: solid.genus(), components, wall: sampleWall(solid, mesh) };
     }
-    return { geometry: g, mesh, metrics };
+    return { geometry: g, mesh, metrics, coarse: g.capped };
   });
 }
 
@@ -246,7 +302,7 @@ function fitOutline(part, target) {
       const slope = rise > 0 ? Math.min(1, Math.abs(above.radii[i] - below.radii[i]) / rise) : 0;
       return part.fit.clearance * Math.sqrt(1 + slope * slope);
     });
-    const needed = outsetPolar(radii, clearances).map((r) => (r - (k - 1) * form.wall) / k);
+    const needed = outsetPolar(radii, clearances).map((r) => (r - (k - 1) * fitWall(part)) / k);
     outline = outline ? outline.map((r, i) => Math.max(r, needed[i])) : needed;
   });
   return outline;
@@ -316,6 +372,11 @@ function layoutPlate(parts) {
 export function buildModel(model, { quality = 'export', measure = false } = {}) {
   const built = new Map();
   const order = [...model.parts].sort((a, b) => Number(Boolean(a.fit)) - Number(Boolean(b.fit)));
+  // 三角形の予算: 部品が望む分割の合計が上限を超えるときだけ、望む量に比例して割り当て直す。
+  const budget = (RESOLUTION[quality] ?? RESOLUTION.export).cells;
+  const wanted = new Map(model.parts.map((part) => { const r = resolutionFor(part, quality, Infinity); return [part.id, r.around * r.up]; }));
+  const total = [...wanted.values()].reduce((sum, n) => sum + n, 0);
+  const cellsFor = (part) => (total > budget ? Math.floor(budget * wanted.get(part.id) / total) : budget);
   for (const part of order) {
     let outline = null;
     if (part.fit) {
@@ -323,15 +384,15 @@ export function buildModel(model, { quality = 'export', measure = false } = {}) 
       if (!target) throw new ModelError(`合わせる相手の部品（${part.fit.to}）がありません。`, part.id);
       outline = { radii: fitOutline(part, target.geometry) };
     }
-    built.set(part.id, { part, ...buildPart(part, quality, outline, measure) });
+    built.set(part.id, { part, ...buildPart(part, quality, outline, measure, cellsFor(part)) });
   }
 
   // 組み立て姿勢: 合わせる部品（受け皿）の床に相手を載せる。プレート姿勢: 部品を横一列に並べる。
   const lifts = new Map(model.parts.map((part) => [part.id, 0]));
   for (const part of model.parts) if (part.fit) lifts.set(part.fit.to, part.form.base);
   const parts = model.parts.map((part) => {
-    const { mesh, metrics } = built.get(part.id);
-    return { id: part.id, role: part.role, label: ROLES.find((role) => role.id === part.role)?.label ?? part.id, mesh, bounds: bounds(mesh), metrics, assembled: [0, 0, lifts.get(part.id)], plate: [0, 0, 0] };
+    const { mesh, metrics, coarse } = built.get(part.id);
+    return { id: part.id, role: part.role, label: ROLES.find((role) => role.id === part.role)?.label ?? part.id, mesh, bounds: bounds(mesh), metrics, coarse, assembled: [0, 0, lifts.get(part.id)], plate: [0, 0, 0] };
   });
   layoutPlate(parts);
   const fits = measure

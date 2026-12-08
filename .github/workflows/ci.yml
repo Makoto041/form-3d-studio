@@ -23,9 +23,12 @@ jobs:
           node-version: '22'
       - run: npm test
       - run: npm run build
+      # プレビュー版（サーバーなしの静的な配信物）が作れること。作るだけで、デプロイはしない。
+      - run: npm run build:static
 
   e2e:
     # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。
+    # サーバー版（e2e/flow.test.js）と、プレビュー版の静的な配信物（e2e/static.test.js）の両方を通す。
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

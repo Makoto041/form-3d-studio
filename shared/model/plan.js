@@ -35,6 +35,9 @@ export function applyPlan(current, plan) {
   if (problem) return { ok: false, message: problem };
   const created = plan.start !== 'current';
   if (!created && !current) return { ok: false, message: '変更する対象の設計がありません。' };
+  // 変更のないプランは、今の設計をそのまま返す。旧形式を新形式へ変換すると値の範囲が違い（受け皿の高さ 8〜9mm など）、
+  // 頼まれていない変更が起きるため。変換は、実際に何かを変える指示のときだけ行う。
+  if (!created && plan.changes.length === 0) return { ok: true, spec: current, created: false, converted: false, changes: [], notes: [] };
   const converted = !created && current.version !== MODEL_VERSION;
   let base;
   if (created) {

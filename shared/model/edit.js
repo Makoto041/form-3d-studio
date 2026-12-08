@@ -136,6 +136,7 @@ const partLabel = (model, part) => (model.parts.length > 1 ? `${ROLES.find((role
 export function diffModels(before, after) {
   const out = [];
   const push = (label, from, to) => out.push({ label, from, to, text: from === null ? `${label}を追加` : to === null ? `${label}を削除` : `${label} ${from} → ${to}` });
+  if (before.name !== after.name) push('名前', `「${before.name}」`, `「${after.name}」`);
   if (before.material !== after.material) push('素材', MATERIALS[before.material].label, MATERIALS[after.material].label);
   if (before.color !== after.color) push('色', COLORS.find((c) => c.hex === before.color)?.label ?? before.color, COLORS.find((c) => c.hex === after.color)?.label ?? after.color);
   for (const part of after.parts) {

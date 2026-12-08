@@ -265,3 +265,42 @@ test('モック: 旧形式の作品への単純な寸法指示は、旧形式の
   const { plan } = planFromPrompt('高さを150mmに', sample('spiral'), {});
   assert.deepEqual(plan.changes, [{ op: 'set', path: 'body.form.height', value: 150 }]);
 });
+
+test('モック: 小数の寸法（12.5cm・1.8mm）を、小数点で文を切らずに読む', () => {
+  const pebble = sample('pebble');
+  const form = (prompt) => respond(prompt, pebble).spec.parts[0].form;
+  assert.equal(form('高さを 12.5cm に').height, 125);
+  assert.equal(form('肉厚を 1.8mm に').wall, 1.8);
+  assert.equal(form('高さを１２．５ｃｍに').height, 125, '全角の数字と小数点');
+  assert.equal(form('底厚を 2.4 mm に').base, 2.4);
+  // 小数点を含む指示を、読点・句点・カンマで区切って並べても、それぞれを読む
+  const several = form('高さを12.5cmに、肉厚を1.8mmに。幅を 9.5 cm に,奥行きを 8.0cm に');
+  assert.deepEqual([several.height, several.wall, several.width, several.depth], [125, 1.8, 95, 80]);
+  // 文の終わりのピリオドでは区切る（次の文の数字とつながない）
+  const sentences = form('高さを 60 に. 幅を 150 に');
+  assert.deepEqual([sentences.height, sentences.width], [60, 150]);
+  assert.deepEqual(planFromPrompt('肉厚を 1.8mm に', pebble, {}).plan.changes, [{ op: 'set', path: 'body.form.wall', value: 1.8 }]);
+});
+
+test('差分とプラン: 名前の変更も変更点として数える。変更のないプランは今の設計をそのまま返す', () => {
+  const pebble = sample('pebble');
+  const renamed = { ...pebble, name: '窓辺の鉢' };
+  assert.deepEqual(diffModels(pebble, renamed).map((change) => change.text), ['名前 「Pebble」 → 「窓辺の鉢」']);
+  assert.deepEqual(diffModels(pebble, sample('pebble')), []);
+  const applied = applyPlan(pebble, { intent, start: 'current', changes: [{ op: 'set', path: 'name', value: '窓辺の鉢' }] });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.spec.name, '窓辺の鉢');
+  assert.equal(applied.changes.length, 1);
+
+  // 旧形式の受け皿（高さ 8mm は新形式の範囲外）: 変更のないプランでは、変換も高さの調整も起こさない
+  const saucer = defaultSpec('saucer');
+  saucer.params.height = 8;
+  const idle = applyPlan(saucer, { intent, start: 'current', changes: [] });
+  assert.deepEqual([idle.ok, idle.converted, idle.changes, idle.notes], [true, false, [], []]);
+  assert.deepEqual(idle.spec, saucer);
+  // 実際に何かを変えるプランでは変換し、範囲に合わせた調整を変更点と注記の両方に示す（黙って変えない）
+  const changed = applyPlan(saucer, { intent, start: 'current', changes: [{ op: 'set', path: 'body.form.wall', value: 3 }] });
+  assert.equal(changed.converted, true);
+  assert.ok(changed.changes.some((change) => /高さ 8mm → 10mm/.test(change.text)));
+  assert.ok(changed.notes.some((note) => /高さを 8mm から 10mm に調整/.test(note)));
+});

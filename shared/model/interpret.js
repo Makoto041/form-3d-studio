@@ -9,6 +9,8 @@ import { profileCurve } from './shape.js';
 import { upgradeSpec } from './upgrade.js';
 
 const NUMBER = '(-?\\d+(?:\\.\\d+)?)\\s*(mm|cm|ミリ|センチ|度|°|本|個|つ|%|％|パーセント)?';
+// 文節の区切り。数字にはさまれた「.」「,」は小数点・桁区切りなので、そこでは切らない（12.5cm を 12 と 5cm に分けない）。
+const CLAUSE_BREAK = /[、。]|[,.](?!\d)|(?<!\d)[,.]/;
 const UP = '大きく|大きめ|広く|高く|長く|厚く|太く|深く|強く|増や|ふや|プラス|上げ|アップ';
 const DOWN = '小さく|小さめ|狭く|低く|短く|薄く|細く|浅く|弱く|減ら|へら|マイナス|下げ|ダウン';
 
@@ -110,7 +112,7 @@ export function planFromPrompt(prompt, current, archetypes) {
     }
     return found ?? points.reduce((best, point) => (Math.abs(point.at - at) < Math.abs(best.at - at) ? point : best));
   };
-  for (const clause of text.split(/[、,。.]/)) {
+  for (const clause of text.split(CLAUSE_BREAK)) {
     const narrow = /絞|すぼ|細く|狭く|くびれ/.test(clause);
     const widen = /膨ら|ふくら|太く|広げ|広く|開い|張ら/.test(clause);
     if (narrow === widen) continue;
@@ -188,7 +190,7 @@ export function planFromPrompt(prompt, current, archetypes) {
 
   // 7. 加工と部品
   const off = /なくし|無くし|なしに|外し|消し|取り除|削除|やめ|不要|いらない/;
-  const clauseWith = (re) => text.split(/[、,。.]/).find((clause) => re.test(clause)) ?? null;
+  const clauseWith = (re) => text.split(CLAUSE_BREAK).find((clause) => re.test(clause)) ?? null;
   const feature = (kind, clause, label) => {
     const enabled = !off.test(clause);
     if (enabled === Boolean(main.features[kind])) return enabled;
@@ -262,7 +264,7 @@ export function planFromPrompt(prompt, current, archetypes) {
     [/傾き|傾斜/, (p) => [`${p}.form.leanX`]],
   ];
   const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], model.parts.find((part) => part.id === path.split('.')[0]));
-  for (const clause of rest.split(/[、,。.]/)) {
+  for (const clause of rest.split(CLAUSE_BREAK)) {
     const target = /受け皿|ソーサー/.test(clause) && saucer() ? 'saucer' : main.id;
     let remaining = clause;
     for (const [word, resolve] of WORDS) {

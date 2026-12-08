@@ -16,6 +16,7 @@ import { buildMesh, defaultSpec } from '../shared/spec.js';
 before(() => loadKernel());
 
 const sample = (id) => structuredClone(getSample(id).model);
+const round2 = (x) => Number(x.toFixed(2));
 const intent = { summary: 'テスト', assumptions: [] };
 /** 2 つの設計で値が違う項目の住所を列挙する。 */
 function changedPaths(a, b, path = '') {
@@ -339,4 +340,92 @@ test('モック: 受け皿を追加する指示と同時の寸法指定は、受
   // プランの順序: 部品の追加が、その部品への設定より前にある
   const { plan } = planFromPrompt('受け皿を追加、受け皿の高さを20mmに', planter, Object.fromEntries(ARCHETYPES.map((archetype) => [archetype.id, archetype.model])));
   assert.deepEqual(plan.changes, [{ op: 'part', role: 'saucer', enabled: true }, { op: 'set', path: 'saucer.form.height', value: 20 }]);
+});
+
+test('モック: 寸法の名前がついた倍率は、その寸法だけを変える（全体の拡大にしない）', () => {
+  const planter = structuredClone(getArchetype('planter').model);
+  const { width, depth, height, wall } = planter.parts[0].form;
+  const form = (prompt) => respond(prompt, planter).spec.parts[0].form;
+  const tall = form('高さを1.2倍に');
+  assert.deepEqual([tall.width, tall.depth, tall.height], [width, depth, round2(height * 1.2)]);
+  const wide = form('幅を 1.2 倍に、高さは 0.5 倍に');
+  assert.deepEqual([wide.width, wide.depth, wide.height], [round2(width * 1.2), depth, height * 0.5]);
+  assert.equal(form('肉厚を2倍に').wall, wall * 2);
+  // 寸法の名前が無い倍率・「全体を」は、従来どおり全体の拡大
+  const all = form('1.2倍に');
+  assert.deepEqual([all.width, all.height], [round2(width * 1.2), round2(height * 1.2)]);
+  assert.equal(form('全体を 0.5 倍に').width, width * 0.5);
+  assert.deepEqual(planFromPrompt('高さを1.2倍に', planter, {}).plan.changes, [{ op: 'set', path: 'body.form.height', value: round2(height * 1.2) }]);
+});
+
+test('モック: 加工の名前がついた寸法は、その加工の項目へ。対応しない指定は本体へ回さずに断る', () => {
+  const planter = structuredClone(getArchetype('planter').model);
+  const body = planter.parts[0].form;
+  const run = (prompt, current = planter) => {
+    const r = respond(prompt, current);
+    return { form: r.spec.parts[0].form, features: r.spec.parts[0].features, reply: r.reply, spec: r.spec };
+  };
+  const unchanged = (form) => assert.deepEqual([form.width, form.depth, form.height, form.wall], [body.width, body.depth, body.height, body.wall], '本体の寸法は変わらない');
+
+  // 追加と同時の指定
+  const grips = run('持ち手を追加、持ち手の幅を40mmに');
+  unchanged(grips.form);
+  assert.deepEqual(grips.features.grips, { width: 40, depth: 9 });
+  assert.equal(checkDesign(grips.spec), null);
+  const both = run('持ち手を追加して、持ち手の幅を 4cm、持ち手の深さを 12mm に、高さを150mmに');
+  assert.deepEqual([both.features.grips, both.form.height, both.form.width], [{ width: 40, depth: 12 }, 150, body.width]);
+  // すでにある加工への指定（相対・倍率）
+  const withGrips = grips.spec;
+  assert.equal(run('持ち手の幅を 5mm 広く', withGrips).features.grips.width, 45);
+  assert.equal(run('取っ手の幅を1.25倍に', withGrips).features.grips.width, 50);
+  // 仕切り: 厚さは mm、高さは割合。mm の高さは適用せず、本体の高さも変えない
+  const organizer = structuredClone(getArchetype('organizer').model);
+  const o = organizer.parts[0];
+  const thick = respond('仕切りの厚さを2.4mmに', organizer).spec.parts[0];
+  assert.deepEqual([thick.features.dividers.thickness, thick.form.height], [2.4, o.form.height]);
+  const ratio = respond('仕切りの高さを60%に', organizer).spec.parts[0];
+  assert.deepEqual([ratio.features.dividers.height, ratio.form.height], [0.6, o.form.height]);
+  const mm = respond('仕切りの高さを50mmに', organizer);
+  assert.deepEqual([mm.spec.parts[0].form.height, mm.spec.parts[0].features.dividers.height], [o.form.height, o.features.dividers.height]);
+  assert.match(mm.reply, /割合（30〜100%）/);
+  const added = run('仕切りを追加、仕切りの高さを50mmに');
+  unchanged(added.form);
+  // 対応する項目が無い指定・加工を外す指示の中の指定は、断る
+  const none = run('持ち手を追加、持ち手の厚みを5mmに');
+  unchanged(none.form);
+  assert.match(none.reply, /持ち手の「厚み」は指定できません/);
+  const removed = run('持ち手を削除、持ち手の幅を40mmに', withGrips);
+  assert.equal(removed.features.grips, undefined);
+  assert.equal(removed.form.width, body.width);
+  assert.match(removed.reply, /持ち手が無いため/);
+});
+
+test('モック: 排水穴・すき間・「半分」・形に無い部位への寸法指定', () => {
+  const planter = structuredClone(getArchetype('planter').model);
+  const body = planter.parts[0].form;
+  const run = (prompt, current = planter) => respond(prompt, structuredClone(current));
+  // 追加と同時の排水穴の寸法（追加前は項目が無いので、既定値を基準にする）
+  assert.deepEqual(run('排水穴を追加、穴の直径を10mmに').spec.parts[0].features.drain, { count: 5, diameter: 10, spread: 0.5 });
+  assert.deepEqual(run('排水穴を追加、排水穴の数を3つに').spec.parts[0].features.drain, { count: 3, diameter: 8, spread: 0.5 });
+  assert.equal(run('排水穴を追加、排水穴の直径を1.5倍に').spec.parts[0].features.drain.diameter, 12);
+  // すき間の倍率は、全体の拡大ではなく受け皿のすき間だけ
+  const duo = sample('duo');
+  const gap = run('受け皿のすき間を2倍に', duo).spec;
+  assert.equal(gap.parts.find((part) => part.fit).fit.clearance, duo.parts.find((part) => part.fit).fit.clearance * 2);
+  assert.deepEqual(gap.parts.find((part) => !part.fit).form, duo.parts.find((part) => !part.fit).form);
+  // 「高さを半分に」は高さだけ。「サイズを半分に」は全体
+  const half = run('高さを半分に').spec.parts[0].form;
+  assert.deepEqual([half.width, half.height], [body.width, body.height / 2]);
+  assert.equal(run('サイズを半分に').spec.parts[0].form.width, body.width / 2);
+  // 形として持っていない部位の寸法は、本体へ回さない
+  for (const prompt of ['脚の高さを5mmに', '縁の高さを10mmに', '蓋の直径を100mmに', '首の幅を30mmに']) {
+    const r = run(prompt);
+    assert.equal(r.changed, false, prompt);
+    assert.deepEqual(r.spec.parts[0].form, body, prompt);
+    assert.match(r.reply, /形は変えていません/, prompt);
+  }
+  // 本体を指す言い方は、従来どおり本体へ
+  assert.equal(run('鉢の高さを150mmに').spec.parts[0].form.height, 150);
+  assert.equal(run('本体の幅を180mmに').spec.parts[0].form.width, 180);
+  assert.equal(run('底の厚さを3mmに').spec.parts[0].form.base, 3);
 });

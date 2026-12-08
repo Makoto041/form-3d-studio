@@ -65,7 +65,7 @@ void main() {
   float ao = mix(1.0, max(0.8, 1.0 / (1.0 + 0.2 * depth)), inside);
   // 外側は床に近いほどわずかに暗くする（接地感）。
   ao *= mix(mix(0.84, 1.0, smoothstep(0.0, 0.2, (lp.z + ext.z) / (2.0 * ext.z))), 1.0, inside);
-  vec3 ambient = mix(vec3(0.24, 0.235, 0.225), vec3(0.44, 0.44, 0.435), W.z * 0.5 + 0.5);
+  vec3 ambient = mix(vec3(0.235), vec3(0.44), W.z * 0.5 + 0.5);
   vec3 key = normalize(vec3(-0.52, 0.6, 0.6));
   vec3 fill = normalize(vec3(0.8, 0.1, 0.45));
   // 面光源のように回り込ませ（半ランバート寄り）、明暗の境目をやわらかくする。内側は壁どうしの照り返しでさらに均す。
@@ -77,13 +77,14 @@ void main() {
   float spec = pow(max(0.0, dot(N, normalize(key + V))), 22.0) * 0.045;
   // 器の内側は、壁どうしの照り返しで外側より少し明るく見える（淡い色ほど強い）。
   float bounce = inside * 0.2 * dot(base, vec3(0.3333));
-  vec3 lin = base * (ambient * ao + bounce + lip * 0.45 + kd * vec3(0.72, 0.715, 0.695) * mix(1.0, ao, 0.5) + fd * 0.02 * ao) + spec * ao;
+  vec3 lin = base * (ambient * ao + bounce + lip * 0.45 + kd * 0.71 * mix(1.0, ao, 0.5) + fd * 0.02 * ao) + spec * ao;
   gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), 1.0);
 }`;
 
 // 背景は描かない（透明）。キャンバスの地は CSS のグラデーション（.stage）で、メッシュと影だけを重ねる。
-const SHADOW = [0.2, 0.185, 0.15];
-const GRID = [0.79, 0.775, 0.73];
+// 光・影・方眼は無彩色（モデルの色を光の色みで変えない。DESIGN.md v3）。
+const SHADOW = [0.16, 0.16, 0.16];
+const GRID = [0.76, 0.76, 0.76];
 const FOV = 30 * Math.PI / 180;
 const CREASE_COS = Math.cos(50 * Math.PI / 180);
 // モデルの外接円柱を収める枠。幅はキャンバス幅に対する割合、縦は重ねた文字や操作を除いた領域で決める。
@@ -394,6 +395,13 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
   }, { passive: false });
   canvas.addEventListener('dblclick', () => resetView());
   canvas.addEventListener('keydown', (e) => {
+    // ＋ / − で拡大・縮小、0 で視点を戻す（マウスやタッチが無くても同じことができるように）
+    const zoom = { '+': 1.2, '=': 1.2, '-': 1 / 1.2 }[e.key];
+    if (zoom || e.key === '0') {
+      e.preventDefault();
+      if (zoom) { view.zoom *= zoom; clampView(); requestDraw(); } else resetView();
+      return;
+    }
     const step = { ArrowLeft: [-0.15, 0], ArrowRight: [0.15, 0], ArrowUp: [0, -0.1], ArrowDown: [0, 0.1] }[e.key];
     if (!step) return;
     e.preventDefault();
@@ -445,6 +453,12 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
       if (!current) return;
       current.color = hexToRgb(colorHex);
       requestDraw();
+    },
+    /** いまのメッシュを描いた画像（PNG の data URL）。作品一覧の縮小表示に使う。描けなければ null。 */
+    snapshot() {
+      if (!gl || gl.isContextLost() || !current) return null;
+      draw();
+      return canvas.toDataURL('image/png');
     },
     /** テスト・診断用: メッシュだけを描き、メッシュが載った画素数・その外接枠・画像全体のチェックサムを返す（影と方眼は含めない）。 */
     probe() {

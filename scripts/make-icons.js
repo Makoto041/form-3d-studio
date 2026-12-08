@@ -23,7 +23,7 @@ const targets = [
 for (const [name, size, source, scale] of targets) {
   await page.setViewportSize({ width: size, height: size });
   const inner = Math.round(size * scale);
-  await page.setContent(`<body style="margin:0;width:${size}px;height:${size}px;display:grid;place-items:center;background:${scale < 1 ? '#424e3d' : 'transparent'}">
+  await page.setContent(`<body style="margin:0;width:${size}px;height:${size}px;display:grid;place-items:center;background:${scale < 1 ? '#171717' : 'transparent'}">
     <img width="${inner}" height="${inner}" src="data:image/svg+xml;base64,${Buffer.from(source).toString('base64')}"></body>`);
   await page.locator('img').evaluate((img) => img.decode());
   await fs.writeFile(path.join(dir, name), await page.screenshot({ omitBackground: true }));

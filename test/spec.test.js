@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SHAPE_TYPES } from '../shared/shapes/index.js';
-import { aiOutputSchema, defaultSpec, normalizeSpec, snap, specFromAiOutput, validateSpec } from '../shared/spec.js';
+import { defaultSpec, normalizeSpec, snap, validateSpec } from '../shared/spec.js';
 
 const base = () => defaultSpec('planter');
 const paths = (result) => result.errors.map((e) => e.path);
@@ -73,30 +73,4 @@ test('snap: 刻みに合わせ、浮動小数の端数を残さない', () => {
   assert.equal(snap(0, wall), 1.6);
   assert.equal(snap(99, wall), 5);
   assert.equal(snap(1.6 + 0.2 * 7, wall), 3);
-});
-
-test('aiOutputSchema: 構造化出力の制約（全オブジェクト additionalProperties:false、数値範囲キーワードなし）を満たす', () => {
-  const schema = aiOutputSchema();
-  const text = JSON.stringify(schema);
-  for (const keyword of ['minimum', 'maximum', 'multipleOf', 'minLength', 'maxLength', 'pattern']) assert.ok(!text.includes(`"${keyword}"`), keyword);
-  const visit = (node) => {
-    if (!node || typeof node !== 'object') return;
-    if (node.type === 'object') {
-      assert.equal(node.additionalProperties, false);
-      assert.deepEqual([...node.required].sort(), Object.keys(node.properties).sort());
-    }
-    for (const value of Object.values(node)) visit(value);
-  };
-  visit(schema);
-  assert.deepEqual(schema.properties.design.anyOf.map((d) => d.properties.type.const), SHAPE_TYPES);
-});
-
-test('specFromAiOutput: AI 出力形式から仕様候補へ組み替え、検証を通る', () => {
-  const tray = defaultSpec('tray');
-  const candidate = specFromAiOutput({ reply: 'ok', name: 'ペン皿', material: 'PETG', color: '#34435e', design: { type: 'tray', params: tray.params } });
-  const result = normalizeSpec(candidate);
-  assert.ok(result.ok);
-  assert.equal(result.spec.name, 'ペン皿');
-  assert.equal(specFromAiOutput('text'), null);
-  assert.equal(specFromAiOutput({ design: null }), null);
 });

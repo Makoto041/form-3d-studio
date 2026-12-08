@@ -4,8 +4,10 @@ import { inspectMesh } from './geometry/inspect.js';
 import { SHAPES } from './shapes/index.js';
 import { MATERIALS } from './spec.js';
 
-// 造形範囲は暫定値。Bambu Lab X2D の公式仕様は未確認のため、設定で上書きできるようにしている。
-export const DEFAULT_PRINTER = Object.freeze({ name: 'Bambu Lab X2D（造形範囲は暫定値）', build: [256, 256, 256], nozzle: 0.4 });
+// 造形範囲は Bambu Lab 公式ブログ（2026-04-14 の X2D 発表記事）の値。メインノズル単独で 256 × 256 × 260 mm。
+// 補助ノズルと 2 ノズル併用の共通域は 235.5 × 256 × 256 mm と狭い（2 色・2 素材で造形するときは設定で上書きする）。
+// 公式スペックページ自体は取得できず未確認。寸法精度の公式値は見つかっていない。
+export const DEFAULT_PRINTER = Object.freeze({ name: 'Bambu Lab X2D', build: [256, 256, 260], nozzle: 0.4 });
 
 export const UNVERIFIED = Object.freeze([
   '自己交差（面同士のめり込み）',

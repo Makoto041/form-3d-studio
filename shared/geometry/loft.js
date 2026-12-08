@@ -58,3 +58,37 @@ export function loftCup(outer, inner) {
   }
   return { v, f };
 }
+
+/**
+ * 輪の列を、底と上面をふさいだ中実の立体にする（ブーリアン演算の材料用）。
+ * 各輪は自分の重心から見て星形であること。
+ * @param {number[][][]} rings 下から上へ。各輪は上から見て反時計回り
+ */
+export function loftSolid(rings) {
+  const N = rings[0].length;
+  const M = rings.length - 1;
+  const v = [];
+  const f = [];
+  for (const ring of rings) for (const point of ring) v.push(point);
+  for (let j = 0; j < M; j++) {
+    for (let i = 0; i < N; i++) {
+      const a = j * N + i;
+      const b = j * N + (i + 1) % N;
+      const c = (j + 1) * N + i;
+      const d = (j + 1) * N + (i + 1) % N;
+      f.push([a, b, d], [a, d, c]);
+    }
+  }
+  const centroid = (ring) => {
+    const sum = [0, 0, 0];
+    for (const point of ring) { sum[0] += point[0]; sum[1] += point[1]; sum[2] += point[2]; }
+    return sum.map((x) => x / ring.length);
+  };
+  const bottom = v.push(centroid(rings[0])) - 1;
+  const top = v.push(centroid(rings[M])) - 1;
+  for (let i = 0; i < N; i++) {
+    f.push([bottom, (i + 1) % N, i]);
+    f.push([top, M * N + i, M * N + (i + 1) % N]);
+  }
+  return { v, f };
+}

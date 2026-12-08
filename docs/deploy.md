@@ -1,6 +1,20 @@
 # デプロイと実 API
 
-自宅サーバーが使えるようになってからの手順。**ここに書いた手順は未実施**（Docker イメージのビルドと起動だけ開発環境で確認済み）。
+動かす場所は 2 つ。役割が違うので、混ぜない。
+
+| | 開発・プレビュー（Vercel） | 本番（自宅 Debian + Docker Compose + Tailscale） |
+|---|---|---|
+| 状態 | 設定とビルドは用意済み。**Vercel への接続は本人の操作が必要で未実施**（[5 章](#5-vercel-プレビュー開発確認用)） | 自宅サーバーが使えないため**未実施**（1〜4 章） |
+| 中身 | 静的ファイルだけ（`npm run build:static`）。サーバーも API も無い | Node サーバー + SQLite |
+| AI | モック応答のみ（ブラウザの中の決まった規則）。実 API は呼べない・呼ばない | 既定はモック。設定すれば実 API（予算管理つき） |
+| 3D 生成・検証・STL/GLB | ブラウザの中 | ブラウザ（表示）とサーバー（保存済みの版の書き出し） |
+| 作品の保存先 | 開いた端末のブラウザの中（localStorage）。**同期しない** | サーバーの SQLite |
+| 見える範囲 | Vercel Authentication で本人の Vercel ログインに限定（設定は本人が行う） | Tailscale の tailnet 内だけ |
+| 費用 | Hobby（無料）プランの範囲。有料機能は使わない | 自宅の機器のみ |
+
+プレビューで作った作品は自宅サーバーへ移らない。プレビューは「画面と操作を iPhone で確かめる場所」で、作品を貯める場所ではない。
+
+1〜4 章は自宅サーバーが使えるようになってからの手順。**ここに書いた手順は未実施**（Docker イメージのビルドと起動だけ開発環境で確認済み）。
 
 原則: インターネットへ公開しない。待ち受けはループバックのみ、iPhone からは Tailscale の tailnet 内でだけ開く。
 
@@ -81,3 +95,105 @@ curl http://127.0.0.1:8787/api/health    # provider.name が anthropic、budget 
 - [ ] 生成が成功し、返答と形が指示に沿っている
 - [ ] 記録された費用（`budget.spentUsd`）が Console の実績と概ね一致する
 - [ ] 範囲外の指示・対応できない指示（自由形状など）で、設計が壊れず説明が返る
+
+## 5. Vercel プレビュー（開発・確認用）
+
+自宅サーバーなしで、PR ごとの画面を iPhone で開いて確かめるための環境。**Vercel への接続・デプロイ・iPhone での確認は未実施**（開発環境からは Vercel にログインできないため、下の「本人が一度だけ行うこと」が必要）。
+確認できているのは、同じ配信物を手元の静的サーバーで配り、iPhone 相当の画面（Chromium）で通したところまで。
+
+### 5.1 仕組み
+
+```
+GitHub（非公開リポジトリ）──push / PR──▶ Vercel がビルド: npm run build:static（依存のインストールなし）
+                                            └─▶ dist/site/ = web/ + shared/ + sw.js（静的ファイルだけ）
+iPhone の Safari ──Vercel ログイン──▶ PR ごとのプレビュー URL ──▶ ブラウザの中で モック解釈・メッシュ生成・保存・STL/GLB 出力
+```
+
+- **プレビュー版かどうかはビルド時に決まる**。`web/js/config.js` の `BACKEND` を、静的ビルドだけが `'local'` に書き換える。
+  サーバー版（`npm start`）は `'server'` のままで、通信に失敗しても端末内の保存へ黙って切り替わることはない（保存は失敗として伝える）。
+- 画面からは同じ `api`（`web/js/api.js`）を呼ぶ。プレビュー版ではその中身が `web/js/local-backend.js` になり、
+  サーバーと同じ規則（入力の検証、版番号、並び順、エラーの種類）で、作品と版をブラウザの localStorage に保存する。
+- 画面の下の状態は「端末内モック」と出る（サーバー版は「モック応答」）。メニュー（…）の一番下に、何がどこで動いているかの説明を出す。
+- `vercel.json` の内容: フレームワークなし・インストールなし・`dist/site` を配信、サーバーと同じ保護ヘッダー（CSP など）、
+  検索除け（`X-Robots-Tag: noindex, nofollow`）、**main からはデプロイしない**（`git.deploymentEnabled.main: false`。理由は 5.4）。
+  関数・環境変数・鍵は使わない。
+
+手元で同じものを見る: `npm run preview:static`（`dist/site` を作り、http://127.0.0.1:8788 で配る。`/api/...` は 404）。
+
+### 5.2 本人が一度だけ行うこと
+
+順番が大事。**この変更（vercel.json）が main に入ってから**リポジトリを Vercel に取り込む。
+先に取り込むと、設定のないままリポジトリの中身がそのまま配信される。
+
+もう 1 つ大事なこと: Vercel は**新しいプロジェクトの最初のデプロイを、どのブランチからでも必ず本番（production）として扱う**。
+本番ドメインは既定の保護（Standard Protection）の対象外なので、4 の設定を済ませるまで、その URL は誰でも開ける状態になり得る。
+出るのはモックで動く静的な画面だけで、鍵も作品も含まないが、**取り込んだらすぐ 4 と 6 を行う**。
+
+1. Vercel に個人アカウント（Hobby プラン・無料）でログインする。支払い方法は登録しない。
+2. アカウント（チーム）の設定で、**Model Training（コンテンツを AI の学習に使う許可）をオプトアウトする**。
+   利用規約上、Hobby プランでは既定でコンテンツが学習に使われ得る（設定で外せる）。設定画面の正確な場所は未確認。
+3. 「Add New… → Project」で GitHub の `form-3d-studio` を取り込む。Vercel の GitHub アプリには、このリポジトリだけを許可する。
+   - 設定は変えない（`vercel.json` が Build Command・Output Directory・Install Command を決める）。
+   - **環境変数は 1 つも入れない**。API キーは絶対に入れない（プレビュー版は実 API を呼ばないので不要）。
+4. プロジェクトの Settings → **Deployment Protection** → Vercel Authentication を有効にし、対象を **All Deployments** にして Save。
+   （新しいプロジェクトの既定は Standard Protection で、本番ドメインだけは保護されない。All Deployments も Hobby で使える。）
+5. Shareable Links と Protection Bypass for Automation は作らない（どちらも保護を通り抜ける経路になる）。Password Protection は Hobby では使えない。
+6. **ログアウトした別のブラウザ（またはプライベートブラウズ）で、プロジェクトの URL を全部開き、Vercel のログイン画面になることを確かめる**。
+   アプリの画面が出たら公開されている。その場合はデプロイを削除し、4 をやり直す。
+7. PR を開く（または既存の PR に push する）と、Vercel がプレビューを作る。PR の Vercel のコメントか、Vercel の Deployments 一覧から URL を開く。
+8. プレビューが作られない場合: 開発エージェントのコミットは作者が本人の GitHub アカウントではない。Hobby では「コミットの作者がチームの所有者であること」を
+   求める記述があり（個人アカウントのリポジトリには適用しないとも書かれていて、**どちらになるかは不明**）、止められる可能性がある。
+   そのときは Vercel の Deployments → **Create Deployment** でブランチ名を指定して作る（この操作も未確認）。それでも作れなければ、この方式は成り立たないので知らせてほしい。
+
+### 5.3 iPhone で確かめる
+
+1. iPhone の Safari で PR のプレビュー URL を開く。Vercel のログイン画面が出るので、本人の Vercel アカウントでログインする。
+2. 指示 → 生成 → 回転 → 修正 → 保存 → STL 出力を通す。状態が「端末内モック」になっていること。
+3. 必要なら「ホーム画面に追加」。
+
+知っておくこと:
+
+- **URL ごとに別のアプリ・別のデータ**になる。作品（localStorage）・下書き・Service Worker・ホーム画面のアイコンは URL（オリジン）単位。
+  PR ごと、さらに push ごとの URL でも別になる。同じ PR を続けて見るときは、ブランチの URL（`…-git-<ブランチ名>-…vercel.app`）を使うと push をまたいで残る。
+- Vercel のログインも URL ごとに求められる。
+- ブラウザのデータを消すと作品は失われる。その URL が開けなくなった場合（デプロイの削除など）も取り出せない。残したい形は STL/GLB で書き出す。
+- 一度開けば通信なしでも起動して使える（Service Worker）。ただしログインの確認が先に走る場面の挙動は未確認。
+- 実 API・写真からの生成・サーバー側の機能は、プレビューでは動かない（サーバーが無い）。それらの確認は自宅サーバーで行う。
+
+### 5.4 公式の仕様で確認したこと（2026-12-08 時点）
+
+| 項目 | 確認した内容 | 出典 |
+|---|---|---|
+| 料金 | Hobby は無料。上限（転送 100 GB/月、デプロイ 100 回/日、ビルド 45 分 など）を超えると一時停止になり、課金はされない | [plans/hobby](https://vercel.com/docs/plans/hobby)、[limits](https://vercel.com/docs/limits) |
+| 用途 | Hobby は個人・非商用の利用に限る。Vercel は Hobby のプロジェクトを予告なく停止・削除できる | [Terms of Service](https://vercel.com/legal/terms) |
+| 学習利用 | Hobby ではコンテンツが AI の学習に使われ得る。チームの設定でオプトアウトできる | [Terms of Service](https://vercel.com/legal/terms) |
+| 非公開リポジトリ | 個人アカウントの非公開リポジトリは Hobby で使える（GitHub の Organization の非公開リポジトリは不可）。作者が Vercel のプロジェクトに入れるコミットだけがデプロイされる | [git/vercel-for-github](https://vercel.com/docs/git/vercel-for-github) |
+| PR ごとのプレビュー | push のたびにプレビューを作る。ブランチごとの固定 URL と、デプロイごとの URL がある | [git](https://vercel.com/docs/git)、[generated-urls](https://vercel.com/docs/deployments/generated-urls) |
+| 最初のデプロイ | 新しいプロジェクトの最初のデプロイは、どのブランチからでも必ず本番になる | [environments](https://vercel.com/docs/deployments/environments) |
+| コミットの作者 | 非公開リポジトリでは、作者が Vercel のプロジェクトに入れるコミットだけをデプロイする。Hobby では作者がチームの所有者であること。ただし「個人の Git アカウントには適用しない」とも書かれている | [git](https://vercel.com/docs/git) |
+| 手動のデプロイ | Deployments → Create Deployment で、ブランチ名やコミットを指定して作れる | [git](https://vercel.com/docs/git) |
+| 非公開アクセス | Vercel Authentication は全プランで使え、対象を All Deployments にできる。既定の Standard Protection は本番ドメインを保護しない。URL は保護を設定しなければ誰でも開ける | [deployment-protection](https://vercel.com/docs/deployment-protection)、[vercel-authentication](https://vercel.com/docs/deployment-protection/methods-to-protect-deployments/vercel-authentication) |
+| 検索除け | プレビューには Vercel が `X-Robots-Tag: noindex` を付ける（`vercel.json` でも全 URL に付けている） | [environments](https://vercel.com/docs/deployments/environments) |
+| `vercel.json` | `framework: null`、`installCommand: ""`（インストールを飛ばす）、`buildCommand`、`outputDirectory`、`headers`、`git.deploymentEnabled`（ブランチごとに自動デプロイを止める） | [vercel-json](https://vercel.com/docs/project-configuration/vercel-json)、[git-configuration](https://vercel.com/docs/project-configuration/git-configuration) |
+| Node | ビルドは 26.x（既定）・24.x・22.x。`engines.node` が `>=22.13` なので、既定では 26.x が選ばれる | [node-js-versions](https://vercel.com/docs/functions/runtimes/node-js/node-js-versions) |
+| `.vercelignore` | `.gitignore` と同じ書き方で、Vercel へ渡すファイルを除く | [vercel-ignore](https://vercel.com/docs/deployments/vercel-ignore) |
+
+main からデプロイしない理由: main のデプロイは本番ドメインに出る。保護の設定（5.2 の 4）が抜けていると、その URL は誰でも開ける。
+main へのマージのたびに本番が更新されないよう、既定では止めてある。ただし上の「最初のデプロイ」の規則があるので、これだけでは本番ドメインを空にできない。
+公開を防ぐのは 5.2 の 4（All Deployments）と 6（ログアウトして確認）で、この設定はその代わりにならない。
+本番ドメインには最初のデプロイが残り、更新されない。確認には PR（ブランチ）の URL を使う。
+「main の最新をいつも同じ URL で開きたい（作品も同じ場所に残したい）」場合は、All Deployments の保護を確かめたうえで、
+`vercel.json` の `git.deploymentEnabled` を消す（別の PR で行う。`test/static-site.test.js` の期待値も合わせて変える）。
+
+### 5.5 未検証（完了扱いにしない）
+
+- [ ] Vercel でのビルドと配信（実際のデプロイは一度も行っていない）。Node 26 でのビルド（手元と CI は Node 22）
+- [ ] リポジトリを取り込んだ直後の挙動: `git.deploymentEnabled.main: false` で取り込み時のデプロイが止まるか（**不明**）。どちらでも 5.2 の 4 と 6 をすぐ行う
+- [ ] 開発エージェントが作者のコミットで、プレビューが自動で作られるか（**不明**。5.2 の 8）
+- [ ] `.vercelignore` が GitHub 連携のビルドでも効くか（**不明**。効かなくても配信物は変わらない。配るのは `dist/site` だけ）
+- [ ] ログアウトしたブラウザから、どの URL もログイン画面になること（5.2 の 6）
+- [ ] Model Training のオプトアウトの設定場所と、設定できたこと
+- [ ] iPhone の Safari で、Vercel のログイン → 指示 → 生成 → 回転 → 修正 → 保存 → STL 出力（共有シート）が通る
+- [ ] iPhone でホーム画面に追加して起動できる。ログインの期限が切れたときの挙動
+- [ ] Vercel がプレビューに差し込むツールバー（コメント機能）と CSP の相性（外部のスクリプトは CSP で止まる見込み。画面に影響が無いこと）
+- [ ] `vercel.json` のヘッダーが実際の応答に付いていること（手元の静的サーバーでは、同じ設定を読んで付けて確かめた）

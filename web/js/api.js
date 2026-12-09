@@ -58,6 +58,9 @@ const server = {
   // 模擬の形の生成（費用なし）。送るのは 3 項目だけ（画像・approval は、ここで取り除く）。表示専用のメッシュ取得は GET のみ。
   genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
   genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),
+  // 外部メッシュの加工（Issue #21）。読むのと、操作の一覧を丸ごと置き換えるのだけ（書き出し model.stl|glb は、この画面からは呼ばない）。
+  genAsset: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}`, undefined, 30000, cancel),
+  genSetOperations: (assetId, operations, cancel) => request('PUT', `/api/gen/assets/${encodeURIComponent(assetId)}/operations`, { operations }, 60000, cancel),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

@@ -34,10 +34,29 @@ export const FLATTEN_MIN_REMOVED = 1e-3;
  * 推定値: 原点付近へ移したあとの座標の大きさは外寸程度なので、float32 の丸め（相対 6e-8）に対して 100 倍以上の余裕がある。
  * 加工の寸法の刻み（0.1mm）よりは、外寸 1,000mm でも十分小さい（0.01mm）。ただし、加工の寸法（平坦化の深さ・穴の半径）の
  * 1/10 を超えては許さない（推定値。形が大きすぎて、加工の寸法そのものが丸めで消える場合を見逃さないため）。
- * 体積のずれは、この長さ × 表面積まで許す。
+ * 平坦化の体積のずれは、この長さ × 表面積まで許す。穴あけの体積のずれは、この長さ × 穴の表面積（と VOLUME_NOISE）まで許す。
  */
 export const KERNEL_TOLERANCE = 1e-5;
 const toleranceFor = (size, feature) => Math.min(KERNEL_TOLERANCE * Math.max(1, ...size), feature / 10);
+/**
+ * 穴あけの確かめで、体積の計算そのものの誤差として許す割合（加工前後の体積の絶対値の和に対する比）。推定値: カーネルが受け取った
+ * float32 の座標で測った体積どうしの差は、実測で体積の 3e-10 倍以下（blobMesh 4 種 × 大きさ 5〜1,000mm と立方体 10〜5,000mm、56 件）。
+ */
+export const VOLUME_NOISE = 1e-8;
+
+/** 符号つきの体積（原点を基準。原点付近へ移したメッシュに使う）。 */
+function volumeOf(mesh) {
+  let sum = 0;
+  for (const [a, b, c] of mesh.f) {
+    const [ax, ay, az] = mesh.v[a];
+    const [bx, by, bz] = mesh.v[b];
+    const [cx, cy, cz] = mesh.v[c];
+    sum += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+  }
+  return sum / 6;
+}
+/** カーネルが受け取る座標（float32 に丸めたもの）。 */
+const asKernelSees = (mesh) => ({ v: mesh.v.map((p) => p.map(Math.fround)), f: mesh.f });
 
 const bounds = (v) => {
   const min = [Infinity, Infinity, Infinity];
@@ -215,19 +234,38 @@ export function drillHole(mesh, { axis, at, diameter }, { check: known = null } 
     throw refuse('穴あけ', `穴の形の体積が ${toolVolume.toFixed(3)} mm³ で、指定の大きさ ${(section * length).toFixed(3)} mm³ と合いません`);
   }
   const after = requireSolidResult(result, '穴あけ');
-  // 返ってきたメッシュ自体で確かめる: 取り除いた体積がカーネルの値と合い、穴の大きさ（断面積 × 形の長さ）を超えず、穴の中に頂点が無い
-  const measured = check.volume - after.volume;
-  const slack = tolerance * (check.area + after.area);
-  if (Math.abs(measured - removedVolume) > slack || measured > section * size[k] + slack) {
-    throw refuse('穴あけ', `取り除いた体積が、カーネルの値 ${removedVolume.toFixed(3)} mm³ に対して、返ってきたメッシュでは ${measured.toFixed(3)} mm³（穴の大きさの上限 ${(section * size[k]).toFixed(3)} mm³）です`);
+  confirmDrilled(local, result, { axis, centre, radius, removedVolume, size: size[k], tolerance });
+  const throughHoles = (genusAfter + after.shells) - (genusBefore + check.shells);
+  return { mesh: moved(result, back), check: checkMovedBack(after, back), detail: { removedVolume, throughHoles, genusBefore, genusAfter } };
+}
+
+/**
+ * 穴あけの結果を、カーネルが返したメッシュ自体で確かめる（合わなければ例外。適用しない）。
+ * 1. 取り除いた体積（カーネルが受け取った float32 の座標で測った加工前の体積 − 返ってきたメッシュの体積）が、カーネルの値と合う。
+ *    許す差は「tolerance × 穴の表面積（側面 + 両端）」と「VOLUME_NOISE × 体積」の和。形全体の表面積には比例させない
+ *    （外寸 250mm の形に直径 1mm の穴なら、取り除く 196 mm³ に対して許す差は約 2 mm³。穴が丸ごと無い・大きく崩れた結果を見逃さない）。
+ * 2. 取り除いた体積が、穴の大きさ（断面積 × 形の長さ）を超えない。
+ * 3. 穴の中（正多角形の内接円より内側）に頂点が無い。
+ * local は原点付近へ移した加工前のメッシュ、result はカーネルが返したメッシュ（同じ座標系）。size は穴の向きの形の長さ (mm)。
+ * 前提: カーネル自身が穴を崩した場合（カーネルの値と返ってきたメッシュが同じように崩れている）は 1 では分からない（2・3 と、
+ * 穴の形の体積の確かめで拾える範囲だけ）。
+ */
+export function confirmDrilled(local, result, { axis, centre, radius, removedVolume, size, tolerance }) {
+  const k = AXES.indexOf(axis);
+  const section = 0.5 * HOLE_SEGMENTS * radius ** 2 * Math.sin((2 * Math.PI) / HOLE_SEGMENTS);
+  const holeArea = HOLE_SEGMENTS * 2 * radius * Math.sin(Math.PI / HOLE_SEGMENTS) * size + 2 * section;
+  const before = volumeOf(asKernelSees(local));
+  const now = volumeOf(result);
+  const measured = before - now;
+  const slack = tolerance * holeArea + VOLUME_NOISE * (Math.abs(before) + Math.abs(now));
+  if (Math.abs(measured - removedVolume) > slack || measured > section * size + slack) {
+    throw refuse('穴あけ', `取り除いた体積が、カーネルの値 ${removedVolume.toFixed(3)} mm³ に対して、返ってきたメッシュでは ${measured.toFixed(3)} mm³（許容 ${slack.toPrecision(2)} mm³、穴の大きさの上限 ${(section * size).toFixed(3)} mm³）です`);
   }
   const apothem = radius * Math.cos(Math.PI / HOLE_SEGMENTS);
   const [i1, i2] = [(k + 1) % 3, (k + 2) % 3];
   for (const p of result.v) {
     if (Math.hypot(p[i1] - centre[i1], p[i2] - centre[i2]) < apothem - tolerance) throw refuse('穴あけ', '穴の中に形の頂点が残っています');
   }
-  const throughHoles = (genusAfter + after.shells) - (genusBefore + check.shells);
-  return { mesh: moved(result, back), check: checkMovedBack(after, back), detail: { removedVolume, throughHoles, genusBefore, genusAfter } };
 }
 
 /**

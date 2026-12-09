@@ -2083,6 +2083,10 @@ test('git ロック（Issue #22）: 既定の取得の深さで、1 日 15 件�
     assert.equal(all.filter((s) => s.state === 'held').length, n);
     assert.equal(all.length, n * 2 + 1);
     assert.equal(new Set(all.filter((s) => s.state === 'held').map((s) => s.claim)).size, n);
+    // 窓の端: ちょうど since の時刻の held は数える。1 ミリ秒でも古ければ数えない（本物の history の比較）
+    const heldSince = async (iso) => (await reader.history(iso)).filter((s) => s.state === 'held').length;
+    assert.equal(await heldSince('2026-12-10T01:00:00.000Z'), n);
+    assert.equal(await heldSince('2026-12-10T01:00:00.001Z'), n - 1);
   });
 });
 

@@ -1036,7 +1036,7 @@ function renderMessages() {
     message.role === 'error' && badge('error'),
     message.kind && message.role !== 'error' && badge(message.kind),
     message.thumb && h('img', { class: 'msg-thumb', src: message.thumb, alt: '添付した参考画像' }),
-    message.changes?.length && changeList(message.changes),
+    message.changes?.length > 0 && changeList(message.changes),
     message.text,
     message.retry && message === last && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
   if ($('notes').open) $('notes').scrollTop = $('notes').scrollHeight;
@@ -1512,7 +1512,7 @@ async function exportModel(kind) {
     // ファイル名に、どの版の形か（保存していない形なら draft）を入れる。あとからファイルだけ見ても分かるように。
     const seq = latestSeq();
     const saved = Boolean(state.work.id && !isDirty() && seq);
-    const filename = safeFileName(`${title}-${saved ? `v${seq}` : 'draft'}`, kind);
+    const filename = safeFileName(title, kind, saved ? `-v${seq}` : '-draft');
     const outcome = await deliverFile(filename, data, EXPORT_TYPES[kind]);
     if (outcome === 'cancelled') {
       exportNote = { text: '書き出しをキャンセルしました。ファイルは渡していません。' };

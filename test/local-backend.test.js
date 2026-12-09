@@ -252,6 +252,20 @@ test('プレビュー版: 壊れたデータは捨てずに退避し、読める
   storage.setItem(STORE_KEY, JSON.stringify(odd));
   assert.equal((await backend.listWorks()).works[0].type, 'teapot');
   await rejects(backend.modelFile(good.id, 'v', 'stl'), 'invalid_spec'); // 不正な設計は書き出さない
+
+  // 今の形式で読めない設計モデル（version 2）の版でも一覧は返る。種類の名前だけ null になり、削除もできる
+  for (const spec of [{ version: 2 }, { version: 2, parts: [] }, { version: 2, parts: [{ id: 'body' }] }, { version: 2, parts: [{ id: 'body', role: 'body', form: {} }] }]) {
+    const next = JSON.parse(storage.getItem(STORE_KEY));
+    next.works[0].versions.push({ id: 'w', seq: 10, spec, source: 'manual', prompt: null, reply: null, createdAt: '2026-12-08T00:00:00.000Z' });
+    storage.setItem(STORE_KEY, JSON.stringify(next));
+    const listed = (await backend.listWorks()).works;
+    assert.equal(listed.length, 1, JSON.stringify(spec));
+    assert.equal(listed[0].kind, null, JSON.stringify(spec));
+    next.works[0].versions.pop();
+    storage.setItem(STORE_KEY, JSON.stringify(next));
+  }
+  await backend.deleteWork(good.id);
+  assert.deepEqual((await backend.listWorks()).works, []);
 });
 
 test('プレビュー版: 保存済みの版の書き出しは、サーバーの出力と同じバイト列になる', async () => {

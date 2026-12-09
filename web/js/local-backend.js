@@ -102,6 +102,16 @@ function defaultLocks() {
  *   storage は localStorage と同じ getItem / setItem を持つもの（テストでは偽物を渡す）。
  *   locks は navigator.locks と同じ request(name, fn) を持つもの（省略時は Web Locks、無ければ同一コンテキスト内の直列化）。
  */
+// 一覧に出す種類の名前。今の形式で読めない版（古い push で保存した設計など）が 1 件あっても、
+// 一覧全体を落とさない。名前が出せないときは null（画面は type などの代わりの表示に落ちる）。
+function safeKind(spec) {
+  try {
+    return kindLabel(spec);
+  } catch {
+    return null;
+  }
+}
+
 export function createLocalBackend({ storage, now = () => new Date(), uuid = () => globalThis.crypto.randomUUID(), locks = defaultLocks() }) {
   const exclusive = (fn) => locks.request(LOCK_NAME, fn);
   /** 保存されている全体を読む。壊れている部分は捨てずに残し、読める作品だけを返す。 */
@@ -246,7 +256,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
       return {
         works: ordered.map(({ work }) => {
           const { spec } = latest(work);
-          return { id: work.id, name: work.name, type: spec.type ?? null, kind: kindLabel(spec), color: spec.color, material: spec.material, createdAt: work.createdAt, updatedAt: work.updatedAt, versionCount: work.versions.length };
+          return { id: work.id, name: work.name, type: spec.type ?? null, kind: safeKind(spec), color: spec.color, material: spec.material, createdAt: work.createdAt, updatedAt: work.updatedAt, versionCount: work.versions.length };
         }),
       };
     },

@@ -58,6 +58,15 @@
     </div>
   </section>
 
+  <!-- 参考画像と形を見比べる（#20）。設計のドックの位置に出し、ステージは見えたまま。画像と観察はメモリ上だけで、中身は compare.js が組み立てる。 -->
+  <section class="compare" id="compare" aria-labelledby="compare-title" data-state="none" hidden>
+    <header class="compare-head">
+      <h2 id="compare-title" tabindex="-1">参考画像と比べる</h2>
+      <button class="link" id="compare-close" type="button">閉じる</button>
+    </header>
+    <div class="compare-body" id="compare-body"></div>
+  </section>
+
   <main class="dock" id="studio">
     <div class="dock-head">
       <h2 class="label"><span class="label-text">Studio note</span><span class="ai-inline" id="ai-inline"></span></h2>
@@ -192,6 +201,9 @@
   </div>
   <div class="rows">
     <button class="row-button" id="menu-gen" type="button" aria-haspopup="dialog" hidden><span><b>生成方式の提案</b><small>この指示に合う作り方を確かめます</small></span></button>
+  </div>
+  <div class="rows">
+    <button class="row-button" id="menu-compare" type="button" hidden><span><b>参考画像と比べる</b><small>画像と、いまの形を並べて見ます</small></span></button>
   </div>
   <div class="rows">
     <button class="row-button" id="menu-rename" type="button">名前を変更</button>

@@ -408,6 +408,37 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 .empty p { color: var(--muted); margin-bottom: 2px; }
 .empty .link { display: block; font-weight: 400; font-size: 15px; text-align: left; white-space: normal; }
 
+/* ---------- 参考画像と形を見比べる（#compare）: 詳細と同じく、キャンバスを残して縮め、会話の領域を覆う ---------- */
+.rows:has(> #menu-compare[hidden]) { display: none; }
+.app[data-compare] { grid-template-rows: auto clamp(150px, 38dvh, 460px) minmax(0, 1fr); }
+.app[data-compare] .stage { --fit-top: 14px; --fit-bottom: 52px; }
+.app[data-compare] .stage-head, .app[data-compare] #open-details, .app[data-compare] #open-preview, .app[data-compare] .hint, .app[data-compare] #studio { display: none; }
+.app[data-compare] .stage-foot { bottom: 20px; }
+.app[data-preview] .compare, .app[data-gen] .compare { display: none; }
+.compare { grid-column: 1; grid-row: 3; min-height: 0; position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr);
+  margin-top: -18px; background: var(--paper); border-radius: 20px 20px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .07); }
+.compare-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; padding: 8px var(--pad-r) 0 var(--pad-l); border-bottom: 1px solid var(--line); }
+.compare-head h2 { font-family: var(--serif); font-size: 20px; line-height: 1.25; font-weight: 400; outline: none; overflow-wrap: anywhere; }
+.compare-head .link { font-size: 13px; }
+.compare-body { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 12px var(--pad-r) calc(20px + env(safe-area-inset-bottom)) var(--pad-l); }
+.compare-figure { margin: 0 0 10px; }
+.compare-image { display: block; max-width: 100%; max-height: min(30dvh, 240px); margin: 0 auto; object-fit: contain; border-radius: 12px; background: var(--surface); }
+.compare-status { font-size: 14px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.compare-changed, .compare-empty { margin-top: 6px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.compare-group { margin-top: 14px; }
+.compare-group h3 { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .04em; margin: 0 0 4px; }
+.compare-group li { padding: 4px 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; border-top: 1px solid var(--line); }
+.compare-group li b { display: block; font-weight: 600; }
+.compare-actions { display: flex; flex-wrap: wrap; gap: 0 20px; margin-top: 10px; }
+.compare-body > .fine { margin-top: 6px; }
+.msg-thumb-button { display: block; width: 96px; min-height: 44px; margin: 2px 0 6px auto; border-radius: 12px; }
+.msg-thumb-button .msg-thumb { margin: 0; }
+@media (min-width: 900px) {
+  .app[data-compare] { grid-template-rows: auto minmax(0, 1fr); }
+  .compare { grid-column: 2; grid-row: 2; margin-top: 0; border-radius: 0; box-shadow: none; }
+  .app[data-compare] .stage { --fit-top: 128px; --fit-bottom: 60px; }
+}
+
 /* ---------- 詳細シート ---------- */
 .details {
   position: relative;

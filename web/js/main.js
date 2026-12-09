@@ -29,6 +29,7 @@ import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
+import { createCompare, makeImageResult } from './compare.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -406,6 +407,7 @@ function savePrefs() {
 let viewer = null;
 let qualityTimer = 0;
 let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
+let compare = null; // 参考画像と形の見比べ（compare.js。メモリ上の画像と観察だけを読む）
 
 function render() {
   renderHeader();
@@ -414,6 +416,7 @@ function render() {
   renderMaterial();
   renderHistory();
   renderMessages();
+  compare?.refresh();
   scheduleQuality();
   saveDraft();
 }
@@ -1063,7 +1066,7 @@ function renderMessages() {
   root.replaceChildren(...state.messages.map((message) => h('div', { class: `msg ${message.role}` },
     message.role === 'error' && badge('error'),
     message.kind && message.role !== 'error' && badge(message.kind),
-    message.thumb && h('img', { class: 'msg-thumb', src: message.thumb, alt: '添付した参考画像' }),
+    message.thumb && (compare?.wrapThumb(message, h('img', { class: 'msg-thumb', src: message.thumb, alt: '添付した参考画像' }), () => $('notes').close()) ?? h('img', { class: 'msg-thumb', src: message.thumb, alt: '添付した参考画像' })),
     message.changes?.length > 0 && changeList(message.changes),
     message.text,
     message.retry && message === last && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
@@ -1319,6 +1322,8 @@ async function sendPrompt(text) {
   }
   const attachment = state.attachment;
   addMessage('user', prompt, attachment ? { thumb: attachment.url } : {});
+  const userMessage = state.messages.at(-1);
+  let usedLocal = false; // サーバーに届かず、端末内で処理した（画像は送っていない）
   // 返答は「送信した時点の作品と設計」に対するもの。待つ間に作品を開き直したり設計を変えたりした場合は適用しない。
   const basis = { work: state.work, spec: state.spec };
   const pending = { role: 'pending', text: '考えています…' };
@@ -1347,6 +1352,7 @@ async function sendPrompt(text) {
     } else if (error instanceof ApiError && error.code === 'offline') {
       // サーバーに届かないときは、端末内の同じ決定論的ルールで処理して作業を止めない。
       state.online = false;
+      usedLocal = true;
       try {
         const local = respond(prompt, basis.spec);
         const notes = ['（サーバーに接続できないため、端末内の簡易解釈で処理しました）', attachment && '参考画像は送信していません。'].filter(Boolean);
@@ -1373,6 +1379,7 @@ async function sendPrompt(text) {
     return;
   }
   if (failure) {
+    if (attachment) userMessage.imageResult = { failed: true }; // 画像は付いたまま（見比べ画面の「送信できませんでした」）
     if (AI_STOP[failure.code]) {
       state.aiStop = makeAiStop(failure.code, state.health?.budget, attachment);
       syncSend();
@@ -1386,6 +1393,9 @@ async function sendPrompt(text) {
   // 送った画像は 1 回かぎり。会話の縮小画像は残すので、URL は解放しない。
   if (attachment && state.attachment === attachment) clearAttachment({ keepUrl: true });
   if (result.budget && state.health) state.health.budget = result.budget;
+  // 見比べ用に、画像の応答と、そのときの設計（参照だけ）を会話の 1 件にメモリ上で持つ。下書きには入れない。
+  const keepImage = (spec) => { if (attachment) userMessage.imageResult = makeImageResult(result.image, { local: usedLocal || isDeviceStorage(), spec }) ?? undefined; };
+  keepImage(state.spec);
   if (state.work !== basis.work || state.spec !== basis.spec) {
     // 別の作品や、編集後の設計へ古い返答を重ねない（別の作品の版として保存されるのを防ぐ）。
     addMessage('system', '返答を待つ間に作品または設計が変わったため、この返答は適用していません。', { retry: prompt, kind: 'unapplied' });
@@ -1394,6 +1404,7 @@ async function sendPrompt(text) {
   }
   const applied = result.changed && applySpec(result.spec, { source: 'ai', prompt, reply: result.reply.slice(0, 2000), fresh: result.created === true });
   if (applied && result.created) state.partId = 'body';
+  keepImage(state.spec);
   // 変更点は AI の申告ではなく、適用前後の設計の差分から作る。
   // 形が変わらなかった返答（解釈できなかった・すでにその値）は、札で成功と見分けられるようにする。
   // 実際の AI が画像から読み取った特徴は、確度（分かる・推測・分からない）を付けて見せる。
@@ -1978,6 +1989,7 @@ function bind() {
   fromMenu('menu-reset-view', () => viewer?.resetView());
   fromMenu('toggle-technical', () => { setTechnical(!state.technical); savePrefs(); });
   fromMenu('menu-gen', () => gen?.open({ from: 'menu', input: $('prompt').value, hasAttachment: Boolean(state.attachment), lastUser: state.messages.findLast((m) => m.role === 'user')?.text ?? '' }));
+  fromMenu('menu-compare', () => compare?.open());
   fromMenu('menu-rename', openRename);
   fromMenu('menu-new', newWork);
   $('reset-view').addEventListener('click', () => viewer?.resetView());
@@ -2090,6 +2102,11 @@ async function start() {
     onView: (view) => $('app').toggleAttribute('data-zoomed', view.zoom > 1.15),
   });
   bind();
+  compare = createCompare({
+    getMessages: () => state.messages, getAttachment: () => state.attachment, getSpec: () => state.spec,
+    onFix: () => $('prompt').focus(),
+    onRemove: () => { clearAttachment(); toast('参考画像を外しました。'); },
+  });
   gen = createGenSheet({
     api,
     isDevice: isDeviceStorage,

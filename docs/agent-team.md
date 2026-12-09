@@ -56,9 +56,34 @@ Claude Code のサブエージェントを使って、開発の効率・品質�
 
 **実際に動いたモデルと effort**（`node scripts/agent-audit.js`。各応答に記録された値）:
 
-| 役割 | 依頼した値 | 実際の値 | 委譲した作業 |
+(a) 定義ファイルからの起動 — このブランチを取り出した**新しいセッション**で、8 役を `model` / `effort` の指定なしで 1 体ずつ起動した結果:
+
+| 役割 | 定義の値 | 実際のモデル | 実際の effort |
 |---|---|---|---|
-| （記録は PR の本文と、このあとの更新で埋める） | | | |
+| architect | Opus 5.5 / High | `claude-opus-5-5` | high |
+| geometry-engineer | Opus 5.5 / High | `claude-opus-5-5` | high |
+| ui-ux-designer | Opus 5.5 / High | `claude-opus-5-5` | high |
+| software-engineer | Sonnet 5.5 / Medium | `claude-sonnet-5-5` | medium |
+| quality-security-reviewer | Opus 5.5 / High | `claude-opus-5-5` | high |
+| qa-engineer | Sonnet 5.5 / High | `claude-sonnet-5-5` | high |
+| devops-engineer | Sonnet 5.5 / Medium | `claude-sonnet-5-5` | medium |
+| research-explorer | Haiku 5.5 / Low | `claude-haiku-5-5` | low |
+
+8 役とも起動でき、定義どおりだった。そのセッション自体は Sonnet 5.5 / Low で動かしていたので（`CLAUDE_EFFORT=low`）、
+**セッションの effort や親のモデルに引きずられていない**ことも分かる。モデルは、親セッションから見えるイベントの記録でも同じ値を確認した。
+effort は、そのセッションの中で実行した `scripts/agent-audit.js` の出力による。確認の費用は合計 約 0.8 ドル相当（定額の枠の中）。
+
+(b) 呼び出しごとの指定 — 実行中のセッションから、汎用のエージェントに `model` / `effort` と役割の定義ファイルを渡して委譲した結果:
+
+| 役割 | 指定 | 実際の値 | 委譲した作業 |
+|---|---|---|---|
+| geometry-engineer の代用 | opus / high | `claude-opus-5-5` / high | 3MF の座標丸めの不具合修正 |
+| software-engineer の代用 | sonnet / medium | `claude-sonnet-5-5` / medium | 静的ビルドの起動不具合の修正 |
+| quality-security-reviewer の代用 | opus / high | `claude-opus-5-5` / high | メッシュ加工のコミットの独立レビュー |
+
+(c) 体制を入れる前 — 同じセッションでそれまでに委譲した 13 件は、**すべて Fable 5.2 / High** で動いていた
+（定義も指定も無く、親のモデルを引き継いだため。調査 1 件で出力 25 万トークン、UI レビュー 1 件で 36 万トークン）。
+これが、上位モデルの枠を早く使い切った主な原因。
 
 **定義ファイルの読み込み**: セッションの途中で `.claude/agents/` と `~/.claude/agents/` に定義を置いても、そのセッションでは使えなかった
 （「Agent type not found」。数分待っても同じ）。定義は**セッションの開始時に読み込まれる**と考えて運用する。
@@ -99,7 +124,7 @@ Claude Code のサブエージェントを使って、開発の効率・品質�
 
 ## 6. 未確認・既知の制約
 
-- 定義ファイルから直接起動したときに、frontmatter の `model` / `effort` どおりに動くか（3 章の表を参照。新しいセッションでの確認結果を書く）。
+- 定義ファイルからの起動は、作業の中身が 1 行で済む確認だけで確かめた。実際の長い作業での確認は、次のセッションから。
 - Bash を持つ役割の「ファイルを変えない」「push しない」は、規則であって強制ではない。
 - 実行記録（`~/.claude/projects/…/subagents/`）の形式は Claude Code の内部仕様で、版が変わると `scripts/agent-audit.js` が読めなくなる可能性がある。
 - オーケストレーターのモデルと effort は、セッションを始めるときの選択で決まる。リポジトリの設定では固定していない

@@ -29,6 +29,7 @@ import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
+import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
 const PREFS_KEY = 'form-studio-prefs-v1';
@@ -404,6 +405,7 @@ function savePrefs() {
 
 let viewer = null;
 let qualityTimer = 0;
+let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
 
 function render() {
   renderHeader();
@@ -415,6 +417,9 @@ function render() {
   scheduleQuality();
   saveDraft();
 }
+
+/** サーバーの無い版（端末内モック）か。 */
+const isDeviceStorage = () => state.health?.storage === 'device';
 
 function saveStateText() {
   if (!state.work.id) return '未保存';
@@ -463,8 +468,10 @@ function renderHeader() {
   // プレビュー版（サーバーなし）: 作品がこの端末だけに保存されることを、状態の行に出し続ける。
   if (state.online && state.health?.storage === 'device') {
     ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
-    detail.textContent = state.health.notice;
+    detail.textContent = `${state.health.notice} ${GEN_STATIC_NOTE}`;
   }
+  gen?.refresh(); // AI の返答待ちが変わったら、シートの「模擬の形を表示」を出し入れする
+  $('menu-gen').hidden = !state.health || isDeviceStorage(); // 生成方式の提案はサーバー版だけ（灰色の押せないボタンは置かない）
   // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
   if (aiBlocked()) {
     ai.textContent += ' · AI 停止中';
@@ -506,7 +513,8 @@ function reportDims(ui, message) {
 }
 
 let viewerType = null;
-function renderViewer() {
+function renderViewer({ clearMissing = false } = {}) {
+  if (genShown) return; // 模擬の形を見ている間は、設計のメッシュで上書きしない（戻るときに描き直す）
   const built = previewOf(state.spec);
   // 形状カーネルを待つ間・読み込めなかったときは、理由をキャンバスに出す（古い形を黙って見せ続けない）。
   const note = $('stage-note');
@@ -514,7 +522,10 @@ function renderViewer() {
   note.textContent = built.waiting ? '形を準備しています…' : built.problem ?? '';
   if (!viewer?.available) return;
   $('view').classList.toggle('stale', !built.design);
-  if (!built.design) return;
+  if (!built.design) {
+    if (clearMissing) viewer.clearMesh(); // 設計の形がまだ無いなら、直前まで見ていた模擬の形を残さない
+    return;
+  }
   viewer.setMesh(built.design.display, state.spec.color);
   // 形の種類が変わったら視点を既定に戻す（拡大したままだと、新しい形の全体が見えない）。
   const kind = isModel(state.spec) ? 'model' : state.spec.type;
@@ -1119,6 +1130,7 @@ function renderNote() {
     if (!drift.length) {
       const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
       if (latest.retry && latest === state.messages.at(-1)) action = ['もう一度試す', () => sendPrompt(latest.retry)];
+      else if (latest === state.messages.at(-1) && genLinkOffered({ message: latest, online: state.online === true, device: isDeviceStorage() })) action = ['方式を見る', () => gen?.open({ from: 'note', prompt: latest.prompt }), 'この指示に合う生成方式を見る'];
       else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
       else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
     }
@@ -1208,6 +1220,7 @@ async function checkHealth() {
     state.online = false;
   }
   renderHeader();
+  renderNote(); // 文脈リンク（方式を見る）は、接続の状態に合わせる
   return state.online;
 }
 
@@ -1351,6 +1364,7 @@ async function sendPrompt(text) {
   state.messages = state.messages.filter((m) => m.role !== 'pending');
   state.busy = false;
   syncSend();
+  gen?.refresh(); // 返答が成功・失敗・中断のどれで終わっても、開いている生成シートの「AI の返答を待っています」を解く
 
   if (cancelled) {
     // 止めた指示は適用しない。実 API のときは、送信済みの処理がサーバー側で進むことがあるので、そのことも伝える。
@@ -1385,7 +1399,7 @@ async function sendPrompt(text) {
   // 実際の AI が画像から読み取った特徴は、確度（分かる・推測・分からない）を付けて見せる。
   const seen = (result.image?.observations ?? []).map((o) => `・${o.feature}: ${o.value}（${CERTAINTY_LABEL[o.certainty] ?? o.certainty}）`);
   const reply = seen.length ? `${result.reply}\n画像から読み取った特徴:\n${seen.join('\n')}` : result.reply;
-  addMessage('assistant', reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec, isAutoNamed) } : { kind: 'unchanged' });
+  addMessage('assistant', reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec, isAutoNamed) } : { kind: 'unchanged', prompt });
   // 返答が届いたら、回転の手がかりは引っ込める（モデルの下端や検証の知らせに重ね続けない）。回すまでは、次の起動でまた出す。
   $('gesture-hint').hidden = true;
   renderHeader();
@@ -1793,6 +1807,59 @@ async function reconnectWork() {
 // 全画面プレビュー: ヘッダーとドックを畳み、キャンバスだけにする。設計にも視点にも触れず、閉じれば元の画面に戻る。
 let previewOpener = null;
 let previewView = null;
+
+// 模擬の形の結果の表示（Issue #19）。設計（state.spec）・下書き・履歴・版・書き出しには触れず、ステージとドックの見せ方だけを切り替える。
+// 入る前の視点と技術表示を覚え、戻るときに設計のメッシュを描き直して元へ戻す。結果は保存しない。
+let genShown = null; // { view, technical, labels, opener }
+function enterGenResult(shown) {
+  if (genShown) return;
+  closeDetails();
+  const { preview } = shown;
+  genShown = {
+    view: viewer?.getView?.() ?? null,
+    labels: { stage: $('stage').getAttribute('aria-label'), view: $('view').getAttribute('aria-label') },
+    opener: shown.opener,
+  };
+  // ドックの高さは CSS が設計のドックと同じ規則でそろえる（向き・高さが変わっても追従する）
+  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt)), h('span', { class: 'sub-short' }, STAGE_SUBTITLE_SHORT));
+  $('gen-dims-text').textContent = sizeLine(preview);
+  $('gen-dock-status').replaceChildren(h('span', {}, ...dockStatusParts(preview).flatMap((part, i) => [i ? ' · ' : '', h('span', { class: 'part' }, part)]).filter(Boolean)));
+  $('gen-dock').hidden = false;
+  $('app').dataset.gen = 'result';
+  $('stage').setAttribute('aria-label', '3D プレビュー（模擬の形。保存・書き出しはできません）');
+  $('view').setAttribute('aria-label', `模擬の形です。${genShown.labels.view}`);
+  const note = $('stage-note');
+  if (viewer?.available) {
+    note.hidden = true;
+    $('view').classList.remove('stale');
+    viewer.resetView();
+    viewer.setMesh(preview.mesh, preview.color);
+    viewer.setTechnical(false); // 方眼は mm の目盛り。単位の無い形と並べると、大きさを誤解させる（state.technical は変えない）
+  } else {
+    $('webgl-fallback').hidden = true; // 「寸法の編集と書き出しは使えます」は、結果の表示中は当てはまらない（下の文に置き換える）
+    note.textContent = 'この端末では 3D 表示が使えないため、模擬の形は表示できません。';
+    note.hidden = false;
+  }
+  $('view').focus({ preventScroll: true });
+}
+
+function leaveGenResult() {
+  if (!genShown) return;
+  const { view, labels, opener } = genShown;
+  genShown = null;
+  delete $('app').dataset.gen;
+  $('gen-dock').hidden = true;
+  $('stage').setAttribute('aria-label', labels.stage);
+  $('view').setAttribute('aria-label', labels.view);
+  viewer?.setTechnical(state.technical);
+  if (!viewer?.available) $('webgl-fallback').hidden = false;
+  renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
+  renderHeader();
+  if (view) viewer?.setView?.(view);
+  toast('設計に戻りました。模擬の形は作品に保存していません。');
+  const target = { note: $('note-action'), menu: $('open-menu') }[opener];
+  (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
+}
 function setPreview(on) {
   if (state.preview === on) return;
   if (on) {
@@ -1901,10 +1968,16 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && state.preview && !document.querySelector('dialog[open]')) { e.preventDefault(); setPreview(false); }
   });
+  // 模擬の形の結果: Esc で設計に戻る（全画面表示中は、先に全画面だけを閉じる）
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && genShown && !state.preview && !e.defaultPrevented && !document.querySelector('dialog[open]')) { e.preventDefault(); leaveGenResult(); }
+  });
+  $('gen-back').addEventListener('click', leaveGenResult);
   fromMenu('undo', undo);
   fromMenu('redo', redo);
   fromMenu('menu-reset-view', () => viewer?.resetView());
   fromMenu('toggle-technical', () => { setTechnical(!state.technical); savePrefs(); });
+  fromMenu('menu-gen', () => gen?.open({ from: 'menu', input: $('prompt').value, hasAttachment: Boolean(state.attachment), lastUser: state.messages.findLast((m) => m.role === 'user')?.text ?? '' }));
   fromMenu('menu-rename', openRename);
   fromMenu('menu-new', newWork);
   $('reset-view').addEventListener('click', () => viewer?.resetView());
@@ -1977,7 +2050,7 @@ function bind() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
   window.addEventListener('resize', () => { fitTitle(); syncNoteMore(); });
   window.addEventListener('online', checkHealth);
-  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); }); // プレビュー版は通信を使わない
+  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); renderNote(); }); // プレビュー版は通信を使わない
   window.addEventListener('form-notice', (event) => toast(event.detail.text, event.detail.kind));
 
   // 数値を入力している行（項目名・入力欄・範囲の説明・スライダー）を、詳細シートの見えている範囲へ送る。
@@ -2017,6 +2090,19 @@ async function start() {
     onView: (view) => $('app').toggleAttribute('data-zoomed', view.zoom > 1.15),
   });
   bind();
+  gen = createGenSheet({
+    api,
+    isDevice: isDeviceStorage,
+    isBusy: () => state.busy,
+    showResult: enterGenResult,
+    back: leaveGenResult,
+    // 指示は入力欄に入れるだけで、自動では送らない。入力欄に下書きがあるときは上書きしない。
+    toInput: (text) => {
+      const field = $('prompt');
+      if (text && !field.value.trim()) { field.value = text; field.dispatchEvent(new Event('input')); }
+      field.focus();
+    },
+  });
   loadPrefs();
   setTechnical(state.technical);
   const restored = loadDraft();
@@ -2040,7 +2126,7 @@ async function start() {
     state: () => ({
       spec: structuredClone(state.spec), workId: state.work.id, dirty: isDirty(), versions: state.work.versions.length,
       online: state.online, busy: state.busy, mode: state.mode, tab: state.tab, technical: state.technical, preview: state.preview,
-      kernel: state.kernel, partId: state.partId, attached: Boolean(state.attachment),
+      kernel: state.kernel, partId: state.partId, attached: Boolean(state.attachment), undoCount: state.undo.length, redoCount: state.redo.length, gen: gen?.snapshot() ?? null, genResult: Boolean(genShown),
       quality: state.quality?.json === JSON.stringify(state.spec) ? state.quality.report.level : null,
     }),
     probe: () => viewer?.probe() ?? null,

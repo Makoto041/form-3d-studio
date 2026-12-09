@@ -6,6 +6,7 @@
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果）
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）
+//   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
 //   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
@@ -15,6 +16,12 @@ import { toGlb, toStl } from '../../shared/geometry/export.js';
 const ID = '([0-9a-f-]{36})';
 const TYPES = { stl: 'model/stl', glb: 'model/gltf-binary' };
 const MAX_BODY = 64 * 1024;
+// preview（表示専用）の上限。読み取りの上限（MESH_LIMITS.maxTriangles = 40 万面）とは別。
+// 応答は圧縮も条件付き取得も無い JSON で、同期で直列化する。実測（面がすべて別々の頂点の最悪形）では、
+// 40 万面で約 70MB・他の要求が約 0.7 秒止まる。15 万面（頂点 45 万）では約 26MB・約 0.4 秒。端末のメモリも考えてここで止める。
+// 間引き・丸めはしない（形状処理は増やさない）。書き出し（model.stl|glb）の判定はこの上限と無関係。
+export const PREVIEW_MAX_TRIANGLES = 150_000;
+export const PREVIEW_MAX_VERTICES = 450_000;
 const MAX_BODY_WITH_IMAGE = 1_800_000;
 
 function onlyKeys(body, keys) {
@@ -67,6 +74,31 @@ export function createGenApi({ jobs }) {
       const body = await readJson(MAX_BODY);
       onlyKeys(body, ['operations']);
       return { status: 200, json: { asset: jobs.setOperations(m[1], body.operations) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
+      // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。
+      const { asset, mesh, report } = jobs.build(m[1]);
+      // 上限は表示専用（書き出しの関門は別。表示できない大きさでも model.stl|glb は検査結果で別に判定される）。
+      if (mesh.f.length > PREVIEW_MAX_TRIANGLES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（面 ${mesh.f.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_TRIANGLES.toLocaleString('en-US')}）。`);
+      if (mesh.v.length > PREVIEW_MAX_VERTICES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（頂点 ${mesh.v.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_VERTICES.toLocaleString('en-US')}）。`);
+      const sized = report.sized === true;
+      return {
+        status: 200,
+        json: {
+          id: m[1],
+          displayOnly: true,
+          exportable: report.exportable,
+          sized,
+          // 大きさ未指定のメッシュの数値には単位が無い。mm と名乗れるのは、大きさ（scale）を指定済みのときだけ。
+          unit: sized ? 'mm' : null,
+          name: asset.name,
+          color: asset.color,
+          mock: asset.source.mock,
+          mesh: { v: mesh.v, f: mesh.f },
+          counts: { triangles: mesh.f.length, vertices: mesh.v.length },
+          report: { level: report.level, blocking: report.blocking, unverified: report.unverified },
+        },
+      };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
       const { asset, mesh, report } = jobs.build(m[1]);

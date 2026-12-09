@@ -27,7 +27,7 @@
     <button class="icon-button" id="open-menu" type="button" aria-label="メニュー" aria-haspopup="dialog" data-icon="more"></button>
   </header>
 
-  <section class="stage" aria-label="3D プレビュー">
+  <section class="stage" id="stage" aria-label="3D プレビュー">
     <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大、ダブルタップで視点を戻します。キーボードでは矢印キーで回転、＋ と − で拡大・縮小、0 で視点を戻します。"></canvas>
     <p class="stage-fallback" id="webgl-fallback" hidden>この端末では 3D 表示（WebGL）が使えません。寸法の編集と書き出しは使えます。</p>
     <p class="stage-fallback" id="stage-note" role="status" hidden></p>
@@ -36,6 +36,10 @@
       <p class="kicker"><span id="object-mark"></span><span id="version-mark"></span></p>
       <h1><button class="title" id="work-name" type="button"></button></h1>
       <p class="subtitle" id="subtitle"></p>
+      <!-- 模擬の形の結果を見ている間だけ出す（#app[data-gen]）。設計の表示（上の 3 つ・寸法の行）は隠し、同じ要素を書き換えない。 -->
+      <p class="kicker gen-only"><span class="gen-kicker-label">Preview</span><span class="badge mock" id="gen-badge">模擬</span></p>
+      <h1 class="gen-only gen-h1"><span class="title">模擬の形</span></h1>
+      <p class="subtitle gen-only" id="gen-subtitle"></p>
     </div>
     <!-- 初めて使うときだけ出す操作の手がかり。一度回すか拡大すると消え、以後は出さない。 -->
     <p class="hint" id="gesture-hint" aria-hidden="true" hidden></p>
@@ -44,6 +48,7 @@
       <div class="stage-info">
         <button class="note" id="quality-note" type="button" hidden></button>
         <p class="dims" id="spec-line"></p>
+        <p class="dims gen-only" id="gen-dims"><span class="badge mock gen-dims-badge">模擬</span><span id="gen-dims-text"></span></p>
       </div>
       <div class="stage-tools">
         <button class="icon-button" id="reset-view" type="button" aria-label="視点を戻す" data-icon="reset"></button>
@@ -122,6 +127,17 @@
       </section>
     </div>
   </section>
+
+  <!-- 模擬の形の結果を見ている間だけ、設計のドック（#studio）の代わりに出す。保存・書き出し・寸法の編集・送信は置かない。 -->
+  <section class="gen-dock" id="gen-dock" aria-label="模擬の形のプレビュー" hidden>
+    <div class="dock-head">
+      <h2 class="label">Preview</h2>
+      <button class="link" id="gen-detail" type="button" aria-haspopup="dialog">詳細</button>
+    </div>
+    <p class="note-text" id="gen-note" role="status"><span class="badge mock">模擬</span>決まった形を返す模擬です。指示は形に反映されません。</p>
+    <button class="primary wide" id="gen-back" type="button">設計に戻る</button>
+    <p class="gen-status-line" id="gen-dock-status"></p>
+  </section>
 </div>
 
 <!-- 保存と書き出しは 1 つの入口にまとめるが、シートの中では別の操作として分ける:
@@ -175,10 +191,50 @@
     <button class="row-button" id="toggle-technical" type="button" aria-pressed="false"><span><b>技術表示</b><small>造形範囲の方眼を表示</small></span><span class="row-state" id="technical-state">オフ</span></button>
   </div>
   <div class="rows">
+    <button class="row-button" id="menu-gen" type="button" aria-haspopup="dialog" hidden><span><b>生成方式の提案</b><small>この指示に合う作り方を確かめます</small></span></button>
+  </div>
+  <div class="rows">
     <button class="row-button" id="menu-rename" type="button">名前を変更</button>
     <button class="row-button" id="menu-new" type="button">新しい作品</button>
   </div>
   <p class="fine" id="ai-detail"></p>
+</dialog>
+
+<!-- 生成方式の提案: この指示をどの方式で作るかを確かめる（費用なし・外部へ送らない）。模擬の方式だけ、決まった形を表示できる（#gen-run）。 -->
+<dialog class="sheet" id="gen" aria-labelledby="gen-title" data-state="empty">
+  <header class="sheet-head">
+    <div><p class="label">Method</p><h2 id="gen-title" tabindex="-1">生成方式</h2></div>
+    <button class="icon-button" id="close-gen" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
+  <p class="sheet-target" id="gen-target" hidden></p>
+  <div class="gen-decision" id="gen-decision" aria-live="polite">
+    <p class="gen-degraded" id="gen-degraded" hidden></p>
+    <p class="gen-method" id="gen-method" hidden><b id="gen-method-name"></b><span class="badge mock" id="gen-method-mock" hidden>模擬</span></p>
+    <p class="gen-desc" id="gen-desc"></p>
+  </div>
+  <section class="gen-section" id="gen-reasons-box" hidden>
+    <h3>理由</h3>
+    <ul id="gen-reasons"></ul>
+  </section>
+  <p class="fine" id="gen-next" hidden></p>
+  <section class="gen-section" id="gen-detail-box" hidden>
+    <h3>この形について</h3>
+    <ul class="gen-list" id="gen-detail-list"></ul>
+  </section>
+  <p class="sheet-result" id="gen-status" role="status" tabindex="-1" hidden></p>
+  <button class="link" id="gen-cancel" type="button" hidden>待つのをやめる</button>
+  <button class="primary wide" id="gen-run" type="button" hidden></button>
+  <button class="quiet wide" id="gen-alt" type="button" hidden></button>
+  <p class="fine" id="gen-cost" hidden></p>
+  <section class="gen-section" id="gen-offers" hidden>
+    <h3>有料の方式</h3>
+    <ul class="gen-list" id="gen-offer-list"></ul>
+  </section>
+  <details class="gen-methods" id="gen-methods" hidden>
+    <summary>方式の一覧と利用可否</summary>
+    <ul class="gen-list" id="gen-method-list"></ul>
+  </details>
+  <p class="fine" id="gen-foot" hidden></p>
 </dialog>
 
 <!-- コレクションは独立した画面として開く（編集画面と並べない）。 -->

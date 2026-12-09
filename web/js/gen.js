@@ -1,0 +1,587 @@
+// 生成方式の提案と、模擬の形の生成・結果プレビュー（Issue #19）。
+//  - 提案（PR-A）: GET /api/gen/providers と POST /api/gen/plan だけ。承認（approval）も方式の指定（preference）も送らない。
+//  - 生成（PR-B）: POST /api/gen/jobs（{prompt, providerId, idempotencyKey} だけ。画像・approval は送らない）と、表示専用の GET /api/gen/assets/:id/preview。
+//    費用がかからず形を返す方式（canRun）だけ起動する。有料の方式・精密設計は画面から起動しない。
+//  - 設計（state.spec）・下書き・版・書き出しには触れない。結果は保存しない（state.gen は再読み込みで消える）。
+//  - 上半分は画面から切り離した純粋な関数（test/gen-view.test.js で確かめる）。下半分がシートの描画。
+//  - サーバー由来の文字列（label・reasons・message など）は、すべて textContent で入れる。
+import { ApiError } from './api-error.js';
+import { classifyIntent } from '../../shared/gen/intent.js';
+import { TIERS } from '../../shared/gen/providers.js';
+
+export const GEN_STATIC_NOTE = '生成方式の提案と自由造形の模擬は、サーバー版だけの機能です。';
+const NOT_FOUND_TEXT = 'このサーバーでは生成方式の提案を使えません。';
+const RUN_NOT_FOUND_TEXT = 'このサーバーでは模擬の形を作れません。'; // jobs・preview の 404（plan の 404 は上の文）
+const OFFLINE_TEXT = 'サーバーに接続できないため、方式を確かめられません。';
+const DESC = {
+  precision: '寸法を数値どおりに作る、いつもの作り方です。',
+  mock: '決まった形を返す模擬の方式です。指示の内容は形に反映されません。',
+  creative: '自由な形を作ります。大きさ（mm）は決まっていません。',
+};
+const NEXT_TEXT = 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。';
+const usd = (value) => `$${value.toFixed(2)}`;
+
+// ---------------------------------------------------------------- 純粋な関数
+
+/**
+ * 文脈リンク「方式を見る」を出すか。最新のメモが「変更なし」で、その指示が自由造形のとき（端末内の classifyIntent。通信しない）。
+ * オフライン・サーバーなしの版では出さない。
+ */
+export function genLinkOffered({ message, online, device }) {
+  if (!online || device) return false;
+  if (message?.kind !== 'unchanged' || typeof message.prompt !== 'string' || !message.prompt.trim()) return false;
+  return classifyIntent(message.prompt).need === 'freeform';
+}
+
+/**
+ * シートで評価する指示。文脈リンクから開いたときは、その指示（出所「直前の指示」）。
+ * メニューからは、入力欄に文字があればそれ（「入力欄の指示」。参考画像が添付されていれば hasImage）、無ければ直前の利用者の指示。どちらも無ければ null。
+ */
+export function pickTarget({ from, prompt = '', input = '', hasAttachment = false, lastUser = '' }) {
+  const clean = (text) => String(text ?? '').trim();
+  if (from === 'note') return clean(prompt) ? { prompt: clean(prompt), source: '直前の指示', hasImage: false } : null;
+  if (clean(input)) return { prompt: clean(input), source: '入力欄の指示', hasImage: hasAttachment === true };
+  if (clean(lastUser)) return { prompt: clean(lastUser), source: '直前の指示', hasImage: false };
+  return null;
+}
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isText = (value) => typeof value === 'string';
+
+/** /api/gen/plan の応答を、画面が使う形だけ確かめる。形が違えば null（信用しない）。 */
+export function readPlan(raw) {
+  if (!isObject(raw) || !isObject(raw.route) || !isObject(raw.route.decision) || !Array.isArray(raw.route.reasons) || !Array.isArray(raw.route.offers) || !Array.isArray(raw.providers)) return null;
+  const { decision } = raw.route;
+  if (!isText(decision.label) || !isText(decision.providerId) || !isText(decision.tier) || !isText(decision.output) || typeof decision.paid !== 'boolean' || typeof decision.mock !== 'boolean') return null;
+  if (!isText(raw.route.wanted) || !Object.hasOwn(TIERS, raw.route.wanted) || !Object.hasOwn(TIERS, decision.tier) || typeof raw.route.degraded !== 'boolean') return null;
+  if (!raw.route.reasons.every(isText)) return null;
+  for (const offer of raw.route.offers) {
+    if (!isObject(offer) || !isText(offer.label) || typeof offer.sendsDataOut !== 'boolean') return null;
+    if (offer.estimatedUsd !== null && typeof offer.estimatedUsd !== 'number') return null;
+    if (offer.blocked !== null && offer.blocked !== undefined && !(isObject(offer.blocked) && isText(offer.blocked.message))) return null;
+  }
+  for (const provider of raw.providers) {
+    if (!isObject(provider) || (provider.unavailableReason !== null && provider.unavailableReason !== undefined && !isText(provider.unavailableReason)) || !isText(provider.id) || !isText(provider.label) || typeof provider.available !== 'boolean' || typeof provider.paid !== 'boolean' || typeof provider.mock !== 'boolean') return null;
+  }
+  return raw;
+}
+
+/** 要求の番号。最新の要求だけを通し、閉じた後・指示が変わった後に届いた古い応答を捨てるために使う。 */
+export function latestOnly() {
+  let current = 0;
+  return {
+    begin: () => ++current, // 新しい要求の番号（それまでの番号は古くなる）
+    invalidate: () => { current++; }, // 進行中の要求をすべて古くする
+    isLatest: (id) => id === current,
+  };
+}
+
+/** 提案の結果から、画面に出す内容を決める。data-state・費用の行を出すか・各一覧の中身。 */
+export function planView(plan) {
+  const { route } = plan;
+  const { decision } = route;
+  const precision = decision.tier === 'precision';
+  const provider = plan.providers.find((p) => p.id === decision.providerId);
+  const state = route.degraded ? 'degraded' : precision ? 'precision' : decision.mock ? 'mock' : 'creative';
+  // 費用の行は値から作る（固定の文言にしない）。形を返す方式（mesh）で、費用がかからず、外部へ送らないときだけ。
+  // 精密設計の実体（/api/generate）は、実 API を有効にすると費用がかかり外部へ送るため、出さない。
+  const cost = decision.output === 'mesh' && decision.paid === false && provider?.sendsDataOut === false ? '費用はかかりません。外部へは送りません。' : null;
+  return {
+    state,
+    method: decision.label,
+    mock: decision.mock,
+    desc: precision ? DESC.precision : decision.mock ? DESC.mock : DESC.creative,
+    degraded: route.degraded ? `${TIERS[route.wanted].label}の代わりに、この方式を提案します。` : null,
+    reasons: route.reasons.slice(),
+    cost,
+    offers: route.offers.map((offer) => ({
+      label: offer.label,
+      sendsDataOut: offer.sendsDataOut,
+      estimate: typeof offer.estimatedUsd === 'number' ? `見積もり ${usd(offer.estimatedUsd)}` : '見積もり不明',
+      note: offer.blocked ? `利用不可: ${offer.blocked.message}` : '毎回の承認が必要なため、この画面からは使えません。',
+    })),
+    methods: plan.providers.map((p) => ({
+      label: p.label,
+      status: p.paid ? '有料・この画面からは使えません' : !p.available ? `利用不可: ${p.unavailableReason ?? '設定されていません。'}` : p.mock ? '使える・模擬' : '使える',
+    })),
+    foot: plan.intentBy === 'mock-rules' ? '方式の判定は、決まった規則による模擬です（AI は使っていません）。' : null,
+    // 模擬（降格して模擬に決まった場合を含む）と、降格して精密設計に倒れた場合は、次にできることを 1 行で示す。
+    next: decision.mock || (route.degraded && precision) ? NEXT_TEXT : null,
+    // 精密設計に決まったときは入力欄へ戻れる（指示は入れるだけで、自動では送らない）。模擬は入力欄へフォーカスするだけ。
+    action: precision ? { kind: 'input', label: '入力欄へ戻る' } : decision.mock ? { kind: 'focus', label: '入力欄へ' } : null,
+  };
+}
+
+/**
+ * plan の通信が失敗したときの状態。
+ *  - 通信の失敗・時間切れ → offline（もう一度試す） / 404 → unavailable
+ *  - 応答の形が違う・要求が不正 → failed（同じ指示では直らないので、再試行は出さない）
+ *  - それ以外（5xx・busy など一時的と見なせるもの）→ failed-retry（もう一度試す）
+ */
+export function failureView(error) {
+  const code = error instanceof ApiError ? error.code : 'unknown';
+  const message = error instanceof ApiError ? error.message : '';
+  if (code === 'offline' || code === 'timeout') return { state: 'offline', badge: '接続なし', text: OFFLINE_TEXT, action: { kind: 'retry', label: 'もう一度試す' } };
+  if (code === 'not_found') return { state: 'unavailable', badge: '利用不可', text: NOT_FOUND_TEXT, action: null };
+  const head = `方式を確かめられませんでした。${message}`.trim();
+  if (code === 'invalid_response' || code === 'invalid_request') return { state: 'failed', badge: '失敗', solid: true, text: `${head}\n入力欄の指示を変えて、もう一度開いてください。`, action: null };
+  return { state: 'failed-retry', badge: '失敗', solid: true, text: head, action: { kind: 'retry', label: 'もう一度試す' } };
+}
+
+// ---------------------------------------------------------------- 模擬の形の生成と結果（PR-B の純粋な関数）
+
+/** 生成を送ってよいか。費用がかからず（paid === false）、模擬（mock === true）で、形（mesh）を返す方式だけ。有料・精密設計・模擬でない方式は画面から起動しない。 */
+export function canRun(decision) {
+  return isObject(decision) && decision.paid === false && decision.mock === true && decision.output === 'mesh' && isText(decision.providerId) && decision.providerId !== '';
+}
+
+/** /api/gen/jobs に送る本体。この 3 項目だけ（参考画像 image・承認 approval・方式の指定 preference は、どんな入力でも載せない）。 */
+export function jobRequest({ prompt, providerId, idempotencyKey }) {
+  return { prompt, providerId, idempotencyKey };
+}
+
+/** 冪等キー（サーバーの規則: 8〜64 文字の英数字・ハイフン・下線）。 */
+export function newKey(random = (bytes) => crypto.getRandomValues(bytes)) {
+  const bytes = random(new Uint8Array(16));
+  return `g-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+// 失敗の分け方（ApiError.code と job.error.code）。
+//  same: 同じ冪等キーで再試行してよい / new: 同じキーでは前回の失敗が返るので新しいキー / none: 再試行させない / unavailable: 利用不可
+const SAME_KEY = new Set(['offline', 'timeout', 'busy', 'running']); // running: 同じキーの依頼がまだ処理中（同じキーで待てば結果が返る）
+const NEW_KEY = new Set(['gen_timeout', 'gen_failed', 'interrupted']);
+const NO_RETRY = new Set(['invalid_output', 'invalid_request', 'unknown_provider', 'idempotency_conflict', 'invalid_response', 'invalid_preview', 'preview_too_large', 'asset_broken']);
+const UNAVAILABLE = new Set(['provider_unavailable', 'approval_required', 'not_found']);
+
+/**
+ * @param {string} code
+ * @param {{fromJob?: boolean}} [origin] fromJob: 失敗した job（job.status === 'failed'）の code。同じキーでは前回の失敗が返るので、知らない code は新しいキー
+ * @returns {'same' | 'new' | 'none' | 'unavailable'} 知らない code は、HTTP エラー由来なら 'same'（同じキーなら、サーバーに届いていても結果をそのまま返すだけで、二重には作らない）、失敗した job 由来なら 'new'
+ */
+export function retryKind(code, { fromJob = false } = {}) {
+  if (typeof code === 'string') {
+    if (SAME_KEY.has(code)) return 'same';
+    if (NEW_KEY.has(code)) return 'new';
+    if (NO_RETRY.has(code)) return 'none';
+    if (UNAVAILABLE.has(code) || code.startsWith('over_')) return 'unavailable';
+  }
+  return fromJob ? 'new' : 'same';
+}
+
+/** 失敗のあとに、次の試行で使う冪等キー。同じキーで再試行できる失敗だけ引き継ぎ、それ以外は null（次は新しいキーを作る）。 */
+export function keyAfterFailure(code, key, origin) {
+  return retryKind(code, origin) === 'same' ? key : null;
+}
+
+const RUNNING_TEXT = 'まだ作っています。少し待ってから、もう一度押してください。';
+const BUSY_TEXT = '前の生成が終わっていません。少し待ってから、もう一度押してください。';
+const REDO_TEXT = '方式の提案からやり直してください。';
+
+/** 生成（jobs・preview）の失敗の表示。retry: 再試行のキー（'same' | 'new'）。無ければ再試行のボタンを出さない。 */
+export function runFailureView(code, message = '', origin) {
+  const kind = retryKind(code, origin);
+  const detail = String(message ?? '').trim();
+  if (kind === 'unavailable') return { state: 'unavailable', badge: '利用不可', solid: false, text: code === 'not_found' ? RUN_NOT_FOUND_TEXT : `この方式は使えません。${detail}`.trim(), retry: null };
+  if (kind === 'none') return { state: 'failed', badge: '失敗', solid: true, text: `形を作れませんでした。${detail}\n${REDO_TEXT}`, retry: null };
+  const text = code === 'busy' ? BUSY_TEXT : code === 'running' ? RUNNING_TEXT : code === 'offline' ? 'サーバーに接続できないため、形を作れませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : `形を作れませんでした。${detail}`.trim();
+  return { state: 'failed-retry', badge: '失敗', solid: true, text, retry: kind };
+}
+
+/** #gen-run の文字。待機中は経過が 3 秒を過ぎたら「（n 秒）」を足す。 */
+export function runLabel({ running = false, seconds = 0, failed = false, shown = false }) {
+  if (running) return `模擬の形を作っています…${seconds >= 3 ? `（${Math.floor(seconds)} 秒）` : ''}`;
+  if (failed) return 'もう一度';
+  return shown ? 'もう一度表示' : '模擬の形を表示';
+}
+
+/** 「待つのをやめる」を出す経過秒（10 秒を過ぎたら）。 */
+export const CANCEL_AFTER_SECONDS = 10;
+
+/** jobs の応答を確かめる。形が違えば null。成功は assetId（URL に入れるので UUID の形だけ通す）と、詳細に使う任意の項目を返す。 */
+export function readJob(raw) {
+  if (!isObject(raw) || !isObject(raw.job)) return null;
+  const { job } = raw;
+  if (job.status === 'running') return { status: 'running' }; // 同じキーの依頼がまだ処理中（サーバーの冪等の経路）
+  if (job.status === 'failed') {
+    if (!isObject(job.error) || !isText(job.error.code) || !isText(job.error.message)) return null;
+    return { status: 'failed', error: { code: job.error.code, message: job.error.message } };
+  }
+  if (job.status !== 'succeeded' || !isText(job.assetId) || !/^[0-9a-f-]{36}$/.test(job.assetId)) return null;
+  if (job.note !== null && job.note !== undefined && !isText(job.note)) return null;
+  // 詳細に使う項目は任意（足りなければ、その行を出さない）。ここでは表示用の文字と数だけを拾う。
+  const report = isObject(raw.asset) && isObject(raw.asset.report) ? raw.asset.report : null;
+  const components = Number.isInteger(report?.metrics?.components) ? report.metrics.components : null;
+  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components };
+}
+
+/** 表示専用のメッシュの上限（server/gen/api.js の PREVIEW_MAX_* と同じ。応答側が守るが、画面側でも確かめる）。 */
+export const PREVIEW_LIMITS = { triangles: 150_000, vertices: 450_000, coordinate: 1e6 };
+const PREVIEW_KEYS = ['id', 'displayOnly', 'exportable', 'sized', 'unit', 'name', 'color', 'mock', 'mesh', 'counts', 'report'];
+const onlyKeys = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
+const isTextList = (value) => Array.isArray(value) && value.every(isText);
+
+/**
+ * /api/gen/assets/:id/preview の応答を、viewer.setMesh に渡す前に確かめる（AI・外部から来たデータは信用しない）。
+ * 頂点は有限な数 3 つ、面は範囲内の整数の添字 3 つ。件数は counts と一致し、上限以内。displayOnly が true でなければ描かない。
+ * @returns {{ok: true, preview: object} | {ok: false, reason: string}}
+ */
+export function validatePreview(raw) {
+  const bad = (reason) => ({ ok: false, reason });
+  if (!isObject(raw)) return bad('応答が object ではありません');
+  if (!onlyKeys(raw, PREVIEW_KEYS)) return bad('未知の項目があります');
+  if (raw.displayOnly !== true) return bad('表示専用の応答ではありません');
+  if (!isText(raw.id) || !/^[0-9a-f-]{36}$/.test(raw.id)) return bad('id が不正です');
+  if (typeof raw.exportable !== 'boolean' || typeof raw.sized !== 'boolean' || typeof raw.mock !== 'boolean') return bad('真偽値の項目が不正です');
+  if (raw.unit !== null && raw.unit !== 'mm') return bad('unit が不正です');
+  if ((raw.unit === 'mm') !== raw.sized) return bad('sized と unit が食い違っています');
+  if (!isText(raw.name) || !isText(raw.color) || !/^#[0-9a-fA-F]{6}$/.test(raw.color)) return bad('名前または色が不正です');
+  if (!isObject(raw.report) || !onlyKeys(raw.report, ['level', 'blocking', 'unverified']) || !isText(raw.report.level) || !isTextList(raw.report.blocking) || !isTextList(raw.report.unverified)) return bad('report が不正です');
+  const { mesh, counts } = raw;
+  if (!isObject(mesh) || !onlyKeys(mesh, ['v', 'f']) || !Array.isArray(mesh.v) || !Array.isArray(mesh.f)) return bad('mesh が不正です');
+  if (!isObject(counts) || !onlyKeys(counts, ['triangles', 'vertices'])) return bad('counts が不正です');
+  const { v, f } = mesh;
+  if (!v.length || !f.length) return bad('形が空です');
+  if (v.length > PREVIEW_LIMITS.vertices || f.length > PREVIEW_LIMITS.triangles) return bad('件数が上限を超えています');
+  if (counts.triangles !== f.length || counts.vertices !== v.length) return bad('counts と実際の件数が違います');
+  const limit = PREVIEW_LIMITS.coordinate;
+  for (const point of v) {
+    if (!Array.isArray(point) || point.length !== 3) return bad('頂点が 3 つの数ではありません');
+    for (const x of point) if (typeof x !== 'number' || !Number.isFinite(x) || Math.abs(x) > limit) return bad('頂点に有限でない数・範囲外の数があります');
+  }
+  for (const face of f) {
+    if (!Array.isArray(face) || face.length !== 3) return bad('面が 3 つの添字ではありません');
+    for (const i of face) if (!Number.isInteger(i) || i < 0 || i >= v.length) return bad('面の添字が範囲外です');
+  }
+  return { ok: true, preview: { id: raw.id, name: raw.name, color: raw.color, mock: raw.mock, sized: raw.sized, unit: raw.unit, exportable: raw.exportable, mesh: { v, f }, counts: { triangles: f.length, vertices: v.length }, report: { level: raw.report.level, blocking: raw.report.blocking.slice(), unverified: raw.report.unverified.slice() } } };
+}
+
+/** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
+export function stageSubtitle(prompt) {
+  const chars = Array.from(String(prompt ?? '').replace(/\s+/g, ' ').trim());
+  return `指示: ${chars.slice(0, 24).join('')}${chars.length > 24 ? '…' : ''}・内容は形に反映されていません`;
+}
+
+/** 背の低い画面（肝心の部分が切れる幅）で使う短い副題。 */
+export const STAGE_SUBTITLE_SHORT = '指示は形に反映されていません';
+
+/** ステージの寸法の行。大きさ未指定の形に mm を出さない（座標から寸法を計算しない）。 */
+export function sizeLine(preview) {
+  return preview.sized ? '大きさ指定済み（mm）' : '大きさ未指定（単位なし）';
+}
+
+/** ドックの状態の行。保存・書き出しできないことを文字で伝える（押せない灰色のボタンは置かない）。 */
+export function dockStatusParts(preview) {
+  return ['この形は保存・書き出しできません', preview.sized ? null : '大きさ未指定'].filter(Boolean);
+}
+export function dockStatus(preview) {
+  return dockStatusParts(preview).join(' · ');
+}
+
+// 書き出せない理由（report.blocking のコード）の、この画面での言い方。サーバーの文はそのまま出さない（この画面でできない操作の指示が混ざるため）。
+const BLOCKING_TEXT = { unsized: '大きさ（mm）が決まっていません' };
+const BLOCKING_OTHER = '書き出せない理由があります';
+export function blockingText(codes) {
+  return [...new Set(codes.map((code) => (Object.hasOwn(BLOCKING_TEXT, code) ? BLOCKING_TEXT[code] : BLOCKING_OTHER)))].join('・');
+}
+
+/** 詳細（#gen の result の状態）に出す行。 */
+export function resultDetail({ method, note, preview, job }) {
+  const blocked = preview.report.blocking.length ? `（${blockingText(preview.report.blocking)}）` : '';
+  return [
+    `方式: ${method}`,
+    note ? `メモ: ${note}` : null,
+    `大きさ: ${preview.sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
+    `書き出し: ${preview.exportable ? 'この画面からは行いません' : `できません${blocked}`}`,
+    preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
+    `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
+    '検査は基本的なもので、印刷できることを保証しません。',
+  ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- シートの描画
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) if (value !== undefined && value !== null && value !== false) node.setAttribute(key, value === true ? '' : value);
+  node.append(...children.filter((child) => child !== null && child !== undefined && child !== ''));
+  return node;
+}
+
+const BUSY_AI_TEXT = 'AI の返答を待っています。終わってから表示できます。';
+const CANCEL_NOTE = 'サーバー側の処理は止まりません。もう一度押すと、続きの結果を受け取ります。';
+
+/**
+ * @param {object} deps
+ * @param {{genPlan?: Function, genJob?: Function, genPreview?: Function}} deps.api
+ * @param {() => boolean} deps.isDevice サーバーの無い版（端末内モック）か
+ * @param {(text: string) => void} deps.toInput 入力欄へ戻る（text があり入力欄が空のときだけ指示を入れ、フォーカスする。送らない）
+ * @param {() => boolean} deps.isBusy AI の返答を待っているか（待っている間は生成を始めない）
+ * @param {(shown: object) => void} deps.showResult 結果の表示へ入る（設計には触れず、ステージとドックだけを切り替える）
+ * @param {() => void} deps.back 設計に戻る
+ */
+export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, showResult = () => {}, back = () => {} }) {
+  const root = $('gen');
+  const requests = latestOnly(); // 閉じた後・指示が変わった後に届いた古い応答を捨てる
+  let abort = null;
+  let target = null;
+  let action = null;
+  let fromNote = false; // 文脈リンクから開いた（その指示はすでに入力欄に送られて「変更なし」になっている）
+  let openedBy = null; // 'note' | 'menu'（設計に戻るとき、フォーカスを返す先）
+  // 提案と生成の状態。保存しない（再読み込みで消える）。設計（state.spec）には触れない。
+  let plan = null;
+  let view = null;
+  let attempt = null; // { prompt, providerId, key }: 同じ指示・方式の間だけ冪等キーを引き継ぐ
+  let shown = null; // 直近に表示した結果 { prompt, providerId, source, method, note, preview, job, opener }
+  let phase = 'idle'; // 'idle' | 'running'
+  let lastFailure = null;
+  let settled = null; // 再試行なしの失敗（{ prompt, providerId, failure }）。同じ指示・同じ方式の間は、開き直しても同じ失敗を見せる（指示か方式が変われば解く）
+  let idleNote = false;
+  let lastBusy = false;
+  let startedAt = 0;
+  let timer = 0;
+
+  const elapsed = () => (Date.now() - startedAt) / 1000;
+
+  function setAction(next) {
+    action = next;
+    const button = $('gen-alt');
+    button.hidden = !next;
+    button.textContent = next?.label ?? '';
+  }
+
+  function paint({ state, view: shownView = null, notice = null, run = null, detail = null, action: next }) {
+    const active = document.activeElement;
+    root.dataset.state = state;
+    const t = target;
+    $('gen-target').hidden = !t;
+    if (t) {
+      const quoted = el('b', { title: t.prompt }, `「${t.prompt}」`);
+      $('gen-target').replaceChildren(quoted, el('span', {}, t.source), t.hasImage ? el('span', {}, '参考画像は送りません') : '');
+    }
+    const decision = $('gen-decision');
+    const loading = state === 'loading';
+    if (loading || state === 'running') decision.setAttribute('aria-busy', 'true'); else decision.removeAttribute('aria-busy');
+    decision.hidden = !(loading || shownView);
+    $('gen-next').hidden = !shownView?.next;
+    $('gen-next').textContent = shownView?.next ?? '';
+    $('gen-degraded').hidden = !shownView?.degraded;
+    $('gen-degraded').textContent = shownView?.degraded ?? '';
+    $('gen-method').hidden = !shownView;
+    $('gen-method-name').textContent = shownView?.method ?? '';
+    $('gen-method-mock').hidden = !shownView?.mock;
+    $('gen-desc').textContent = loading ? '方式を確かめています…' : shownView?.desc ?? '';
+    $('gen-reasons-box').hidden = !shownView?.reasons.length;
+    $('gen-reasons').replaceChildren(...(shownView?.reasons ?? []).map((reason) => el('li', {}, reason)));
+    $('gen-cost').hidden = !shownView?.cost;
+    $('gen-cost').textContent = shownView?.cost ?? '';
+    $('gen-offers').hidden = !shownView?.offers.length;
+    $('gen-offer-list').replaceChildren(...(shownView?.offers ?? []).map((offer) => el('li', {},
+      el('p', {}, el('b', {}, offer.label), el('span', { class: 'badge' }, '有料'), offer.sendsDataOut ? el('span', {}, '外部へ送信') : '', el('span', {}, offer.estimate)),
+      el('p', { class: 'fine' }, offer.note))));
+    $('gen-methods').hidden = !shownView?.methods.length;
+    $('gen-method-list').replaceChildren(...(shownView?.methods ?? []).map((m) => el('li', {}, el('b', {}, m.label), el('span', {}, m.status))));
+    $('gen-detail-box').hidden = !detail;
+    $('gen-detail-list').replaceChildren(...(detail ?? []).map((line) => el('li', {}, line)));
+    const status = $('gen-status');
+    status.hidden = !notice;
+    status.setAttribute('role', /^(failed|offline|unavailable)/.test(state) ? 'alert' : 'status');
+    status.replaceChildren(...(notice ? [notice.badge ? el('span', { class: notice.solid ? 'badge solid' : 'badge' }, notice.badge) : '', notice.text].filter(Boolean) : []));
+    const button = $('gen-run');
+    button.hidden = !run;
+    button.textContent = run?.label ?? '';
+    if (run?.disabled) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled'); // disabled にはしない（フォーカスを失わないため）
+    $('gen-cancel').hidden = !run?.cancel;
+    $('gen-foot').hidden = !shownView?.foot;
+    $('gen-foot').textContent = shownView?.foot ?? '';
+    setAction(next !== undefined ? next : notice?.action ?? shownView?.action ?? null);
+    // 押していた要素が消えたら、フォーカスが body に落ちないよう、読み上げる通知（無ければ見出し）へ移す。消えなかったときは何もしない。
+    if (root.open && active && active !== document.body && root.contains(active) && !active.getClientRects().length) {
+      ($('gen-status').hidden ? $('gen-title') : $('gen-status')).focus({ preventScroll: true });
+    }
+  }
+
+  /** 提案・待機・失敗・利用不可・AI 待ちを、いまの記憶から描き直す。 */
+  function show() {
+    if (!plan || !view) return;
+    lastBusy = isBusy();
+    const decision = plan.route.decision;
+    const runnable = canRun(decision);
+    if (phase === 'running') {
+      const seconds = elapsed();
+      paint({ state: 'running', view, run: { label: runLabel({ running: true, seconds }), disabled: true, cancel: seconds >= CANCEL_AFTER_SECONDS }, action: null });
+      return;
+    }
+    if (settled && (settled.prompt !== target?.prompt || settled.providerId !== decision.providerId)) settled = null; // 指示か方式が変わったら解く
+    if (!lastFailure && runnable && settled) lastFailure = settled.failure;
+    const retryable = runnable && (!lastFailure || lastFailure.retry);
+    if (retryable && lastBusy) {
+      paint({ state: 'busy-ai', view, notice: { badge: null, text: BUSY_AI_TEXT }, action: null });
+    } else if (lastFailure) {
+      // 再試行のない失敗（failed）は、押せるものが無いまま残さない。静かな「閉じる」を出す。
+      paint({ state: lastFailure.state, view, notice: lastFailure, run: lastFailure.retry ? { label: runLabel({ failed: true }) } : null, action: lastFailure.state === 'failed' ? { kind: 'close', label: '閉じる' } : null });
+    } else if (runnable) {
+      const done = shown?.prompt === target.prompt && shown?.providerId === decision.providerId;
+      paint({ state: view.state, view, notice: idleNote ? { badge: null, text: CANCEL_NOTE } : null, run: { label: runLabel({ shown: done }) }, action: null });
+    } else {
+      paint({ state: view.state, view });
+    }
+  }
+
+  function stopTimer() {
+    clearInterval(timer);
+    timer = 0;
+  }
+
+  async function load() {
+    const id = requests.begin();
+    abort?.abort();
+    abort = new AbortController();
+    plan = null;
+    view = null;
+    paint({ state: 'loading' });
+    try {
+      const next = readPlan(await api.genPlan({ prompt: target.prompt, hasImage: target.hasImage }, abort.signal));
+      if (!requests.isLatest(id)) return;
+      if (!next) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      plan = next;
+      view = planView(next);
+      show();
+    } catch (error) {
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
+      const failure = failureView(error);
+      paint({ state: failure.state, notice: failure });
+    }
+  }
+
+  /** 模擬の形を作って表示する。送るのは費用がかからず形を返す方式（canRun）だけ。 */
+  async function run() {
+    if (phase === 'running' || !plan || !view || !target) return;
+    const { decision } = plan.route;
+    if (!canRun(decision) || isBusy() || typeof api.genJob !== 'function' || typeof api.genPreview !== 'function') return;
+    const { prompt } = target;
+    if (shown?.prompt === prompt && shown?.providerId === decision.providerId) { // 同じキーなので、作り直さずに表示する
+      shown.opener = openedBy; // 今回開いた要素へ戻す
+      root.close();
+      showResult(shown);
+      return;
+    }
+    if (attempt?.prompt !== prompt || attempt?.providerId !== decision.providerId) attempt = { prompt, providerId: decision.providerId, key: newKey() };
+    else if (!attempt.key) attempt.key = newKey();
+    const id = requests.begin();
+    abort?.abort();
+    abort = new AbortController();
+    phase = 'running';
+    lastFailure = null;
+    idleNote = false;
+    startedAt = Date.now();
+    stopTimer();
+    timer = setInterval(() => {
+      if (phase !== 'running') return;
+      const seconds = elapsed();
+      $('gen-run').textContent = runLabel({ running: true, seconds });
+      if (seconds >= CANCEL_AFTER_SECONDS && $('gen-cancel').hidden) show();
+    }, 1000);
+    show();
+    let fromJob = false; // 失敗した job 由来の code か（HTTP エラー由来と、知らない code の扱いが違う）
+    try {
+      const job = readJob(await api.genJob(jobRequest({ prompt, providerId: decision.providerId, idempotencyKey: attempt.key }), abort.signal));
+      if (!requests.isLatest(id)) return;
+      if (!job) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      if (job.status === 'running') throw new ApiError('running', RUNNING_TEXT); // 同じキーの依頼がまだ処理中: 同じキーで待つ
+      if (job.status === 'failed') { fromJob = true; throw new ApiError(job.error.code, job.error.message); }
+      const checked = validatePreview(await api.genPreview(job.assetId, abort.signal));
+      if (!requests.isLatest(id)) return;
+      // 渡す前に形を確かめる。おかしければ描かず、失敗として表示する。
+      if (!checked.ok) throw new ApiError('invalid_preview', `形のデータが想定と違うため、表示しません。（${checked.reason}）`);
+      if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
+      stopTimer();
+      phase = 'idle';
+      shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy };
+      root.close();
+      showResult(shown);
+    } catch (error) {
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
+      if (!(error instanceof ApiError)) console.error(error);
+      const code = error instanceof ApiError ? error.code : 'unknown';
+      stopTimer();
+      phase = 'idle';
+      const origin = { fromJob };
+      attempt.key = keyAfterFailure(code, attempt.key, origin);
+      lastFailure = runFailureView(code, error instanceof ApiError ? error.message : '', origin);
+      settled = lastFailure.state === 'failed' ? { prompt, providerId: decision.providerId, failure: lastFailure } : null;
+      show();
+    }
+  }
+
+  /** 待つのをやめる。サーバー側の処理は止まらない（同じキーで再試行すれば、結果をそのまま返す）。 */
+  function giveUp() {
+    if (phase !== 'running') return;
+    requests.invalidate();
+    abort?.abort();
+    stopTimer();
+    phase = 'idle';
+    idleNote = true;
+    show();
+  }
+
+  function open(source) {
+    if (isDevice() || typeof api.genPlan !== 'function') return;
+    requests.invalidate(); // 前の指示への応答は捨てる
+    abort?.abort();
+    stopTimer();
+    phase = 'idle';
+    lastFailure = null;
+    idleNote = false;
+    $('gen-methods').open = false;
+    if (source?.from === 'result') { // プレビューの「詳細」
+      if (!shown) return;
+      target = { prompt: shown.prompt, source: shown.source, hasImage: false };
+      fromNote = false;
+      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job }), action: { kind: 'back', label: '設計に戻る' } });
+      if (!root.open) root.showModal();
+      $('gen-title').focus({ preventScroll: true });
+      return;
+    }
+    openedBy = source?.from === 'note' ? 'note' : 'menu';
+    target = pickTarget(source);
+    plan = null;
+    view = null;
+    fromNote = source?.from === 'note';
+    if (target) {
+      paint({ state: 'loading' });
+    } else {
+      paint({ state: 'empty', notice: { badge: null, text: '作りたいものを入力欄に書いてから開いてください。', action: { kind: 'input', label: '入力欄へ' } } });
+    }
+    if (!root.open) root.showModal();
+    $('gen-title').focus({ preventScroll: true });
+    if (target) load();
+  }
+
+  $('close-gen').addEventListener('click', () => root.close());
+  root.addEventListener('close', () => { requests.invalidate(); abort?.abort(); stopTimer(); phase = 'idle'; });
+  $('gen-run').addEventListener('click', () => { if ($('gen-run').getAttribute('aria-disabled') !== 'true') run(); });
+  $('gen-cancel').addEventListener('click', giveUp);
+  $('gen-alt').addEventListener('click', () => {
+    if (action?.kind === 'retry') { load(); return; }
+    if (action?.kind === 'close') { root.close(); return; }
+    if (action?.kind === 'back') { root.close(); back(); return; }
+    if (action?.kind !== 'input' && action?.kind !== 'focus') return;
+    // 文脈リンクから開いたときは、その指示がすでに「変更なし」になっているので入力欄には入れず、フォーカスだけ移す。
+    const text = action.kind === 'input' && !fromNote ? target?.prompt ?? '' : '';
+    root.close();
+    toInput(text);
+  });
+  $('gen-detail').addEventListener('click', () => open({ from: 'result' }));
+
+  return {
+    open,
+    /** AI の返答待ちが変わったとき（開いている間だけ描き直す）。 */
+    refresh() {
+      if (root.open && phase === 'idle' && root.dataset.state !== 'result' && isBusy() !== lastBusy) show();
+    },
+    /** テスト・診断用（保存はしない）。 */
+    snapshot: () => ({ phase, hasResult: shown !== null, openedBy }),
+  };
+}

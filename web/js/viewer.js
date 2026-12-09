@@ -462,6 +462,11 @@ export function createViewer(canvas, { onUnavailable = () => {}, onView = () => 
       upload();
       requestDraw();
     },
+    /** 描いている形を消す（設計の形がまだ無いときに、前の形を残さないため）。 */
+    clearMesh() {
+      current = null;
+      requestDraw();
+    },
     setColor(colorHex) {
       if (!current) return;
       current.color = hexToRgb(colorHex);

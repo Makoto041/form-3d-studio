@@ -20,7 +20,10 @@
 
 ## 開発コマンドと構成（実装済み）
 - `npm start`（モックで起動）/ `npm test` / `npm run build` は依存インストール不要。`npm ci && npm run e2e` で iPhone 相当画面の通しテスト、`npm run shots` で UI レビュー用の画像（模擬）を撮る。
-- `shared/` は形状エンジン・設計スキーマ・検証・STL/GLB・モック解釈（ブラウザとサーバーで共用）、`server/` は API・SQLite・予算・プロバイダー、`web/` は PWA。
+- `shared/` は形状エンジン・設計スキーマ・検証・STL/GLB/3MF・モック解釈（ブラウザとサーバーで共用）、`server/` は API・SQLite・予算・プロバイダー、`web/` は PWA。
+- 設計データは 2 形式: 旧形式（version 1、`shared/spec.js` と `shared/shapes/`）と設計モデル（version 2、`shared/model/`）。画面とサーバーは `shared/design.js` の窓口を通す。形状カーネル（Manifold WASM）は `shared/vendor/manifold/` に同梱し、依存インストールなしで動く。
+- AI は設計全体ではなく変更操作（プラン）を返し、適用は `shared/model/plan.js` の決定論的なコードが行う。語彙の単一の情報源は `shared/model/schema.js`。
+- 現在の到達点（実装済み・検証済み・未検証・環境待ち）は PROJECT_STATUS.md。
 - 設計の理由は docs/architecture.md、デプロイと実 API の有効化手順・未検証チェックリストは docs/deploy.md。
 
 ## 受入条件

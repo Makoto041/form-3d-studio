@@ -6,20 +6,28 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { AppError } from './errors.js';
 import { costUsd } from './budget.js';
-import { NAME_MAX, PROMPT_MAX, buildMesh, normalizeSpec, validateSpec } from '../shared/spec.js';
+import { readImage } from './image.js';
+import { NAME_MAX, PROMPT_MAX } from '../shared/spec.js';
+import { composeReply } from '../shared/assistant.js';
+import { buildDesign, checkDesign, isModel, normalizeDesign, reportDesign, validateDesign } from '../shared/design.js';
 import { inspectMesh } from '../shared/geometry/inspect.js';
 import { toGlb, toStl } from '../shared/geometry/export.js';
+import { to3mf } from '../shared/geometry/threemf.js';
+import { loadKernel } from '../shared/kernel.js';
+import { applyPlan } from '../shared/model/plan.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATIC_ROOTS = [['/shared/', path.join(ROOT, 'shared')], ['/', path.join(ROOT, 'web')]];
 const MAX_BODY = 64 * 1024;
+const MAX_BODY_WITH_IMAGE = 1_800_000; // 参考画像（base64）を含む生成リクエストの上限
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
+  '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.wasm': 'application/wasm',
 };
+// script-src の 'wasm-unsafe-eval' は、同梱した形状カーネル（WebAssembly）のコンパイルだけを許可する。eval や外部スクリプトは許可しない。
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -42,6 +50,8 @@ async function listFiles(dir, prefix) {
 async function buildServiceWorker() {
   const files = [];
   for (const [prefix, dir] of STATIC_ROOTS) files.push(...await listFiles(dir, prefix));
+  // 配信しない種類のファイル（ライセンス文書など）を事前キャッシュに入れると、1 件の 404 で全体の登録が失敗する。
+  for (let i = files.length - 1; i >= 0; i--) if (!TYPES[path.extname(files[i][1])]) files.splice(i, 1);
   files.sort((a, b) => a[0].localeCompare(b[0]));
   const hash = createHash('sha256');
   for (const [url, full] of files) hash.update(url).update(await fs.readFile(full));
@@ -83,7 +93,7 @@ function sendJson(res, status, data) {
   send(res, status, JSON.stringify(data), { 'Content-Type': TYPES['.json'] });
 }
 
-async function readJson(req) {
+async function readJson(req, limit = MAX_BODY) {
   if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) {
     throw new AppError(415, 'unsupported_media_type', 'Content-Type は application/json である必要があります。');
   }
@@ -91,7 +101,7 @@ async function readJson(req) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY) throw new AppError(413, 'payload_too_large', 'リクエストが大きすぎます。');
+    if (size > limit) throw new AppError(413, 'payload_too_large', 'リクエストが大きすぎます。');
     chunks.push(chunk);
   }
   try {
@@ -110,7 +120,7 @@ function onlyKeys(body, keys) {
 }
 
 function requireSpec(input) {
-  const result = validateSpec(input);
+  const result = validateDesign(input);
   if (!result.ok) {
     throw new AppError(400, 'invalid_spec', '設計データが不正です: ' + result.errors.map((e) => `${e.path} ${e.message}`).join(' '), { errors: result.errors });
   }
@@ -127,7 +137,9 @@ function versionInput(body) {
   onlyKeys(body, ['spec', 'source', 'prompt', 'reply']);
   if (!SOURCES.includes(body.source)) throw new AppError(400, 'invalid_request', `source は ${SOURCES.join(' / ')} のいずれかです。`);
   const spec = requireSpec(body.spec);
-  if (!inspectMesh(buildMesh(spec, 'preview')).valid) throw new AppError(400, 'invalid_spec', 'この設計からは正しいメッシュを生成できません。');
+  // 保存の入口では、実際に書き出す解像度でも組み立てて確かめる（表示では成立し、出力で破綻する設計を保存させない）。
+  const problem = checkDesign(spec, { thorough: true });
+  if (problem) throw new AppError(400, 'invalid_spec', problem);
   return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000) };
 }
 
@@ -136,6 +148,7 @@ function versionInput(body) {
  *          provider: object, providerReason: string, log?: (entry: object) => void}} deps
  */
 export async function createApp({ config, works, budget, provider, providerReason, log = () => {} }) {
+  await loadKernel(); // 穴・仕切り・部品の実測に使う形状カーネル（同梱の WASM）。以降の形状処理は同期で呼べる
   const serviceWorker = await buildServiceWorker();
   const allowedHosts = new Set(['localhost', '127.0.0.1', '[::1]', ...config.allowedHosts]);
   let generating = false;
@@ -162,15 +175,16 @@ export async function createApp({ config, works, budget, provider, providerReaso
   }
 
   async function generate(body) {
-    onlyKeys(body, ['prompt', 'spec']);
+    onlyKeys(body, ['prompt', 'spec', 'image']);
     if (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > PROMPT_MAX) {
       throw new AppError(400, 'invalid_request', `指示は 1〜${PROMPT_MAX} 文字で入力してください。`);
     }
     const current = body.spec === undefined || body.spec === null ? null : requireSpec(body.spec);
+    const image = readImage(body.image);
     if (generating) throw new AppError(429, 'busy', '前の生成が終わっていません。少し待ってください。');
     generating = true;
     try {
-      const worstCase = provider.billable ? provider.worstCaseUsd(current) : 0;
+      const worstCase = provider.billable ? provider.worstCaseUsd(current, image) : 0;
       const price = provider.billable ? config.ai.price : null;
       const base = { provider: provider.name, model: provider.model };
       // 課金される呼び出しは、送信する前に最大コストを予約として書き込む（上限の確認と同じトランザクション）。
@@ -179,7 +193,7 @@ export async function createApp({ config, works, budget, provider, providerReaso
       const settle = (entry) => (reservation === null ? budget.record({ ...base, ...entry }) : budget.settle(reservation, entry));
       let result;
       try {
-        result = await provider.generate({ prompt: body.prompt.trim(), spec: current });
+        result = await provider.generate({ prompt: body.prompt.trim(), spec: current, image });
       } catch (error) {
         const extra = error instanceof AppError ? error.extra : {};
         if (extra.usage) settle({ ...extra.usage, costUsd: costUsd(extra.usage, price), status: error.code });
@@ -192,18 +206,40 @@ export async function createApp({ config, works, budget, provider, providerReaso
       settle({ ...result.usage, costUsd: cost, status: 'ok' });
 
       // プロバイダーの出力は信頼しない。構造を厳格に検証し、実際にメッシュが成立することまで確認する。
-      const normalized = normalizeSpec(result.spec);
-      if (!normalized.ok || typeof result.reply !== 'string') {
-        throw new AppError(502, 'ai_invalid_output', 'AI の出力が仕様に合いませんでした。現在の形は変更していません。');
+      const invalid = (detail) => new AppError(502, 'ai_invalid_output', `AI の出力が仕様に合いませんでした。現在の形は変更していません。${detail ? `（${detail}）` : ''}`);
+      if (typeof result.reply !== 'string') throw invalid();
+      let candidate = result.spec;
+      let reply = result.reply;
+      let created = result.created === true;
+      let changes = Array.isArray(result.changes) ? result.changes : [];
+      if (result.plan !== undefined) {
+        // プラン方式（実 API）: 変更操作をここで現在の設計に適用する。触れていない値は構造上そのまま残る。
+        const applied = applyPlan(current, result.plan);
+        if (!applied.ok) throw invalid(applied.message);
+        created = applied.created;
+        changes = applied.changes;
+        // 何も変わらなかったときは、変換前の設計（旧形式のままかもしれない）をそのまま返す。
+        candidate = !applied.created && !applied.changes.length ? current : applied.spec;
+        reply = composeReply({ applied, plan: result.plan, lead: result.reply });
       }
-      if (!inspectMesh(buildMesh(normalized.spec, 'preview')).valid) {
-        throw new AppError(502, 'ai_invalid_output', 'AI の出力からは正しいメッシュを生成できませんでした。現在の形は変更していません。');
+      let spec = current;
+      let notes = [];
+      if (candidate !== null && candidate !== undefined) {
+        const normalized = normalizeDesign(candidate);
+        if (!normalized.ok) throw invalid();
+        const problem = checkDesign(normalized.spec, { thorough: true });
+        if (problem) throw new AppError(502, 'ai_invalid_output', `AI の出力からは形を作れませんでした。現在の形は変更していません。（${problem}）`);
+        spec = normalized.spec;
+        notes = normalized.notes;
       }
-      const changed = JSON.stringify(normalized.spec) !== JSON.stringify(current);
+      const changed = spec !== null && JSON.stringify(spec) !== JSON.stringify(current);
       return {
-        reply: [result.reply, ...normalized.notes].join('\n'),
-        spec: normalized.spec,
+        reply: [reply, ...notes].join('\n'),
+        spec,
         changed,
+        created: changed && (created || current === null),
+        changes: changes.map((change) => change.text).filter((text) => typeof text === 'string').slice(0, 60),
+        image: result.image ?? null,
         provider: provider.name,
         model: provider.model,
         usage: { ...result.usage, costUsd: cost },
@@ -219,19 +255,32 @@ export async function createApp({ config, works, budget, provider, providerReaso
     return work;
   }
 
-  function modelFile(id, ext, versionId) {
+  const MODEL_TYPES = { stl: 'model/stl', glb: 'model/gltf-binary', '3mf': 'model/3mf' };
+
+  async function modelFile(id, ext, versionId) {
     requireWork(works.get(id));
     const version = works.getVersion(id, versionId);
     if (!version) throw new AppError(404, 'not_found', '指定の版が見つかりません。');
     const spec = requireSpec(version.spec);
-    const mesh = buildMesh(spec, 'export');
-    if (!inspectMesh(mesh).valid) throw new AppError(500, 'invalid_mesh', 'メッシュの基本検証に失敗したため、出力を中止しました。');
-    const data = ext === 'stl' ? toStl(mesh) : toGlb(mesh, { color: spec.color, name: spec.name });
-    const filename = `${spec.name}-v${version.seq}.${ext}`;
+    let design;
+    try { design = buildDesign(spec, 'export', { measure: true }); } catch { throw new AppError(500, 'invalid_mesh', 'この版からメッシュを生成できなかったため、出力を中止しました。'); }
+    if (!design.parts.every((part) => inspectMesh(part.mesh).valid)) throw new AppError(500, 'invalid_mesh', 'メッシュの基本検証に失敗したため、出力を中止しました。');
+    // 画面の品質レポートと同じ判定を、サーバーでも必ず通す（API を直接呼んでも、止めるべき設計は書き出せない）。
+    const report = reportDesign(spec, config.printer, design);
+    if (!report.exportable) {
+      const blocking = report.blocking ?? [];
+      throw new AppError(422, 'not_exportable', `品質レポートに「問題」があるため、出力を中止しました${blocking.length ? `（${blocking.join('、')}）` : ''}。設計を直してから書き出してください。`, { blocking });
+    }
+    // STL と 3MF は造形用（部品を並べた姿勢）、GLB は表示用（組み立てた姿勢）。
+    const data = ext === 'stl' ? toStl(design.plate)
+      : ext === 'glb' ? toGlb(design.display, { color: spec.color, name: spec.name })
+        : await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title: spec.name });
+    // 名前に対になっていないサロゲートが紛れていても、ファイル名の符号化で落ちないようにする。
+    const filename = `${spec.name}-v${version.seq}.${ext}`.toWellFormed();
     return {
       data: Buffer.from(data),
       headers: {
-        'Content-Type': ext === 'stl' ? 'model/stl' : 'model/gltf-binary',
+        'Content-Type': MODEL_TYPES[ext],
         'Content-Disposition': `attachment; filename="form-model.${ext}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
       },
     };
@@ -246,13 +295,13 @@ export async function createApp({ config, works, budget, provider, providerReaso
     if (pathname === '/api/health' && method === 'GET') {
       return sendJson(res, 200, {
         ok: true,
-        provider: { name: provider.name, model: provider.model, billable: provider.billable, reason: providerReason },
+        provider: { name: provider.name, model: provider.model, billable: provider.billable, vision: provider.vision === true, reason: providerReason },
         budget: budget.status(),
         printer: config.printer,
         limits: { promptMax: PROMPT_MAX, nameMax: NAME_MAX },
       });
     }
-    if (pathname === '/api/generate' && method === 'POST') return sendJson(res, 200, await generate(await readJson(req)));
+    if (pathname === '/api/generate' && method === 'POST') return sendJson(res, 200, await generate(await readJson(req, MAX_BODY_WITH_IMAGE)));
     if (pathname === '/api/works' && method === 'GET') return sendJson(res, 200, { works: works.list() });
     if (pathname === '/api/works' && method === 'POST') return sendJson(res, 201, { work: works.create(versionInput(await readJson(req))) });
 
@@ -273,10 +322,10 @@ export async function createApp({ config, works, budget, provider, providerReaso
     if ((m = new RegExp(`^/api/works/${ID}/versions$`).exec(pathname)) && method === 'POST') {
       return sendJson(res, 201, { work: requireWork(works.addVersion(m[1], versionInput(await readJson(req)))) });
     }
-    if ((m = new RegExp(`^/api/works/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
+    if ((m = new RegExp(`^/api/works/${ID}/model\\.(stl|glb|3mf)$`).exec(pathname)) && method === 'GET') {
       const version = url.searchParams.get('version');
       if (version !== null && !new RegExp(`^${ID}$`).test(version)) throw new AppError(400, 'invalid_request', 'version の形式が不正です。');
-      const file = modelFile(m[1], m[2], version);
+      const file = await modelFile(m[1], m[2], version);
       return send(res, 200, file.data, file.headers);
     }
     throw new AppError(404, 'not_found', 'API が見つかりません。');
@@ -317,6 +366,8 @@ export async function createApp({ config, works, budget, provider, providerReaso
       const known = error instanceof AppError;
       if (!known) log({ level: 'error', message: String(error?.stack || error) });
       if (!res.headersSent) {
+        // 本文を読み切らずに断った接続は再利用させない（残りの本文が次のリクエストと混ざらないように閉じる）。
+        if (known && error.status === 413) res.setHeader('Connection', 'close');
         sendJson(res, known ? error.status : 500, { error: { code: known ? error.code : 'internal', message: known ? error.message : 'サーバー内部でエラーが発生しました。' } });
       } else res.end();
     } finally {

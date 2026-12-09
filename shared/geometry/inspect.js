@@ -7,6 +7,9 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 export const vec = { sub, cross, dot };
 
+/** 面の外積の長さ（面積の 2 倍、mm²）がこれ未満の三角形を退化面とみなす。書き出し側の検算も同じ値を使う。 */
+export const DEGENERATE_LIMIT = 1e-9;
+
 const OVERHANG_LIMIT_DEG = 45;
 
 export function inspectMesh(mesh) {
@@ -34,7 +37,7 @@ export function inspectMesh(mesh) {
     volume += dot(A, cross(B, C)) / 6;
     const n = cross(sub(B, A), sub(C, A));
     const len = Math.hypot(n[0], n[1], n[2]);
-    if (len < 1e-9) degenerate++;
+    if (len < DEGENERATE_LIMIT) degenerate++;
     else {
       const faceArea = len / 2;
       area += faceArea;

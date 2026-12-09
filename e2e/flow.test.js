@@ -1648,3 +1648,39 @@ test('作品一覧: 空のときは作る操作 1 つだけを見せ、未保存
     await empty.close();
   }
 });
+
+test('タッチ操作の中断: 「元に戻す」のあとにつまみを動かしてスクロールへ移っても、「やり直す」は失われない', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    await openDetails(page, 'dims');
+    await page.locator('#p-height').fill('160');
+    await page.locator('#p-height').dispatchEvent('change');
+    await closeDetails(page);
+    await page.locator('#open-menu').tap();
+    await page.locator('#undo').tap();
+    assert.equal((await formState(page)).spec.params.height, 190);
+    assert.equal(await page.locator('#redo').isDisabled(), false);
+    if (await page.locator('#close-menu').isVisible()) await page.locator('#close-menu').tap();
+    await openDetails(page, 'dims');
+    // つまみの上でタッチ開始 → 値が動く（input）→ ブラウザがスクロールに切り替える（pointercancel）
+    await page.locator('#p-height').evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const ratio = (Number(el.value) - Number(el.min)) / (Number(el.max) - Number(el.min));
+      const init = { pointerType: 'touch', clientX: box.left + 12 + ratio * (box.width - 24), clientY: box.top + box.height / 2, bubbles: true };
+      el.dispatchEvent(new PointerEvent('pointerdown', init));
+      el.value = '170';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new PointerEvent('pointercancel', init));
+    });
+    assert.equal((await formState(page)).spec.params.height, 190, '中断した操作の値は適用しない');
+    assert.equal(await page.locator('#redo').isDisabled(), false, '「やり直す」が残っている');
+    await closeDetails(page);
+    await page.locator('#open-menu').tap();
+    await page.locator('#redo').tap();
+    assert.equal((await formState(page)).spec.params.height, 160);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});

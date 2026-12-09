@@ -476,6 +476,7 @@ function renderControls() {
           state.lastSource = gesture.before.lastSource;
           state.lastAction = gesture.before.lastAction;
           state.undo.pop();
+          state.redo = gesture.before.redo; // pushUndo が空にした「やり直す」も、操作前に戻す
           render();
         }
         gesture = null;
@@ -497,7 +498,7 @@ function renderControls() {
         rejected = null;
         reportDims(field, null);
         if (!editing) { // ドラッグ 1 回を 1 つの履歴にまとめる
-          if (gesture) gesture.before = { spec: state.spec, lastSource: state.lastSource, lastAction: state.lastAction };
+          if (gesture) gesture.before = { spec: state.spec, lastSource: state.lastSource, lastAction: state.lastAction, redo: state.redo };
           pushUndo();
           editing = true;
         }

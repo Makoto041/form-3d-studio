@@ -21,7 +21,12 @@
 //               交差・接触（距離が形の大きさの CONTACT_TOLERANCE 以内）・ほぼ同じ平面での面積をもつ重なり（互いの平面から
 //               FLAT_OVERLAP_TOLERANCE 以内。書き出しの float32 で表裏が重なる組）のある蓋は塞がずに残し、skippedNested に数える。
 //               共有する頂点・辺で接するだけの組は交差としない。蓋どうしの組は両方とも塞がない（結果は面・輪郭の並びの順序によらない。
-//               輪郭は番号の最も小さい頂点から始め、その番号の順に扱う）。面の向き（体積の符号・壁の向き）は使わない。
+//               輪郭は番号の最も小さい頂点から始め、その番号の順に扱う。ただし計算量の上限を使い切った場合は、どこまで調べ終えたかが
+//               並びに左右されるので、skippedShape になる輪郭は並びの順序で変わりうる）。面の向き（体積の符号・壁の向き）は使わない。
+//               交差しなくても、元の面・ほかの蓋の候補の三角形とほぼ平行に向かい合い（互いの平面から THIN_MEMBRANE_RATIO × 輪郭の大きさ
+//               以内）、射影が面積をもって重なる蓋は、塞ぐと薄すぎる膜（または隙間）になるので塞がずに残し、skippedThin に数える
+//               （例: 開いた筒の内側の縁が外側の縁よりごくわずかに低い、厚みのほとんど無い板の欠けた面）。向きを使わないので、
+//               薄い膜と薄い隙間（背中合わせの継ぎ目）は区別しない。
 //               例: 角筒の上端の環状の欠けの外周と内周（同じ平面。蓋どうしが重なる → 両方塞がない）、内周の壁が外周の蓋より上へ伸びる角筒
 //               （外周の蓋を壁が貫く → 外周だけ塞がない。内周の蓋がどこにも触れなければ内周は塞ぐ。外周が開いたままなので書き出せない）。
 //               穴のある多角形として 1 枚の蓋にする分け方は実装していない。同じ輪郭の蓋の三角形どうしは調べない（1・2 で射影の上で重ならない）。
@@ -43,7 +48,7 @@ import { vec } from '../geometry/inspect.js';
 import { checkMesh, meshShells } from './check.js';
 import { FACE_FLATNESS } from './formats.js';
 import { triangulatePolygon } from './polygon.js';
-import { boxTree, triangleMeetsBox, trianglesConflict } from './contact.js';
+import { boxTree, lidContact, triangleMeetsBox } from './contact.js';
 
 const { sub, cross, dot } = vec;
 
@@ -356,45 +361,59 @@ const triangleArea = (v, [a, b, c]) => {
 
 /**
  * 蓋の接触の許容（形全体の大きさ = 使われている頂点の外接直方体の最大の辺に対する比）。蓋の候補の三角形が、元の面やほかの蓋と
- * この距離以内に近づけば「接触」とみなして塞がない。倍精度の丸め（座標は外接直方体の中心からの差で扱うので、形の大きさの 1e-15 程度）
- * より十分大きく、細かく分けた曲面の隣り合う角のずれ（半径 50mm の 5,000 角形で 3.9e-5mm = 大きさの 3.9e-7）より十分小さい。推定値。
+ * この距離以内に近づけば「接触」とみなして塞がない。書き出すファイル（STL・GLB）は float32 で、造形面に置いた座標の丸めは 1 点あたり
+ * 形の大きさの約 6e-8 倍（2^-24。原点から外寸程度の座標）。倍精度では離れていても、書き出すと交差する組（距離が大きさの 2e-9〜3e-8）を
+ * 通さないよう、2 点分の丸め（約 1.2e-7）より大きくする。細かく分けた曲面の隣り合う角のずれ（半径 50mm の 5,000 角形で 3.9e-5mm =
+ * 大きさの 3.9e-7）よりは小さい。推定値（1295169 までは 1e-9 で、float32 の丸めで交差する組を通していた）。
  * 原点から離れた入力（1e6 付近）でも、原点へ移した入力と同じ判定になる（座標を中心からの差で扱うため）。
  */
-export const CONTACT_TOLERANCE = 1e-9;
+export const CONTACT_TOLERANCE = 1.5e-7;
 /**
  * 「ほぼ同じ平面で面積をもって重なる」とみなす、平面どうしの隔たりの許容（形全体の大きさに対する比）。蓋の候補の三角形と、元の面・ほかの蓋の
  * 三角形が、互いの平面からこの距離以内にあり、射影が面積をもって重なれば塞がない（例: 0.000001mm だけ下にある内周の蓋）。
  * 理由: 書き出すファイル（STL・GLB）は float32 で、造形面に置いた座標（大きさは形全体の大きさ程度）の丸めは 2^-24 ≈ 6e-8 倍。
  * 倍精度では離れていても、書き出すと同じ平面に重なる（表裏の重なり）蓋を通さないよう、その約 8 倍にする。意味のある隙間より十分小さい
- * （外寸 30mm の形で 3e-5mm。1e-4mm 離れた継ぎ目は「離れている」）。推定値。
+ * （外寸 30mm の形で 3e-5mm）。推定値。これより離れていても、THIN_MEMBRANE_RATIO 未満なら薄すぎる膜として塞がない（別に数える）。
  */
 export const FLAT_OVERLAP_TOLERANCE = 1e-6;
 /**
  * 蓋の候補の交差判定に使ってよい計算の回数（耳切り法の FILL_WORK_LIMIT とは別の予算）。数える単位: 木の節 1 つ（三角形と箱の判定）を 1 回、
  * 三角形どうしの判定 1 組を LID_PAIR_WEIGHT 回。使い切ったら、調べ終えていない蓋はすべて塞がない（skippedShape。結果は回数で決まり、
- * 決定論的）。開発機の実測で、使い切るまで約 1.3〜1.4 秒（同じ平面で外接直方体が互いに重なる細い三角形の穴 2,000 個）。
- * 通常の重い入力は 3〜7 百万回（球のメッシュの穴 19,320 個で 6.7 百万、離れた四面体の穴 4 万個で 3.5 百万）。
+ * 決定論的）。開発機の実測で、使い切るまで約 1.6〜1.8 秒（同じ平面で外接直方体が互いに重なる細い三角形の穴 2,000 個）。
+ * 通常の重い入力は 3〜8 百万回（球のメッシュの穴 19,320 個で 7.4 百万、離れた四面体の穴 4 万個で 3.7 百万、縁 4,998 本の L 字と正方形の
+ * 組 2 つで 6.3 百万）。
  */
 export const LID_CHECK_WORK_LIMIT = 20_000_000;
+/**
+ * 薄すぎる膜とみなす隔たり（輪郭の大きさ = 輪郭の頂点の外接直方体の対角線に対する比。蓋どうしでは大きいほう）。蓋の候補の三角形が、
+ * 元の面・ほかの蓋の候補と、互いの平面からこの距離以内にあり、射影が面積をもって重なる（ほぼ平行に向かい合う）なら、塞ぐと厚み（または隙間）が
+ * これ未満の膜になるので塞がない（skippedThin）。例: 外寸 30mm の角筒の内周が 0.01mm 低い（塞ぐと 0.01mm の膜で覆った止まり穴）。
+ * 外寸 30mm の輪郭で 0.042mm（ノズル径 0.4mm の約 1/10）。0.1mm 以上の段差は塞ぐ。推定値（da383f2 までの STACKED_GAP と同じ値）。
+ * 膜（間が材料）か隙間（間が空気。例: 1e-4mm 離れた 2 つの箱の継ぎ目）かは区別しない（区別には面の向きが要り、開いた形では向きを確かめられない）。
+ */
+export const THIN_MEMBRANE_RATIO = 1e-3;
 /** 三角形どうしの判定 1 組の重み（三角形と箱の判定 1 回に対する時間の比。実測でそろえる）。 */
-const LID_PAIR_WEIGHT = 4;
+const LID_PAIR_WEIGHT = 5;
 
 /**
  * 蓋の候補（lids[r] は輪郭 r の { tris: 頂点の番号の組（-1 は扇の中心）, centre }。塞げない輪郭は null）が、
  * (a) 元のメッシュの面、(b) ほかの輪郭の蓋の候補、と交差・接触・重なりをもつかを調べる（contact.js の trianglesConflict）。
  * 同じ輪郭の蓋の三角形どうしは調べない（単純な輪郭を射影の上で重ならないように分けたもの。repair.js の 1・2）。
- * 戻り値: blocked[r] = 1 なら、輪郭 r の蓋はどこかと交差する（塞がない）。unchecked[r] = 1 なら、計算量の上限で調べ終えていない（塞がない）。
- * 交差する蓋の組は両方とも blocked にするので、結果は輪郭や面の並びの順序によらない（上限で打ち切った場合を除く）。
+ * 戻り値: blocked[r] = 1 なら、輪郭 r の蓋はどこかと交差する（塞がない）。thin[r] = 1 なら、交差はしないが薄すぎる膜になる
+ * （THIN_MEMBRANE_RATIO。塞がない）。unchecked[r] = 1 なら、計算量の上限で調べ終えていない（塞がない）。
+ * 交差する・薄すぎる蓋の組は両方とも印をつけるので、結果は輪郭や面の並びの順序によらない（上限で打ち切った場合を除く。
+ * 打ち切る位置は、輪郭を番号の最も小さい頂点の順に調べた回数で決まる）。
  * 面の向き（体積の符号・壁の向き）は使わない。
  */
 function lidConflicts(v, faces, lids) {
   const R = lids.length;
   const V = v.length;
   const blocked = new Uint8Array(R);
+  const thin = new Uint8Array(R);
   const unchecked = new Uint8Array(R);
   let L = 0;
   for (const lid of lids) if (lid) L += lid.tris.length;
-  if (L === 0) return { blocked, unchecked };
+  if (L === 0) return { blocked, thin, unchecked };
   // 座標は、使われている頂点の外接直方体の中心からの差で扱う（原点から離れた入力でも、原点へ移した入力と同じ判定になる）。
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
@@ -438,7 +457,24 @@ function lidConflicts(v, faces, lids) {
     }
   }
   first[R] = n;
-  // 蓋の外接直方体の全体（slab 広げる）にかかる面だけを木に入れる
+  // 輪郭ごとの薄すぎる膜の隔たり（輪郭の外接直方体の対角線 × THIN_MEMBRANE_RATIO）。木の箱は、これと slab の大きいほうだけ広げてたどる
+  const thinGap = new Float64Array(R);
+  let thinMax = 0;
+  for (let r = 0; r < R; r++) {
+    if (first[r] === first[r + 1]) continue;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (let m = first[r]; m < first[r + 1]; m++) {
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], lidBox[6 * m + k]);
+        hi[k] = Math.max(hi[k], lidBox[6 * m + 3 + k]);
+      }
+    }
+    thinGap[r] = THIN_MEMBRANE_RATIO * Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    thinMax = Math.max(thinMax, thinGap[r]);
+  }
+  const reach = Math.max(slab, thinMax);
+  // 蓋の外接直方体の全体（reach 広げる）にかかる面だけを木に入れる
   let nearCount = 0;
   let near = new Int32Array(Math.max(16, Math.min(faces.length, 1024)));
   let faceBox = new Float64Array(6 * near.length);
@@ -450,7 +486,7 @@ function lidConflicts(v, faces, lids) {
       const p = X[a + k], q = X[b + k], s = X[c + k];
       const lo = p < q ? (p < s ? p : s) : (q < s ? q : s);
       const hi = p > q ? (p > s ? p : s) : (q > s ? q : s);
-      if (lo > union[3 + k] + slab || hi < union[k] - slab) inside = false;
+      if (lo > union[3 + k] + reach || hi < union[k] - reach) inside = false;
     }
     if (!inside) continue;
     if (nearCount === near.length) {
@@ -476,17 +512,19 @@ function lidConflicts(v, faces, lids) {
   const loadLid = (m) => {
     for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) T[3 * j + k] = X[3 * LT[3 * m + j] + k];
   };
-  // 1. 蓋と元の面: 交差した蓋は、残りの三角形を調べずに blocked にする
+  // 1. 蓋と元の面: 交差した蓋は、残りの三角形を調べずに blocked にする（薄すぎる膜は印をつけて、交差を探し続ける）
   let exhausted = false;
   for (let r = 0; r < R && !exhausted; r++) {
     for (let m = first[r]; m < first[r + 1] && !blocked[r] && !exhausted; m++) {
       loadLid(m);
+      // 木は slab 広げた箱と、蓋の三角形を法線の向きに薄すぎる膜の隔たりだけ伸ばした三角柱でたどる（薄い印が付いたら、交差だけを探す）
+      const thick = thin[r] ? 0 : thinGap[r];
       let top = 0;
       stack[top++] = 0;
       while (top > 0) {
         const id = stack[--top];
         if ((work -= 1) < 0) { exhausted = true; break; }
-        if (!triangleMeetsBox(T, faceTree.box, 6 * id, slab)) continue;
+        if (!triangleMeetsBox(T, faceTree.box, 6 * id, slab, thick)) continue;
         if (faceTree.left[id] >= 0) {
           stack[top++] = faceTree.right[id];
           stack[top++] = faceTree.left[id];
@@ -495,9 +533,11 @@ function lidConflicts(v, faces, lids) {
         for (let s = faceTree.start[id]; s < faceTree.end[id]; s++) {
           const item = faceTree.order[s];
           if ((work -= LID_PAIR_WEIGHT) < 0) { exhausted = true; break; }
-          if (!triangleMeetsBox(T, faceBox, 6 * item, slab)) continue;
+          if (!triangleMeetsBox(T, faceBox, 6 * item, slab, thick)) continue;
           const [b0, b1, b2] = faces[near[item]];
-          if (trianglesConflict(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], b0, b1, b2, tol, slab)) {
+          const found = lidContact(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], b0, b1, b2, tol, slab, thick);
+          if (found === 1) thin[r] = 1;
+          if (found === 2) {
             blocked[r] = 1;
             break;
           }
@@ -517,7 +557,7 @@ function lidConflicts(v, faces, lids) {
         const tag = lidTree.tag[id];
         if (tag >= 0 && tag <= r) continue; // 自分か、番号の小さい輪郭の蓋だけの枝
         if ((work -= 1) < 0) { exhausted = true; break; }
-        if (!triangleMeetsBox(T, lidTree.box, 6 * id, slab)) continue;
+        if (!triangleMeetsBox(T, lidTree.box, 6 * id, slab, thinMax)) continue;
         if (lidTree.left[id] >= 0) {
           stack[top++] = lidTree.right[id];
           stack[top++] = lidTree.left[id];
@@ -528,10 +568,14 @@ function lidConflicts(v, faces, lids) {
           const other = owner[item];
           if (other <= r || (blocked[r] && blocked[other])) continue;
           if ((work -= LID_PAIR_WEIGHT) < 0) { exhausted = true; break; }
-          if (!triangleMeetsBox(T, lidBox, 6 * item, slab)) continue;
-          if (trianglesConflict(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], LT[3 * item], LT[3 * item + 1], LT[3 * item + 2], tol, slab)) {
+          if (!triangleMeetsBox(T, lidBox, 6 * item, slab, thinMax)) continue;
+          const found = lidContact(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], LT[3 * item], LT[3 * item + 1], LT[3 * item + 2], tol, slab, thin[r] && thin[other] ? 0 : Math.max(thinGap[r], thinGap[other]));
+          if (found === 2) {
             blocked[r] = 1;
             blocked[other] = 1;
+          } else if (found === 1) {
+            thin[r] = 1;
+            thin[other] = 1;
           }
         }
         if (exhausted) break;
@@ -539,7 +583,7 @@ function lidConflicts(v, faces, lids) {
     }
   }
   if (exhausted) for (let r = 0; r < R; r++) if (lids[r] && !blocked[r]) unchecked[r] = 1;
-  return { blocked, unchecked };
+  return { blocked, thin, unchecked };
 }
 
 function holes(mesh, maxEdges) {
@@ -566,7 +610,7 @@ function holes(mesh, maxEdges) {
   const v = mesh.v.slice();
   const f = mesh.f.slice();
   const used = new Set();
-  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, skippedShape: 0, skippedNested: 0, filledCurved: 0, filledByCentre: 0, largestFilled: 0 };
+  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, skippedShape: 0, skippedNested: 0, skippedThin: 0, filledCurved: 0, filledByCentre: 0, largestFilled: 0 };
   const work = { left: FILL_WORK_LIMIT };
   const firstAdded = f.length;
   const rings = []; // 塞ぐ候補の輪郭（見つけた順）
@@ -614,11 +658,12 @@ function holes(mesh, maxEdges) {
     return { tris: ring.map((x, k) => [x, ring[(k + 1) % ring.length], -1]), centre, curved };
   });
   // 3. 蓋の候補が、元の面・ほかの蓋の候補と交差・接触・重なりをもつなら塞がない（skippedNested）。上限で調べ終えなければ skippedShape。
-  const { blocked, unchecked } = lidConflicts(v, mesh.f, lids);
+  const { blocked, thin, unchecked } = lidConflicts(v, mesh.f, lids);
   for (let r = 0; r < rings.length; r++) {
     const lid = lids[r];
     if (!lid) continue;
     if (blocked[r]) { result.skippedNested += 1; continue; }
+    if (thin[r]) { result.skippedThin += 1; continue; } // 塞ぐと薄すぎる膜（または隙間）になる
     if (unchecked[r]) { result.skippedShape += 1; continue; }
     let c = -1;
     if (lid.centre) {
@@ -698,7 +743,8 @@ export function repairMesh(mesh, { steps, holeEdges = HOLE_EDGES.default }) {
  * needed は「問題」を減らす手順。optional は、形を変える可能性があるので利用者が選ぶ手順
  * （debris は空洞の内側の面も取り除く。holes は、塞ぐ面積が大きいときは「開いた形」を塞ぐ可能性がある）。
  * mesh を渡すと、holes で塞ぐことになる面積（表面積に対する割合）を確かめ、FILL_WARN_PERCENT % を超えるなら
- * holes を optional に回し、notes に理由を書く。渡さなければ、塞ぐ面積は確かめない。
+ * holes を optional に回し、notes に理由を書く。holes で塞げる穴が 1 つも無い（どれも塞がない理由がある）なら、holes を挙げず、
+ * 理由を notes に書く（適用しても閉じないため。適用したあとも同じ提案が出続けないように）。渡さなければ、塞ぐ面積は確かめない。
  * @returns {{needed: string[], optional: string[], notes: string[]}}
  */
 export function suggestRepair(check, mesh = null) {
@@ -708,8 +754,18 @@ export function suggestRepair(check, mesh = null) {
   if (check.degenerate) needed.push('clean');
   if (check.misorientedEdges || check.inverted || check.invertedShells) needed.push('orient');
   if (check.boundaryEdges) {
-    const share = mesh ? holes(mesh, HOLE_EDGES.default).filledPercent : 0;
-    if (share > FILL_WARN_PERCENT) {
+    const trial = mesh ? holes(mesh, HOLE_EDGES.default) : null;
+    const share = trial ? trial.filledPercent : 0;
+    if (trial && trial.filledHoles === 0) {
+      const reasons = [
+        [trial.skippedNested, '塞ぐと元の面かほかの穴の蓋と交差・接触・重なる'],
+        [trial.skippedThin, '塞ぐと薄すぎる膜になる'],
+        [trial.skippedShape, '蓋の形を確かめられない（ねじれた・面積の無い輪郭、計算量の上限など）'],
+        [trial.skippedLong, `縁が長すぎる（既定の ${HOLE_EDGES.default} 本を超える。holeEdges で ${HOLE_EDGES.max} 本まで上げられる）`],
+        [trial.skippedTangled, '縁が枝分かれしている'],
+      ].filter(([n]) => n > 0).map(([n, text]) => `${text}もの ${n} 個`);
+      notes.push(`縁（開いた部分）がありますが、修復の「穴埋め」で塞げる穴がありません（${reasons.join('、')}）。穴埋めを適用しても閉じないため、提案から外しました。元のデータを直す必要があります。`);
+    } else if (share > FILL_WARN_PERCENT) {
       optional.push('holes');
       notes.push(`縁を塞ぐと、表面積の約 ${Math.round(share)} % ぶんの面を足すことになります。小さな穴ではなく、器の口や 1 枚の面のような「開いた形」の可能性があります。塞ぐと別の形（厚みの無い板・蓋をした器）になることがあるため、提案から外しました。`);
     } else {

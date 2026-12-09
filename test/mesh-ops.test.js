@@ -279,10 +279,15 @@ const fullReport = (mesh, operations) => {
 };
 
 test('F1: 厚みの無い開いた面（シート）を holes で塞いだ形は、平均の厚みの目安で止まり、書き出せない', () => {
-  // 指摘の再現: z = 1e-5·(x²+y²) の 1 枚の面を塞いで 100mm に → 100 × 100 × 0.01mm が書き出し可だった
-  const sheet = sheetMesh(1e-5);
+  // 指摘の再現: z = 1e-5·(x²+y²) の 1 枚の面を塞いで 100mm に → 100 × 100 × 0.01mm が書き出し可だった。
+  // いまは、塞ぐと面とほぼ平行に向かい合う薄すぎる膜（輪郭の大きさの 1/1000 未満）になるので、そもそも塞がない
+  const flat = fullReport(sheetMesh(1e-5), [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'x', to: 100 }]);
+  assert.deepEqual([flat.exportable, flat.check.watertight], [false, false]);
+  assert.ok(flat.issues.some((issue) => issue.id === 'holes_thin'));
+  // 厚みの目安は、塞いで閉じても厚みの足りない形で確かめる（z = 1e-3·(x²+y²)。深さは輪郭の 1/1000 を超えるので塞ぐ）
+  const sheet = sheetMesh(1e-3);
   const report = fullReport(sheet, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'x', to: 100 }]);
-  assert.deepEqual(report.metrics.dimensions, [100, 100, 0.01]);
+  assert.deepEqual(report.metrics.dimensions, [100, 100, 0.5]);
   assert.equal(report.check.watertight, true, '面のつながりとしては閉じている（だから厚みの目安が要る）');
   assert.deepEqual([report.exportable, report.level], [false, 'error']);
   assert.ok(report.blocking.includes('thin'), JSON.stringify(report.blocking));
@@ -715,12 +720,10 @@ test('Codex P1: 同じ平面で入れ子になった縁（角筒の上端の環�
     const nearly = repairMesh(openTube(30, 10, H, { innerTop: H - gap }), { steps: ['orient', 'holes'] });
     assert.deepEqual([nearly.detail.filledHoles, nearly.detail.skippedNested], [0, 2], `${gap}`);
   }
-  // 0.01mm 低い内周は、蓋どうしが離れていて交差しないので塞ぐ（da383f2 までは「1/1000 未満は重なる」として塞がなかった。
-  // 結果は 0.01mm の膜で覆った止まり穴。膜の厚みは確かめていない）
+  // 0.01mm 低い内周は、蓋どうしは交差しないが、塞ぐと 0.01mm の膜（輪郭の大きさの 1/1000 未満）になるので塞がない（skippedThin。
+  // 1295169 では塞いで書き出し可だった。下限の詳しい確かめは「再々レビュー H1」）
   const film = repairMesh(openTube(30, 10, H, { innerTop: H - 0.01 }), { steps: ['orient', 'holes'] });
-  assert.deepEqual([film.detail.filledHoles, film.detail.skippedNested, film.detail.after.watertight], [2, 0, true]);
-  near(checkMesh(film.mesh).volume, 900 * H - 100 * (H - 0.01), 1e-6);
-  assert.equal(naiveCrossings(film.mesh, film.mesh.f.length - film.detail.addedFaces), 0);
+  assert.deepEqual([film.detail.filledHoles, film.detail.skippedNested, film.detail.skippedThin, film.detail.after.watertight], [0, 0, 2, false]);
   // 内周がはっきり低い（5mm）なら、蓋は重ならないので塞ぐ: 上は 30 × 30 の蓋、内周は下から掘った穴の天井
   const stepped = repairMesh(openTube(30, 10, H, { innerTop: H - 5 }), { steps: ['orient', 'holes'] });
   assert.deepEqual([stepped.detail.filledHoles, stepped.detail.skippedNested, stepped.detail.after.watertight], [2, 0, true]);
@@ -857,10 +860,10 @@ const splitBox = (gap) => {
   return join(lower, upper);
 };
 
-test('レビュー P2: 背中合わせに 1e-4mm 離れた 2 つの縁（継ぎ目の面が欠けた 2 つの箱）は、塞いで別々の立体 2 つにする', () => {
+test('レビュー P2: 背中合わせに離れた 2 つの縁（継ぎ目の面が欠けた 2 つの箱）は、隙間が輪郭の 1/1000 以上なら塞いで別々の立体 2 つにする', () => {
   // fb75220 では「ほぼ同じ平面で射影が重なる」として 2 つとも塞がなかった（親版は塞いでいた）。蓋は背中合わせ（互いに相手の蓋の外側）で、
   // どちらの壁も縁で材料側へ折れている（箱の側面）ので、塞ぐと触れ合う別々の立体になる
-  for (const gap of [1e-4, 5]) {
+  for (const gap of [0.1, 5]) {
     const { mesh, detail } = repairMesh(splitBox(gap), { steps: ['orient', 'holes'] });
     assert.deepEqual([detail.filledHoles, detail.skippedNested, detail.after.watertight], [2, 0, true], `${gap}`);
     const check = checkMesh(mesh);
@@ -873,6 +876,12 @@ test('レビュー P2: 背中合わせに 1e-4mm 離れた 2 つの縁（継ぎ�
   for (const gap of [0, -1e-4]) {
     const { detail } = repairMesh(splitBox(gap), { steps: ['orient', 'holes'] });
     assert.deepEqual([detail.filledHoles, detail.skippedNested], [0, 2], `${gap}`);
+  }
+  // 隙間が輪郭（20 × 20、対角 28.3mm）の 1/1000 未満（1e-4mm・0.01mm）は、薄すぎる隙間として塞がない（skippedThin）。
+  // 向きを使わない判定では「薄い膜」と「薄い隙間」を区別しないため（1295169 では 1e-4mm を塞いでいた。既知の制約）
+  for (const gap of [1e-4, 0.01]) {
+    const { detail } = repairMesh(splitBox(gap), { steps: ['orient', 'holes'] });
+    assert.deepEqual([detail.filledHoles, detail.skippedNested, detail.skippedThin], [0, 0, 2], `${gap}`);
   }
 });
 
@@ -958,13 +967,14 @@ test('レビュー P2: 互いに離れた小さな穴が多数あっても、組
 test('レビュー P2: 蓋の交差判定の計算量の上限（LID_CHECK_WORK_LIMIT）を使い切ったら、調べ終えていない輪郭は塞がない（skippedShape）', () => {
   assert.equal(LID_CHECK_WORK_LIMIT, 20_000_000);
   // 同じ平面（z = 0）で、外接直方体が互いに重なる細い三角形の穴 n 個（x 方向に 1 ずつずらした平行な斜めの帯。どれも接しない）。
-  // どれも四面体の欠けた 1 面で、頂点は真下。組の判定が n の 2 乗に近く増えるので、2,000 個で上限を使い切る（1,000 個は収まる）
+  // どれも四面体の欠けた 1 面で、頂点は 10 下（輪郭 1,414 の 1/1000 を超える深さ。薄い膜には当たらない）。
+  // 組の判定が n の 2 乗に近く増えるので、2,000 個で上限を使い切る（1,000 個は収まる）
   const slivers = (n, L = 1000) => {
     const v = [];
     const f = [];
     for (let i = 0; i < n; i++) {
       const b = v.length;
-      v.push([i, 0, 0], [i + 0.5, 0, 0], [i + L, L, 0], [(3 * i + 0.5 + L) / 3, L / 3, -1]);
+      v.push([i, 0, 0], [i + 0.5, 0, 0], [i + L, L, 0], [(3 * i + 0.5 + L) / 3, L / 3, -10]);
       f.push([b, b + 3, b + 1], [b + 1, b + 3, b + 2], [b + 2, b + 3, b]);
     }
     return { v, f };
@@ -974,7 +984,7 @@ test('レビュー P2: 蓋の交差判定の計算量の上限（LID_CHECK_WORK_
   const ms = performance.now() - started;
   assert.deepEqual([over.detail.filledHoles, over.detail.skippedNested, over.detail.skippedShape], [0, 0, 2000]);
   assert.equal(over.detail.after.boundaryEdges, 3 * 2000, '開いたまま（書き出せない）');
-  assert.ok(ms < 15_000, `${ms} ms（開発機で約 1.3〜1.4 秒）`);
+  assert.ok(ms < 15_000, `${ms} ms（開発機で約 1.6〜1.8 秒）`);
   // 少なければ上限の内側で調べ終えて塞ぐ
   const fits = repairMesh(slivers(300), { steps: ['holes'] });
   assert.deepEqual([fits.detail.filledHoles, fits.detail.skippedNested, fits.detail.skippedShape, fits.detail.after.watertight], [300, 0, 0, true]);
@@ -1002,8 +1012,12 @@ test('レビュー P2: 蓋の交差判定の計算量の上限（LID_CHECK_WORK_
     wall([[12, 12], [28, 12], [28, 28], [12, 28]]);
     return { v, f };
   };
-  const ribbon = repairMesh(ribbons(996), { steps: ['holes'], holeEdges: HOLE_EDGES.max });
-  assert.deepEqual([ribbon.detail.filledHoles, ribbon.detail.skippedNested, ribbon.detail.skippedShape], [4, 0, 0]);
+  // 縁 4,998 本でも上限の内側（薄すぎる膜の候補は、蓋を法線の向きにだけ伸ばした三角柱で拾う。すべての向きに広げると、縁に沿う
+  // 壁の面を拾いすぎて上限を使い切り、塞がなくなっていた）
+  for (const n of [996, 4998]) {
+    const ribbon = repairMesh(ribbons(n), { steps: ['holes'], holeEdges: HOLE_EDGES.max });
+    assert.deepEqual([ribbon.detail.filledHoles, ribbon.detail.skippedNested, ribbon.detail.skippedThin, ribbon.detail.skippedShape], [4, 0, 0, 0], `${n}`);
+  }
 });
 
 test('レビュー: 穴あけの結果の確かめは、穴の表面積に比例した許容で、穴が無い・崩れた結果を断る', () => {
@@ -1292,7 +1306,7 @@ test('穴埋め: 塞いだ面は元の面・ほかの蓋と交差しない（乱
     assert.equal(naiveCrossings(result.mesh, addedFrom(result)), 0, `${n}: 塞いだ面が交差している`);
     // 面の並びを逆にしても、塞ぐ・塞がないの数は同じ
     const reversed = repairMesh({ v: mesh.v, f: mesh.f.slice().reverse() }, { steps }).detail;
-    assert.deepEqual([reversed.filledHoles, reversed.skippedNested, reversed.skippedShape], [result.detail.filledHoles, result.detail.skippedNested, result.detail.skippedShape], `${n}: 順序`);
+    assert.deepEqual([reversed.filledHoles, reversed.skippedNested, reversed.skippedThin, reversed.skippedShape], [result.detail.filledHoles, result.detail.skippedNested, result.detail.skippedThin, result.detail.skippedShape], `${n}: 順序`);
     if (n % 10 === 0) {
       const report = fullReport(mesh, [{ op: 'repair', steps }, { op: 'scale', axis: 'longest', to: 100 }]);
       if (report.exportable) exported += 1;
@@ -1300,4 +1314,100 @@ test('穴埋め: 塞いだ面は元の面・ほかの蓋と交差しない（乱
   }
   // 乱数の形が偏っていないこと（塞いだ・塞がなかった・書き出せたが、どれもある）
   assert.ok(filled > 100 && blocked > 20 && exported > 0, `${filled} / ${blocked} / ${exported}`);
+});
+
+// ---------------------------------------------------------------- 再々レビュー（1295169）の指摘の回帰テスト
+
+test('再々レビュー H1: 塞ぐと薄すぎる膜（ほぼ平行に向かい合い、隔たりが輪郭の大きさの 1/1000 未満）になる穴は塞がない（skippedThin）', () => {
+  // 指摘の再現: 外寸 30 × 30・内寸 10 × 10 の角筒の内周が 3e-4〜0.01mm 低い。1295169 は外周と内周を塞ぎ、0.01mm 以下の膜で覆った
+  // 止まり穴が ok / 書き出し可だった（高さ 20mm では warn / 書き出し可）
+  for (const H of [200, 20]) {
+    for (const gap of [3e-4, 1e-3, 0.01, 0.04]) {
+      const tube = openTube(30, 10, H, { innerTop: H - gap });
+      const { detail } = repairMesh(tube, { steps: ['orient', 'holes'] });
+      assert.deepEqual([detail.filledHoles, detail.skippedNested, detail.skippedThin, detail.after.watertight], [0, 0, 2, false], `${H}/${gap}`);
+      const report = fullReport(tube, [{ op: 'repair', steps: ['orient', 'holes'] }, { op: 'scale', axis: 'z', to: H }]);
+      assert.deepEqual([report.exportable, report.blocking], [false, ['open']], `${H}/${gap}`);
+      assert.match(report.issues.find((issue) => issue.id === 'holes_thin')?.text ?? '', /2 個の穴を塞ぎませんでした.*薄すぎる膜/, `${H}/${gap}`);
+    }
+    // さらに近い（形の大きさの FLAT_OVERLAP_TOLERANCE 以内）と、ほぼ同じ平面の重なり（skippedNested）。どちらにしても塞がない
+    const flat = repairMesh(openTube(30, 10, H, { innerTop: H - 1e-4 }), { steps: ['orient', 'holes'] }).detail;
+    assert.deepEqual([flat.filledHoles, flat.skippedNested + flat.skippedThin], [0, 2], `${H}/1e-4`);
+    // 下限の上: 隔たりの基準は 2 つの輪郭の大きいほう（外周 30 × 30 の対角 42.4mm の 1/1000 = 0.0424mm）。0.045mm・0.1mm・0.4mm は塞ぐ
+    for (const gap of [0.045, 0.1, 0.4]) {
+      const tube = openTube(30, 10, H, { innerTop: H - gap });
+      const { mesh, detail } = repairMesh(tube, { steps: ['orient', 'holes'] });
+      assert.deepEqual([detail.filledHoles, detail.skippedThin, detail.after.watertight], [2, 0, true], `${H}/${gap}`);
+      near(checkMesh(mesh).volume, 900 * H - 100 * (H - gap), 1e-6, `${H}/${gap}`);
+      assert.equal(naiveCrossings(mesh, addedFrom({ mesh, detail })), 0);
+      const report = fullReport(tube, [{ op: 'repair', steps: ['orient', 'holes'] }, { op: 'scale', axis: 'z', to: H }]);
+      assert.equal(report.exportable, true, `${H}/${gap}`);
+      assert.ok(!report.issues.some((issue) => issue.id === 'holes_thin'));
+    }
+  }
+  // 厚みが輪郭の 1/1000 未満の板（100 × 100 × 0.1mm。上面がまるごと欠けている。対角 141mm → 0.141mm）は塞がない。0.2mm は塞ぐ
+  const plate = (t, drop) => ({ v: cube(1).v.map(([x, y, z]) => [x * 100, y * 100, z * t]), f: cube(1).f.filter((_, i) => !drop.includes(i)) });
+  for (const [t, filled] of [[0.05, 0], [0.1, 0], [0.2, 1], [0.5, 1]]) {
+    const { detail } = repairMesh(plate(t, [2, 3]), { steps: ['holes'] });
+    assert.deepEqual([detail.filledHoles, detail.skippedThin], [filled, 1 - filled], `板 ${t}`);
+  }
+  // 塞げる形は変わらない: 上下が欠けた箱（筒。隔たりは高さ）、側面の欠けた薄い板（隔たりは輪郭の向かいの面で、平行に向かい合わない）
+  const sleeve = repairMesh(plate(5, [0, 1, 2, 3]), { steps: ['holes'] }).detail;
+  assert.deepEqual([sleeve.filledHoles, sleeve.skippedThin, sleeve.after.watertight], [2, 0, true]);
+  const edge = repairMesh(plate(0.1, [4, 5]), { steps: ['holes'] }).detail;
+  assert.deepEqual([edge.filledHoles, edge.skippedThin, edge.after.watertight], [1, 0, true]);
+});
+
+test('再々レビュー H2: 書き出しの float32 の丸めで交差する蓋（形の大きさの 2e-9〜3e-8 だけ離れた面）は塞がない', () => {
+  // 指摘の再現: 傾けた上面の無い箱と、蓋の平面のすぐ外に頂点を下にした四面体。1295169（接触の許容 1e-9）は塞ぎ、float32 に丸めると
+  // 蓋と四面体が交差する組（40 件中 2e-9: 31 件、1e-8: 24 件、3e-8: 13 件）が書き出し可だった
+  const rotate = ([x, y, z]) => {
+    const [a, b] = [0.4, 0.7];
+    const x1 = Math.cos(a) * x - Math.sin(a) * y;
+    const y1 = Math.sin(a) * x + Math.cos(a) * y;
+    return [x1, Math.cos(b) * y1 - Math.sin(b) * z, Math.sin(b) * y1 + Math.cos(b) * z];
+  };
+  const list = ops([{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'longest', to: 100 }]);
+  const tilted = (gap, t) => {
+    const [px, py] = [2 + ((t * 0.137) % 6), 2 + ((t * 0.311) % 6)];
+    const tet = { v: [[px, py, 10 + gap], [px - 1, py - 1, 13], [px + 1.3, py - 0.7, 13], [px, py + 1.2, 13]], f: [[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]] };
+    const mesh = join(tray([0, 0, 0], [10, 10, 10]), tet);
+    return { v: mesh.v.map(rotate), f: mesh.f };
+  };
+  for (const rel of [2e-9, 1e-8, 3e-8]) {
+    let crossed = 0;
+    const filled = [];
+    for (let t = 0; t < 40; t++) {
+      const applied = applyOperations(tilted(rel * 14, t), list);
+      const { addedFaces, filledHoles, skippedNested } = applied.steps[0].detail;
+      // 書き出す座標（float32 に丸めたもの）で、テスト側の独立した数え上げで交差を数える（1295169 では 30・23・11 件で交差）
+      const f32 = { v: applied.mesh.v.map((p) => p.map(Math.fround)), f: applied.mesh.f };
+      if (naiveCrossings(f32, f32.f.length - addedFaces) > 0) crossed += 1;
+      filled.push([filledHoles, skippedNested]);
+    }
+    assert.equal(crossed, 0, `${rel}: float32 に丸めると交差する結果`);
+    assert.ok(filled.every(([n, nested]) => n === 0 && nested === 1), `${rel}: 接触として塞がない`);
+  }
+  // はっきり離れていれば（形の大きさの 1e-5）塞ぐ
+  const apart = applyOperations(tilted(14e-5, 0), list);
+  assert.deepEqual([apart.steps[0].detail.filledHoles, apart.steps[0].detail.after.watertight], [1, true]);
+  assert.equal(naiveCrossings({ v: apart.mesh.v.map((p) => p.map(Math.fround)), f: apart.mesh.f }, apart.mesh.f.length - apart.steps[0].detail.addedFaces), 0);
+});
+
+test('再々レビュー H3: 塞げる穴が 1 つも無い形（三角形 1 枚・四角形 1 枚）には、穴埋めを提案しない（適用しても閉じない）', () => {
+  // 指摘の再現: 1295169 は needed に holes を入れ、適用しても閉じず（三角形 1 枚は面積の確かめで、四角形 1 枚は 1 枚の面を袋に閉じる形で
+  // 塞がない）、適用後も同じ提案を出し続けた
+  const triangle = { v: [[0, 0, 0], [10, 0, 0], [0, 10, 0]], f: [[0, 1, 2]] };
+  const quad = { v: [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], f: [[0, 1, 2], [0, 2, 3]] };
+  for (const [label, mesh] of [['三角形', triangle], ['四角形', quad]]) {
+    const before = suggestRepair(checkMesh(mesh), mesh);
+    assert.deepEqual([before.needed, before.optional], [[], []], label);
+    assert.match(before.notes.join(''), /塞げる穴がありません/, label);
+    const after = fullReport(mesh, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'longest', to: 100 }]);
+    assert.deepEqual([after.exportable, after.repair.needed, after.repair.optional], [false, [], []], label);
+  }
+  // 塞げる穴があれば、これまでどおり needed（面 1 枚の欠け）
+  const blob = blobMesh(7);
+  const chipped = { v: blob.v, f: blob.f.slice(0, -1) };
+  assert.deepEqual(suggestRepair(checkMesh(chipped), chipped).needed, ['holes']);
 });

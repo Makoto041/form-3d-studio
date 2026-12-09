@@ -296,6 +296,10 @@ export function assetReport(asset, mesh, printer, steps = []) {
   if (meanThickness !== null && meanThickness < MIN_MEAN_THICKNESS) {
     issues.push({ id: 'thin', level: 'error', text: `形全体の平均の厚みの目安（2 × 体積 ÷ 表面積）が ${meanThickness < 0.01 ? meanThickness.toPrecision(2) : meanThickness.toFixed(2)} mm で、ノズル 1 本ぶん（${MIN_MEAN_THICKNESS} mm）より薄い形です。厚みの無い面を閉じた形の可能性があります。` });
   }
+  const thinSkipped = steps.reduce((sum, step) => sum + (step.detail?.skippedThin ?? 0), 0);
+  if (thinSkipped) {
+    issues.push({ id: 'holes_thin', level: 'warn', text: `修復で ${thinSkipped} 個の穴を塞ぎませんでした。塞ぐと、ほかの面とほぼ平行に向かい合う、厚み（または隙間）が輪郭の大きさの 1/1000 未満の薄すぎる膜になるためです（例: 開いた筒の内側の縁が、外側の縁よりごくわずかに低い）。` });
+  }
   const filled = steps.map((step) => step.detail).filter((detail) => detail?.filledLarge);
   if (filled.length) {
     const percent = Math.max(...filled.map((detail) => detail.filledPercent));

@@ -97,49 +97,67 @@ export function segmentTriangleApart(S, T, tol) {
   return false;
 }
 
-/** 辺 e と箱の 3 軸の外積の向きで、三角形（箱の中心からの座標）と箱（半分の大きさ h）が離れているか。 */
-function edgeAxesApart(ex, ey, ez, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz) {
+/**
+ * 辺 e と箱の 3 軸の外積の向きで、三角形（箱の中心からの座標）と箱（半分の大きさ h）が離れているか。
+ * (ux, uy, uz) は三角形を法線の向きに前後へ伸ばす量（厚みのある三角柱として調べる。射影の幅が |軸 · u| だけ広がる）。
+ */
+function edgeAxesApart(ex, ey, ez, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz, ux, uy, uz) {
   // e × x軸 = (0, ez, -ey)
   let p0 = y0 * ez - z0 * ey, p1 = y1 * ez - z1 * ey, p2 = y2 * ez - z2 * ey;
-  let r = hy * Math.abs(ez) + hz * Math.abs(ey);
+  let r = hy * Math.abs(ez) + hz * Math.abs(ey) + Math.abs(uy * ez - uz * ey);
   if (Math.min(p0, p1, p2) > r || Math.max(p0, p1, p2) < -r) return true;
   // e × y軸 = (-ez, 0, ex)
   p0 = -x0 * ez + z0 * ex; p1 = -x1 * ez + z1 * ex; p2 = -x2 * ez + z2 * ex;
-  r = hx * Math.abs(ez) + hz * Math.abs(ex);
+  r = hx * Math.abs(ez) + hz * Math.abs(ex) + Math.abs(-ux * ez + uz * ex);
   if (Math.min(p0, p1, p2) > r || Math.max(p0, p1, p2) < -r) return true;
   // e × z軸 = (ey, -ex, 0)
   p0 = x0 * ey - y0 * ex; p1 = x1 * ey - y1 * ex; p2 = x2 * ey - y2 * ex;
-  r = hx * Math.abs(ey) + hy * Math.abs(ex);
+  r = hx * Math.abs(ey) + hy * Math.abs(ex) + Math.abs(ux * ey - uy * ex);
   return Math.min(p0, p1, p2) > r || Math.max(p0, p1, p2) < -r;
 }
 
 /**
  * 三角形 T（9 個の座標）が、外接直方体 B[o..o+5]（最小 x, y, z, 最大 x, y, z）を各向きに tol 広げた箱と交わるか
  * （Akenine-Möller の分離軸: 箱の 3 軸・三角形の法線・辺と箱の軸の外積 9）。箱を広げるので、距離 tol 以内の接触も「交わる」に入る。
+ * thick > 0 なら、三角形を法線の向きに ±thick 伸ばした三角柱と箱が交わるかを、同じ軸で調べる（三角柱の側面の法線と箱の軸の外積は
+ * 調べないので、交わらない箱を「交わる」とすることはあるが、逆はない）。三角形の平面から thick 以内で、射影が三角形に重なる点を持つ面を、
+ * 法線に直交する向きには広げずに拾う（薄すぎる膜の候補。面積の無い三角形は、すべての向きに thick 広げる）。
  */
-export function triangleMeetsBox(T, B, o, tol) {
+export function triangleMeetsBox(T, B, o, tol, thick = 0) {
   const cx = (B[o] + B[o + 3]) / 2;
   const cy = (B[o + 1] + B[o + 4]) / 2;
   const cz = (B[o + 2] + B[o + 5]) / 2;
-  const hx = (B[o + 3] - B[o]) / 2 + tol;
-  const hy = (B[o + 4] - B[o + 1]) / 2 + tol;
-  const hz = (B[o + 5] - B[o + 2]) / 2 + tol;
+  let hx = (B[o + 3] - B[o]) / 2 + tol;
+  let hy = (B[o + 4] - B[o + 1]) / 2 + tol;
+  let hz = (B[o + 5] - B[o + 2]) / 2 + tol;
   const x0 = T[0] - cx, y0 = T[1] - cy, z0 = T[2] - cz;
   const x1 = T[3] - cx, y1 = T[4] - cy, z1 = T[5] - cz;
   const x2 = T[6] - cx, y2 = T[7] - cy, z2 = T[8] - cz;
-  if (Math.min(x0, x1, x2) > hx || Math.max(x0, x1, x2) < -hx) return false;
-  if (Math.min(y0, y1, y2) > hy || Math.max(y0, y1, y2) < -hy) return false;
-  if (Math.min(z0, z1, z2) > hz || Math.max(z0, z1, z2) < -hz) return false;
   const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
   const bx = x2 - x1, by = y2 - y1, bz = z2 - z1;
-  if (edgeAxesApart(ax, ay, az, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz)) return false;
-  if (edgeAxesApart(bx, by, bz, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz)) return false;
-  if (edgeAxesApart(x0 - x2, y0 - y2, z0 - z2, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz)) return false;
   const nx = ay * bz - az * by;
   const ny = az * bx - ax * bz;
   const nz = ax * by - ay * bx;
+  let ux = 0, uy = 0, uz = 0;
+  let un = 0;
+  if (thick > 0) {
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 0) {
+      ux = (thick * nx) / len; uy = (thick * ny) / len; uz = (thick * nz) / len;
+      un = thick * len;
+    } else {
+      hx += thick; hy += thick; hz += thick;
+    }
+  }
+  const wx = Math.abs(ux), wy = Math.abs(uy), wz = Math.abs(uz);
+  if (Math.min(x0, x1, x2) - wx > hx || Math.max(x0, x1, x2) + wx < -hx) return false;
+  if (Math.min(y0, y1, y2) - wy > hy || Math.max(y0, y1, y2) + wy < -hy) return false;
+  if (Math.min(z0, z1, z2) - wz > hz || Math.max(z0, z1, z2) + wz < -hz) return false;
+  if (edgeAxesApart(ax, ay, az, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz, ux, uy, uz)) return false;
+  if (edgeAxesApart(bx, by, bz, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz, ux, uy, uz)) return false;
+  if (edgeAxesApart(x0 - x2, y0 - y2, z0 - z2, x0, y0, z0, x1, y1, z1, x2, y2, z2, hx, hy, hz, ux, uy, uz)) return false;
   const d = nx * x0 + ny * y0 + nz * z0;
-  return !(Math.abs(d) > hx * Math.abs(nx) + hy * Math.abs(ny) + hz * Math.abs(nz));
+  return !(Math.abs(d) > hx * Math.abs(nx) + hy * Math.abs(ny) + hz * Math.abs(nz) + un);
 }
 
 const P9 = new Float64Array(9);
@@ -229,6 +247,18 @@ export function trianglesConflict(X, a0, a1, a2, b0, b1, b2, tol, slab = tol) {
     load(X, S6, 0, q1); load(X, S6, 3, q2);
     return !segmentTriangleApart(S6, P9, tol);
   }
+}
+
+/**
+ * 蓋の候補の三角形 (a0, a1, a2) と、元の面・ほかの蓋の三角形 (b0, b1, b2) の関係。
+ *   2: trianglesConflict が true（交差・接触・ほぼ同じ平面の重なり）
+ *   1: それ以外で、互いの平面から thin 以内にあり、射影が面積をもって重なる（overlapFlat。塞ぐと厚み thin 未満の膜・隙間になる）
+ *   0: どちらでもない
+ */
+export function lidContact(X, a0, a1, a2, b0, b1, b2, tol, slab, thin) {
+  if (trianglesConflict(X, a0, a1, a2, b0, b1, b2, tol, slab)) return 2;
+  // trianglesConflict が P9・Q9 に 2 つの三角形を読み込んである（共有 3 のときは上で 2 を返している）
+  return thin > slab && overlapFlat(P9, Q9, thin, tol) ? 1 : 0;
 }
 
 /**

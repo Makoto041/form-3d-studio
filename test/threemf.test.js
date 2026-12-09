@@ -2,15 +2,68 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadKernel } from '../shared/kernel.js';
-import { buildDesign } from '../shared/design.js';
+import { buildDesign, reportDesign } from '../shared/design.js';
+import { toGlb, toStl } from '../shared/geometry/export.js';
 import { inspectMesh } from '../shared/geometry/inspect.js';
-import { crc32, to3mf, zip } from '../shared/geometry/threemf.js';
-import { getSample } from '../shared/model/samples.js';
+import { coordinate, crc32, to3mf, zip } from '../shared/geometry/threemf.js';
+import { DEFAULT_PRINTER as PRINTER } from '../shared/quality.js';
+import { SAMPLES, getSample } from '../shared/model/samples.js';
 import { IMAGE_LIMITS, readImage } from '../server/image.js';
 import { AppError } from '../server/errors.js';
 import { read3mf, unzip } from './zip.js';
 
 before(() => loadKernel());
+
+/** 三角形の頂点座標の並びを、座標が完全に一致する頂点だけを同じ頂点として、頂点と面の形に戻す。 */
+function weld(triangles) {
+  const index = new Map();
+  const mesh = { v: [], f: [] };
+  for (const triangle of triangles) {
+    mesh.f.push(triangle.map((p) => {
+      const key = p.join();
+      if (!index.has(key)) { index.set(key, mesh.v.length); mesh.v.push(p); }
+      return index.get(key);
+    }));
+  }
+  return mesh;
+}
+
+/** バイナリ STL を読み戻す（float32 の値そのもの）。 */
+function readStl(buffer) {
+  const view = new DataView(buffer);
+  const count = view.getUint32(80, true);
+  assert.equal(buffer.byteLength, 84 + 50 * count);
+  const triangles = [];
+  for (let i = 0, at = 84 + 12; i < count; i++, at += 50) {
+    triangles.push([0, 1, 2].map((k) => [0, 1, 2].map((axis) => view.getFloat32(at + k * 12 + axis * 4, true))));
+  }
+  return weld(triangles);
+}
+
+/** GLB の位置（メートル・Y 上）を読み戻し、mm・Z 上へ戻す。 */
+function readGlb(buffer) {
+  const view = new DataView(buffer);
+  const jsonLength = view.getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength)));
+  const { count } = json.accessors[0];
+  const positions = new Float32Array(buffer.slice(20 + jsonLength + 8, 20 + jsonLength + 8 + count * 12));
+  const triangles = [];
+  for (let i = 0; i < count; i += 3) triangles.push([0, 1, 2].map((k) => [...positions.subarray((i + k) * 3, (i + k) * 3 + 3)]));
+  const mesh = weld(triangles);
+  return { v: mesh.v.map(([x, y, z]) => [x * 1000, -z * 1000, y * 1000]), f: mesh.f };
+}
+
+/** 別々の頂点どうしの最小距離（x で並べて近いものだけを比べる）。 */
+function closestPair(mesh) {
+  const points = [...mesh.v].sort((a, b) => a[0] - b[0]);
+  let best = Infinity;
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length && points[j][0] - points[i][0] < best; j++) {
+      best = Math.min(best, Math.hypot(points[j][0] - points[i][0], points[j][1] - points[i][1], points[j][2] - points[i][2]));
+    }
+  }
+  return best;
+}
 
 test('ZIP: 読み戻せて、CRC が合い、同じ入力から同じバイト列になる', async () => {
   const encoder = new TextEncoder();
@@ -48,6 +101,74 @@ test('3MF: 単位 mm・部品ごとの object・build item を持ち、読み戻
   assert.deepEqual(Buffer.from(await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title: 'Duo <&> "test"' })), Buffer.from(buffer), '同じ設計から同じファイル');
 });
 
+test('3MF: 近接した頂点を持つ検証済みの形を、読み戻しても有効なメッシュとして書き出す（座標の丸めで面を潰さない）', async () => {
+  // 持ち手の切り欠きとひねりの組み合わせで、3e-5mm ほどしか離れていない頂点の組ができる。
+  // 小数点以下 4 桁に丸めていたころは、この組が同じ座標になって退化面ができ、読み戻すと不正なメッシュだった。
+  const spec = structuredClone(getSample('modular').model);
+  Object.assign(spec.parts[0].form, { width: 142, squareness: 0.3, squarenessTop: 0.3, twist: 20 });
+  spec.parts[0].features.grips = { width: 28, depth: 9 };
+  const design = buildDesign(spec, 'export', { measure: true });
+  assert.equal(reportDesign(spec, PRINTER, design).exportable, true, '書き出してよいと判定された形');
+  const mesh = design.parts[0].mesh;
+  const original = inspectMesh(mesh);
+  assert.equal(original.valid, true);
+  const closest = closestPair(mesh);
+  assert.ok(closest < 1e-4, `小数点以下 4 桁では区別できない頂点の組を含む（最小距離 ${closest}）`);
+
+  const { objects } = read3mf(await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh }))));
+  // 10 進のまま読む読み手と、float32 で持つ読み手（Bambu Studio など）の両方で確かめる
+  const asFloat32 = { v: objects[0].mesh.v.map((p) => p.map(Math.fround)), f: objects[0].mesh.f };
+  for (const restoredMesh of [objects[0].mesh, asFloat32]) {
+    const restored = inspectMesh(restoredMesh);
+    assert.equal(restored.degenerate, 0);
+    assert.equal(restored.valid, true);
+    assert.equal(restored.triangles, original.triangles);
+    assert.equal(new Set(restoredMesh.v.map((p) => p.join())).size, mesh.v.length, '別々の頂点が同じ座標にならない');
+  }
+  // カーネルの頂点は float32 なので、書かれた座標はメッシュの座標そのもの
+  asFloat32.v.forEach((p, i) => assert.deepEqual(p, mesh.v[i]));
+});
+
+test('3MF: 座標は float32 にちょうど戻る最短の表記で書き、丸めで面が潰れる形は書き出さない', async () => {
+  for (const x of [0, -0, 1, -7, 2.4, 20.5, 0.1, 1 / 3, -71.07252502441406, 50.205787658691406, 255.99998, 1e-7, 1.2e-14, -6.123233995736766e-17, 123.456789]) {
+    const text = coordinate(x);
+    assert.match(text, /^-?\d+(\.\d+)?$/, `${x} → ${text}: 指数表記を使わない`);
+    assert.ok(Math.fround(Number(text)) === Math.fround(x), `${x} → ${text}`); // -0 と 0 は同じ点
+    assert.ok(text.replace(/^-|\./g, '').replace(/^0+/, '').length <= 9, text);
+  }
+  assert.equal(coordinate(-7), '-7');
+  assert.equal(coordinate(2.4), '2.4');
+  assert.equal(coordinate(1e-7), '0.0000001');
+  assert.equal(coordinate(1.2e-14), '0.000000000000012');
+  assert.equal(coordinate(-71.07252502441406), '-71.072525');
+  assert.notEqual(coordinate(-71.07252502441406), coordinate(-71.07251739501953));
+
+  // float32 では同じ値になる 2 点を含む三角形（float64 の入力としては面積がある）
+  const z = 100;
+  const apex = [Math.fround(z) + 1e-6, 0, 0]; // float32 に丸めると [100, 0, 0] と重なる
+  const sliver = { v: [[z, 0, 0], [0, z, 0], [0, 0, z], [0, 0, 0], apex], f: [[0, 1, 4], [1, 2, 0]] };
+  assert.equal(inspectMesh(sliver).degenerate, 0);
+  await assert.rejects(to3mf([{ name: 'x', mesh: sliver }]), /面が潰れる/);
+});
+
+test('STL / GLB: 6 つのサンプルと近接頂点の組み合わせを書き出して読み戻すと、頂点と面が元のメッシュと同じ有効なメッシュになる', () => {
+  const combo = structuredClone(getSample('modular').model);
+  Object.assign(combo.parts[0].form, { width: 142, squareness: 0.3, squarenessTop: 0.3, twist: 20 });
+  combo.parts[0].features.grips = { width: 28, depth: 9 };
+  for (const [id, spec] of [...SAMPLES.map((sample) => [sample.id, sample.model]), ['近接頂点', combo]]) {
+    const design = buildDesign(spec, 'export', { measure: true });
+    for (const [kind, mesh, restored] of [['STL', design.plate, readStl(toStl(design.plate))], ['GLB', design.display, readGlb(toGlb(design.display))]]) {
+      const before = inspectMesh(mesh);
+      const after = inspectMesh(restored);
+      assert.equal(after.valid, true, `${id} ${kind}`);
+      assert.equal(after.degenerate, 0, `${id} ${kind}`);
+      assert.equal(after.vertices, before.vertices, `${id} ${kind}: 別々の頂点が同じ座標にならない`);
+      assert.equal(after.triangles, before.triangles, `${id} ${kind}`);
+      assert.ok(Math.abs(after.volume - before.volume) / before.volume < 1e-5, `${id} ${kind}`);
+    }
+  }
+});
+
 test('3MF: 行を分割して書き出しても、1 本の文字列として組み立てた場合と同じ XML になる（大きなメッシュ）', async () => {
   // 分割の境目（4096 行ごと）を何度もまたぐ大きさ。値は決定論的に作る
   const mesh = { v: [], f: [] };
@@ -55,7 +176,7 @@ test('3MF: 行を分割して書き出しても、1 本の文字列として組�
   for (let i = 0; i < 12345; i++) mesh.f.push([i % 9001, (i + 1) % 9001, (i + 2) % 9001]);
   const objects = [{ name: '大きい <1>', mesh }, { name: '小さい', mesh: { v: mesh.v.slice(0, 3), f: [[0, 1, 2]] }, offset: [10, 20.5, 0] }];
   const { xml } = read3mf(await to3mf(objects, { title: '行の分割' }));
-  const n = (x) => String(Number(x.toFixed(4)));
+  const n = coordinate;
   const expected = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<model unit="millimeter" xml:lang="ja" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',

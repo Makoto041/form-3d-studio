@@ -52,13 +52,13 @@
 | 保存の入口で、書き出す解像度でも組み立てて確かめる | `shared/model/validate.js` `checkModel(…, { thorough })`、`server/app.js` | `test/server-model.test.js`「表示用では成立し、書き出し用の分割で壊れる設計」（無作為に作った設計 243 件から見つかった実例 1 件を固定） |
 | 三角形の数の上限（超える設計は分割を粗くし、レポートに示す） | `shared/model/shape.js` `resolutionFor`、`build.js` | `test/model-limits.test.js`「三角形の数には上限があり」: 出力用 30 万面以下、サンプルは粗くならない |
 | 境界条件の形（模様つき受け皿・穴と仕切り・傾いた壁の切り欠き・細い足元・とがった角の壁） | `shape.js` `build.js` | `test/model-limits.test.js` 13 件。すき間・切り残しの体積・底面の面積・同じ高さでの壁の厚さを実際のメッシュで測定 |
-| 3MF 出力 | `shared/geometry/threemf.js` | 自前の ZIP 読み取りで往復確認（mm 単位、部品ごとのオブジェクト、メッシュの一致） |
+| 3MF 出力 | `shared/geometry/threemf.js` | 自前の ZIP 読み取りで往復確認（mm 単位、部品ごとのオブジェクト、メッシュの一致）。近接した頂点を持つ設計（3e-5mm 差）でも退化面を作らないこと、STL / GLB も 6 サンプル＋その設計で読み戻して頂点数・面数・有効性が一致することを `test/threemf.test.js` で確認 |
 | 旧形式との互換と変換 | `shared/design.js` `shared/model/upgrade.js` | 旧形式の全テストが従来どおり通過。変換後も版の巻き戻しで旧形式に戻せる |
 | 画面（詳細シートの項目・検証タブ・3MF・サンプル・添付） | `web/` | 通しテスト 18 件（iPhone 14 相当の Chromium）。320px 幅でのはみ出しなし・44px 以上 |
 | サンプル 6 作品 | `shared/model/samples.js` | 全作品で生成・検証・書き出し。結果は [docs/ui-review/2026-12-08-phase4](docs/ui-review/2026-12-08-phase4/README.md) |
 | オフライン（カーネルを含む） | Service Worker | 通しテスト: オフラインで起動し、加工のある形を作れる |
 
-直近の実行結果（2026-12-08、開発環境）: `npm test` 117 件通過、`npm run build` 通過、`npm run e2e` 18 件通過。CI はモックのみ（鍵・外部 API 不要）。
+直近の実行結果（開発環境）: `npm test` 120 件通過・`npm run build` 通過（2026-12-09）、`npm run e2e` 18 件通過（2026-12-08）。CI はモックのみ（鍵・外部 API 不要）。
 CI と Codex レビューの結果は PR を参照（この文書には転記しない。未確認のものを合格扱いにしない）。
 
 ## 未検証（実装はあるが、確かめていない）

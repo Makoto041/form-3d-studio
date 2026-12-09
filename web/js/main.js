@@ -62,6 +62,9 @@ const AI_STOP = {
   budget_exceeded: ['今月の AI は停止中', '今月の AI への指示は、予算の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
   daily_limit: ['今日の AI は停止中', '今日の AI への指示は、呼び出し回数の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
 };
+// 画像つきの要求が予算で止まったときは、画像を外した要求なら通る場合がある（判定はサーバー）。回復の道を案内に添える。
+const IMAGE_BUDGET_HINT = '参考画像を外すと、文章だけの指示は送れる場合があります。';
+const NEXT_STEP_IMAGE_BUDGET = `次にできること: ${STILL_USABLE}${IMAGE_BUDGET_HINT}（画像を付けたまま送っても結果は変わりません）`;
 // 名前を付けていない作品の見出しに使う英字の呼び名（模様のプリセット → 形の種類の順に当てはめる）。
 const STYLE_TITLE = { spiral: 'Spiral', flute: 'Flute', plain: 'Plain' };
 const KIND_TITLE = { planter: 'Planter', tray: 'Tray', saucer: 'Saucer', pot: 'Pot', vase: 'Vase', organizer: 'Organizer', 'pot-set': 'Pot set' };
@@ -133,6 +136,8 @@ const state = {
 
 /** いま要求を出すと止められるか（画像つきの予算停止は、画像を外した要求ならサーバーに任せる）。 */
 const aiBlocked = () => aiStopBlocks(state.aiStop, Boolean(state.attachment));
+/** 止まっている理由の文。画像つきの予算停止では、画像を外せば送れる場合があることを添える。 */
+const aiStopText = () => `${AI_STOP[state.aiStop.code][1]}${state.aiStop.code === 'budget_exceeded' && state.aiStop.image ? ` ${IMAGE_BUDGET_HINT}` : ''}`;
 const isDirty = () => JSON.stringify(state.spec) !== state.work.savedJson;
 /**
  * 破棄すると失われる内容があるか。保存済みの作品は最後の保存との差、未保存の作品は始めた時点の設計との差で決める。
@@ -463,7 +468,7 @@ function renderHeader() {
   // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
   if (aiBlocked()) {
     ai.textContent += ' · AI 停止中';
-    detail.textContent = `${AI_STOP[state.aiStop.code][1]} ${detail.textContent}`;
+    detail.textContent = `${aiStopText()} ${detail.textContent}`;
   }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
@@ -1286,7 +1291,7 @@ async function sendPrompt(text) {
   if (!prompt || state.busy) return;
   if (aiBlocked()) {
     // 止まっている間は要求を出さず、止まっていることと、いまできることを返す。
-    toast(AI_STOP[state.aiStop.code][1]);
+    toast(aiStopText());
     return;
   }
   $('gesture-hint').hidden = true; // 返答の種類（成功・失敗・中断）を問わず、送った時点で手がかりを引っ込める
@@ -1359,7 +1364,7 @@ async function sendPrompt(text) {
       syncSend();
     }
     // 「もう一度試す」は、もう一度送れば通る見込みのあるときだけ。上限や設定による停止では、次にできることを示す。
-    const next = NEXT_STEP[failure.code];
+    const next = failure.code === 'budget_exceeded' && attachment ? NEXT_STEP_IMAGE_BUDGET : NEXT_STEP[failure.code];
     addMessage('error', next ? `${failure.text}\n${next}` : failure.text, RETRYABLE.has(failure.code) ? { retry: prompt } : {});
     return;
   }
@@ -1501,7 +1506,8 @@ async function exportModel(kind) {
   const spec = state.spec;
   const work = state.work;
   const version = exportVersion({ id: work.id, dirty: isDirty(), seq: latestSeq() });
-  const setNote = (note) => { if (state.work === work) exportNote = note; }; // 別の作品の画面に結果を出さない
+  // 別の作品の画面には結果を出さない。同じ作品を開き直した場合（作品の入れ物は新しくなる）は、同じ作品なので出す。
+  const setNote = (note) => { if (state.work === work || (work.id && state.work.id === work.id)) exportNote = note; };
   try {
     await new Promise((resolve) => setTimeout(resolve, 30)); // 「書き出し中」を先に描画させる
     let design;
@@ -1927,7 +1933,7 @@ function bind() {
     const text = prompt.value;
     if (!text.trim() || state.busy) return;
     // 上限で止まっている間は、打った文を消さずに、止まっていることを伝える（要求は出さない）。
-    if (aiBlocked()) { toast(AI_STOP[state.aiStop.code][1]); return; }
+    if (aiBlocked()) { toast(aiStopText()); return; }
     prompt.value = '';
     prompt.style.height = '';
     // 送信ボタンは無効になるので、キーボード操作のフォーカスは入力欄へ戻す（タッチではキーボードを出し直さない）。

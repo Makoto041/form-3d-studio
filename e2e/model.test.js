@@ -591,10 +591,12 @@ test('AI 停止: 画像つきの予算停止は画像を外せば送れる。画
       header: /AI 停止中/.test(await page.locator('#ai-state').innerText()),
     });
     // 入力欄に触れると、サーバーに停止の解除を確かめにいく。その応答が処理されたあとの状態を見る。
-    const typeAfterRecheck = async (text) => {
+    // 送れる状態に戻るはずの場面（open）では、時間ではなく、送信ボタンが有効になるのを待つ。
+    const typeAfterRecheck = async (text, { open = false } = {}) => {
       await page.locator('#prompt').blur();
       await Promise.all([page.waitForResponse('**/api/health'), page.fill('#prompt', text)]);
-      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
+      if (open) await page.waitForFunction(() => !document.querySelector('#send').disabled);
+      else await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
     };
     const attach = async () => {
       await page.setInputFiles('#attach-input', { name: 'reference.png', mimeType: 'image/png', buffer: PNG });
@@ -624,8 +626,10 @@ test('AI 停止: 画像つきの予算停止は画像を外せば送れる。画
     const heightBefore = (await formState(page)).spec.params?.height;
 
     // ② 画像を外す → 文を打つと送れる状態に戻る（状態の行の「AI 停止中」も消える）
+    assert.match(await page.locator('#note.error').last().innerText(), /参考画像を外すと、文章だけの指示は送れる場合があります/, '回復の道を案内している');
+    assert.doesNotMatch(await page.locator('#note.error').last().innerText(), /もう一度送っても結果は変わりません/);
     await detach();
-    await typeAfterRecheck('高さを170mmに');
+    await typeAfterRecheck('高さを170mmに', { open: true });
     assert.deepEqual(await stopped(), { send: false, placeholder: NORMAL, header: false });
 
     // ③ 画像なしで送る（本来のモック応答）→ 形が更新され、停止は解除されたまま
@@ -644,6 +648,7 @@ test('AI 停止: 画像つきの予算停止は画像を外せば送れる。画
     await submit('高さを150mmに', BUDGET);
     await page.waitForSelector('#note.error');
     assert.equal(sent.at(-1).image, undefined);
+    assert.match(await page.locator('#note.error').last().innerText(), /もう一度送っても結果は変わりません/, '画像なしの予算停止は、従来の案内のまま');
     assert.deepEqual(await stopped(), { send: true, placeholder: '今月の AI は停止中', header: true });
     await page.fill('#prompt', '高さを150mmに');
     await attach();
@@ -660,7 +665,7 @@ test('AI 停止: 画像つきの予算停止は画像を外せば送れる。画
       health.budget.monthlyBudgetUsd += 10;
       return route.fulfill({ response, json: health });
     });
-    await typeAfterRecheck('高さを150mmに');
+    await typeAfterRecheck('高さを150mmに', { open: true });
     assert.deepEqual(await stopped(), { send: false, placeholder: NORMAL, header: false });
     await page.unroute('**/api/health');
     await page.route('**/api/health', async (route) => {

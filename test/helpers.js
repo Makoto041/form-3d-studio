@@ -18,6 +18,8 @@ export async function startTestApp({ env = {}, provider = createMockProvider(), 
   const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), now });
   const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', genApi: createGenApi({ jobs }), log: (entry) => logs.push(entry) });
   const server = http.createServer(handler);
+  // テスト中に同期の重い計算（形状カーネル）を挟むと、既定の 5 秒で閉じられた接続を fetch が再利用して ECONNRESET になる。待機中の接続を閉じない。
+  server.keepAliveTimeout = 0;
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;

@@ -381,3 +381,6 @@ export async function createApp({ config, works, budget, provider, providerReaso
     }
   };
 }
+
+// 静的な配信物（scripts/build-static.js）と vercel.json の検査（test/static-site.test.js）が、サーバーと同じものを使うための公開。
+export { SECURITY_HEADERS, buildServiceWorker };

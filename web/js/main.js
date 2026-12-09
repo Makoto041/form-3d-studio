@@ -385,6 +385,11 @@ function renderHeader() {
       ? `AI: ${provider.model}（実 API）。今月の利用は $${budget.spentUsd.toFixed(2)} / $${budget.monthlyBudgetUsd} です。`
       : 'AI: モック応答。実際の AI は呼ばず、決まった規則で指示を解釈します。';
   }
+  // プレビュー版（サーバーなし）: 作品がこの端末だけに保存されることを、状態の行に出し続ける。
+  if (state.online && state.health?.storage === 'device') {
+    ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
+    detail.textContent = state.health.notice;
+  }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
 }
@@ -803,10 +808,19 @@ function renderHistory() {
     h('p', { class: 'fine' }, `保存した版は ${state.work.versions.length} 件です。過去の版へ戻しても、履歴は消えません。`),
     ...state.work.versions.map((version) => {
       const same = JSON.stringify(version.spec) === currentJson;
+      // 今の形式で読めない版（形式を変えたあとの古い版）は、例外にせず読めない旨だけを出す。戻す・書き出しは出さない。
+      let summary = null;
+      try { summary = describeDesign(version.spec); } catch { summary = null; }
+      if (summary === null) {
+        return h('article', { class: 'version' },
+          h('header', {}, h('b', {}, `v${version.seq}`),
+            h('span', {}, [SOURCE_LABEL[version.source], formatDate(version.createdAt)].filter(Boolean).join(' · '))),
+          h('p', { class: 'fine' }, 'この版は今の形式では読めません'));
+      }
       return h('article', { class: same ? 'version current' : 'version' },
         h('header', {}, h('b', {}, `v${version.seq}`),
           h('span', {}, [SOURCE_LABEL[version.source], formatDate(version.createdAt), same && '表示中'].filter(Boolean).join(' · '))),
-        h('p', {}, version.prompt ? `「${version.prompt}」→ ` : '', describeDesign(version.spec)),
+        h('p', {}, version.prompt ? `「${version.prompt}」→ ` : '', summary),
         h('div', { class: 'version-actions' },
           !same && h('button', { type: 'button', class: 'link', onclick: () => restoreVersion(version) }, 'この版に戻す'),
           h('a', { class: 'link', href: api.modelUrl(state.work.id, version.id, 'stl'), download: '', 'aria-label': `v${version.seq} の STL` }, 'STL'),
@@ -927,6 +941,7 @@ async function checkHealth() {
     state.health = await api.health();
     state.online = true;
     viewer?.setPlate?.(state.health.printer.build);
+    if (state.health.storageWarning) toast(state.health.storageWarning, 'error'); // プレビュー版で保存領域が使えないとき
     state.quality = null; // 造形範囲が変わり得るので検証をやり直す
     scheduleQuality();
   } catch {
@@ -1385,7 +1400,8 @@ function bind() {
   window.addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
   window.addEventListener('online', checkHealth);
-  window.addEventListener('offline', () => { state.online = false; renderHeader(); });
+  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); }); // プレビュー版は通信を使わない
+  window.addEventListener('form-notice', (event) => toast(event.detail.text, event.detail.kind));
 
   // ソフトウェアキーボードが出ている間は、見えている高さに画面を合わせる。
   // キャンバスを縮めて最新のメモと入力欄を残し、設計（state）には触れない。

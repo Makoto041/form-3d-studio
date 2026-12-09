@@ -112,6 +112,7 @@ CI と Codex レビューの結果は PR を参照（この文書には転記し
 | Issue の形式・状態遷移・報告の形式・初回設定の手順（`docs/pm-bridge.md`） | 記載済み |
 | Scheduled Task（Issue の labeled で起動）の設定 | 環境待ち（本人が claude.ai で設定する） |
 | ChatGPT からの疎通確認 | PILOT 1 件目を実行（2026-12-09、Issue #14。ラベル付与での起動・着手・Draft PR まで。記録は `docs/pilot-smoke.md`）。報告の投稿とロック解放の結果は Issue #14 のコメントで確かめる。2 件目以降と ACTIVE は未検証 |
+| ロックの競合・異常停止の安全確認 | 実施（2026-12-09、Issue #16。記録は `docs/pilot-safety.md`）。隔離したテスト用の ref `claude/pm-bridge-safety-check-20261209` で、実 GitHub への同時 CAS は成功 1・失敗 1（負けた側は再取得しない）。所有者が止まったあとは、時間がたっても実行も解放もされない（実リモートの状態 ＋ 模擬の GitHub 応答）。テスト用の ref は `held` のまま残してある。**未検証**: 別々の Scheduled Task の同時起動、実運用のロックでの異常停止と解除、Vercel がこの ref をデプロイしないこと。ACTIVE への移行は本人の判断 |
 
 ## 是正バックログ（2026-12-09 登録、未着手）
 

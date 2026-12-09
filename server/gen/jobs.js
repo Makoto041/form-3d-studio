@@ -247,18 +247,24 @@ export class GenJobs {
     return { id, asset, steps, report, updatedAt };
   }
 
-  /** 操作の一覧を置き換える（大きさ・向きの変更。生成はやり直さない。空にすれば元のメッシュに戻る）。 */
+  /**
+   * 操作の一覧を置き換える（向き・大きさ・修復・平坦化・穴あけ。生成はやり直さない。空にすれば元のメッシュに戻る）。
+   * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない。
+   */
   setOperations(id, input) {
     const { asset } = this.#assetRow(id);
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
     const next = { ...asset, operations: operations.operations };
+    let applied;
     try {
-      applyOperations(this.#original(asset.original.sha256), next.operations);
+      applied = applyOperations(this.#original(asset.original.sha256), next.operations);
     } catch (error) {
       throw new AppError(400, 'invalid_request', error.message);
     }
-    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), this.now().toISOString(), id);
-    return this.view(id);
+    const updatedAt = this.now().toISOString();
+    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
+    // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返す（もう一度は適用しない）。
+    return { id, asset: next, steps: applied.steps, report: assetReport(next, applied.mesh, this.printer), updatedAt };
   }
 }

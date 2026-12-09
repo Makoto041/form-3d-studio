@@ -1,9 +1,10 @@
 // メッシュアセット: 外部（自由造形の生成モデルや有料サービス）で作られたメッシュを表すデータ型。
 //
 // パラメトリックな設計データ（shared/spec.js の version 1、shared/model の version 2）とは別の型で、
-// 「数値で直せる設計」ではない。直せるのは、元のメッシュに対する決定論的な操作（向き・大きさ）だけで、
-// その操作の一覧を持つ。元のメッシュ（original）は書き換えず、表示・書き出しのたびに操作を順に適用する。
-//   - 大きさや向きを変えても、AI や生成をやり直さない（操作の一覧を変えるだけ）。
+// 「数値で直せる設計」ではない。直せるのは、元のメッシュに対する決定論的な操作（向き・大きさ・修復・
+// 底面の平坦化・貫通穴）だけで、その操作の一覧を持つ。元のメッシュ（original）は書き換えず、
+// 表示・書き出しのたびに操作を順に適用する。
+//   - 大きさ・向き・加工を変えても、AI や生成をやり直さない（操作の一覧を変えるだけ）。
 //   - 取り消しは、操作を一覧から外すだけで必ず元に戻る。
 //   - どこで・何から・いくらで作られたか（source）と、元のファイルの同一性（original.sha256）を記録する。
 
@@ -11,6 +12,8 @@ import { COLORS, MATERIALS, NAME_MAX, PROMPT_MAX } from '../spec.js';
 import { TIER_IDS } from '../gen/providers.js';
 import { checkMesh, meshIssues } from './check.js';
 import { MESH_FORMATS } from './formats.js';
+import { HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from './repair.js';
+import { acceptedAsSolid, drillHole, flattenBase } from './solid.js';
 
 export const ASSET_FORMAT = 'form-mesh-asset';
 export const ASSET_VERSION = 1;
@@ -18,6 +21,13 @@ export const OPERATIONS_MAX = 16;
 /** 大きさを合わせるときの目標の範囲 (mm)。 */
 export const SIZE_RANGE = Object.freeze({ min: 5, max: 1000 });
 export const STRETCH_RANGE = Object.freeze({ min: 0.2, max: 5 });
+/** 底を切り落とす高さ (mm)、穴の直径 (mm)、穴の位置のずれ (mm) の範囲。 */
+export const FLATTEN_RANGE = Object.freeze({ min: 0.2, max: 50 });
+export const DRILL_DIAMETER = Object.freeze({ min: 1, max: 100 });
+export const DRILL_OFFSET = Object.freeze({ min: -500, max: 500 });
+/** mm で指定する加工。大きさ（scale）が決まったあとでだけ使え、そのあとに大きさは変えられない。 */
+const MM_OPS = ['flatten', 'drill'];
+const OPS = ['orient', 'scale', 'stretch', 'repair', 'flatten', 'drill'];
 
 const AXES = ['x', 'y', 'z'];
 const UPS = ['+x', '-x', '+y', '-y', '+z', '-z'];
@@ -62,7 +72,36 @@ function readOperation(input, index) {
     }
     return { value: { op: 'stretch', factors: input.factors.map((n) => Math.round(n * 1000) / 1000) } };
   }
-  return { message: `${where}.op は orient / scale / stretch のいずれかです。` };
+  if (input.op === 'repair') {
+    // 面のつながりの修復。手順は閉じた集合から選び、適用の順序は固定（repair.js）。
+    const problem = only(input, ['op', 'steps', 'holeEdges'], where);
+    if (problem) return { message: problem };
+    if (!Array.isArray(input.steps) || input.steps.length === 0 || input.steps.some((step) => !REPAIR_STEPS.includes(step)) || new Set(input.steps).size !== input.steps.length) {
+      return { message: `${where}.steps は ${REPAIR_STEPS.join(' / ')} から重複なく 1 つ以上選びます。` };
+    }
+    const holeEdges = input.holeEdges ?? HOLE_EDGES.default;
+    if (!Number.isInteger(holeEdges) || holeEdges < HOLE_EDGES.min || holeEdges > HOLE_EDGES.max) return { message: `${where}.holeEdges は ${HOLE_EDGES.min}〜${HOLE_EDGES.max} の整数です。` };
+    return { value: { op: 'repair', steps: REPAIR_STEPS.filter((step) => input.steps.includes(step)), holeEdges } };
+  }
+  if (input.op === 'flatten') {
+    // 底を depth (mm) だけ切り落として、平らな接地面を作る。
+    const problem = only(input, ['op', 'depth'], where);
+    if (problem) return { message: problem };
+    if (!finite(input.depth) || input.depth < FLATTEN_RANGE.min || input.depth > FLATTEN_RANGE.max) return { message: `${where}.depth は ${FLATTEN_RANGE.min}〜${FLATTEN_RANGE.max} mm です。` };
+    return { value: { op: 'flatten', depth: Math.round(input.depth * 10) / 10 } };
+  }
+  if (input.op === 'drill') {
+    // axis の向きに貫通する丸穴。at は外寸の中心からのずれ (mm)。
+    const problem = only(input, ['op', 'axis', 'at', 'diameter'], where);
+    if (problem) return { message: problem };
+    if (!AXES.includes(input.axis)) return { message: `${where}.axis は x / y / z のいずれかです。` };
+    if (!Array.isArray(input.at) || input.at.length !== 2 || input.at.some((n) => !finite(n) || n < DRILL_OFFSET.min || n > DRILL_OFFSET.max)) {
+      return { message: `${where}.at は ${DRILL_OFFSET.min}〜${DRILL_OFFSET.max} mm のずれ 2 つです。` };
+    }
+    if (!finite(input.diameter) || input.diameter < DRILL_DIAMETER.min || input.diameter > DRILL_DIAMETER.max) return { message: `${where}.diameter は ${DRILL_DIAMETER.min}〜${DRILL_DIAMETER.max} mm です。` };
+    return { value: { op: 'drill', axis: input.axis, at: input.at.map((n) => Math.round(n * 10) / 10 + 0), diameter: Math.round(input.diameter * 10) / 10 } };
+  }
+  return { message: `${where}.op は ${OPS.join(' / ')} のいずれかです。` };
 }
 
 export function validateOperations(input) {
@@ -72,6 +111,15 @@ export function validateOperations(input) {
     const result = readOperation(input[i], i);
     if (result.message) return { ok: false, message: result.message };
     operations.push(result.value);
+  }
+  // mm で指定する加工は、大きさが決まってから。加工のあとで大きさを変えると、穴の直径などの数字が嘘になるので認めない。
+  const firstMm = operations.findIndex((operation) => MM_OPS.includes(operation.op));
+  if (firstMm !== -1) {
+    if (!operations.slice(0, firstMm).some((operation) => operation.op === 'scale')) {
+      return { ok: false, message: `operations[${firstMm}]: 平坦化・穴あけは mm で指定するため、先に大きさ（scale）を決めてください。` };
+    }
+    const resized = operations.findIndex((operation, index) => index > firstMm && (operation.op === 'scale' || operation.op === 'stretch'));
+    if (resized !== -1) return { ok: false, message: `operations[${resized}]: 平坦化・穴あけのあとで大きさを変えることはできません（大きさの操作を先に置いてください）。` };
   }
   return { ok: true, operations };
 }
@@ -152,17 +200,21 @@ const ORIENT = {
 };
 
 const round = (n) => Math.round(n * 100) / 100;
+const roundDetail = (detail) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [key, typeof value === 'number' && !Number.isInteger(value) ? round(value) : value]));
 
 /**
  * 元のメッシュに操作を順に適用し、最後に造形面へ置く（底を z = 0、XY の中心を原点にそろえる）。
- * 元のメッシュは変更しない。
- * @returns {{mesh: {v: number[][], f: number[][]}, steps: Array<{op: string, before: number[], after: number[]}>}}
+ * 元のメッシュは変更しない。平坦化・穴あけは形状カーネルを使う（先に loadKernel() が必要）。
+ * steps は操作ごとの適用前後の外寸と、修復・加工では「何がどれだけ変わったか」（detail）。
+ * @returns {{mesh: {v: number[][], f: number[][]}, steps: Array<{op: string, before: number[], after: number[], detail?: object}>}}
  */
 export function applyOperations(original, operations) {
   let v = original.v.map((p) => [p[0], p[1], p[2]]);
+  let f = original.f.map((t) => [t[0], t[1], t[2]]);
   const steps = [];
   for (const operation of operations) {
     const before = bounds(v).size;
+    let detail = null;
     if (operation.op === 'orient') {
       v = v.map(ORIENT[operation.up]);
     } else if (operation.op === 'scale') {
@@ -173,13 +225,19 @@ export function applyOperations(original, operations) {
     } else if (operation.op === 'stretch') {
       const [sx, sy, sz] = operation.factors;
       v = v.map((p) => [p[0] * sx, p[1] * sy, p[2] * sz]);
+    } else {
+      const result = operation.op === 'repair' ? repairMesh({ v, f }, operation)
+        : operation.op === 'flatten' ? flattenBase({ v, f }, operation.depth)
+          : drillHole({ v, f }, operation);
+      ({ v, f } = result.mesh);
+      detail = result.detail;
     }
-    steps.push({ op: operation.op, before: before.map(round), after: bounds(v).size.map(round) });
+    steps.push({ op: operation.op, before: before.map(round), after: bounds(v).size.map(round), ...(detail ? { detail: roundDetail(detail) } : {}) });
   }
   const { min, max } = bounds(v);
   const shift = [-(min[0] + max[0]) / 2, -(min[1] + max[1]) / 2, -min[2]];
   v = v.map((p) => [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]);
-  return { mesh: { v, f: original.f.map((t) => [t[0], t[1], t[2]]) }, steps };
+  return { mesh: { v, f }, steps };
 }
 
 /** 大きさを mm に合わせる操作が入っているか（入っていなければ、外寸の数字は mm として信用できない）。 */
@@ -200,7 +258,8 @@ export function assetReport(asset, mesh, printer) {
   return {
     kind: 'mesh-asset',
     // 数値で直せる設計ではないことを、データとして明示する（画面が設計データと同じ編集を出さないように）。
-    editable: 'transform-only',
+    // 直せるのは操作の一覧（向き・大きさ・修復・平坦化・穴あけ）だけ。
+    editable: 'operations-only',
     level: blocking.length ? 'error' : issues.length ? 'warn' : 'ok',
     exportable: blocking.length === 0,
     blocking,
@@ -214,6 +273,10 @@ export function assetReport(asset, mesh, printer) {
       components: check.components,
     },
     check,
+    // 形状カーネルが立体として受け取れたか（true / false）。閉じていない・カーネル未初期化なら null（確かめていない）。
+    solid: check.watertight ? acceptedAsSolid(mesh) : null,
+    // いまの状態に効きそうな修復の手順（提案だけ。適用は利用者が操作として足す）。
+    repair: suggestRepair(check),
     unverified: check.unverified,
   };
 }

@@ -62,7 +62,7 @@ test('模擬の自由造形: 生成 → 検査（大きさ未指定は書き出�
     assert.equal(asset.asset.format, 'form-mesh-asset');
     assert.deepEqual([asset.asset.source.provider, asset.asset.source.mock, asset.asset.source.prompt, asset.asset.source.costUsd], ['mock-creative', true, '猫の置物', 0]);
     assert.match(asset.asset.original.sha256, /^[0-9a-f]{64}$/);
-    assert.deepEqual([asset.report.kind, asset.report.editable, asset.report.exportable, asset.report.blocking], ['mesh-asset', 'transform-only', false, ['unsized']]);
+    assert.deepEqual([asset.report.kind, asset.report.editable, asset.report.exportable, asset.report.blocking], ['mesh-asset', 'operations-only', false, ['unsized']]);
     assert.ok(asset.report.unverified.includes('肉厚'));
     // 生成されたままの数値は 1 前後（単位なし）。mm としては扱わない
     assert.ok(Math.max(...asset.asset.original.size) < 5);

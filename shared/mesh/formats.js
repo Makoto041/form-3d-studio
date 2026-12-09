@@ -296,6 +296,20 @@ export function detectMeshFormat(bytes) {
   return null;
 }
 
+/** 面が参照していない頂点を除き、面の添字を詰め直す（面の順序と向きは変えない）。 */
+function dropUnusedVertices(v, f) {
+  const index = new Int32Array(v.length).fill(-1);
+  const kept = [];
+  const faces = f.map((face) => face.map((i) => {
+    if (index[i] < 0) {
+      index[i] = kept.length;
+      kept.push(v[i]);
+    }
+    return index[i];
+  }));
+  return { v: kept, f: faces, dropped: v.length - kept.length };
+}
+
 /**
  * @param {Uint8Array} bytes 外部から受け取ったファイルの中身
  * @param {{limits?: Partial<typeof MESH_LIMITS>}} [options]
@@ -326,5 +340,8 @@ export function parseMesh(bytes, { limits: overrides = {} } = {}) {
   if (!built.f.length) bad('empty', '三角形が 1 つも含まれていません。');
   const notes = [];
   if (built.skipped) notes.push(`面でない要素（点・線）${built.skipped} 個は読み込みませんでした。`);
-  return { mesh: { v: built.v, f: built.f }, format: detected === 'stl-ascii' ? 'stl' : detected, notes };
+  // どの面にも使われていない頂点は捨てる。残すと外寸に数えられ、大きさ・置き方・加工の位置が実際の形とずれる。
+  const mesh = dropUnusedVertices(built.v, built.f);
+  if (mesh.dropped) notes.push(`どの面にも使われていない頂点 ${mesh.dropped} 個は読み込みませんでした。`);
+  return { mesh: { v: mesh.v, f: mesh.f }, format: detected === 'stl-ascii' ? 'stl' : detected, notes };
 }

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MESH_LIMITS, MeshInputError, detectMeshFormat, parseMesh } from '../shared/mesh/formats.js';
-import { checkMesh, meshIssues } from '../shared/mesh/check.js';
+import { checkMesh, meshIssues, meshShells } from '../shared/mesh/check.js';
 import { ASSET_FORMAT, applyOperations, assetReport, hasSizing, isMeshAsset, validateAsset, validateOperations } from '../shared/mesh/asset.js';
 import { toGlb, toStl } from '../shared/geometry/export.js';
 import { blobMesh } from '../server/gen/mock.js';
@@ -87,6 +87,18 @@ test('読み取り: ASCII の STL と OBJ（四角形の面・負の番号・法
   const obj = parseMesh(new TextEncoder().encode('# c\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 4//1\nf -4 -3 -2\n'));
   assert.deepEqual([obj.format, obj.mesh.v.length, obj.mesh.f.length], ['obj', 4, 3]);
   assert.equal(detectMeshFormat(new TextEncoder().encode('hello world')), null);
+});
+
+test('読み取り: どの面にも使われていない頂点は外寸に数えない', () => {
+  // 四面体に、遠く離れた未使用の頂点を 1 つ足した OBJ。残すと Z の外寸が 1 → 4 になり、大きさの指定が実際の形とずれる。
+  const text = 'v 0 0 0\nv 0.5 0.5 -3\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 4 3\nf 1 3 5\nf 1 5 4\nf 3 4 5\n';
+  const parsed = parseMesh(new TextEncoder().encode(text));
+  assert.equal(parsed.mesh.v.length, 4);
+  assert.ok(parsed.notes.some((note) => note.includes('使われていない頂点 1 個')));
+  const check = checkMesh(parsed.mesh);
+  assert.deepEqual(check.dimensions, [1, 1, 1]);
+  assert.equal(check.watertight, true);
+  assert.equal(check.unusedVertices, 0);
 });
 
 test('読み取り: 壊れた・大きすぎる・数値でない入力は、全体を拒否する', () => {
@@ -356,5 +368,180 @@ test('検査: 閉じていても体積が無い形（全頂点が同一平面の
   const thin = checkMesh({ v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0.01]], f: flat.f });
   assert.deepEqual([thin.flat, thin.watertight], [false, true]);
   // 立体として成立していないのに個別の項目に当たらない場合も、必ず「問題」が 1 つ出る
-  assert.deepEqual(meshIssues({ ...checkMesh(flat), flat: false }).map((issue) => issue.id), ['not_solid']);
+  assert.deepEqual(meshIssues({ ...checkMesh(flat), flat: false, flatShells: 0 }).map((issue) => issue.id), ['not_solid']);
+});
+
+// ---------------------------------------------------------------- シェル（辺でつながった塊）ごとの向き・体積
+/** 外寸の箱 [at, at + size] の直方体。inward なら面を内向き（空洞の向き）にする。 */
+const boxMesh = (at, size, inward = false) => {
+  const base = cube();
+  return {
+    v: base.v.map((p) => p.map((n, k) => at[k] + (n / 2) * size[k])),
+    f: inward ? base.f.map(([a, b, c]) => [a, c, b]) : base.f,
+  };
+};
+const cubeMesh = (at, size, inward = false) => boxMesh(at, [size, size, size], inward);
+const mergeMeshes = (...meshes) => {
+  const out = { v: [], f: [] };
+  for (const mesh of meshes) {
+    const offset = out.v.length;
+    for (const p of mesh.v) out.v.push([...p]);
+    for (const t of mesh.f) out.f.push(t.map((i) => i + offset));
+  }
+  return out;
+};
+const flipAll = (mesh) => ({ v: mesh.v, f: mesh.f.map(([a, b, c]) => [a, c, b]) });
+/** 緯度経度の球（閉じていて、面は外向き）。 */
+const sphereMesh = (slices, stacks, radius, center = [0, 0, 0]) => {
+  const v = [[center[0], center[1], center[2] + radius]];
+  for (let i = 1; i < stacks; i++) {
+    for (let j = 0; j < slices; j++) {
+      const t = (Math.PI * i) / stacks;
+      const p = (2 * Math.PI * j) / slices;
+      v.push([center[0] + radius * Math.sin(t) * Math.cos(p), center[1] + radius * Math.sin(t) * Math.sin(p), center[2] + radius * Math.cos(t)]);
+    }
+  }
+  v.push([center[0], center[1], center[2] - radius]);
+  const ring = (i, j) => 1 + (i - 1) * slices + (j % slices);
+  const f = [];
+  for (let j = 0; j < slices; j++) f.push([0, ring(1, j), ring(1, j + 1)]);
+  for (let i = 1; i < stacks - 1; i++) {
+    for (let j = 0; j < slices; j++) f.push([ring(i, j), ring(i + 1, j), ring(i + 1, j + 1)], [ring(i, j), ring(i + 1, j + 1), ring(i, j + 1)]);
+  }
+  for (let j = 0; j < slices; j++) f.push([v.length - 1, ring(stacks - 1, j + 1), ring(stacks - 1, j)]);
+  return { v, f };
+};
+const shellIds = (check) => meshIssues(check).map((issue) => [issue.id, issue.level]);
+
+test('検査（シェル）: 外向きの立体と、離れた所にある裏返った塊を合わせたメッシュは、体積の合計が正でも書き出せない', () => {
+  // 指摘の再現: 体積 8 の外向きの立方体 + 離れた体積 1 の内向きの立方体。合計は +7 で、以前は watertight だった
+  const mesh = mergeMeshes(cubeMesh([0, 0, 0], 2), cubeMesh([10, 0, 0], 1, true));
+  const check = checkMesh(mesh);
+  assert.ok(Math.abs(check.volume - 7) < 1e-9);
+  assert.deepEqual([check.closed, check.oriented, check.watertight, check.inverted], [true, true, false, false]);
+  assert.deepEqual([check.shells, check.invertedShells, check.flatShells, check.unresolvedShells], [2, 1, 0, 0]);
+  assert.deepEqual(shellIds(check), [['inverted_shells', 'error'], ['components', 'warn']]);
+  assert.match(meshIssues(check)[0].text, /1 個/);
+  // 大きさを決めても書き出せない
+  const asset = validateAsset(assetDoc({ operations: [{ op: 'scale', axis: 'x', to: 100 }] })).asset;
+  const report = assetReport(asset, applyOperations(mesh, asset.operations).mesh, printer);
+  assert.deepEqual([report.exportable, report.level], [false, 'error']);
+  assert.ok(report.blocking.includes('inverted_shells'));
+  // 離れた 2 つの外向きの立体は、これまでどおり書き出せる（塊の数の注意だけ）
+  const pair = checkMesh(mergeMeshes(cubeMesh([0, 0, 0], 2), cubeMesh([10, 0, 0], 1)));
+  assert.deepEqual([pair.watertight, pair.shells, pair.invertedShells], [true, 2, 0]);
+  assert.deepEqual(shellIds(pair), [['components', 'warn']]);
+  assert.equal(assetReport(asset, applyOperations(mergeMeshes(cubeMesh([0, 0, 0], 2), cubeMesh([10, 0, 0], 1)), asset.operations).mesh, printer).exportable, true);
+});
+
+test('検査（シェル）: 入れ子の深さで向きを決める（空洞・二重の立体・3 重の入れ子・全体の裏返り）', () => {
+  // 正しい空洞: 外向きの立方体の内側に、内向きの小さな立方体。体積は差
+  const hollow = mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([1, 1, 1], 2, true));
+  const ok = checkMesh(hollow);
+  assert.deepEqual([ok.watertight, ok.inverted, ok.shells, ok.invertedShells, ok.unresolvedShells], [true, false, 2, 0, 0]);
+  assert.ok(Math.abs(ok.volume - 56) < 1e-9);
+  assert.deepEqual(shellIds(ok), [['components', 'warn']]);
+  // 内側のシェルが外向きのまま（空洞のつもりが二重の立体）
+  const doubled = checkMesh(mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([1, 1, 1], 2)));
+  assert.deepEqual([doubled.watertight, doubled.inverted, doubled.invertedShells], [false, false, 1]);
+  assert.ok(shellIds(doubled).some(([id, level]) => id === 'inverted_shells' && level === 'error'));
+  // 3 重の入れ子（外・空洞・その中の島）
+  const nested = (islandInward) => mergeMeshes(cubeMesh([0, 0, 0], 6), cubeMesh([1, 1, 1], 4, true), cubeMesh([2, 2, 2], 2, islandInward));
+  const three = checkMesh(nested(false));
+  assert.deepEqual([three.watertight, three.shells, three.invertedShells], [true, 3, 0]);
+  assert.ok(Math.abs(three.volume - (216 - 64 + 8)) < 1e-9);
+  const island = checkMesh(nested(true));
+  assert.deepEqual([island.watertight, island.inverted, island.invertedShells], [false, false, 1]);
+  // 全体の裏返り（単体・空洞つき）は、これまでどおり inverted（一括で反転すれば直る）。シェル単位の問題は重ねて出さない
+  for (const mesh of [cube(), hollow, nested(false)]) {
+    const check = checkMesh(flipAll(mesh));
+    assert.deepEqual([check.inverted, check.watertight, check.invertedShells], [true, false, check.shells]);
+    const ids = meshIssues(check).map((issue) => issue.id);
+    assert.ok(ids.includes('inverted') && !ids.includes('inverted_shells'), ids.join());
+  }
+  // 閉じていない・向きがそろっていないメッシュでは、シェルの検査は行わない（意味を持たないので null）
+  const open = cube();
+  open.f.pop();
+  assert.deepEqual([checkMesh(open).shells, checkMesh(open).invertedShells], [null, null]);
+});
+
+test('検査（シェル）: 正しい立体に、平らにつぶれた閉じたシェルが混ざっていれば書き出せない', () => {
+  // 全頂点が同一平面の四面体（閉じているが体積なし）。合計の体積では見逃す
+  const flat = { v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0]], f: [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] };
+  for (const at of [[10, 0, 0], [0.5, 0.5, 1]]) { // 離れた所・立体の内側
+    const mesh = mergeMeshes(cubeMesh([0, 0, 0], 2), { v: flat.v.map((p) => p.map((n, k) => at[k] + n / 4)), f: flat.f });
+    const check = checkMesh(mesh);
+    assert.deepEqual([check.watertight, check.flat, check.flatShells, check.invertedShells], [false, false, 1, 0], JSON.stringify(at));
+    assert.ok(shellIds(check).some(([id, level]) => id === 'flat_shells' && level === 'error'));
+  }
+  // 全体が平らな場合は、従来の「体積なし」だけを出す（同じことを重ねない）
+  assert.deepEqual(shellIds(checkMesh(flat)), [['no_volume', 'error']]);
+});
+
+test('検査（シェル）: 斜めの回転・非一様な拡大をかけても、判定は変わらない', () => {
+  const rotation = (axis, angle) => {
+    const [x, y, z] = axis.map((n) => n / Math.hypot(...axis));
+    const c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
+    return [[t * x * x + c, t * x * y - s * z, t * x * z + s * y], [t * x * y + s * z, t * y * y + c, t * y * z - s * x], [t * x * z - s * y, t * y * z + s * x, t * z * z + c]];
+  };
+  const apply = (m, p) => m.map((row) => row[0] * p[0] + row[1] * p[1] + row[2] * p[2]);
+  const r1 = rotation([1, 2, 3], 0.7);
+  const r2 = rotation([-2, 1, 0.5], 1.9);
+  const scale = [1.7, 0.35, 2.6]; // 行列式は正（鏡映ではない）
+  const warp = (mesh) => ({ v: mesh.v.map((p) => apply(r2, apply(r1, p).map((n, k) => n * scale[k] + 1000))), f: mesh.f });
+  const cases = [
+    mergeMeshes(cubeMesh([0, 0, 0], 2), cubeMesh([10, 0, 0], 1, true)),
+    mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([1, 1, 1], 2, true)),
+    mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([1, 1, 1], 2)),
+    mergeMeshes(cubeMesh([0, 0, 0], 6), cubeMesh([1, 1, 1], 4, true), cubeMesh([2, 2, 2], 2)),
+    mergeMeshes(cubeMesh([0, 0, 0], 6), cubeMesh([1, 1, 1], 4, true), cubeMesh([2, 2, 2], 2, true)),
+  ];
+  const pick = (check) => [check.watertight, check.inverted, check.shells, check.invertedShells, check.flatShells, check.unresolvedShells];
+  for (const mesh of cases) {
+    const before = checkMesh(mesh);
+    const after = checkMesh(warp(mesh));
+    assert.deepEqual(pick(after), pick(before));
+    assert.ok(Math.abs(after.volume - before.volume * scale[0] * scale[1] * scale[2]) < 1e-6 * Math.abs(before.volume));
+  }
+});
+
+test('検査（シェル）: 面の多いシェル（木を使う計算）でも、内外を全部の面で計算したときと同じに決める', () => {
+  // 1,024 面の球の中に空洞 20 個、外寸の箱の隅（球の外）に立体 5 個。問い合わせが多いので木を使う経路になる
+  const inside = [];
+  for (let i = 0; i < 20; i++) inside.push([-5 + (i % 4) * 2.5, -5 + (Math.floor(i / 4) % 5) * 2, -4 + (i % 3) * 3]);
+  const corners = [[8, 8, 8], [-9, 8, 8], [8, -9, -9], [-9, -9, 8], [8, 8, -9]];
+  const build = (flipInside = [], flipCorner = []) => mergeMeshes(
+    sphereMesh(32, 17, 10),
+    ...inside.map((at, i) => cubeMesh(at, 1, !flipInside.includes(i))),
+    ...corners.map((at, i) => cubeMesh(at, 1, flipCorner.includes(i))),
+  );
+  const good = checkMesh(build());
+  assert.deepEqual([good.watertight, good.shells, good.invertedShells, good.unresolvedShells], [true, 26, 0, 0]);
+  const bad = checkMesh(build([0, 7, 19], [2]));
+  assert.deepEqual([bad.watertight, bad.inverted, bad.invertedShells, bad.unresolvedShells], [false, false, 4, 0]);
+  // 書き出し後の修復が使うシェルごとの情報: 面の添字・体積・深さ・裏返り
+  const { shells, limited } = meshShells(build([0, 7, 19], [2]));
+  assert.equal(limited, false);
+  assert.equal(shells.length, 26);
+  assert.equal(shells.reduce((sum, shell) => sum + shell.faces.length, 0), 1024 + 25 * 12);
+  const byDepth = shells.map((shell) => shell.depth);
+  assert.deepEqual([byDepth.filter((d) => d === 0).length, byDepth.filter((d) => d === 1).length], [6, 20]);
+  // 裏返りは、空洞のつもりが外向きの 3 個（深さ 1・体積が正）と、球の外で内向きの 1 個（深さ 0・体積が負）
+  assert.deepEqual(shells.filter((shell) => shell.inverted).map((shell) => [shell.depth, shell.volume > 0]), [[1, true], [1, true], [1, true], [0, false]]);
+  assert.ok(shells.every((shell) => !shell.flat && !shell.unresolved));
+});
+
+test('検査（シェル）: 内外を判定できない・計算の上限を超えたときは、合格にしない', () => {
+  // 空洞が外側の面に接している（同じ平面に面がある）: 判定に使う点が外側のシェルの面の上に乗る
+  const touching = checkMesh(mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([0, 0, 0], 2, true)));
+  assert.deepEqual([touching.watertight, touching.unresolvedShells, touching.shellCheckLimited], [false, 1, false]);
+  assert.ok(shellIds(touching).some(([id, level]) => id === 'shells_unresolved' && level === 'error'));
+  // 上限で打ち切ったら、体積のあるシェルはすべて判定できなかった扱い
+  const hollow = mergeMeshes(cubeMesh([0, 0, 0], 4), cubeMesh([1, 1, 1], 2, true));
+  for (const shellLimits of [{ pairs: 1, work: 1e9 }, { pairs: 1e9, work: 1 }]) {
+    const limited = checkMesh(hollow, { shellLimits });
+    assert.deepEqual([limited.watertight, limited.unresolvedShells, limited.shellCheckLimited], [false, 2, true], JSON.stringify(shellLimits));
+    assert.match(meshIssues(limited).find((issue) => issue.id === 'shells_unresolved').text, /確かめきれ/);
+  }
+  assert.equal(meshShells(hollow, { pairs: 1, work: 1e9 }).shells.every((shell) => shell.unresolved && shell.depth === null), true);
 });

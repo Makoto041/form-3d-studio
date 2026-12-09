@@ -20,15 +20,37 @@ const ERRORS = {
 };
 
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout の上限
+const PROBE_TIMEOUT_MS = 10000; // 確認用のワーカーの起動を待つ上限
 // ヒープ全体の上限（heap_size_limit）は「old generation の上限 + young generation の分」。young generation の既定値は
-// Node の版で違う（Node 22 は 32MB で、合計は old + 約 48MB。より新しい版では既定が大きく、old 32 で合計 224MB になる例がある）ので、
-// young generation も明示して、合計が版によらず見積もれるようにする（実測 Node 22: young 32 → old + 48MB、young 16 → old + 24MB）。
-// NODE_OPTIONS=--max-old-space-size=… は、ワーカーの resourceLimits を黙って上書きする（実測: 約 8.6GB になる）。
-// 合計が「old の上限 + young の 4 倍 + 64MB」を超えるときは、上限が効いていないと見なして使わない。
+// Node の版で違うので、young generation も明示する（実測 Node 22.16 / 22.23 / 24.22: young 32 → old + 48MB）。
+//
+// 親プロセスのヒープ指定は、ワーカーの resourceLimits を黙って上書きする（NODE_OPTIONS でも起動引数でも同じ。実測）:
+//   --max-old-space-size=N（_ 区切りも同じ） → ワーカーの old は N になる（設定より大きくも小さくもなる）
+//   --max-heap-size=N                         → 合計が N になる
+//   --max-semi-space-size=N                   → old は設定どおりだが、young が大きくなる
+// そこで、上限が効いているかを「実測」で確かめてから件を送る（fail closed）。効いていると見なすのは次のどちらか:
+//   (1) 設定に従っている: old を HEAP_PROBE_STEP_MB だけ小さくした確認用のワーカーとの heap_size_limit の差が、ちょうどその分で、
+//       かつ young の分（heap_size_limit - old）が 0 以上・young の指定の 2 倍以下（実測は 1.5 倍。版の差の余裕を少しだけ見る）。
+//       上書きされていると、old を変えても heap_size_limit が変わらない（差が 0 になる）ので、上書きの大きさによらず見分けられる。
+//   (2) 設定より厳しい: heap_size_limit が、設定した old 以下（親の指定が小さいとき。ヒープ全体が設定より小さい）。
+// どちらでもない・確かめられないときは task_unlimited で拒否する。親の指定が設定よりわずかに小さいとき（例: old 256 に対して 250）も
+// (1)(2) のどちらにも当たらないので拒否する（安全側。指定を外すか、FORM_TASK_HEAP_MB を合わせる）。
+// 対象は V8 のヒープだけ。ヒープ外（ArrayBuffer・WASM のメモリなど）とプロセス全体のメモリは、この上限の対象外。
 const YOUNG_GENERATION_MB = 32;
-const HEAP_SLACK_MB = 64;
-/** 上限が効いていると見なす heap_size_limit の最大（MB）。 */
-export const heapCeilingMb = (maxOldGenerationSizeMb) => maxOldGenerationSizeMb + 4 * YOUNG_GENERATION_MB + HEAP_SLACK_MB;
+const HEAP_PROBE_STEP_MB = 8;
+const MB = 1048576;
+
+/**
+ * 上限が効いているかの判定（純粋な関数）。limitBytes は対象のワーカー、probeLimitBytes は old を HEAP_PROBE_STEP_MB 小さくした
+ * 確認用のワーカーの heap_size_limit。数値でない・有限でないものは「分からない」として false。
+ */
+export function heapLimitEffective({ maxOldGenerationSizeMb, limitBytes, probeLimitBytes }) {
+  if (![limitBytes, probeLimitBytes].every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)) return false;
+  const old = maxOldGenerationSizeMb * MB;
+  if (limitBytes <= old) return true; // (2) 設定より厳しい
+  const young = limitBytes - old;
+  return limitBytes - probeLimitBytes === HEAP_PROBE_STEP_MB * MB && young <= 2 * YOUNG_GENERATION_MB * MB; // (1)
+}
 
 function integer(name, value, min, max) {
   if (!Number.isInteger(value)) throw new TypeError(`${name} は整数にしてください。`);
@@ -71,6 +93,38 @@ function makePool(options, { file, custom, checkHeap }) {
   let unlimited = false; // ヒープ上限が効かないと分かったら、以後は実行しない（fail closed）
   let nextId = 1;
 
+  /**
+   * old を HEAP_PROBE_STEP_MB 小さくした確認用のワーカーを 1 回だけ起動し、その heap_size_limit を得る（プールごとに 1 回）。
+   * 得られなければ null。件は送らない（起動の知らせを受けたら止める）。
+   */
+  let probe = null;
+  function calibrate() {
+    probe ??= new Promise((resolve) => {
+      let done = false;
+      let worker;
+      const end = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        worker?.terminate().catch(() => {});
+        resolve(value);
+      };
+      const timer = setTimeout(() => end(null), PROBE_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        worker = new Worker(file, { resourceLimits: { maxOldGenerationSizeMb: maxOldGenerationSizeMb - HEAP_PROBE_STEP_MB, maxYoungGenerationSizeMb: YOUNG_GENERATION_MB } });
+      } catch {
+        end(null);
+        return;
+      }
+      worker.on('message', (msg) => { if (msg?.ready === true) end(typeof msg.heapLimit === 'number' ? msg.heapLimit : null); });
+      worker.on('error', () => end(null));
+      worker.on('exit', () => end(null));
+      worker.unref();
+    });
+    return probe;
+  }
+
   function spawn(slot) {
     const worker = new Worker(file, { resourceLimits: { maxOldGenerationSizeMb, maxYoungGenerationSizeMb: YOUNG_GENERATION_MB } });
     slot.worker = worker;
@@ -78,14 +132,27 @@ function makePool(options, { file, custom, checkHeap }) {
     worker.on('message', (msg) => {
       if (slot.worker !== worker) return;
       if (msg?.ready === true) {
-        const limitMb = Number(msg.heapLimit) / 1048576;
-        if (checkHeap && !(limitMb <= heapCeilingMb(maxOldGenerationSizeMb))) {
-          unlimited = true;
-          discard(slot, ERRORS.unlimited());
+        if (!checkHeap) {
+          slot.ready = true;
+          if (slot.job) dispatch(slot, slot.job);
           return;
         }
-        slot.ready = true;
-        if (slot.job) dispatch(slot, slot.job);
+        calibrate().then((probeLimitBytes) => {
+          if (slot.worker !== worker) return;
+          if (probeLimitBytes === null) {
+            // 確かめられなかった（確認用のワーカーが起動しない・応答しない）。分からないまま実行しない。次の割り当てで確かめ直す。
+            probe = null;
+            discard(slot, ERRORS.unlimited());
+            return;
+          }
+          if (!heapLimitEffective({ maxOldGenerationSizeMb, limitBytes: Number(msg.heapLimit), probeLimitBytes })) {
+            unlimited = true;
+            discard(slot, ERRORS.unlimited());
+            return;
+          }
+          slot.ready = true;
+          if (slot.job) dispatch(slot, slot.job);
+        });
         return;
       }
       const job = slot.job;

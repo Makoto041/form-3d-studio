@@ -20,7 +20,8 @@ if (scenario === 'idle-exit') {
   code(pool.run('slow', { ms: 800, tag: 'done' })).then(out);
 } else if (scenario === 'product-heap') {
   // 製品の createTaskPool。NODE_OPTIONS の有無で、実行できるか task_unlimited で拒否されるか。
-  const pool = createTaskPool({ size: 1, maxOldGenerationSizeMb: 64 });
+  // 3 つ目の引数で old の上限（MB）を変えられる（既定は 64）。
+  const pool = createTaskPool({ size: 1, maxOldGenerationSizeMb: process.argv[3] ? Number(process.argv[3]) : 64 });
   out(await code(pool.run('mesh.check', { mesh: cube })));
   await pool.close();
 } else if (scenario === 'heap-limit') {

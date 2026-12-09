@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createTaskPool, createTaskPoolForTest, heapCeilingMb } from '../server/tasks/pool.js';
+import { createTaskPool, createTaskPoolForTest, heapLimitEffective } from '../server/tasks/pool.js';
 import { findTask, taskNames } from '../shared/tasks.js';
 import { loadConfig } from '../server/config.js';
 import { AppError } from '../server/errors.js';
@@ -170,10 +170,10 @@ test('createTaskPool の options と run の timeoutMs の検証', async () => {
   });
 });
 
-const child = (scenario, nodeOptions, timeout = 60000) => {
+const child = (scenario, nodeOptions, timeout = 60000, { execArgv = [], args = [] } = {}) => {
   const env = { ...process.env, NODE_OPTIONS: nodeOptions };
   const started = Date.now();
-  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, scenario], { env, encoding: 'utf8', timeout });
+  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ...execArgv, CHILD.pathname, scenario, ...args], { env, encoding: 'utf8', timeout });
   return { status: r.status, signal: r.signal, stdout: r.stdout.trim(), stderr: r.stderr, ms: Date.now() - started };
 };
 
@@ -187,26 +187,72 @@ test('unref: 空いているプールはプロセスの終了を妨げず、実�
   assert.deepEqual(JSON.parse(running.stdout), { ok: true, value: 'done' });
 });
 
-test('ヒープ上限: 効いていれば heap_size_limit は上限の近くで、超過は task_out_of_memory（数 GB を確保しない）', () => {
+test('ヒープ上限の判定（純粋な関数）: 設定に従っているか、設定より厳しいときだけ「効いている」', () => {
+  const MB = 1048576;
+  const ok = (limitMb, probeMb, old = 256) => heapLimitEffective({ maxOldGenerationSizeMb: old, limitBytes: limitMb * MB, probeLimitBytes: probeMb * MB });
+  assert.equal(ok(304, 296), true); // 実測の通常の値（old 256 + young の分 48。確認用は old 248）
+  assert.equal(ok(256 + 64, 248 + 64), true); // young の分が指定の 2 倍まで（版の差の余裕）
+  assert.equal(ok(256 + 65, 248 + 65), false); // それを超える young（--max-semi-space-size の上書きなど）
+  assert.equal(ok(448, 440), false); // old は従っているが young が 192MB（実測: --max-semi-space-size=64）
+  // 親のヒープ指定による上書き: old を変えても変わらない（差が 0）。大きさによらず拒否する。
+  for (const overridden of [298, 348, 368, 400, 448, 8240]) assert.equal(ok(overridden, overridden), false, String(overridden));
+  // 設定より厳しい（ヒープ全体が old の設定以下）なら実行してよい。
+  assert.equal(ok(148, 148), true);
+  assert.equal(ok(256, 256), true);
+  assert.equal(ok(257, 257), false);
+  // 差が合わない・分からない値は拒否する。
+  assert.equal(ok(304, 272), false);
+  assert.equal(ok(304, 304.5), false);
+  for (const bad of [NaN, Infinity, 0, -1, undefined, null, '304']) {
+    assert.equal(heapLimitEffective({ maxOldGenerationSizeMb: 256, limitBytes: bad, probeLimitBytes: 296 * MB }), false, String(bad));
+    assert.equal(heapLimitEffective({ maxOldGenerationSizeMb: 256, limitBytes: 304 * MB, probeLimitBytes: bad }), false, String(bad));
+  }
+});
+
+test('ヒープ上限: 効いていれば heap_size_limit は「old + young の分」で、超過は task_out_of_memory（数 GB を確保しない）', () => {
   const r = child('heap-limit', '');
   assert.equal(r.status, 0, r.stderr);
   const { limit, oom } = JSON.parse(r.stdout);
   const mb = limit.value / 1048576;
-  assert.ok(mb >= 32 && mb <= heapCeilingMb(32), `heap_size_limit ${mb}MB`);
-  // young generation を明示しているので、合計は Node の版の既定値によらない（Node 22 の実測は old + 48MB）。
-  assert.equal(heapCeilingMb(32), 224);
+  // young generation を明示しているので、合計は Node の版の既定値によらない（実測 Node 22・24: old + 48MB）。
+  assert.ok(mb >= 32 && mb <= 32 + 64, `heap_size_limit ${mb}MB`);
   assert.equal(oom.code, 'task_out_of_memory');
 });
 
-test('ヒープ上限: NODE_OPTIONS のヒープ指定で上限が効かないときは task_unlimited で拒否する（fail closed）', () => {
-  const big = child('product-heap', '--max-old-space-size=8192');
-  assert.equal(big.status, 0, big.stderr);
-  assert.deepEqual(JSON.parse(big.stdout), { ok: false, code: 'task_unlimited' });
-  // 指定が上限より小さければ、実際のヒープはさらに小さいので実行してよい。
-  const small = child('product-heap', '--max-old-space-size=100');
-  assert.equal(JSON.parse(small.stdout).ok, true, small.stdout + small.stderr);
-  const none = child('product-heap', '');
-  assert.equal(JSON.parse(none.stdout).ok, true, none.stdout + none.stderr);
+// 製品の createTaskPool（old は既定の 256MB）を、親のヒープ指定を変えた子プロセスで起動する。
+const productHeap = (nodeOptions, execArgv = []) => {
+  const r = child('product-heap', nodeOptions, 60000, { execArgv, args: ['256'] });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+const REFUSED = { ok: false, code: 'task_unlimited' };
+
+test('ヒープ上限: 親の指定が無ければ実行し、設定より大きい上書きは、中程度でも極端でも task_unlimited で拒否する（fail closed）', () => {
+  assert.equal(productHeap('').ok, true);
+  // 中程度の上書き（設定 256MB に対して 300・320・400）も、極端な上書き（8192）も通さない。
+  for (const mb of [300, 320, 400, 8192]) assert.deepEqual(productHeap(`--max-old-space-size=${mb}`), REFUSED, `NODE_OPTIONS ${mb}`);
+});
+
+test('ヒープ上限: 親の起動引数での上書き（old・合計・young）も同じく拒否する', () => {
+  assert.deepEqual(productHeap('', ['--max-old-space-size=400']), REFUSED);
+  assert.deepEqual(productHeap('', ['--max_old_space_size=400']), REFUSED);
+  assert.deepEqual(productHeap('', ['--max-heap-size=400']), REFUSED);
+  assert.deepEqual(productHeap('', ['--max-semi-space-size=64']), REFUSED);
+});
+
+test('ヒープ上限: 親の指定が設定より十分小さければ（ヒープ全体が設定以下）実行する。わずかに小さいだけの指定は、確かめられないので拒否する', () => {
+  assert.equal(productHeap('--max-old-space-size=100').ok, true);
+  assert.equal(productHeap('', ['--max-old-space-size=100']).ok, true);
+  assert.deepEqual(productHeap('--max-old-space-size=250'), REFUSED); // old 250 + young の分 > 256。安全だが、従っているとは確かめられない
+});
+
+test('ヒープ上限: 確認用のワーカーが応答しないときは、分からないまま実行せず task_unlimited で拒否する', async () => {
+  // 対象のワーカーは起動を知らせるが、確認用のワーカーだけが応答しない入口。確認の待ち時間（10 秒）のあとに拒否される。
+  const pool = createTaskPoolForTest({ size: 1, timeoutMs: 30000, maxOldGenerationSizeMb: 64, workerFile: new URL('./task-noprobe.fixture.js', import.meta.url) });
+  try {
+    const error = await rejection(pool.run('echo', { value: 1 }));
+    assert.equal(error.code, 'task_unlimited'); // 'ran' が返れば、確かめずに実行したことになる
+  } finally { await pool.close(); }
 });
 
 test('試験用のワーカー差し替えは、製品のコードから import されない', async () => {

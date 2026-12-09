@@ -352,6 +352,12 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 .dock-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; margin-top: 12px; }
 .status { min-width: 0; font-size: 12px; color: var(--muted); letter-spacing: .02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status span:not(:empty) + span:not(:empty)::before { content: " · "; }
+/* 幅 340px 以下では、右の「保存・書き出し」と並べると 1 行に収まらない（「端末内モック · 未保存の変更」）。省略記号で切らず、2 行に積む（行の高さ 44px の中に収まる）。 */
+@media (max-width: 340px) {
+  .status { white-space: normal; line-height: 1.35; }
+  .status span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status span:not(:empty) + span:not(:empty)::before { content: none; }
+}
 .quiet { flex: none; display: flex; align-items: center; gap: 7px; min-height: 44px; font-size: 12.5px; font-weight: 600; white-space: nowrap; color: var(--ink); }
 .quiet .i { width: 20px; height: 20px; stroke-width: 1.75; }
 

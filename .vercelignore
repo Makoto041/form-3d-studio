@@ -1,0 +1,11 @@
+# Vercel のビルドに要らないもの（プレビュー版は web/ と shared/ から作る静的な配信物だけ）。
+# ビルド（npm run build:static）が読むのは scripts/build-static.js・server/app.js・web/・shared/・package.json。
+/data
+/dist
+/docs
+/e2e
+/test
+/node_modules
+/workspace
+.env
+.env.*

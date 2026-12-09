@@ -49,8 +49,8 @@ const NEXT_STEP = {
 };
 // 上限で AI が止まっている間は、入力欄の案内文で止まっていることを示し、要求を出さない（同じ失敗を繰り返させない）。
 const AI_STOP = {
-  budget_exceeded: ['今月の AI は停止中。寸法は「編集」から', '今月の AI への指示は、予算の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
-  daily_limit: ['今日の AI は停止中。寸法は「編集」から', '今日の AI への指示は、呼び出し回数の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
+  budget_exceeded: ['今月の AI は停止中', '今月の AI への指示は、予算の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
+  daily_limit: ['今日の AI は停止中', '今日の AI への指示は、呼び出し回数の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
 };
 // 名前を付けていない作品の見出しに使う英字の呼び名（模様のプリセット → 形の種類の順に当てはめる）。
 const STYLE_TITLE = { spiral: 'Spiral', flute: 'Flute', plain: 'Plain' };
@@ -379,6 +379,11 @@ function renderHeader() {
     detail.textContent = provider.billable
       ? `AI: ${provider.model}（実 API）。今月の利用は $${budget.spentUsd.toFixed(2)} / $${budget.monthlyBudgetUsd} です。`
       : 'AI: モック応答。実際の AI は呼ばず、決まった規則で指示を解釈します。';
+  }
+  // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
+  if (state.aiStop) {
+    ai.textContent += ' · AI 停止中';
+    detail.textContent = `${AI_STOP[state.aiStop.code][1]} ${detail.textContent}`;
   }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
@@ -868,16 +873,25 @@ function syncSend() {
   const send = $('send');
   const prompt = $('prompt');
   // 返答を待つ間は、送信ボタンが「止める」になる（待つのをやめて、この指示を取り消す）。
-  const mode = state.busy ? 'stop' : 'send';
+  // 送信の直後（STOP_GRACE_MS の間）は、二度押しで送ったばかりの指示を取り消さないよう、止める操作を受け付けない。
+  const armed = state.busy && Date.now() >= stopArmedAt;
+  const mode = !state.busy ? 'send' : armed ? 'stop' : 'sending';
   if (send.dataset.mode !== mode) {
     send.dataset.mode = mode;
-    send.replaceChildren(icon(mode));
-    send.setAttribute('aria-label', state.busy ? '止める（この指示を取り消す）' : '送信');
+    send.replaceChildren(icon(mode === 'send' ? 'send' : 'stop'));
+    send.setAttribute('aria-label', mode === 'send' ? '送信' : mode === 'stop' ? '止める（この指示を取り消す）' : '送信しました（まもなく止められます）');
+    if (mode === 'sending') setTimeout(syncSend, STOP_GRACE_MS + 20);
   }
+  if (mode === 'sending') send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
+  const stopShown = Boolean(state.aiStop);
+  if (stopShown !== stopRendered) { stopRendered = stopShown; renderHeader(); }
   send.disabled = !state.busy && (!prompt.value.trim() || Boolean(state.aiStop));
   prompt.placeholder = state.aiStop ? AI_STOP[state.aiStop.code][0] : PROMPT_PLACEHOLDER;
 }
 
+const STOP_GRACE_MS = 1000;
+let stopArmedAt = 0;
+let stopRendered = false; // 状態の行に「停止中」を出しているか
 let pendingRequest = null; // 返答待ちの指示を止めるための AbortController
 const stopPending = () => pendingRequest?.abort();
 
@@ -896,7 +910,9 @@ async function sendPrompt(text) {
     toast(AI_STOP[state.aiStop.code][1]);
     return;
   }
+  $('gesture-hint').hidden = true; // 返答の種類（成功・失敗・中断）を問わず、送った時点で手がかりを引っ込める
   state.busy = true;
+  stopArmedAt = Date.now() + STOP_GRACE_MS;
   syncSend();
   // 再試行では、失敗の知らせと、その前の同じ発言を片付けてから送り直す（同じ発言を並べない）。
   const failed = state.messages.findIndex((m) => m.retry === prompt);
@@ -1471,7 +1487,7 @@ function bind() {
     sendPrompt(text);
   };
   // 返答待ちの間、送信ボタンは「止める」。Enter では止めない（打ち間違いで取り消さないように）。
-  $('composer').addEventListener('submit', (e) => { e.preventDefault(); if (state.busy) stopPending(); else submit(); });
+  $('composer').addEventListener('submit', (e) => { e.preventDefault(); if (state.busy) { if (Date.now() >= stopArmedAt) stopPending(); } else submit(); });
   prompt.addEventListener('focus', recheckAiStop);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) recheckAiStop(); });
   prompt.addEventListener('keydown', (e) => {

@@ -1223,13 +1223,24 @@ test('待機と中断: 返答を待つ間は経過秒数を出し、「止める
     await page.fill('#prompt', '高さを150mmに');
     await page.click('#send');
     await page.waitForFunction(() => window.__form.state().busy);
+    // 送った直後は「止める」を受け付けない（二度押しで取り消さない）。無効の間は aria-disabled で伝わる
+    assert.equal(await page.locator('#send').getAttribute('aria-disabled'), 'true');
+    assert.doesNotMatch(await page.locator('#send').getAttribute('aria-label'), /^止める/);
+    const grace = await boxOf(page, '#send');
+    await page.touchscreen.tap(grace.x + grace.width / 2, grace.y + grace.height / 2); // 無効の間は Playwright の tap() が待つので、座標で押す
+    await page.waitForTimeout(150);
+    assert.equal((await formState(page)).busy, true);
+    assert.equal(await page.locator('.msg.system').count(), 0);
     // 待っている間: 送信ボタンは「止める」になり、押せる。経過した秒数が出る
-    assert.match(await page.locator('#send').getAttribute('aria-label'), /止める/);
-    assert.equal(await page.locator('#send').isEnabled(), true);
     assert.equal(await page.locator('#note').getAttribute('aria-busy'), 'true');
     await page.waitForFunction(() => /考えています…（\d+ 秒）/.test(document.getElementById('note').textContent));
     const stop = await boxOf(page, '#send');
     assert.ok(stop.width >= 44 && stop.height >= 44);
+    // 1 秒を過ぎたら、1 回で止まる
+    await page.waitForTimeout(1500);
+    assert.equal(await page.locator('#send').getAttribute('aria-disabled'), null);
+    assert.match(await page.locator('#send').getAttribute('aria-label'), /止める/);
+    assert.equal(await page.locator('#send').isEnabled(), true);
     // 止める: すぐ元の状態に戻り、何も適用されない
     await page.locator('#send').tap();
     await page.waitForFunction(() => !window.__form.state().busy);
@@ -1252,6 +1263,28 @@ test('待機と中断: 返答を待つ間は経過秒数を出し、「止める
     assert.equal(await page.locator('.msg.user').count(), 1);
     assert.equal(calls, 2);
     assert.deepEqual(problems.filter((text) => !/Failed to load resource|ERR_ABORTED|ERR_FAILED/.test(text)), []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('送信の二度押し: 120ms 間隔で 2 回押しても、送った指示は取り消されず適用される', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page } = await openApp(context);
+    await page.route('**/api/generate', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      try { await route.fallback(); } catch { /* 中断された要求 */ }
+    });
+    await page.fill('#prompt', '高さを150mmに');
+    const box = await boxOf(page, '#send');
+    const press = () => page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    await press();
+    await page.waitForTimeout(120);
+    await press();
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
+    assert.equal(await page.locator('.msg.system').count(), 0);
+    assert.equal(await page.locator('.msg.assistant').count(), 1);
   } finally {
     await context.close();
   }
@@ -1285,7 +1318,7 @@ test('エラーと復旧の是正: 古い失敗の「もう一度試す」は残
     await page.fill('#prompt', '高さを180mmに');
     await page.click('#send');
     await page.waitForSelector('#note.error');
-    assert.match(await page.locator('#prompt').getAttribute('placeholder'), /今月の AI は停止中。寸法は「編集」から/);
+    assert.match(await page.locator('#prompt').getAttribute('placeholder'), /今月の AI は停止中/);
     const sent = calls;
     await page.fill('#prompt', '高さを170mmに');
     assert.equal(await page.locator('#send').isDisabled(), true);
@@ -1293,6 +1326,8 @@ test('エラーと復旧の是正: 古い失敗の「もう一度試す」は残
     await page.waitForSelector('#toast:not([hidden])');
     assert.match(await page.locator('#toast').innerText(), /予算の上限で止まっています[\s\S]*「編集」から/);
     assert.equal(calls, sent);
+    // 停止中であることは状態の行にも出る（文を打っても、手で寸法を変えても残る）
+    assert.match(await page.locator('#ai-state').innerText(), /AI 停止中/);
     assert.equal(await page.locator('#prompt').inputValue(), '高さを170mmに');
     assert.equal((await formState(page)).busy, false);
     // サーバーの予算が変わったことを確かめられたら（入力欄に触れたときに確認する）、元に戻る

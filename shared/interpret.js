@@ -252,8 +252,19 @@ export function interpret(prompt, current = null) {
   } else {
     changed = false;
     // 読み取れたが、すでにその値だった指示。「結び付けられなかった」とは言わない。
-    const already = [...shape.fields.filter((field) => touched.has(field.key)).map((field) => `${field.label} ${result.params[field.key]}${field.unit}`), ...same];
-    if (already.length) reply = `すでにその値です（${already.join('、')}）。形は変えていません。`;
+    // 範囲外の値を頼まれ、範囲に丸めた結果が現在値のままだった項目は、「すでにその値」ではなく上限・下限のままだと伝える。
+    const pinned = [];
+    for (const [key, value] of asked) {
+      const field = fieldOf(key);
+      if (value >= field.min && value <= field.max) continue;
+      if (snap(before[key], field) !== result.params[key]) continue;
+      pinned.push(`${field.label}は${value > field.max ? '上限' : '下限'}の ${result.params[key]}${field.unit} のままです（${field.min}〜${field.max}${field.unit}）。`);
+      const adjusted = `${field.label}は ${field.min}〜${field.max}${field.unit} の範囲のため`;
+      for (let i = notes.length - 1; i >= 0; i--) if (notes[i].startsWith(adjusted)) notes.splice(i, 1);
+    }
+    const already = [...shape.fields.filter((field) => touched.has(field.key) && !pinned.some((t) => t.startsWith(`${field.label}は`))).map((field) => `${field.label} ${result.params[field.key]}${field.unit}`), ...same];
+    if (pinned.length) reply = `${pinned.join('')}形は変えていません。${already.length ? `（すでにその値: ${already.join('、')}）` : ''}`;
+    else if (already.length) reply = `すでにその値です（${already.join('、')}）。形は変えていません。`;
     // 形の指示ではない頼みごと（保存・書き出し・取り消し・名前）には、その操作のある場所を示す。
     else if (/保存|書き出|ダウンロード|stl|glb|取り消|元に戻|やり直|名前/.test(text)) reply = 'AI への指示で変えられるのは、形・寸法・色・素材です。保存と書き出しは「保存・書き出し」、取り消し・やり直しと名前の変更は右上のメニューから行えます。';
     else reply = '指示を寸法や形に結び付けられませんでした。「高さを 150mm に」「もう少し太く」「受け皿を作って」「色をセージに」のように指示してください。';

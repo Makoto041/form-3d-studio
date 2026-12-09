@@ -110,6 +110,10 @@ export function numberEntry(button, { field, read, commit, report }) {
       if (sign && event.relatedTarget === sign) return;
       finish(true);
     });
+    // 「±」の上での Esc も、入力の取り消し（シートごと閉じて値を確定させない）
+    sign?.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false); button.focus({ preventScroll: true }); }
+    });
     sign?.addEventListener('blur', (event) => { if (event.relatedTarget !== input) finish(true); });
   });
 }

@@ -604,7 +604,11 @@ dialog.prompt {
 .prompt input { width: 100%; margin-top: 6px; padding: 10px 0; font-size: 17px; background: none; border: 0; border-bottom: 1px solid var(--muted); border-radius: 0; }
 .prompt input:focus { outline: none; border-bottom-color: var(--ink); box-shadow: 0 1px 0 var(--ink); }
 .prompt-actions { display: flex; justify-content: flex-end; align-items: center; gap: 28px; margin-top: 16px; }
-.prompt-actions .primary { min-height: 44px; }
+.prompt-actions .primary { min-height: 44px; white-space: nowrap; }
+.prompt-actions .link { white-space: nowrap; }
+@media (max-width: 359px) { .prompt-actions { gap: 16px; } .prompt-actions .primary { padding-inline: 14px; } }
+/* 選択範囲もブラウザ既定の水色にせず、無彩色にする（文字との比 約 13:1）。 */
+::selection { background: #D4D4D4; color: #171717; }
 
 .toast {
   position: fixed;

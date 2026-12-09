@@ -718,8 +718,21 @@ test('admin init（G1）: 孤立した着手が無ければ作る（result・unl
   assert.match(list.path, /state=all/);
   assert.match(list.path, /sort=updated/);
   assert.match(list.path, /direction=desc/);
-  assert.match(list.path, /per_page=50/);
+  assert.match(list.path, /per_page=100/);
   assert.ok(!list.path.includes('labels='));
+});
+
+test('admin init: Issue の一覧に混じる PR は数えない（PR が枠を埋めても、その後ろの Issue の孤立した着手を拾う）', async () => {
+  const prs = Array.from({ length: 50 }, (_, k) => issue(200 + k, { title: 'PR', labels: [], pull_request: {} }));
+  const s = setup({ issues: [...prs, issue(1)] });
+  s.w.posts(1).push(claimC(1, CL(5), 1));
+  s.m.deleteBranch();
+  const admin = createAdmin({ gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} });
+  const r = await admin.init(INIT);
+  assert.equal(r.reason, 'orphan_claims');
+  assert.deepEqual(r.orphans.map((o) => o.issue), [1]);
+  assert.ok(!s.m.head(), 'ブランチは作られない');
+  assert.equal(s.w.log.filter((c) => c.method === 'GET' && /issues\/2\d\d\/comments/.test(c.path)).length, 0, 'PR のコメントは読まない');
 });
 
 test('admin init（G1）: 50 件までしか見ない・題名やラベルのない Issue の孤立も拾う・読めなければ issues_unreadable で作らない', async () => {
@@ -1464,6 +1477,12 @@ test('admin unlock（G6）: 着手から claimGraceMinutes 以内は too_recent�
   futureLock.m.chain.length = 0;
   futureLock.m.seed({ ...heldAt(1, futureLock.holder, 0), at: new Date(NOW + 60 * 60 * 1000).toISOString() });
   assert.equal((await futureLock.admin.unlock(futureLock.args)).action, 'unlocked');
+  // 時計が少し進んだセッションのロック（5 分以内の未来。next は busy と見る）は、動いているとみなして拒否する
+  const skewed = adminSetup({ issues: [issue(1)] });
+  skewed.m.chain.length = 0;
+  skewed.m.seed({ ...heldAt(1, skewed.holder, 0), at: new Date(NOW + 2 * 60 * 1000).toISOString() });
+  assert.equal((await skewed.admin.unlock(skewed.args)).reason, 'too_recent');
+  assert.equal(skewed.m.chain.length, 1);
   // 不一致の拒否は too_recent より先
   const mismatch = mk(1);
   assert.equal((await mismatch.admin.unlock({ ...mismatch.args, attempt: 2 })).reason, 'mismatch');

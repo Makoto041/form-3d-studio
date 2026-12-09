@@ -12,7 +12,7 @@
 // 記録の正本はロックのブランチの履歴（free のコミットに by=manual・releasedClaim・issue・attempt・at）。Issue のコメントは監査の補助。
 import { fileURLToPath } from 'node:url';
 import {
-  CLAIM_RE, createGh, createGitLockStore, fetchComments, loadConfig, makeMarker, readMarkers,
+  CLAIM_RE, FUTURE_SKEW_MS, createGh, createGitLockStore, fetchComments, loadConfig, makeMarker, readMarkers,
 } from './pm-bridge.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -45,10 +45,11 @@ export function createAdmin({
   // 直近に更新された Issue（state=all・更新の新しい順・最大 50 件。題名やラベルでは絞らない）から、
   // 「許可された作者の claim の印があり、同じ claim の result も unlock も無い」着手（孤立した着手）を集める。
   async function findOrphans() {
-    const issues = await gh('GET', `repos/${config.repo}/issues?state=all&sort=updated&direction=desc&per_page=${ORPHAN_SCAN_ISSUES}`);
+    const issues = await gh('GET', `repos/${config.repo}/issues?state=all&sort=updated&direction=desc&per_page=100`);
     if (!Array.isArray(issues)) throw new Error('Issue の一覧を読めません。');
     const orphans = [];
-    for (const i of issues.slice(0, ORPHAN_SCAN_ISSUES)) {
+    // 一覧には PR も入るので除き、Issue だけで数える（PR が枠を埋めて、孤立した着手が見えなくなるのを減らす）
+    for (const i of issues.filter((x) => !x.pull_request).slice(0, ORPHAN_SCAN_ISSUES)) {
       const cs = await fetchComments(gh, config, i.number);
       const markers = readMarkers(cs, config);
       const closed = new Set(markers.filter((m) => m.kind === 'result' || m.kind === 'unlock').map((m) => m.claim));
@@ -100,10 +101,11 @@ export function createAdmin({
     if (state.state === 'free') return { ok: true, action: 'not_needed' };
     if (state.claim !== claim || state.issue !== issue || state.attempt !== attempt) return refuse('mismatch', { current: brief(state) });
 
-    // 着手の直後（猶予の間）は、まだ動いている可能性が高いので解除しない。時刻が未来のロックは拒否しない（復帰手段）。
+    // 着手の直後（猶予の間）は、まだ動いている可能性が高いので解除しない。時計が少し進んだセッションのロック（5 分以内の未来。next は busy と見る）も同じ。
+    // それを超えて未来のロックは拒否しない（承認待ちからの復帰手段）。
     const ageMs = now() - Date.parse(state.at);
     const graceMs = config.limits.claimGraceMinutes * 60 * 1000;
-    if (ageMs >= 0 && ageMs <= graceMs) return refuse('too_recent', { minutesLeft: Math.ceil((graceMs - ageMs) / 60000), current: brief(state) });
+    if (ageMs >= -FUTURE_SKEW_MS && ageMs <= graceMs) return refuse('too_recent', { minutesLeft: Math.ceil((graceMs - ageMs) / 60000), current: brief(state) });
     const at = new Date(now()).toISOString();
     const r = await store.cas(sha, { v: 1, state: 'free', at, releasedClaim: claim, issue, attempt, by: 'manual' });
     if (!r.ok) return { ok: false, action: 'lost_race' };

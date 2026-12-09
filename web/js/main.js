@@ -29,7 +29,7 @@ import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
-import { createMeshOps, dockParts, sizeText as sizingText } from './mesh-ops.js';
+import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText } from './mesh-ops.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1851,9 +1851,10 @@ function enterGenResult(shown) {
 function paintGenText() {
   const { shown } = genShown;
   const sizing = shown.sizing ?? null;
-  $('gen-dims-text').textContent = sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
-  const parts = dockParts(sizing) ?? dockStatusParts(shown.preview).map((text) => ({ text, wrap: false }));
-  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((part, i) => [i ? ' · ' : '', h('span', { class: part.wrap ? 'part flow' : 'part' }, part.text)]).filter(Boolean)));
+  const stale = shown.previewStale === true; // サーバーの状態に合う形を取り直せていない: 古い mm の寸法は、確定した値のようには出さない
+  $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
+  const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', h('span', { class: 'part' }, text)]).filter(Boolean)));
 }
 
 /** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */
@@ -1864,7 +1865,7 @@ function paintGenMesh() {
     genShown.drawn = shown.preview;
     viewer.setMesh(shown.preview.mesh, shown.preview.color);
   }
-  viewer.setTechnical(shown.sizing?.sized ? state.technical : false);
+  viewer.setTechnical(shown.sizing?.sized && !shown.previewStale ? state.technical : false);
 }
 
 function repaintGenResult() {
@@ -2143,6 +2144,7 @@ async function start() {
     getShown: () => genShown?.shown ?? null,
     onShown: repaintGenResult,
     notify: (text) => toast(text),
+    confirm: confirmDialog,
     onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },
     onClose: () => { $('gen-dock').hidden = !genShown; delete $('app').dataset.ops; },
   });

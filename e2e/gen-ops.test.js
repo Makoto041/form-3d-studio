@@ -126,20 +126,26 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
     assert.equal(await page.locator('#ops-list li').count(), 0);
     assert.equal(await page.locator('#ops-empty').isVisible(), true);
-    assert.equal(await page.locator('#ops-undo').getAttribute('aria-disabled'), 'true', '取り消す操作が無い');
-    assert.equal(await page.locator('#ops-reset').getAttribute('aria-disabled'), 'true');
+    assert.equal(await page.locator('#ops-undo-box').isVisible(), false, '操作が無ければ、取り消しの欄ごと隠す');
+    assert.equal(await page.locator('#ops-empty').innerText(), '操作はありません（元の形のままです）。');
+    assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません', '未指定でも書き出しの文は同じ');
+    assert.equal(await page.locator('#ops-unverified li').count(), 0, '未検証は 1 行にまとめる');
+    assert.match(await page.locator('#ops-unverified').innerText(), /^未検証: .+/);
+    assert.equal(await page.locator('#ops-status [aria-live], #ops-status[aria-live]').count(), 1, '読み上げる領域は結果の文だけ');
+    assert.equal(await page.locator('#ops-status').getAttribute('aria-live'), null);
+    assert.equal(await page.locator('#ops-result').getAttribute('role'), 'status');
+    assert.deepEqual(await page.locator('#ops-up option').allInnerTexts(), ['+z（いまの向きのまま）', '-z', '+x', '-x', '+y', '-y']);
     assert.deepEqual(await page.locator('#ops-axis option').allInnerTexts(), ['長辺', '幅（x）', '奥行き（y）', '高さ（z）']);
     assert.deepEqual(await page.locator('#ops-up option').evaluateAll((els) => els.map((el) => el.value)), ['+z', '-z', '+x', '-x', '+y', '-y']);
     const text = await page.locator('#mesh-ops').innerText();
     for (const absent of ['修復', '平坦化', '穴あけ', '伸縮', 'repair', 'flatten', 'drill', 'stretch']) assert.ok(!text.includes(absent), `${absent} は出さない`);
-    const order = await page.evaluate(() => ['ops-status', 'ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box'].map((id) => document.getElementById(id).getBoundingClientRect().top));
-    assert.deepEqual(order, [...order].sort((a, b) => a - b), '上から順に並ぶ');
+    const order = await page.evaluate(() => ['ops-status', 'ops-add-box', 'ops-list-box', 'ops-issues-box', 'ops-unverified-box'].map((id) => document.getElementById(id).getBoundingClientRect().top));
+    assert.deepEqual(order, [...order].sort((a, b) => a - b), '未指定のときは、状態の行のすぐ下に「操作を足す」。そのあとに一覧・問題・未検証');
     assert.equal(await page.locator('#ops-issues li .badge.solid').first().innerText(), '問題', '問題は札と文字で区別する');
     assert.match(await page.locator('#ops-issues li').first().innerText(), /大きさ（mm）がまだ決まっていません/);
-    assert.ok((await page.locator('#ops-unverified li').count()) > 0);
-    assert.match(text, /検査は印刷できることを保証しません。/);
-    assert.match(text, /加工した内容はサーバーに残りますが、再読み込みするとこの画面からは開けません。/);
-    assert.match(text, /取り消すと、サーバーに残した操作の一覧も書き換わります。/);
+        assert.match(text, /検査は印刷できることを保証しません。/);
+    assert.match(text, /作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。/);
+    assert.equal((text.match(/保証しません/g) ?? []).length, 1, '末尾の注記は 1 つ');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-title');
     await checkLayout(page, '1 390');
     // Esc で、パネルだけを閉じる（結果の表示のまま）
@@ -167,6 +173,8 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelector('#ops-list li') !== null);
     await ready(page);
+    assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません', '100 mm のパネルにも、書き出せない旨が 1 行見える');
+    assert.equal(await page.locator('#ops-save').isVisible(), true);
     assert.equal(puts(genRequests).length, 1);
     assert.deepEqual(JSON.parse(puts(genRequests)[0].body), { operations: [{ op: 'scale', axis: 'longest', to: 100 }] }, '送るのは operations だけ');
     // 寸法はサーバーの report.metrics.dimensions
@@ -193,7 +201,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     // 閉じると、ドックの文も更新されている（保存できないことは残り、書き出しのボタンは出ない）
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#gen-dims-text').innerText(), expected);
-    assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存できません · この画面からは書き出しません');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません');
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#gen-dock button')].map((el) => el.id)), ['gen-detail', 'gen-back', 'gen-ops']);
     assert.equal(await page.locator('#gen-dock .primary').count(), 1);
     assert.equal(await page.locator('.gen-dims-badge').isVisible(), false, 'パネルを閉じれば、札は見出し（#gen-badge）に戻る');
@@ -235,7 +243,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
   } finally { await context.close(); }
 });
 
-test('3. 500mm: 成功するが「書き出せません（造形範囲に収まりません）」。大きさを指定しても保存できないことは残る', async () => {
+test('3. 500mm: 成功するが、造形範囲の超過は「問題」の行に出る。書き出しの文は 100mm と同じ（保存・書き出しできません）', async () => {
   const { context, page, problems } = await openApp();
   try {
     await enterResult(page);
@@ -244,12 +252,13 @@ test('3. 500mm: 成功するが「書き出せません（造形範囲に収ま�
     await page.waitForFunction(() => document.querySelector('#ops-list li') !== null);
     await ready(page);
     assert.match(await page.locator('#ops-size').innerText(), DIMS);
-    assert.match(await page.locator('#ops-status').innerText(), /書き出せません（造形範囲に収まりません）/);
+    assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません');
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /書き出せません（|書き出し不可|この画面からは書き出しません/);
     assert.equal(await page.locator('#ops-issues li .badge.solid').first().innerText(), '問題');
     assert.match(await page.locator('#ops-issues li').first().innerText(), /造形範囲/);
     assert.match(await page.locator('#gen-dims-text').innerText(), DIMS);
     await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '書き出せません（造形範囲に収まりません） · この形は保存できません');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません');
     assert.equal(await page.locator('#gen-dock .primary').count(), 1);
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#gen-dock button')].map((el) => el.id)), ['gen-detail', 'gen-back', 'gen-ops'], '書き出しのボタンは出さない');
     const probe = await page.evaluate(() => window.__form.probe());
@@ -277,8 +286,8 @@ test('4. 拒否（400）: 文を出し、一覧とステージは前のまま。
     await page.locator('#ops-up').selectOption('-z');
     await page.locator('#ops-add-orient').tap();
     await page.waitForSelector('#mesh-ops[data-state=rejected]');
-    assert.match(await page.locator('#ops-status').innerText(), /適用できません[\s\S]*operations\[1\]: この操作は適用できません（テスト）。/);
-    assert.match(await page.locator('#ops-status').innerText(), /一覧は前のままです。/);
+    assert.match(await page.locator('#ops-status').innerText(), /適用できません[\s\S]*この操作は適用できませんでした。一覧は変わっていません。/);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /operations\[1\]|テスト/, 'サーバーの文はそのまま出さない');
     assert.equal(await page.locator('#ops-list').innerText(), listBefore);
     assert.equal(await page.locator('#gen-dims-text').innerText(), dimsBefore);
     assert.equal((await page.evaluate(() => window.__form.probe())).checksum, checksum);
@@ -299,18 +308,26 @@ test('5. 範囲外・数値でない入力は、要求を送らずに理由を�
   try {
     await enterResult(page);
     await openPanel(page);
+    for (const bad of ['5,000', '12，5']) {
+      await page.locator('#ops-to').fill(bad);
+      await page.locator('#ops-add-scale').tap();
+      assert.match(await page.locator('#ops-error').innerText(), /小数点は \. で入力してください/, `「${bad}」はカンマを拒否`);
+    }
     for (const bad of ['', 'abc', '4.9', '1000.1', '-5', '100.25', '1e2']) {
       await page.locator('#ops-to').fill(bad);
       await page.locator('#ops-add-scale').tap();
       assert.equal(await page.locator('#ops-error').isVisible(), true, `「${bad}」は理由を出す`);
       assert.match(await page.locator('#ops-error').innerText(), /5〜1000 mm|0\.1 mm 刻み/);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-to', '入力欄へフォーカスを戻す');
+      assert.equal(await page.locator('#ops-to').getAttribute('aria-invalid'), 'true');
+      assert.equal(await page.locator('#ops-to').getAttribute('aria-describedby'), 'ops-error');
     }
     assert.equal(puts(genRequests).length, 0, '要求は 1 件も送っていない');
     assert.equal(await opsState(page), 'ready');
     assert.equal(await page.locator('#ops-list li').count(), 0);
     await page.locator('#ops-to').fill('12');
     assert.equal(await page.locator('#ops-error').isVisible(), false, '入力し直すと理由は消える');
+    assert.equal(await page.locator('#ops-to').getAttribute('aria-invalid'), null);
     await page.locator('#ops-to').press('Enter');
     await page.waitForFunction(() => document.querySelector('#ops-list li') !== null);
     assert.equal(puts(genRequests).length, 1);
@@ -332,6 +349,9 @@ test('6. 処理中（applying）: aria-busy・操作は aria-disabled で二重�
     assert.match(await page.locator('#ops-status').innerText(), /適用しています…/);
     for (const id of ['ops-add-scale', 'ops-add-orient', 'ops-undo', 'ops-reset', 'close-ops']) assert.equal(await page.locator(`#${id}`).getAttribute('aria-disabled'), 'true', id);
     assert.equal(await page.locator('#ops-add-scale').evaluate((el) => el.disabled), false, 'disabled にはしない（フォーカスを失わないため）');
+    const closeStyle = await page.locator('#close-ops').evaluate((el) => { const css = getComputedStyle(el); return { line: css.textDecorationLine, color: css.color }; });
+    const mutedColor = await page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'var(--muted)'; document.body.append(probe); const c = getComputedStyle(probe).color; probe.remove(); return c; });
+    assert.deepEqual(closeStyle, { line: 'none', color: mutedColor }, '適用中の「完了」は無効の見た目（muted・下線なし）');
     await page.locator('#ops-add-scale').click({ force: true });
     await page.locator('#ops-add-orient').click({ force: true });
     await page.locator('#close-ops').click({ force: true });
@@ -425,9 +445,10 @@ test('8. 取り消し: 最後を外す（先頭部分を PUT）／元の形に�
     assert.deepEqual(JSON.parse(puts(genRequests).at(-1).body).operations, []);
     assert.equal(await page.locator('#ops-size').innerText(), '大きさ未指定（単位なし）');
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
-    assert.equal(await page.locator('#ops-undo').getAttribute('aria-disabled'), 'true');
-    assert.equal(await page.locator('#ops-reset').getAttribute('aria-disabled'), 'true');
+    assert.match(await page.locator('#ops-status').innerText(), /元の形に戻しました。/);
+    assert.equal(await page.locator('#ops-undo-box').isVisible(), false, '操作が無くなれば、取り消しの欄ごと隠す');
     assert.equal(await page.locator('#ops-empty').isVisible(), true);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-title', '隠れた欄からフォーカスを見出しへ戻す');
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません · 大きさ未指定');
     const restored = await serverAsset(id);
@@ -500,7 +521,8 @@ test('10. 取得できないとき（unavailable）: 404 と 500 は「開けま
     await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.fulfill(json(500, { error: { code: 'asset_broken', message: '保存されているアセットが不正です。' } })) : route.fallback()));
     await page.locator('#gen-ops').tap();
     await page.waitForSelector('#mesh-ops[data-state=unavailable]');
-    assert.match(await page.locator('#ops-status').innerText(), /保存されているアセットが不正です。/);
+    assert.match(await page.locator('#ops-status').innerText(), /保存されている形のデータが不正なため、開けません。/);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /アセット/, 'サーバーの文はそのまま出さない');
     assert.equal(await page.locator('#ops-retry').isVisible(), true);
     await page.unroute('**/api/gen/assets/*');
     // 形の違う応答（座標を含む・未知の op）は表示しない
@@ -529,6 +551,12 @@ test('11. 320×568: 横スクロール 0・押せる要素は 44px 以上。入�
     for (const part of await page.locator('#gen-dock-status .part').all()) assert.equal(await part.evaluate((el) => el.getClientRects().length), 1, '未指定の文は、語の途中で折り返さない');
     await openPanel(page);
     await checkLayout(page, '11 panel（未指定）');
+    const first = await page.evaluate(() => {
+      const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+      const button = document.getElementById('ops-add-scale').getBoundingClientRect();
+      return { inside: button.top >= body.top && button.bottom <= body.bottom, inViewport: button.bottom <= window.innerHeight };
+    });
+    assert.deepEqual(first, { inside: true, inViewport: true }, '最初の画面（スクロール前）に「大きさを合わせる」が入る');
     await addScale(page, 500);
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
     await ready(page);
@@ -539,8 +567,190 @@ test('11. 320×568: 横スクロール 0・押せる要素は 44px 以上。入�
     await page.keyboard.press('Escape');
     await checkLayout(page, '11 dock（500mm）', '#gen-dock');
     const status = await page.locator('#gen-dock-status').evaluate((el) => ({ box: el.getBoundingClientRect().height, text: el.innerText }));
-    assert.match(status.text, /書き出せません（造形範囲に収まりません）/);
+    assert.equal(status.text, 'この形は保存・書き出しできません');
     assert.ok(status.box <= 50, `状態の行の高さ ${status.box}`);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+/** 要素が、パネルの見えている領域（本文の枠と画面）の中に収まっているか。 */
+const visibleInPanel = (page, selector) => page.evaluate((sel) => {
+  const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+  const box = document.querySelector(sel).getBoundingClientRect();
+  return { top: box.top >= body.top - 1, bottom: box.bottom <= body.bottom + 1, viewport: box.bottom <= window.innerHeight + 1 && box.height > 0 };
+}, selector);
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`12. 無効な値の理由は、入力欄の直下で、見えている領域に収まる（${label}）。向きの理由も同じ`, async () => {
+    const { context, page, problems, genRequests } = await openApp(viewport);
+    try {
+      await enterResult(page);
+      await openPanel(page);
+      // 大きさ未指定
+      await page.locator('#ops-to').fill('abc');
+      await page.locator('#ops-add-scale').tap();
+      assert.deepEqual(await visibleInPanel(page, '#ops-error'), { top: true, bottom: true, viewport: true }, `${label} 未指定`);
+      assert.equal(await page.evaluate(() => document.getElementById('ops-error').closest('#ops-add-box') !== null && document.getElementById('ops-error').closest('.ops-form') !== null), true, 'エラー文は大きさのフォームの中');
+      const gap = await page.evaluate(() => document.getElementById('ops-error').getBoundingClientRect().top - document.getElementById('ops-to').getBoundingClientRect().bottom);
+      assert.ok(gap >= 0 && gap < 80, `入力欄の直下（${gap}px）`);
+      // 向き: +z は何も変えないので断る
+      await page.locator('#ops-up').selectOption('+z');
+      await page.locator('#ops-add-orient').tap();
+      assert.match(await page.locator('#ops-orient-error').innerText(), /変わらない操作は足しません/);
+      assert.deepEqual(await visibleInPanel(page, '#ops-orient-error'), { top: true, bottom: true, viewport: true }, `${label} 向き`);
+      assert.equal(puts(genRequests).length, 0, '何も変えない操作は送らない');
+      assert.equal(await page.locator('#ops-list li').count(), 0);
+      await page.locator('#ops-up').selectOption('-z');
+      assert.equal(await page.locator('#ops-orient-error').isVisible(), false);
+      // 大きさ指定済み（「操作を足す」は一覧の後ろ）: 本文を上へ戻してから間違えても、理由が見える位置へ寄る
+      await page.locator('#ops-to').fill('100');
+      await page.locator('#ops-add-scale').tap();
+      await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+      await ready(page);
+      assert.equal(await page.evaluate(() => document.getElementById('ops-add-box').previousElementSibling.id), 'ops-undo-box', '指定済みなら、一覧・取り消しの後ろ');
+      await page.locator('#mesh-ops .ops-body').evaluate((el) => { el.scrollTop = 0; });
+      await page.locator('#ops-to').fill('4.9');
+      await page.locator('#ops-add-scale').tap();
+      assert.deepEqual(await visibleInPanel(page, '#ops-error'), { top: true, bottom: true, viewport: true }, `${label} 指定済み`);
+      await checkLayout(page, `12 ${label}`);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('13. 元の形に戻す: 操作が 2 件以上のときだけ確認する（件数を示す）。やめれば何も送らない。1 件なら確認なし', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    await addScale(page, 100);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    await page.locator('#ops-up').selectOption('+x');
+    await page.locator('#ops-add-orient').tap();
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
+    await ready(page);
+    const putsBefore = puts(genRequests).length;
+    await page.locator('#ops-reset').tap();
+    await page.waitForSelector('#confirm[open]');
+    assert.equal(await page.locator('#confirm-text').innerText(), '2 件の操作を消して元の形に戻します。この操作は取り消せません。');
+    assert.equal(await page.locator('#confirm-ok').innerText(), '元の形に戻す');
+    await page.locator('#confirm-cancel').tap();
+    await page.waitForFunction(() => !document.getElementById('confirm').open);
+    assert.equal(puts(genRequests).length, putsBefore, 'やめれば何も送らない');
+    assert.equal(await page.locator('#ops-list li').count(), 2);
+    await page.locator('#ops-reset').tap();
+    await page.waitForSelector('#confirm[open]');
+    await page.locator('#confirm-ok').tap();
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 0);
+    await ready(page);
+    assert.deepEqual(JSON.parse(puts(genRequests).at(-1).body).operations, []);
+    assert.match(await page.locator('#ops-status').innerText(), /元の形に戻しました。/);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /復帰/);
+    // 1 件なら確認なし
+    await addScale(page, 80);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    await page.locator('#ops-reset').tap();
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 0);
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false, '1 件なら確認しない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('14. 遅れた応答が別の生成結果を書き換えない: A を見せ直してすぐ戻り、別の指示で B を表示 → 遅れた A の応答のあとも B は大きさ未指定のまま', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const idA = assetIdOf(genRequests);
+    await openPanel(page);
+    await addScale(page, 100);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    await page.keyboard.press('Escape');
+    await page.locator('#gen-back').tap();
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    await page.route(`**/api/gen/assets/${idA}`, async (route) => { await held; await route.continue().catch(() => {}); });
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.locator('#gen-back').tap(); // 開いていないパネルの close でも、進行中の要求は捨てる
+    await say(page, '犬の置物を作って');
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    const before = { dims: await page.locator('#gen-dims-text').innerText(), dock: await page.locator('#gen-dock-status').innerText() };
+    assert.equal(before.dims, '大きさ未指定（単位なし）');
+    release();
+    await page.waitForTimeout(1200);
+    assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）', '遅れた A の応答のあとも B は単位なし');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), before.dock);
+    assert.equal(await page.locator('#toast').isVisible().catch(() => false) && /別の画面/.test(await page.locator('#toast').innerText()), false, 'トーストも出ない');
+    assert.equal(puts(genRequests).length, 1);
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('15. 保存されたが形を取り直せなかったとき: ドックは mm を出さず「形の表示を更新できませんでした」。取り直せれば元に戻る', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    await addScale(page, 100);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    assert.match(await page.locator('#gen-dims-text').innerText(), DIMS);
+    await page.route('**/api/gen/assets/*/preview', (route) => route.abort('connectionreset'));
+    await page.locator('#ops-reset').tap(); // 1 件なので確認なし
+    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
+    await ready(page);
+    assert.match(await page.locator('#ops-status').innerText(), /形の表示を更新できませんでした。/);
+    assert.equal(await page.locator('#ops-size').innerText(), '大きさ未指定（単位なし）', 'パネルはサーバーの状態');
+    await page.keyboard.press('Escape');
+    const dims = await page.locator('#gen-dims-text').innerText();
+    const dock = await page.locator('#gen-dock-status').innerText();
+    assert.doesNotMatch(`${dims} ${dock}`, /mm|\d+ × \d+/, '古い mm の寸法を出さない');
+    assert.match(dock, /形の表示を更新できませんでした/);
+    assert.match(dock, /この形は保存・書き出しできません/);
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), true);
+    // 取り直せるようになって、パネルを開き直せば元に戻る
+    await page.unroute('**/api/gen/assets/*/preview');
+    await openPanel(page);
+    await page.waitForFunction(() => document.getElementById('gen-dims-text').innerText === '大きさ未指定（単位なし）');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません · 大きさ未指定');
+    assert.equal(puts(genRequests).length, 2);
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('16. 通信が切れたまま閉じた後でも、自分の変更を「別の画面で変更されています」と言わない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    await openPanel(page);
+    // PUT は届いて保存されるが、応答は失われ、確かめの GET も通じない
+    await page.route('**/api/gen/assets/*/operations', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
+    await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.abort('connectionreset') : route.fallback()));
+    await page.locator('#ops-to').fill('100');
+    await page.locator('#ops-add-scale').tap();
+    await page.waitForSelector('#mesh-ops[data-state=checking]');
+    await page.waitForSelector('#ops-retry:not([hidden])');
+    assert.equal((await serverAsset(id)).asset.operations.length, 1, 'サーバーには保存されている');
+    await page.keyboard.press('Escape');
+    await page.unroute('**/api/gen/assets/*');
+    await page.unroute('**/api/gen/assets/*/operations');
+    await page.locator('#gen-back').tap();
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.waitForFunction(() => /^[\d.]+ × [\d.]+ × [\d.]+ mm$/.test(document.getElementById('gen-dims-text').innerText));
+    assert.equal(await page.locator('#toast').isVisible().catch(() => false) && /別の画面/.test(await page.locator('#toast').innerText()), false, '自分の変更は「別の画面での変更」ではない');
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });

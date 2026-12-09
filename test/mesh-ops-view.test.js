@@ -6,7 +6,7 @@ import { HEAVY_OPERATIONS, OPERATIONS_MAX as SHARED_MAX, SIZE_RANGE as SHARED_SI
 import { REPAIR_STEPS } from '../shared/mesh/repair.js';
 import { ApiError } from '../web/js/api-error.js';
 import {
-  AXIS_LABEL, CONFLICT_TEXT, KEEP_TEXT, OPERATIONS_MAX, SIZE_RANGE, UPS, blockedText, cleared, dockParts, failureState, operationLabel, operationRows, readAssetView, readSizeEntry,
+  AXIS_LABEL, CONFLICT_TEXT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, UPS, blockedText, cleared, dockParts, failureState, issueRows, operationLabel, operationRows, readAssetView, readSizeEntry,
   sizeText, sizingOf, withOrient, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
@@ -47,7 +47,7 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.equal(view.mock, true);
     assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'sized', 'steps', 'unverified', 'updatedAt']);
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
-    assert.equal(blockedText(sizingOf(view)), null, '大きさ未指定のときは「書き出せません（…）」と言わない（別の文がある）');
+    assert.equal(blockedText(sizingOf(view)), 'この形は保存・書き出しできません', '未指定でも常に同じ文（21-A には書き出しが無い）');
     assert.ok(view.issues.some((issue) => issue.id === 'unsized' && issue.level === 'error'));
     // PUT の応答も同じ形
     const put = await t.put([{ op: 'orient', up: '+x' }, { op: 'scale', axis: 'longest', to: 100 }]);
@@ -74,18 +74,22 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.equal(big.sized, true);
     assert.equal(big.exportable, false);
     assert.deepEqual(big.blocking, ['build']);
-    assert.equal(blockedText(sizingOf(big)), '書き出せません（造形範囲に収まりません）');
     assert.ok(big.issues.some((issue) => issue.id === 'build' && issue.level === 'error'));
-    assert.equal(dockParts(sizingOf(big))[0].text, '書き出せません（造形範囲に収まりません）');
-    assert.equal(dockParts(sizingOf(big))[1].text, 'この形は保存できません', '大きさを指定しても、保存できないことは残す');
-    assert.deepEqual(dockParts(sizingOf(sized)).map((part) => part.text), ['この形は保存できません', 'この画面からは書き出しません']);
+    assert.deepEqual(issueRows(big).find((row) => /造形範囲/.test(row.text)), { level: 'error', text: big.issues.find((issue) => issue.id === 'build').text }, '造形範囲の超過は「問題」の行に出る');
+    assert.deepEqual(dockParts(sizingOf(big)), ['この形は保存・書き出しできません'], 'sized / exportable によらず同じ文');
+    assert.deepEqual(dockParts(sizingOf(sized)), ['この形は保存・書き出しできません']);
     assert.equal(dockParts(sizingOf(view)), null, '未指定は gen.js の文に任せる');
+    assert.deepEqual(dockParts(sizingOf(sized), { stale: true }), ['形の表示を更新できませんでした', 'この形は保存・書き出しできません'], '形を取り直せていないときは、mm を出さない');
+    assert.deepEqual(dockParts(sizingOf(view), { stale: true }), [STALE_TEXT, SAVE_TEXT]);
+    // サーバーの問題の一覧に無い blocking は「問題」として補う
+    assert.deepEqual(issueRows({ issues: [], blocking: ['build', 'self_intersection'] }), [{ level: 'error', text: '造形範囲に収まりません' }, { level: 'error', text: '面どうしが交差・接触しています' }]);
+    assert.deepEqual(issueRows({ issues: [{ id: 'build', level: 'error', text: 'x' }], blocking: ['build'] }), [{ level: 'error', text: 'x' }], '重複させない');
     // 400 は保存しない
     const bad = await t.put([{ op: 'flatten', depth: 2 }]);
     assert.equal(bad.status, 400);
     assert.equal(readAssetView(bad.data, t.id), null, '誤りの応答は表示用の形ではない');
     assert.equal(failureState(new ApiError('invalid_request', bad.data.error.message, 400)).state, 'rejected');
-    assert.equal(failureState(new ApiError('invalid_request', bad.data.error.message, 400)).text, bad.data.error.message);
+    assert.equal(failureState(new ApiError('invalid_request', bad.data.error.message, 400)).text, REJECTED_TEXT, 'サーバーの文はそのまま出さない');
     // jobs の応答からは、別の画面での変更を見つける基準（updatedAt）だけを拾う
     const job = readJob(t.made);
     assert.equal(job.updatedAt, t.made.asset.updatedAt);
@@ -139,6 +143,8 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.equal(mutate((a) => { a.report.sized = 'yes'; }), null);
     assert.equal(mutate((a) => { a.report.sized = false; }), null, '大きさの操作があるのに sized でない');
     assert.equal(mutate((a) => { a.report.exportable = false; }), null, '問題が無いのに exportable でない');
+    assert.equal(mutate((a) => { a.report.sized = false; a.asset.operations = []; a.steps = []; a.report.blocking = []; a.report.exportable = true; }), null, '大きさ未指定なのに書き出せる（矛盾）');
+    assert.equal(mutate((a) => { a.report.sized = false; a.asset.operations = []; a.steps = []; a.report.blocking = ['unsized']; a.report.exportable = true; }), null, '未指定・問題あり・exportable');
     assert.equal(mutate((a) => { a.report.blocking = ['build']; }), null, '問題があるのに exportable');
     assert.equal(mutate((a) => { a.report.blocking = 'x'; }), null);
     assert.equal(mutate((a) => { a.report.level = 'fine'; }), null);
@@ -258,7 +264,12 @@ test('入力の検証: 数値でない・範囲外・刻み外は、要求を送
   assert.deepEqual(readSizeEntry('100'), { ok: true, value: 100 });
   assert.deepEqual(readSizeEntry(' 100 mm '), { ok: true, value: 100 });
   assert.deepEqual(readSizeEntry('１２０．５'), { ok: true, value: 120.5 }, '全角');
-  assert.deepEqual(readSizeEntry('12,5'), { ok: true, value: 12.5 });
+  assert.deepEqual(readSizeEntry('12.5'), { ok: true, value: 12.5 });
+  for (const comma of ['5,000', '12,5', '１２，５', '5、5', '1,000']) {
+    const result = readSizeEntry(comma);
+    assert.equal(result.ok, false, `${comma} は拒否（5,000 を 5 mm と読まない）`);
+    assert.match(result.message, /小数点は \. で入力してください/);
+  }
   assert.deepEqual(readSizeEntry('5'), { ok: true, value: 5 });
   assert.deepEqual(readSizeEntry('1000'), { ok: true, value: 1000 });
   for (const bad of ['', '   ', 'abc', '1e2', '0x10', '-50', '+50', '4.9', '1000.1', '4', '1001', '0', '10 0', '100.25', '１００ｘ', '١٠٠', 'Infinity', 'NaN', '１', '.5', '5.', '1'.repeat(30), null, undefined, 100, {}]) {
@@ -281,9 +292,12 @@ test('状態の文: 通信と要求の失敗を、パネルの状態に分ける
   assert.equal(failureState(new ApiError('invalid_response', 'x')).state, 'unavailable');
   assert.equal(failureState(new ApiError('preview_too_large', '形が大きいため、この画面では表示できません。', 422)).state, 'stale');
   assert.equal(failureState(new Error('boom')).state, 'unavailable');
-  assert.equal(failureState(new ApiError('invalid_request', 'あ'.repeat(1000), 400)).text.length, 400, '長い文は切る');
+  assert.equal(failureState(new ApiError('invalid_request', 'あ'.repeat(1000), 400)).text, REJECTED_TEXT, '長い文・サーバーの文は出さない');
+  assert.equal(failureState(new ApiError('asset_broken', '<b>x</b>', 500)).text, '保存されている形のデータが不正なため、開けません。');
+  assert.equal(failureState(new ApiError('internal', '<b>x</b>', 500)).text, 'この形を開けませんでした。');
+  assert.equal(failureState(new ApiError('preview_too_large', 'サーバーの文', 422)).text, '形の表示を更新できませんでした。');
   assert.equal(CONFLICT_TEXT, '別の画面で変更されています。最新の内容を表示しました。');
-  assert.equal(KEEP_TEXT, '加工した内容はサーバーに残りますが、再読み込みするとこの画面からは開けません。');
+  assert.equal(KEEP_TEXT, '作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。');
 });
 
 test('ドックの文: 書き出せない理由は、検査のコードから画面側の文にする。知らないコードは一般的な文', () => {
@@ -293,9 +307,10 @@ test('ドックの文: 書き出せない理由は、検査のコードから画
   assert.equal(blockingText(['precision']), '書き出すファイルの精度で形が変わります');
   assert.equal(blockingText(['unsized']), '大きさ（mm）が決まっていません', '既存の文は変えない');
   assert.equal(blockingText(['zzz']), '書き出せない理由があります');
-  assert.equal(blockedText({ sized: true, exportable: false, blocking: ['build', 'thin'], dimensions: [1, 1, 1] }), '書き出せません（造形範囲に収まりません・平均の厚みの目安が薄すぎます）');
-  assert.equal(blockedText({ sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] }), null);
-  assert.equal(blockedText({ sized: false, exportable: false, blocking: ['unsized'], dimensions: [1, 1, 1] }), null);
+  assert.equal(blockingText(['self_intersection']), '面どうしが交差・接触しています');
+  for (const sizing of [{ sized: true, exportable: false, blocking: ['build', 'thin'], dimensions: [1, 1, 1] }, { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] }, { sized: false, exportable: false, blocking: ['unsized'], dimensions: [1, 1, 1] }]) {
+    assert.equal(blockedText(sizing), 'この形は保存・書き出しできません', '書き出しの文は 1 か所・常に同じ');
+  }
   // 大きさ未指定の文は変えない
   const preview = validatePreview({
     id: '11111111-2222-3333-4444-555555555555', displayOnly: true, exportable: false, sized: false, unit: null, name: 'x', color: '#aabbcc', mock: true,

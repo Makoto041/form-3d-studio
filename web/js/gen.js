@@ -296,6 +296,7 @@ const BLOCKING_TEXT = {
   flat_shells: '体積の無い塊があります',
   shells_unresolved: '塊どうしの内外の関係を確かめられません',
   not_solid: '立体として成立していません',
+  self_intersection: '面どうしが交差・接触しています',
 };
 const BLOCKING_OTHER = '書き出せない理由があります';
 export function blockingText(codes) {

@@ -1,0 +1,33 @@
+// 生成方式の一覧を、設定から組み立てる。
+// - precision（精密設計）は常に使える。実体は既存の /api/generate（AI は変更操作だけを返し、形は形状エンジンが作る）。
+// - creative（ローカルの自由造形）は、いまは模擬だけ。実際の生成モデルのアダプタは、自宅サーバーで実測してから足す。
+// - ultra（有料 API）のアダプタは、この段階では 1 つも同梱していない（契約・実 API の検証・本人の承認の前に、呼べるコードを置かない）。
+//   テストは、同じ契約を満たす偽のプロバイダーを注入して、承認・予算・冪等性・失敗時の課金の扱いを確かめる。
+import { defineProvider } from '../../shared/gen/providers.js';
+import { createMockMeshProvider } from './mock.js';
+
+export const PRECISION = defineProvider({
+  id: 'precision',
+  tier: 'precision',
+  label: '精密設計',
+  output: 'design',
+  accepts: { text: true, image: true },
+  paid: false,
+  costUsd: 0,
+  available: true,
+});
+
+/**
+ * @param {{creative: 'mock'|'off'}} gen config.gen
+ * @param {Array<{descriptor: object, generate: Function}>} [extra] 追加のプロバイダー（テスト用の差し替え）
+ * @returns {Array<{descriptor: object, generate?: Function}>}
+ */
+export function createGenProviders(gen, extra = []) {
+  const list = [{ descriptor: PRECISION }];
+  if (gen.creative === 'mock') list.push(createMockMeshProvider());
+  for (const provider of extra) {
+    if (list.some((entry) => entry.descriptor.id === provider.descriptor.id)) throw new Error(`生成方式の id が重複しています: ${provider.descriptor.id}`);
+    list.push(provider);
+  }
+  return list;
+}

@@ -1,0 +1,83 @@
+// 自由造形の API（/api/gen/...）。app.js からは、この 1 つの関数だけを呼ぶ。
+//
+//   GET  /api/gen/providers              使える生成方式と、予算の残り
+//   POST /api/gen/plan                   どの方式で作るかの提案（費用なし。外部へは何も送らない）
+//   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須）
+//   GET  /api/gen/jobs/:id               ジョブの状態と費用
+//   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果）
+//   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）
+//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）
+import { AppError } from '../errors.js';
+import { readImage } from '../image.js';
+import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
+import { toGlb, toStl } from '../../shared/geometry/export.js';
+
+const ID = '([0-9a-f-]{36})';
+const TYPES = { stl: 'model/stl', glb: 'model/gltf-binary' };
+const MAX_BODY = 64 * 1024;
+const MAX_BODY_WITH_IMAGE = 1_800_000;
+
+function onlyKeys(body, keys) {
+  for (const key of Object.keys(body)) if (!keys.includes(key)) throw new AppError(400, 'invalid_request', `未知の項目です: ${key}`);
+}
+
+/** 承認は「方式の名前」と「上限額」だけの形で受け取る（形が違えば、承認なしとは扱わずに拒否する）。 */
+function readApproval(input) {
+  if (input === undefined || input === null) return null;
+  if (typeof input !== 'object' || Array.isArray(input)) throw new AppError(400, 'invalid_request', 'approval は { providerId, maxUsd } です。');
+  onlyKeys(input, ['providerId', 'maxUsd']);
+  if (typeof input.providerId !== 'string' || typeof input.maxUsd !== 'number' || !Number.isFinite(input.maxUsd) || input.maxUsd <= 0) {
+    throw new AppError(400, 'invalid_request', 'approval は { providerId, maxUsd }（maxUsd は正の数）です。');
+  }
+  return { providerId: input.providerId, maxUsd: input.maxUsd };
+}
+
+/**
+ * @param {{jobs: import('./jobs.js').GenJobs}} deps
+ * @returns {(request: {method: string, pathname: string, readJson: (limit?: number) => Promise<object>}) => Promise<{status: number, json?: object, data?: Buffer, headers?: object}>}
+ */
+export function createGenApi({ jobs }) {
+  return async function genApi({ method, pathname, readJson }) {
+    let m;
+    if (pathname === '/api/gen/providers' && method === 'GET') {
+      return { status: 200, json: { tiers: TIER_IDS.map((id) => ({ id, ...TIERS[id] })), providers: jobs.descriptors().map(describeProvider), budget: jobs.budgetView() } };
+    }
+    if (pathname === '/api/gen/plan' && method === 'POST') {
+      const body = await readJson(MAX_BODY);
+      onlyKeys(body, ['prompt', 'hasImage', 'preference', 'approval']);
+      if (typeof body.prompt !== 'string' || !body.prompt.trim()) throw new AppError(400, 'invalid_request', '指示を入力してください。');
+      if (body.hasImage !== undefined && typeof body.hasImage !== 'boolean') throw new AppError(400, 'invalid_request', 'hasImage は真偽値です。');
+      if (body.preference !== undefined && body.preference !== null && !TIER_IDS.includes(body.preference)) throw new AppError(400, 'invalid_request', `preference は ${TIER_IDS.join(' / ')} のいずれかです。`);
+      return { status: 200, json: jobs.plan({ prompt: body.prompt, hasImage: body.hasImage === true, preference: body.preference ?? null, approval: readApproval(body.approval) }) };
+    }
+    if (pathname === '/api/gen/jobs' && method === 'POST') {
+      const body = await readJson(MAX_BODY_WITH_IMAGE);
+      onlyKeys(body, ['prompt', 'image', 'providerId', 'approval', 'idempotencyKey']);
+      if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
+      const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
+      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? jobs.view(job.assetId) : null, budget: jobs.budgetView() } };
+    }
+    if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
+      const job = jobs.get(m[1]);
+      if (!job) throw new AppError(404, 'not_found', 'ジョブが見つかりません。');
+      return { status: 200, json: { job } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: jobs.view(m[1]) } };
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/operations$`).exec(pathname)) && method === 'PUT') {
+      const body = await readJson(MAX_BODY);
+      onlyKeys(body, ['operations']);
+      return { status: 200, json: { asset: jobs.setOperations(m[1], body.operations) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
+      const { asset, mesh, report } = jobs.build(m[1]);
+      // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない。
+      if (!report.exportable) {
+        throw new AppError(422, 'not_exportable', `メッシュの検査に「問題」があるため、出力を中止しました（${report.issues.filter((issue) => issue.level === 'error').map((issue) => issue.text).join(' ')}）`, { blocking: report.blocking });
+      }
+      const data = m[2] === 'stl' ? toStl(mesh) : toGlb(mesh, { color: asset.color, name: asset.name });
+      const filename = `${asset.name}-mesh.${m[2]}`.toWellFormed();
+      return { status: 200, data: Buffer.from(data), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
+    }
+    throw new AppError(404, 'not_found', 'API が見つかりません。');
+  };
+}

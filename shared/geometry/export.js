@@ -1,6 +1,17 @@
 // STL / GLB 出力。どちらも ArrayBuffer を返し、ブラウザと Node の両方で動く。
 import { vec } from './inspect.js';
 
+/**
+ * 書き出すファイルに実際に保存される座標の値（mm の座標 x から）と、その値を mm へ戻す倍率（float32 の値に掛けても丸めは起きない）。
+ * toStl / toGlb の座標の書き方と一致させること: STL は mm の float32、GLB は m（÷1000）の float32。
+ * GLB の軸の入れ替えと符号の反転は、丸め（どの頂点が同じ値になるか）に影響しない。
+ * 外部のメッシュの書き出し可否（shared/mesh/asset.js の assetReport）は、この値で形が成り立つかを確かめる。
+ */
+export const STORED_COORDINATES = Object.freeze({
+  stl: Object.freeze({ label: 'STL（mm）', store: (x) => Math.fround(x), toMm: 1 }),
+  glb: Object.freeze({ label: 'GLB（m）', store: (x) => Math.fround(x / 1000), toMm: 1000 }),
+});
+
 /** バイナリ STL（単位 mm、Z 上向き）。 */
 export function toStl(mesh) {
   const buf = new ArrayBuffer(84 + 50 * mesh.f.length);

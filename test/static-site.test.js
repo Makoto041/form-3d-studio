@@ -93,7 +93,7 @@ test('vercel.json: 静的な配信だけ（関数・鍵・デプロイ先の秘�
   assert.equal(config.outputDirectory, 'dist/site');
   // main へのマージでは自動でデプロイしない（本番の更新を止め、使うのは PR のプレビューだけ）。
   // 最初のデプロイは Vercel の規則で必ず本番になるので、公開を防ぐのは ignoreCommand（FORM_PREVIEW_PROTECTED=1 までスキップ）と Deployment Protection（docs/deploy.md 5 章）
-  // PM 連携のロック専用ブランチ（中身が空のコミットだけ）もデプロイしない。名前は scripts/pm-bridge.config.json と同じであること。
+  // PM 連携のロック専用ブランチ（vercel.json を 1 つだけ持つコミットだけ）もデプロイしない。名前は scripts/pm-bridge.config.json と同じであること。
   const bridge = JSON.parse(await fs.readFile(path.join(root, 'scripts/pm-bridge.config.json'), 'utf8'));
   assert.equal(bridge.lock.branch, 'claude/pm-bridge-lock');
   assert.deepEqual(config.git, { deploymentEnabled: { main: false, [bridge.lock.branch]: false } });

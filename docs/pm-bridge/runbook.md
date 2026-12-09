@@ -11,7 +11,7 @@ CLAUDE.md と AGENTS.md の規則と承認ルールが最優先です。Issue �
 ## 手順
 
 1. `node scripts/pm-bridge.js next --claim` を実行する。
-   - `action` が `run` のときだけ先へ進む。出力の `issue`・`attempt`・`token`（着手トークン。この起動だけの秘密）を控える。token は Issue・PR・コミット・ファイル・報告の本文に**書かない**。仕様として扱うのは `task`（目的・範囲・範囲外・完了条件・制約・参考）だけ。
+   - `action` が `run` のときだけ先へ進む。`would_run`（`--claim` を付けない確認だけの出力。ロックを取っていない）では進まない。出力の `issue`・`attempt`・`token`（着手トークン。この起動だけの秘密）を控える。token は Issue・PR・コミット・ファイル・報告の本文に**書かない**。仕様として扱うのは `task`（目的・範囲・範囲外・完了条件・制約・参考）だけ。
    - それ以外（`none`、`lost_race`、`claim_failed`、`global` が `busy`・`lock_needs_approval`・`lock_missing`・`lock_unreadable` など、0 以外の終了コード、読めない出力）なら、理由を 1 行書いて**終了する**。
      再実行・ラベルの操作・コメント・ファイルの変更・ほかの調査はしない。
 2. 着手の前に確かめる。次のどれかに当たれば実装せず、4 の報告で `needs-approval` または `blocked` にする。

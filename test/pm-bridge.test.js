@@ -4,11 +4,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  parseTask, checkTitle, createBridge, createGh, createGitLockStore, defaultGit, claimOf, makeMarker, decide, loadConfig, main, parseLockState,
+  parseTask, checkTitle, createBridge, createGh, createGitLockStore, defaultGit, claimOf, proofOf, makeMarker, decide, loadConfig, main, parseLockState,
 } from '../scripts/pm-bridge.js';
 import { createAdmin, main as adminMain } from '../scripts/pm-bridge-admin.js';
 
@@ -30,7 +31,7 @@ function makeWorld({ issues = [], comments = {}, events = {} } = {}) {
   w.uuid = () => UUID(++w.n);
   // ラベルやコメントの書き込み（ロックの CAS は含まない）。name を渡すとそのブリッジの分だけ。
   w.writes = (name) => w.log.filter((c) => c.method !== 'GET' && c.method !== 'CAS' && (!name || c.name === name));
-  w.posts = (n) => (w.comments[n] ?? []);
+  w.posts = (n) => (w.comments[n] ??= []);
   const handle = (method, path, body) => {
     const u = new URL(`https://x/${path}`);
     const parts = u.pathname.split('/').filter(Boolean); // repos, owner, name, issues, n, ...
@@ -113,7 +114,8 @@ const comment = (kind, hAgo, fields = {}, { login = 'Makoto041' } = {}) => ({
   user: { login }, body: `${makeMarker(kind, fields)}\n本文`, created_at: hoursAgo(hAgo),
 });
 const claimC = (attempt, claim, hAgo, opts) => comment('claim', hAgo, { attempt, claim, status: 'working' }, opts);
-const resultC = (attempt, claim, hAgo, opts) => comment('result', hAgo, { attempt, claim, status: 'done' }, opts);
+const FAKE_PROOF = 'f'.repeat(32);
+const resultC = (attempt, claim, hAgo, opts, proof = FAKE_PROOF) => comment('result', hAgo, { attempt, claim, status: 'done', proof }, opts);
 const approval = (claim, at, { login = 'Makoto041', text } = {}) => ({ user: { login }, body: text ?? `pm-bridge unlock ${claim}`, created_at: new Date(at).toISOString() });
 
 function setup({ issues = [issue(1)], events, comments = {}, mem = true } = {}) {
@@ -205,7 +207,7 @@ test('印: 1 行目の行頭だけ・許可された作者だけ・形が正し�
   ];
   const { bridge } = setup({ comments: { 1: forged } });
   const r = await bridge.next();
-  assert.equal(r.action, 'run');
+  assert.equal(r.action, 'would_run');
   assert.equal(r.attempt, 1);
 });
 
@@ -235,7 +237,7 @@ test('next --claim: ロック取得 → ラベル削除 → claim コメント �
 test('next: --claim なしは一切書き込まない（ロックも取らない）', async () => {
   const { w, m, bridge } = setup({ issues: [issue(1), issue(2, { body: '' })] });
   const r = await bridge.next();
-  assert.equal(r.action, 'run');
+  assert.equal(r.action, 'would_run');
   assert.equal(r.claimed, false);
   assert.equal(r.claim, undefined);
   assert.equal(w.log.filter((c) => c.method !== 'GET').length, 0);
@@ -354,7 +356,7 @@ test('適格性: ラベルを付けた人・最後の labeled だけ・別ラベ
   }
   // 別ラベルの labeled が後にあっても、claude:ready の最後の labeled を見る
   const other = setup({ events: { 1: [...labeledBy('Makoto041', 50), ...labeledBy('mallory', 40, 'other')] } });
-  assert.equal((await other.bridge.next()).action, 'run');
+  assert.equal((await other.bridge.next()).action, 'would_run');
   // イベントが上限のページ数に達したら、最後の labeled を確かめられないので不適格（安全側）
   const filler = Array.from({ length: 1100 }, () => ({ event: 'mentioned', actor: { login: 'x' }, created_at: hoursAgo(40) }));
   const big = setup({ events: { 1: [...labeledBy(), ...filler, ...labeledBy('mallory', 1)] } });
@@ -385,7 +387,7 @@ test('daily_limit: 24 時間の held の数。差し戻しも含めて何も書�
   assert.equal(a.m.chain.length, seeds(10).length);
   const b = setup({ issues: [issue(1)] });
   seeds(30).forEach((s) => b.m.seed(s));
-  assert.equal((await b.bridge.next()).action, 'run');
+  assert.equal((await b.bridge.next()).action, 'would_run');
 });
 
 // ---- ロックの解釈 ------------------------------------------------------------------
@@ -593,22 +595,157 @@ test('admin unlock: ブランチが無い・先頭が読めない場合は拒否
   }
 });
 
+const INIT = { confirm: true, confirmStopped: true };
+
 test('admin init: ブランチが無いときだけ初回の free を作る。既にあれば not_needed・自動起動の環境では拒否', async () => {
   const { w, m, adminFor } = adminSetup({ issues: [issue(1)] });
-  assert.equal((await adminFor('ADMIN').init({ confirm: true })).action, 'not_needed');
+  assert.equal((await adminFor('ADMIN').init(INIT)).action, 'not_needed');
   assert.equal(m.chain.length, 1);
   m.deleteBranch();
-  assert.equal((await adminFor('ADMIN').init({ confirm: false })).action, 'refused');
-  assert.equal((await adminFor('ADMIN', { env: { PM_BRIDGE_AUTOMATION: '1' } }).init({ confirm: true })).reason, 'automation_session');
+  assert.equal((await adminFor('ADMIN').init({ ...INIT, confirm: false })).action, 'refused');
+  assert.equal((await adminFor('ADMIN', { env: { PM_BRIDGE_AUTOMATION: '1' } }).init(INIT)).reason, 'automation_session');
   assert.ok(!m.head());
-  const r = await adminFor('ADMIN').init({ confirm: true });
+  const r = await adminFor('ADMIN').init(INIT);
   assert.equal(r.action, 'initialized');
   assert.deepEqual(m.head().state, { v: 1, state: 'free', at: new Date(NOW).toISOString(), by: 'manual' });
-  assert.equal(w.writes().length, 0);
+  assert.equal(w.writes().length, 0, '孤立した着手が無ければ、GitHub への書き込みも無い');
   // 競合は lost_race
   m.deleteBranch();
   const racing = adminFor('ADMIN', { lock: { beforeCas: () => { m.seed(freeAt(0)); } } });
-  assert.deepEqual(await racing.init({ confirm: true }), { ok: false, action: 'lost_race' });
+  assert.deepEqual(await racing.init(INIT), { ok: false, action: 'lost_race' });
+});
+
+// ブランチが消えたあとの再作成（G1）。s1 の再現: A が動いている最中にブランチが消え、確認なしで作り直すと B も着手して二重実行になる。
+async function deletedWithRunningClaim(extra = {}) {
+  const s = setup({ issues: [issue(1), issue(2), issue(3)], ...extra });
+  s.admin = createAdmin({ gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} });
+  s.A = await s.bridge.next({ claim: true });
+  assert.equal(s.A.action, 'run');
+  s.m.deleteBranch();
+  s.w.now += 60 * 1000;
+  return s;
+}
+
+test('admin init（G1）: ブランチ削除のあとの再作成は --confirm-stopped が必須。無ければ拒否（何も読まず・書かず・作らず）', async () => {
+  const s = await deletedWithRunningClaim();
+  const before = s.w.log.length;
+  for (const bad of [{ confirm: true }, { confirmStopped: true }, {}]) {
+    const r = await s.admin.init(bad);
+    assert.equal(r.reason, 'invalid_arguments', JSON.stringify(bad));
+  }
+  assert.equal(s.w.log.length, before);
+  assert.ok(!s.m.head());
+  assert.equal(await adminMain(['init', '--confirm'], () => {}, { gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} }), 1);
+  assert.ok(!s.m.head());
+});
+
+test('admin init（G1）: 孤立した着手があれば orphan_claims で拒否し、ブランチを作らない。B は着手できない（二重実行にならない）', async () => {
+  const s = await deletedWithRunningClaim();
+  const r = await s.admin.init(INIT);
+  assert.equal(r.ok, false);
+  assert.equal(r.action, 'refused');
+  assert.equal(r.reason, 'orphan_claims');
+  assert.deepEqual(r.orphans, [{ issue: 1, attempt: 1, claim: s.A.claim, at: new Date(NOW).toISOString() }]);
+  assert.ok(!s.m.head(), 'ブランチは作られない');
+  assert.equal(s.w.writes('ADMIN').length, 0, '監査コメントも書かない');
+  assert.equal((await s.bridgeFor('B').next({ claim: true })).global, 'lock_missing');
+  assert.equal(s.w.writes('B').length, 0);
+  // CLI は終了コード 1
+  const lines = [];
+  const code = await adminMain(['init', '--confirm', '--confirm-stopped'], (x) => lines.push(x), { gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} });
+  assert.equal(code, 1);
+  assert.equal(JSON.parse(lines.join('\n')).reason, 'orphan_claims');
+});
+
+test('admin init（G1）: --abandon で全件を明示したときだけ進む。各 Issue に監査コメントを書いてからブランチを作る。一部だけは拒否', async () => {
+  const s = await deletedWithRunningClaim();
+  // 2 件目の孤立した着手（別の Issue）
+  const claim2 = CL(70);
+  s.w.posts(2).push(claimC(1, claim2, 0.5));
+  s.w.issues.get(2).updated_at = new Date(NOW).toISOString();
+  const orphans = (await s.admin.init(INIT)).orphans;
+  assert.deepEqual(orphans.map((o) => o.claim).sort(), [s.A.claim, claim2].sort());
+  // 一部だけ・無関係な ID だけは拒否
+  for (const abandon of [[s.A.claim], [claim2], [CL(99)], []]) {
+    const r = await s.admin.init({ ...INIT, abandon });
+    assert.equal(r.reason, 'orphan_claims', JSON.stringify(abandon));
+  }
+  assert.ok(!s.m.head());
+  assert.equal(s.w.writes('ADMIN').length, 0);
+  // 形式の違う ID は引数エラー
+  assert.equal((await s.admin.init({ ...INIT, abandon: [s.A.claim.toUpperCase()] })).reason, 'invalid_arguments');
+  // 全件を明示
+  const r = await s.admin.init({ ...INIT, abandon: [s.A.claim, claim2] });
+  assert.equal(r.action, 'initialized');
+  assert.deepEqual(r.abandoned.sort(), [s.A.claim, claim2].sort());
+  const writes = s.w.writes('ADMIN');
+  assert.deepEqual(writes.map((c) => c.method), ['POST', 'POST']);
+  assert.ok(s.w.log.findIndex((c) => c.name === 'ADMIN' && c.method === 'POST') < s.w.log.findIndex((c) => c.name === 'ADMIN' && c.method === 'CAS'), '監査コメントが先');
+  for (const [issueNo, claim] of [[1, s.A.claim], [2, claim2]]) {
+    const c = s.w.posts(issueNo).find((x) => x.body.includes('kind=unlock'));
+    assert.ok(c.body.startsWith(`<!-- form-pm-bridge:v1 kind=unlock attempt=1 claim=${claim} status=manual -->\n`));
+    assert.match(c.body, /ブランチが消えたあとの再作成/);
+    assert.ok(c.body.includes(claim));
+  }
+  // 状態に放棄した着手の記録は入れない（形式は従来どおり）
+  assert.deepEqual(s.m.head().state, { v: 1, state: 'free', at: new Date(s.w.now).toISOString(), by: 'manual' });
+  // 作り直したあとの着手は新しい claim で動く。unlock の印があるので、もう孤立ではない
+  assert.equal((await s.bridgeFor('B').next({ claim: true })).action, 'run');
+});
+
+test('admin init（G1）: 監査コメントを書けなければブランチは作らない（例外・何も作らない）', async () => {
+  const s = await deletedWithRunningClaim();
+  s.w.failures.push((method) => (method === 'POST' ? 502 : null));
+  await assert.rejects(() => s.admin.init({ ...INIT, abandon: [s.A.claim] }), /502/);
+  assert.ok(!s.m.head());
+  assert.equal(s.w.log.filter((c) => c.method === 'CAS' && c.name === 'ADMIN').length, 0);
+});
+
+test('admin init（G1）: 孤立した着手が無ければ作る（result・unlock のある claim・許可外の作者の claim・Issue 一覧の範囲外は数えない）', async () => {
+  const s = setup({ issues: [issue(1), issue(2), issue(3), issue(4, { state: 'closed' })] });
+  s.w.posts(1).push(claimC(1, CL(1), 5), resultC(1, CL(1), 4));
+  s.w.posts(2).push(claimC(1, CL(2), 5), comment('unlock', 4, { attempt: 1, claim: CL(2), status: 'manual' }));
+  s.w.posts(3).push(claimC(1, CL(3), 5, { login: 'mallory' }));
+  s.w.posts(4).push(claimC(1, CL(4), 5), resultC(1, CL(4), 4));
+  s.m.deleteBranch();
+  const admin = createAdmin({ gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} });
+  const r = await admin.init(INIT);
+  assert.equal(r.action, 'initialized');
+  assert.deepEqual(r.abandoned, []);
+  assert.equal(s.w.writes().length, 0);
+  // 一覧は state=all・更新の新しい順・最大 50 件。題名やラベルでは絞らない
+  const list = s.w.log.find((c) => c.method === 'GET' && c.path.startsWith('repos/Makoto041/form-3d-studio/issues?'));
+  assert.match(list.path, /state=all/);
+  assert.match(list.path, /sort=updated/);
+  assert.match(list.path, /direction=desc/);
+  assert.match(list.path, /per_page=50/);
+  assert.ok(!list.path.includes('labels='));
+});
+
+test('admin init（G1）: 50 件までしか見ない・題名やラベルのない Issue の孤立も拾う・読めなければ issues_unreadable で作らない', async () => {
+  const many = Array.from({ length: 60 }, (_, k) => issue(100 + k, { title: 'ただの Issue', labels: [] }));
+  const s = setup({ issues: many });
+  s.w.posts(100).push(claimC(1, CL(5), 1));
+  s.m.deleteBranch();
+  const admin = createAdmin({ gh: s.w.view('ADMIN'), lockStore: s.m.view('ADMIN'), now: s.w.clock, config, env: {}, warn: () => {} });
+  const r = await admin.init(INIT);
+  assert.equal(r.reason, 'orphan_claims', '題名・ラベルが無くても拾う');
+  assert.equal(s.w.log.filter((c) => c.method === 'GET' && /issues\/\d+\/comments/.test(c.path)).length, 50, 'コメントを読むのは 50 件まで');
+  // コメントが読めない（例外）→ 作らない
+  const t = setup({ issues: [issue(1)] });
+  t.m.deleteBranch();
+  t.w.failures.push((method, path) => (method === 'GET' && path.includes('/comments') ? 500 : null));
+  const adminT = createAdmin({ gh: t.w.view('ADMIN'), lockStore: t.m.view('ADMIN'), now: t.w.clock, config, env: {}, warn: () => {} });
+  const rt = await adminT.init(INIT);
+  assert.equal(rt.reason, 'issues_unreadable');
+  assert.ok(!t.m.head());
+  // 一覧が読めない
+  const u = setup({ issues: [issue(1)] });
+  u.m.deleteBranch();
+  u.w.failures.push((method, path) => (method === 'GET' && path.includes('issues?state=all') ? 502 : null));
+  const adminU = createAdmin({ gh: u.w.view('ADMIN'), lockStore: u.m.view('ADMIN'), now: u.w.clock, config, env: {}, warn: () => {} });
+  assert.equal((await adminU.init(INIT)).reason, 'issues_unreadable');
+  assert.ok(!u.m.head());
 });
 
 test('admin reset-unreadable: 先頭が読めない状態で sha が完全一致するときだけ、その子として free を push する', async () => {
@@ -685,7 +822,8 @@ test('admin CLI: 終了コード（拒否は 1・解除は 0）と引数の解�
   assert.equal((await run(['unlock', '--claim', holder.toUpperCase(), '--issue', '1', '--attempt', '1', '--confirm-stopped'])).out.reason, 'invalid_arguments', '着手 ID は小文字 16 進だけ');
   assert.equal((await run(['unlock', '--claim', CL(5).slice(0, 31), '--issue', '1', '--attempt', '1', '--confirm-stopped'])).out.reason, 'invalid_arguments');
   assert.equal(m.chain.length, 1);
-  assert.equal((await run(['init', '--confirm'])).out.action, 'not_needed');
+  assert.equal((await run(['init', '--confirm', '--confirm-stopped'])).out.action, 'not_needed');
+  assert.equal((await run(['init', '--confirm'])).code, 1);
   assert.equal((await run(['init'])).code, 1);
   assert.equal((await run(['reset-unreadable', '--sha', 'a'.repeat(40)])).code, 1);
   assert.equal((await run(['reset-unreadable', '--sha', 'a'.repeat(40), '--confirm-stopped'])).out.reason, 'readable');
@@ -1029,7 +1167,7 @@ test('report: 投稿（claim つきの印・フッター）→ ロック解放 �
   assert.deepEqual(r, { ok: true, action: 'reported', issue: 1, attempt: 1, status: 'needs-approval', released: true, pending: 1 });
   const posted = w.writes().slice(before);
   assert.equal(posted.length, 1);
-  assert.ok(posted[0].body.body.startsWith(`<!-- form-pm-bridge:v1 kind=result attempt=1 claim=${run.claim} status=needs-approval -->\n`));
+  assert.ok(posted[0].body.body.startsWith(`<!-- form-pm-bridge:v1 kind=result attempt=1 claim=${run.claim} status=needs-approval proof=${proofOf(args.token)} -->\n`));
   assert.ok(posted[0].body.body.endsWith('\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_'));
   assert.equal(m.head().state.state, 'free');
   assert.equal(m.head().state.by, 'owner');
@@ -1132,7 +1270,8 @@ test('report: pending は取得に失敗したら null', async () => {
 
 test('report: 古いセッションは書けない（手動解除のあと・別のセッションが取得したあと）', async () => {
   const { w, m, bridgeFor, bridge, run, args } = await started({ issues: [issue(1), issue(2)] });
-  // 手動解除（管理コマンド）
+  // 手動解除（管理コマンド。着手の直後は too_recent なので、猶予を過ぎてから）
+  w.now += (config.limits.claimGraceMinutes + 1) * 60 * 1000;
   const admin = createAdmin({ gh: w.view('ADMIN'), lockStore: m.view('ADMIN'), now: w.clock, config, env: {}, warn: () => {} });
   assert.equal((await admin.unlock({ claim: run.claim, issue: 1, attempt: 1, confirmStopped: true })).ok, true);
   let lockLen = m.chain.length;
@@ -1210,6 +1349,141 @@ test('report: ロックの issue・attempt の照合は、コメントの記録�
   for (const s of [a, b]) { assert.equal(s.w.writes().length, 0); assert.equal(s.m.chain.length, 1); }
 });
 
+test('G2: 報告の proof は sha256(token + ":result") の先頭 32 文字。claim とも token とも別の値', () => {
+  const token = UUID(3);
+  const proof = proofOf(token);
+  assert.match(proof, /^[0-9a-f]{32}$/);
+  assert.equal(proof, createHash('sha256').update(`${token}:result`).digest('hex').slice(0, 32));
+  assert.notEqual(proof, claimOf(token), 'proof は公開の claim と違う（claim を知っても proof は作れない）');
+  assert.ok(!proof.includes(token.replace(/-/g, '').slice(0, 8)));
+  assert.notEqual(proofOf(UUID(4)), proof);
+  assert.notEqual(proofOf(token), createHash('sha256').update(token).digest('hex').slice(0, 32));
+});
+
+test('report（G2）: 偽の result の印（proof が無い・合わない・attempt が違う）では、本物の報告は消えない。投稿して解放する', async () => {
+  const forgeries = {
+    'proof なし（旧形式）': (claim) => `<!-- form-pm-bridge:v1 kind=result attempt=1 claim=${claim} status=done -->\n偽の完了報告`,
+    'proof が違う': (claim) => `${makeMarker('result', { attempt: 1, claim, status: 'done', proof: FAKE_PROOF })}\n偽の完了報告`,
+    'proof が claim と同じ': (claim) => `${makeMarker('result', { attempt: 1, claim, status: 'done', proof: claim })}\n偽の完了報告`,
+  };
+  for (const [label, make] of Object.entries(forgeries)) {
+    const { w, m, bridge, run, args } = await started({ issues: [issue(1), issue(2)] });
+    w.posts(1).push({ user: { login: 'Makoto041' }, body: make(run.claim), created_at: new Date(w.now).toISOString() });
+    const before = w.posts(1).length;
+    const r = await bridge.report({ ...args, status: 'failed' });
+    assert.equal(r.action, 'reported', label);
+    assert.equal(r.released, true, label);
+    assert.equal(w.posts(1).length, before + 1, `${label}: 本物の報告を投稿する`);
+    assert.ok(w.posts(1).at(-1).body.includes(`proof=${proofOf(args.token)}`), label);
+    assert.equal(m.head().state.state, 'free', label);
+  }
+  // proof が合っても attempt が違う result は、自分の報告とは数えない
+  const s = await started({ issues: [issue(1), issue(2)] });
+  s.w.posts(1).push(resultC(2, s.run.claim, 0, undefined, proofOf(s.args.token)));
+  assert.equal((await s.bridge.report(s.args)).action, 'reported');
+  // 本物の報告（proof が合う）は already_reported（二重投稿しない）
+  const n = s.w.posts(1).length;
+  assert.equal((await s.bridge.report(s.args)).action, 'already_reported');
+  assert.equal(s.w.posts(1).length, n);
+});
+
+test('next: --claim なしは would_run（token なし・claimed:false）。run を返すのは着手に成功したときだけ', async () => {
+  const { w, m, bridge } = setup({ issues: [issue(1)] });
+  const dry = await bridge.next();
+  assert.equal(dry.action, 'would_run');
+  assert.equal(dry.claimed, false);
+  assert.equal('token' in dry, false);
+  assert.equal('claim' in dry, false);
+  assert.equal(dry.issue.number, 1);
+  assert.equal(w.log.filter((c) => c.method !== 'GET').length, 0);
+  assert.equal(m.chain.length, 0);
+  const lines = [];
+  assert.equal(await main(['next'], (x) => lines.push(x), { gh: w.view('A'), lockStore: m.view('A'), now: w.clock, uuid: w.uuid, warn: () => {} }), 0);
+  assert.equal(JSON.parse(lines.join('\n')).action, 'would_run');
+  assert.equal((await bridge.next({ claim: true })).action, 'run');
+});
+
+test('ロック（G4）: lock-stale の重複判定は claim ごと。同じ Issue の古い claim の通知が、新しい claim の通知を抑えない', async () => {
+  const oldClaim = CL(70);
+  const holder = CL(5);
+  const { w, m, bridge } = setup({ issues: [issue(1), issue(2)], comments: { 1: [
+    claimC(1, oldClaim, 30), comment('lock-stale', 29, { claim: oldClaim }), comment('unlock', 28, { attempt: 1, claim: oldClaim, status: 'manual' }),
+    claimC(2, holder, 7),
+  ] } });
+  m.seed(heldAt(1, holder, 420, 2));
+  assert.equal((await bridge.next({ claim: true })).global, 'lock_needs_approval');
+  const notices = w.posts(1).filter((c) => c.body.startsWith('<!-- form-pm-bridge:v1 kind=lock-stale'));
+  assert.deepEqual(notices.map((c) => c.body.split('\n')[0]), [makeMarker('lock-stale', { claim: oldClaim }), makeMarker('lock-stale', { claim: holder })]);
+  await bridge.next({ claim: true });
+  assert.equal(w.posts(1).filter((c) => c.body.includes('kind=lock-stale')).length, 2, '新しい claim の通知も 1 回だけ');
+});
+
+test('ロック（G5）: held の時刻が now より 5 分を超えて未来なら、busy ではなく承認待ち（5 分以内は従来どおり busy）', async () => {
+  const holder = CL(5);
+  const future = (minutes) => ({ ...heldAt(1, holder, 0), at: new Date(NOW + minutes * 60 * 1000).toISOString() });
+  for (const withClaim of [true, false]) {
+    const comments = withClaim ? { 1: [claimC(1, holder, 0)] } : {};
+    const near = setup({ issues: [issue(1), issue(2)], comments });
+    near.m.seed(future(4));
+    assert.equal((await near.bridge.next({ claim: true })).global, 'busy', `4 分先・claim ${withClaim}`);
+    assert.equal(near.w.writes().length, 0);
+    const far = setup({ issues: [issue(1), issue(2)], comments });
+    far.m.seed(future(6));
+    const r = await far.bridge.next({ claim: true });
+    assert.equal(r.global, 'lock_needs_approval', `6 分先・claim ${withClaim}`);
+    assert.equal(r.lock.claim, holder);
+    assert.equal(far.m.chain.length, 1);
+    assert.equal(far.w.writes().length, 1, '通知だけ');
+    assert.equal((await far.bridge.next()).global, 'lock_needs_approval');
+  }
+});
+
+test('admin unlock（G6）: 着手から claimGraceMinutes 以内は too_recent（残り分数つき）。猶予を過ぎれば解除できる。時刻が未来なら拒否しない', async () => {
+  const grace = config.limits.claimGraceMinutes;
+  const mk = (minutes, extra = {}) => {
+    const s = adminSetup({ issues: [issue(1)], ...extra });
+    s.m.chain.length = 0;
+    s.m.seed(heldAt(1, s.holder, minutes));
+    return s;
+  };
+  const recent = mk(3);
+  const r = await recent.admin.unlock(recent.args);
+  assert.deepEqual({ ok: r.ok, action: r.action, reason: r.reason, minutesLeft: r.minutesLeft }, { ok: false, action: 'refused', reason: 'too_recent', minutesLeft: grace - 3 });
+  assert.equal(recent.m.chain.length, 1);
+  assert.equal(recent.w.writes().length, 0);
+  assert.equal(await adminMain(['unlock', '--claim', recent.holder, '--issue', '1', '--attempt', '1', '--confirm-stopped'], () => {}, { gh: recent.w.view('ADMIN'), lockStore: recent.m.view('ADMIN'), now: recent.w.clock, config, env: {}, warn: () => {} }), 1);
+  // 境界: ちょうど猶予の分数は拒否、1 分過ぎれば解除
+  assert.equal((await mk(grace).admin.unlock(mk(grace).args)).reason, 'too_recent');
+  const edge = mk(grace);
+  edge.w.now += 1000; // 猶予を 1 秒超える
+  assert.equal((await edge.admin.unlock(edge.args)).action, 'unlocked');
+  const old = mk(grace + 1);
+  assert.equal((await old.admin.unlock(old.args)).action, 'unlocked');
+  // 時刻が未来のロック（G5 の復帰手段）は、猶予の判定をしない
+  const futureLock = adminSetup({ issues: [issue(1)] });
+  futureLock.m.chain.length = 0;
+  futureLock.m.seed({ ...heldAt(1, futureLock.holder, 0), at: new Date(NOW + 60 * 60 * 1000).toISOString() });
+  assert.equal((await futureLock.admin.unlock(futureLock.args)).action, 'unlocked');
+  // 不一致の拒否は too_recent より先
+  const mismatch = mk(1);
+  assert.equal((await mismatch.admin.unlock({ ...mismatch.args, attempt: 2 })).reason, 'mismatch');
+});
+
+test('report（G7）: 解放の状態が不明（lock_state_unknown）のときの警告は「held のまま」と言い切らない', async () => {
+  const { bridgeFor, args } = await started({});
+  const warnings = [];
+  const unknown = Object.assign(new Error('fetch failed'), { code: 'lock_state_unknown' });
+  const r = await bridgeFor('A', { lock: { failCas: () => { throw unknown; } }, warn: (x) => warnings.push(x) }).report(args);
+  assert.equal(r.released, false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /解放が届いたか分かりません。同じ引数で report をやり直してください/);
+  assert.ok(!warnings[0].includes('held のまま'));
+  // それ以外の失敗は従来どおり
+  const plain = [];
+  await bridgeFor('A', { lock: { failCas: () => true }, warn: (x) => plain.push(x) }).report(args);
+  assert.match(plain[0], /held のままです/);
+});
+
 test('report: ロックのブランチが無ければ、result があっても stale_claim（何も書かない）', async () => {
   const { w, m, bridge, args } = await started({});
   assert.equal((await bridge.report(args)).action, 'reported');
@@ -1221,13 +1495,19 @@ test('report: ロックのブランチが無ければ、result があっても s
 
 test('report（R6）: 別の Issue に偽の result があっても、ロックは解放されない', async () => {
   const { w, m, bridge, run, args } = await started({ issues: [issue(1), issue(2)] });
-  w.comments[2] = [resultC(9, run.claim, 0)];
+  w.comments[2] = [resultC(9, run.claim, 0)]; // proof を知らない偽の result
   const r = await bridge.report({ ...args, issue: 2, attempt: 9 });
-  assert.equal(r.action, 'already_reported');
-  assert.equal(r.released, undefined);
+  assert.equal(r.action, 'stale_claim');
   assert.equal(m.head().state.state, 'held');
   assert.equal(m.chain.length, 1);
   assert.equal(w.posts(1).filter((c) => c.body.includes('kind=result')).length, 0);
+  // proof が合っていても、ロックの Issue・attempt と合わなければ解放しない（already_reported のまま・released なし）
+  w.comments[2] = [resultC(9, run.claim, 0, undefined, proofOf(args.token))];
+  const again = await bridge.report({ ...args, issue: 2, attempt: 9 });
+  assert.equal(again.action, 'already_reported');
+  assert.equal(again.released, undefined);
+  assert.equal(m.head().state.state, 'held');
+  assert.equal(m.chain.length, 1);
   // issue 違い・attempt 違いの組み合わせでも同じ
   for (const wrong of [{ attempt: 9 }, { issue: 2 }]) {
     await bridge.report({ ...args, ...wrong });
@@ -1538,8 +1818,8 @@ test('git ロック: ブリッジ全体を本物のロックで通す（初回�
     assert.equal(w.writes().length, 0);
     assert.equal((await A.report({ issue: 1, token: UUID(1), attempt: 1, status: 'done', file: reportFile(REPORT) })).action, 'stale_claim');
     const admin = createAdmin({ gh: w.view('ADMIN'), lockStore: storeOf(a), now: w.clock, config, env: {}, warn: () => {} });
-    assert.equal((await admin.init({ confirm: true })).action, 'initialized');
-    assert.equal((await admin.init({ confirm: true })).action, 'not_needed');
+    assert.equal((await admin.init(INIT)).action, 'initialized');
+    assert.equal((await admin.init(INIT)).action, 'not_needed');
     const r = await A.next({ claim: true });
     assert.equal(r.action, 'run');
     assert.equal((await B.next({ claim: true })).global, 'busy');
@@ -1562,7 +1842,7 @@ test('git ロック: ブランチが消えたら lock_missing（取得しない�
     const storeOf = (cwd) => createGitLockStore({ cwd, branch: BRANCH });
     const mk = (cwd, name) => createBridge({ gh: w.view(name), lockStore: storeOf(cwd), now: w.clock, config, uuid: w.uuid, warn: () => {} });
     const admin = createAdmin({ gh: w.view('ADMIN'), lockStore: storeOf(a), now: w.clock, config, env: {}, warn: () => {} });
-    await admin.init({ confirm: true });
+    await admin.init(INIT);
     const A = mk(a, 'A');
     const B = mk(b, 'B');
     const run = await A.next({ claim: true });
@@ -1576,14 +1856,20 @@ test('git ロック: ブランチが消えたら lock_missing（取得しない�
     assert.equal((await A.report({ issue: 1, token: run.token, attempt: 1, status: 'done', file: reportFile(REPORT) })).action, 'stale_claim');
     assert.equal((await admin.status()).lock.state, 'missing');
     // 想定外のコミット（JSON でない）を手で push → lock_unreadable
-    assert.equal((await admin.init({ confirm: true })).action, 'initialized');
+    // 動いている着手（run）があるので、確認だけでは作り直せない。本人が --abandon で明示する
+    const refused = await admin.init(INIT);
+    assert.equal(refused.reason, 'orphan_claims');
+    assert.deepEqual(refused.orphans.map((o) => o.claim), [run.claim]);
+    assert.equal((await storeOf(a).read()).sha, null);
+    assert.equal((await admin.init({ ...INIT, abandon: [run.claim] })).action, 'initialized');
+    assert.equal(w.writes().length, writes + 1, '監査コメントが 1 件');
     const head = (await storeOf(a).read()).sha;
     sh(['fetch', '-q', 'origin', BRANCH], b);
     const junk = sh(['-c', 'user.name=x', '-c', 'user.email=x@x', 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'manual fix'], b);
     sh(['push', '-q', 'origin', `${junk}:refs/heads/${BRANCH}`], b);
     const stuck = await B.next({ claim: true });
     assert.equal(stuck.global, 'lock_unreadable');
-    assert.equal(w.writes().length, writes);
+    assert.equal(w.writes().length, writes + 1);
     const st = (await admin.status()).lock;
     assert.deepEqual({ state: st.state, sha: st.sha, message: st.message }, { state: 'unreadable', sha: junk, message: 'manual fix' });
     assert.equal((await admin.resetUnreadable({ sha: head, confirmStopped: true })).reason, 'mismatch');

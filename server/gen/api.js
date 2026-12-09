@@ -6,9 +6,11 @@
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果）
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）
+//   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。何も書かない
 //   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
+import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
 import { toGlb, toStl } from '../../shared/geometry/export.js';
 
@@ -67,6 +69,29 @@ export function createGenApi({ jobs }) {
       const body = await readJson(MAX_BODY);
       onlyKeys(body, ['operations']);
       return { status: 200, json: { asset: jobs.setOperations(m[1], body.operations) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
+      // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。
+      const { asset, mesh, report } = jobs.build(m[1]);
+      if (mesh.f.length > MESH_LIMITS.maxTriangles) throw new AppError(422, 'preview_too_large', '表示できる面の数の上限を超えています。');
+      const sized = report.sized === true;
+      return {
+        status: 200,
+        json: {
+          id: m[1],
+          displayOnly: true,
+          exportable: report.exportable,
+          sized,
+          // 大きさ未指定のメッシュの数値には単位が無い。mm と名乗れるのは、大きさ（scale）を指定済みのときだけ。
+          unit: sized ? 'mm' : null,
+          name: asset.name,
+          color: asset.color,
+          mock: asset.source.mock,
+          mesh: { v: mesh.v, f: mesh.f },
+          counts: { triangles: mesh.f.length, vertices: mesh.v.length },
+          report: { level: report.level, blocking: report.blocking, unverified: report.unverified },
+        },
+      };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
       const { asset, mesh, report } = jobs.build(m[1]);

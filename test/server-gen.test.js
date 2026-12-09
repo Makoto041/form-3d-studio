@@ -378,3 +378,116 @@ test('書き出し: float32 に丸めると頂点が重なり面が潰れるメ�
     }
   } finally { await normal.close(); }
 });
+
+test('表示専用の取得（preview）: 大きさ未指定でも形を返し、書き出しの関門は変えない。何も書かない', async () => {
+  const app = await startTestApp();
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) });
+    const id = created.data.job.assetId;
+    const snapshot = async () => ({
+      asset: JSON.stringify((await app.call('GET', `/api/gen/assets/${id}`)).data),
+      budget: JSON.stringify(app.jobs.budgetView()),
+      usage: usage(app),
+      counts: ['gen_jobs', 'mesh_assets', 'mesh_originals', 'usage'].map((table) => app.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n),
+    });
+    const before = await snapshot();
+
+    const first = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.equal(first.status, 200);
+    const p = first.data;
+    assert.deepEqual([p.displayOnly, p.exportable, p.sized, p.unit], [true, false, false, null]);
+    assert.deepEqual([p.report.level, p.report.blocking], ['error', ['unsized']]);
+    assert.ok(p.report.unverified.includes('肉厚'));
+    assert.ok(p.mesh.v.length > 3 && p.mesh.f.length > 3);
+    assert.ok(p.mesh.v.every((q) => q.length === 3 && q.every(Number.isFinite)) && p.mesh.f.every((t) => t.length === 3 && t.every((i) => Number.isInteger(i) && i >= 0 && i < p.mesh.v.length)));
+    assert.deepEqual(p.counts, { triangles: p.mesh.f.length, vertices: p.mesh.v.length });
+    assert.equal(p.color, created.data.asset.asset.color);
+    // 大きさ未指定のとき、mm の寸法や内部の値は返さない
+    assert.deepEqual(Object.keys(p).sort(), ['color', 'counts', 'displayOnly', 'exportable', 'id', 'mesh', 'mock', 'name', 'report', 'sized', 'unit']);
+    assert.deepEqual(Object.keys(p.report).sort(), ['blocking', 'level', 'unverified']);
+    const text = JSON.stringify({ ...p, mesh: null });
+    assert.ok(!/sha256|doc_json|bytes|dimensions|volumeMm3|prompt|\/home|\.sqlite|api[_-]?key/i.test(text), text);
+    // 書き出しの関門は変わらない
+    const blocked = await app.call('GET', `/api/gen/assets/${id}/model.stl`);
+    assert.deepEqual([blocked.status, blocked.data.error.code], [422, 'not_exportable']);
+
+    // 連続で呼んでも同じ応答。状態は何も変わらない
+    const second = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual(second.data, p);
+    assert.deepEqual(await snapshot(), before);
+
+    // クエリは無視され、末尾の余分なパスは別の経路（見つからない）
+    assert.deepEqual((await app.call('GET', `/api/gen/assets/${id}/preview?x=1`)).data, p);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview/extra`)).status, 404);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview/`)).status, 404);
+
+    // 大きさを指定すると mm になり、メッシュは操作を反映する。exportable は検査結果と一致
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }] });
+    const afterSize = await snapshot();
+    const s = (await app.call('GET', `/api/gen/assets/${id}/preview`)).data;
+    assert.deepEqual([s.displayOnly, s.sized, s.unit, s.exportable], [true, true, 'mm', sized.data.asset.report.exportable]);
+    assert.equal(s.exportable, true);
+    const zs = s.mesh.v.map((q) => q[2]);
+    assert.ok(Math.abs(Math.max(...zs) - Math.min(...zs) - 90) < 1e-6);
+    assert.ok(Math.abs(Math.min(...zs)) < 1e-6, '造形面（z = 0）に置かれている');
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 200);
+    assert.deepEqual(await snapshot(), afterSize);
+
+    // 造形範囲を超える大きさ: 見られるが、書き出せない（exportable は検査結果のまま）
+    await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 500 }] });
+    const big = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([big.status, big.data.exportable, big.data.sized, big.data.unit, big.data.report.blocking], [200, false, true, 'mm', ['build']]);
+  } finally { await app.close(); }
+});
+
+test('表示専用の取得（preview）: 存在しない・形式の違う ID、別のメソッド、Host の検査は、既存の資産の経路と同じ扱い', async () => {
+  const app = await startTestApp();
+  try {
+    const id = (await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) })).data.job.assetId;
+    const same = async (path) => {
+      const [a, b] = [await app.call('GET', path.replace('PREVIEW', 'preview')), await app.call('GET', path.replace('PREVIEW', 'model.stl'))];
+      assert.deepEqual([a.status, a.data.error.code], [b.status, b.data.error.code], path);
+    };
+    await same('/api/gen/assets/00000000-0000-0000-0000-000000000000/PREVIEW');
+    await same('/api/gen/assets/not-an-id/PREVIEW');
+    await same('/api/gen/assets/%00/PREVIEW');
+    assert.equal((await app.call('GET', '/api/gen/assets/00000000-0000-0000-0000-000000000000/preview')).status, 404);
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+      const a = await app.call(method, `/api/gen/assets/${id}/preview`, method === 'DELETE' ? undefined : {});
+      const b = await app.call(method, `/api/gen/assets/${id}/model.stl`, method === 'DELETE' ? undefined : {});
+      assert.deepEqual([a.status, a.data.error.code], [b.status, b.data.error.code], method);
+      assert.equal(a.status, 404);
+    }
+    // 同一オリジンの確認（書き込み系）は既存どおり。Host の検査も同じ
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/preview`, {}, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+    const hostA = await app.raw(`/api/gen/assets/${id}/preview`, { Host: 'evil.example' });
+    const hostB = await app.raw(`/api/gen/assets/${id}/model.stl`, { Host: 'evil.example' });
+    assert.equal(hostA.status, hostB.status);
+    // 認証の仕組みはこのアプリに無い（アクセス制御は Host・同一オリジンの確認）。経路ごとの差が無いことだけを確かめた
+    // 検査で「問題」のある形（閉じていない）も、見るためには返す。壊れた保存データは既存どおり 500
+    app.db.prepare('UPDATE mesh_assets SET doc_json = ? WHERE id = ?').run('{"format":"x"}', id);
+    const broken = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    const brokenView = await app.call('GET', `/api/gen/assets/${id}`);
+    assert.deepEqual([broken.status, broken.data.error.code], [brokenView.status, brokenView.data.error.code]);
+    assert.equal(broken.status, 500);
+  } finally { await app.close(); }
+});
+
+test('表示専用の取得（preview）: FORM_GEN_CREATIVE=off では、資産が無いので既存の資産の経路と同じく 404。面の数の上限を超える結果は決まったエラー', async () => {
+  const off = await startTestApp({ env: { FORM_GEN_CREATIVE: 'off' } });
+  try {
+    const id = '00000000-0000-0000-0000-000000000000';
+    const a = await off.call('GET', `/api/gen/assets/${id}/preview`);
+    const b = await off.call('GET', `/api/gen/assets/${id}`);
+    assert.deepEqual([a.status, a.data.error.code], [b.status, b.data.error.code]);
+  } finally { await off.close(); }
+
+  const app = await startTestApp();
+  try {
+    const id = (await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) })).data.job.assetId;
+    const real = app.jobs.build.bind(app.jobs);
+    app.jobs.build = (assetId) => { const out = real(assetId); return { ...out, mesh: { v: out.mesh.v, f: { length: 400_001 } } }; };
+    const r = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([r.status, r.data.error.code], [422, 'preview_too_large']);
+  } finally { await app.close(); }
+});

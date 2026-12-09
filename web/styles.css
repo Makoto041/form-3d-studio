@@ -702,6 +702,16 @@ dialog.sheet {
 .ops-head .link[aria-disabled="true"], .ops-actions .link[aria-disabled="true"], .ops-form .link[aria-disabled="true"] { color: var(--muted); text-decoration: none; cursor: default; }
 .ops-form { padding: 6px 0 4px; }
 .ops-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 14px; }
+.ops-kind { margin-bottom: 0; }
+#ops-add-box { margin-top: 8px; }
+#ops-add-box .ops-form { padding-top: 0; }
+.ops-why, .ops-hint { margin: 6px 0 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.ops-hint span { display: block; }
+.ops-checks { margin: 8px 0 4px; padding: 0; border: 0; min-width: 0; }
+.ops-checks legend { padding: 0; font-size: 12px; color: var(--muted); }
+.ops-checks label { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px; }
+.ops-checks input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--ink); }
+.ops-checks input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .ops-form .notice { margin: 6px 0 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .ops-field { display: flex; flex: 1 1 130px; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; color: var(--muted); }
 .ops-field select, .ops-field input { width: 100%; min-height: 44px; padding: 0 2px; border: 0; border-bottom: 1.5px solid var(--ink); border-radius: 0; background: var(--surface); color: var(--ink); font-size: 16px; /* 16px 未満だと iOS が拡大する */ }

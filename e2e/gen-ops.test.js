@@ -71,9 +71,16 @@ async function openPanel(page) {
 }
 
 async function addScale(page, to, axis = 'longest') {
+  await page.locator('#ops-kind').selectOption('scale');
   await page.locator('#ops-axis').selectOption(axis);
   await page.locator('#ops-to').fill(String(to));
   await page.locator('#ops-add-scale').tap();
+}
+
+async function addOrient(page, up) {
+  await page.locator('#ops-kind').selectOption('orient');
+  await page.locator('#ops-up').selectOption(up);
+  await page.locator('#ops-add-orient').tap();
 }
 
 /** 押せる要素は 44px 以上、横にはみ出さない。 */
@@ -138,7 +145,13 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.deepEqual(await page.locator('#ops-axis option').allInnerTexts(), ['長辺', '幅（x）', '奥行き（y）', '高さ（z）']);
     assert.deepEqual(await page.locator('#ops-up option').evaluateAll((els) => els.map((el) => el.value)), ['+z', '-z', '+x', '-x', '+y', '-y']);
     const text = await page.locator('#mesh-ops').innerText();
-    for (const absent of ['修復', '平坦化', '穴あけ', '伸縮', 'repair', 'flatten', 'drill', 'stretch']) assert.ok(!text.includes(absent), `${absent} は出さない`);
+    for (const absent of ['伸縮', 'stretch']) assert.ok(!text.includes(absent), `${absent} は出さない`);
+    assert.deepEqual(await page.locator('#ops-kind option').evaluateAll((els) => els.map((el) => el.value)), ['scale', 'orient', 'repair', 'flatten', 'drill'], '足せる操作の種類（stretch は出さない）');
+    assert.equal(await page.locator('#ops-kind').inputValue(), 'scale', '大きさ未指定のときの最初の画面は「大きさを合わせる」');
+    assert.equal(await page.locator('#ops-add-scale').isVisible(), true);
+    assert.equal(await page.locator('#ops-add-orient').isVisible(), false, '選んだ種類の入力だけが出る');
+    assert.equal(await page.locator('#ops-depth').isVisible(), false);
+    assert.equal(await page.locator('#ops-drill-d').isVisible(), false);
     const order = await page.evaluate(() => ['ops-status', 'ops-add-box', 'ops-list-box', 'ops-issues-box', 'ops-unverified-box'].map((id) => document.getElementById(id).getBoundingClientRect().top));
     assert.deepEqual(order, [...order].sort((a, b) => a - b), '未指定のときは、状態の行のすぐ下に「操作を足す」。そのあとに一覧・問題・未検証');
     assert.equal(await page.locator('#ops-issues li .badge.solid').first().innerText(), '問題', '問題は札と文字で区別する');
@@ -214,8 +227,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     // 向きも足せる
     await page.locator('#gen-ops').tap();
     await ready(page);
-    await page.locator('#ops-up').selectOption('+x');
-    await page.locator('#ops-add-orient').tap();
+    await addOrient(page, '+x');
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
     await ready(page);
     assert.deepEqual(JSON.parse(puts(genRequests)[1].body).operations, [{ op: 'scale', axis: 'longest', to: 100 }, { op: 'orient', up: '+x' }], '土台は最後に確かめたサーバーの一覧');
@@ -283,8 +295,7 @@ test('4. 拒否（400）: 文を出し、一覧とステージは前のまま。
     const checksum = (await page.evaluate(() => window.__form.probe())).checksum;
     const previews = genRequests.filter((r) => r.pathname.endsWith('/preview')).length;
     await page.route('**/api/gen/assets/*/operations', (route) => route.fulfill(json(400, { error: { code: 'invalid_request', message: 'operations[1]: この操作は適用できません（テスト）。' } })));
-    await page.locator('#ops-up').selectOption('-z');
-    await page.locator('#ops-add-orient').tap();
+    await addOrient(page, '-z');
     await page.waitForSelector('#mesh-ops[data-state=rejected]');
     assert.match(await page.locator('#ops-status').innerText(), /適用できません[\s\S]*この操作は適用できませんでした。一覧は変わっていません。/);
     assert.doesNotMatch(await page.locator('#ops-status').innerText(), /operations\[1\]|テスト/, 'サーバーの文はそのまま出さない');
@@ -353,7 +364,7 @@ test('6. 処理中（applying）: aria-busy・操作は aria-disabled で二重�
     const mutedColor = await page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'var(--muted)'; document.body.append(probe); const c = getComputedStyle(probe).color; probe.remove(); return c; });
     assert.deepEqual(closeStyle, { line: 'none', color: mutedColor }, '適用中の「完了」は無効の見た目（muted・下線なし）');
     await page.locator('#ops-add-scale').click({ force: true });
-    await page.locator('#ops-add-orient').click({ force: true });
+    await page.locator('#ops-add-orient').dispatchEvent('click');
     await page.locator('#close-ops').click({ force: true });
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#mesh-ops').isVisible(), true, '処理中は閉じない');
@@ -396,8 +407,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.unroute('**/api/gen/assets/*/operations');
     await page.route('**/api/gen/assets/*/operations', (route) => route.abort('connectionreset'));
     await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.abort('connectionreset') : route.fallback()));
-    await page.locator('#ops-up').selectOption('+y');
-    await page.locator('#ops-add-orient').tap();
+    await addOrient(page, '+y');
     await page.waitForSelector('#mesh-ops[data-state=checking]');
     await page.waitForSelector('#ops-retry:not([hidden])');
     assert.match(await page.locator('#ops-status').innerText(), /実際の状態を確かめられませんでした。/);
@@ -423,8 +433,7 @@ test('8. 取り消し: 最後を外す（先頭部分を PUT）／元の形に�
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
     await ready(page);
-    await page.locator('#ops-up').selectOption('+x');
-    await page.locator('#ops-add-orient').tap();
+    await addOrient(page, '+x');
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
     await ready(page);
     const checksum = (await page.evaluate(() => window.__form.probe())).checksum;
@@ -594,14 +603,14 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       const gap = await page.evaluate(() => document.getElementById('ops-error').getBoundingClientRect().top - document.getElementById('ops-to').getBoundingClientRect().bottom);
       assert.ok(gap >= 0 && gap < 80, `入力欄の直下（${gap}px）`);
       // 向き: +z は何も変えないので断る
-      await page.locator('#ops-up').selectOption('+z');
-      await page.locator('#ops-add-orient').tap();
+      await addOrient(page, '+z');
       assert.match(await page.locator('#ops-orient-error').innerText(), /変わらない操作は足しません/);
       assert.deepEqual(await visibleInPanel(page, '#ops-orient-error'), { top: true, bottom: true, viewport: true }, `${label} 向き`);
       assert.equal(puts(genRequests).length, 0, '何も変えない操作は送らない');
       assert.equal(await page.locator('#ops-list li').count(), 0);
       await page.locator('#ops-up').selectOption('-z');
       assert.equal(await page.locator('#ops-orient-error').isVisible(), false);
+      await page.locator('#ops-kind').selectOption('scale');
       // 大きさ指定済み（「操作を足す」は一覧の後ろ）: 本文を上へ戻してから間違えても、理由が見える位置へ寄る
       await page.locator('#ops-to').fill('100');
       await page.locator('#ops-add-scale').tap();
@@ -626,8 +635,7 @@ test('13. 元の形に戻す: 操作が 2 件以上のときだけ確認する�
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
     await ready(page);
-    await page.locator('#ops-up').selectOption('+x');
-    await page.locator('#ops-add-orient').tap();
+    await addOrient(page, '+x');
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
     await ready(page);
     const putsBefore = puts(genRequests).length;
@@ -752,5 +760,300 @@ test('16. 通信が切れたまま閉じた後でも、自分の変更を「別�
     await page.waitForFunction(() => /^[\d.]+ × [\d.]+ × [\d.]+ mm$/.test(document.getElementById('gen-dims-text').innerText));
     assert.equal(await page.locator('#toast').isVisible().catch(() => false) && /別の画面/.test(await page.locator('#toast').innerText()), false, '自分の変更は「別の画面での変更」ではない');
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 21-B: 修復・底面の平坦化・穴あけ
+
+const pickKind = (page, kindName) => page.locator('#ops-kind').selectOption(kindName);
+const listCount = (page, n) => page.waitForFunction((count) => document.querySelectorAll('#ops-list li').length === count, n);
+const whyOf = (page, kindName) => page.locator(`#ops-add-box .ops-form[data-kind=${kindName}] .ops-why`);
+
+test('17. 操作の種類を選ぶと、その入力だけが出る。足せない種類は選べるが、入力を隠して理由を出す（大きさ指定前の平坦化・穴あけ・scale 後の修復）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    assert.deepEqual(await page.locator('#ops-kind option').allInnerTexts(), ['大きさを合わせる', '向きを変える', '修復', '底面を平らにする（いまは足せません）', '穴をあける（いまは足せません）']);
+    const formsVisible = () => page.evaluate(() => [...document.querySelectorAll('#ops-add-box .ops-form')].filter((el) => el.getClientRects().length).map((el) => el.dataset.kind));
+    assert.deepEqual(await formsVisible(), ['scale']);
+    for (const [name, expectedForm] of [['orient', '#ops-add-orient'], ['repair', '#ops-add-repair']]) {
+      await pickKind(page, name);
+      assert.deepEqual(await formsVisible(), [name]);
+      assert.equal(await page.locator(expectedForm).isVisible(), true);
+    }
+    // 大きさ指定前の平坦化・穴あけ: 理由を出し、入力と追加ボタンは出さない。要求は送らない
+    await pickKind(page, 'flatten');
+    assert.equal(await whyOf(page, 'flatten').isVisible(), true);
+    assert.equal(await whyOf(page, 'flatten').innerText(), '平坦化は mm で指定するため、先に「大きさを合わせる」で大きさを決めてください。');
+    assert.equal(await page.locator('#ops-depth').isVisible(), false);
+    assert.equal(await page.locator('#ops-add-flatten').isVisible(), false);
+    await pickKind(page, 'drill');
+    assert.equal(await whyOf(page, 'drill').innerText(), '穴あけは mm で指定するため、先に「大きさを合わせる」で大きさを決めてください。');
+    assert.equal(await page.locator('#ops-drill-d').isVisible(), false);
+    await checkLayout(page, '17 blocked');
+    assert.equal(puts(genRequests).length, 0);
+    // 大きさを指定すると、平坦化・穴あけは足せる。修復は足せなくなる（理由つき）
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    assert.deepEqual(await page.locator('#ops-kind option').allInnerTexts(), ['大きさを合わせる', '向きを変える', '修復（いまは足せません）', '底面を平らにする', '穴をあける']);
+    await pickKind(page, 'repair');
+    assert.equal(await whyOf(page, 'repair').innerText(), '修復は、大きさを合わせる前にだけ足せます（修復で外寸が変わると、指定した大きさが守られないため）。');
+    assert.equal(await page.locator('#ops-add-repair').isVisible(), false);
+    await pickKind(page, 'flatten');
+    assert.equal(await whyOf(page, 'flatten').isVisible(), false);
+    assert.equal(await page.locator('#ops-add-flatten').isVisible(), true);
+    // 平坦化の後は、大きさを足せない（理由つき）。向き・穴あけは足せる
+    await page.locator('#ops-depth').fill('2');
+    await page.locator('#ops-add-flatten').tap();
+    await listCount(page, 2);
+    await ready(page);
+    await pickKind(page, 'scale');
+    assert.match(await whyOf(page, 'scale').innerText(), /平坦化・穴あけのあとで大きさを変えることはできません/);
+    assert.equal(await page.locator('#ops-add-scale').isVisible(), false);
+    await pickKind(page, 'flatten');
+    assert.equal(await whyOf(page, 'flatten').innerText(), '底面の平坦化は 1 件までです。');
+    assert.deepEqual(await page.locator('#ops-kind option').allInnerTexts(), ['大きさを合わせる（いまは足せません）', '向きを変える', '修復（いまは足せません）', '底面を平らにする（いまは足せません）', '穴をあける']);
+    assert.equal(puts(genRequests).length, 2, '理由の表示だけでは何も送らない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('18. 底面の平坦化: 深さを入れる → 一覧に「削った体積・接地する面積」が出て、ステージの形・寸法が変わる。範囲外・カンマは送らない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    const checksum = (await page.evaluate(() => window.__form.probe())).checksum;
+    const dims = await page.locator('#gen-dims-text').innerText();
+    await pickKind(page, 'flatten');
+    for (const [bad, pattern] of [['0.1', /範囲外/], ['51', /範囲外/], ['abc', /0\.2〜50 mm の数値/], ['2,5', /小数点は \./], ['2.25', /0\.1 mm 刻み/], ['', /0\.2〜50 mm の数値/]]) {
+      await page.locator('#ops-depth').fill(bad);
+      await page.locator('#ops-add-flatten').tap();
+      assert.match(await page.locator('#ops-flatten-error').innerText(), pattern, `「${bad}」`);
+      assert.equal(await page.locator('#ops-depth').getAttribute('aria-invalid'), 'true');
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-depth');
+    }
+    assert.equal(puts(genRequests).length, 1, '無効な入力は送らない');
+    await page.locator('#ops-depth').fill('2');
+    assert.equal(await page.locator('#ops-flatten-error').isVisible(), false, '入力し直すと理由は消える');
+    await page.locator('#ops-depth').press('Enter');
+    await listCount(page, 2);
+    await ready(page);
+    assert.deepEqual(JSON.parse(puts(genRequests).at(-1).body).operations, [{ op: 'scale', axis: 'longest', to: 100 }, { op: 'flatten', depth: 2 }]);
+    const row = await page.locator('#ops-list li').nth(1).innerText();
+    assert.match(row, /底面を 2 mm 平らにする/);
+    assert.match(row, /削った体積 [\d.]+ mm³/);
+    assert.match(row, /接地する面積 [\d.]+ mm²/);
+    assert.match(row, /前 [\d.]+ × [\d.]+ × [\d.]+ mm[\s\S]*後 [\d.]+ × [\d.]+ × [\d.]+ mm/);
+    assert.match(await page.locator('#ops-status').innerText(), /底面を平らにしました。/);
+    assert.notEqual(await page.locator('#gen-dims-text').innerText(), dims, '高さが減る');
+    assert.notEqual((await page.evaluate(() => window.__form.probe())).checksum, checksum, 'ステージの形が変わる');
+    assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません');
+    await checkLayout(page, '18');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`19. 穴あけ: 向き・直径・位置を入れる → 一覧に位置と貫通した穴。当たらない位置の 400 は決まった文で、一覧は変わらない（${label}）`, async () => {
+    const { context, page, problems, genRequests } = await openApp(viewport);
+    try {
+      await enterResult(page);
+      await openPanel(page);
+      await addScale(page, 100);
+      await listCount(page, 1);
+      await ready(page);
+      await pickKind(page, 'drill');
+      assert.equal(await page.locator('#ops-drill-a-name').innerText(), '中心からのずれ x（mm）');
+      await page.locator('#ops-drill-axis').selectOption('x');
+      assert.deepEqual(await page.locator('#ops-drill-a-name, #ops-drill-b-name').allInnerTexts(), ['中心からのずれ y（mm）', '中心からのずれ z（mm）'], '軸ごとに、ずれの向きの名前が変わる');
+      await page.locator('#ops-drill-axis').selectOption('z');
+      // 無効な入力は送らない
+      for (const [a, b, d, pattern] of [['0', '0', '', /直径は 1〜100 mm の数値/], ['600', '0', '5', /ずれ（x）は -500〜500 mm で指定します/], ['0', 'abc', '5', /ずれ（y）は/], ['0', '0', '0.5', /直径は 1〜100 mm で指定します/]]) {
+        await page.locator('#ops-drill-a').fill(a);
+        await page.locator('#ops-drill-b').fill(b);
+        await page.locator('#ops-drill-d').fill(d);
+        await page.locator('#ops-add-drill').tap();
+        assert.match(await page.locator('#ops-drill-error').innerText(), pattern);
+        assert.deepEqual(await visibleInPanel(page, '#ops-drill-error'), { top: true, bottom: true, viewport: true }, `${label} 理由が見える`);
+      }
+      assert.equal(puts(genRequests).length, 1);
+      // 成功
+      await page.locator('#ops-drill-a').fill('3');
+      await page.locator('#ops-drill-b').fill('-2');
+      await page.locator('#ops-drill-d').fill('5');
+      await page.locator('#ops-add-drill').tap();
+      await listCount(page, 2);
+      await ready(page);
+      assert.deepEqual(JSON.parse(puts(genRequests).at(-1).body).operations.at(-1), { op: 'drill', axis: 'z', at: [3, -2], diameter: 5 });
+      const row = await page.locator('#ops-list li').nth(1).innerText();
+      assert.match(row, /穴あけ: z 向き・直径 5 mm/);
+      assert.match(row, /中心からのずれ x 3 mm・y -2 mm/);
+      assert.match(row, /削った体積 [\d.]+ mm³/);
+      assert.match(row, /貫通した穴 1 個/);
+      assert.match(await page.locator('#ops-status').innerText(), /穴をあけました。/);
+      await checkLayout(page, `19 ${label} 成功`);
+      // 当たらない位置: サーバーが 400。決まった文（区分は分かる）で、一覧・形は前のまま
+      const checksum = (await page.evaluate(() => window.__form.probe())).checksum;
+      const listBefore = await page.locator('#ops-list').innerText();
+      const previews = genRequests.filter((r) => r.pathname.endsWith('/preview')).length;
+      await page.locator('#ops-drill-a').fill('400');
+      await page.locator('#ops-drill-b').fill('0');
+      await page.locator('#ops-add-drill').tap();
+      await page.waitForSelector('#mesh-ops[data-state=rejected]');
+      const status = await page.locator('#ops-status').innerText();
+      assert.match(status, /適用できません[\s\S]*この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。 一覧は変わっていません。/);
+      assert.doesNotMatch(status, /mm³|体積|operations|0\.000/, 'サーバーの文はそのまま出さない');
+      assert.equal(puts(genRequests).at(-1).body.includes('400'), true, 'サーバーに送って断られた');
+      assert.equal(await page.locator('#ops-list').innerText(), listBefore);
+      assert.equal((await page.evaluate(() => window.__form.probe())).checksum, checksum);
+      assert.equal(genRequests.filter((r) => r.pathname.endsWith('/preview')).length, previews);
+      assert.equal(await page.locator('#ops-add-drill').getAttribute('aria-disabled'), null, '続けて直せる');
+      await checkLayout(page, `19 ${label} 400`);
+      assert.deepEqual(problems.filter((p) => !/400/.test(p)), []);
+    } finally { await context.close(); }
+  });
+}
+
+test('20. 修復: 大きさ指定前に、手順を選んで足す。結果（直す所があったか・閉じた形か）が一覧の行に出る。手順が空なら送らない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    await pickKind(page, 'repair');
+    assert.equal(await page.locator('#ops-repair-hint').innerText(), 'この形に、必ず直す所は見つかっていません。');
+    assert.deepEqual(await page.locator('.ops-checks input').evaluateAll((els) => els.map((el) => [el.id, el.checked])), [['ops-step-clean', true], ['ops-step-debris', false], ['ops-step-orient', true], ['ops-step-holes', false]]);
+    await page.locator('#ops-step-clean').uncheck();
+    await page.locator('#ops-step-orient').uncheck();
+    await page.locator('#ops-add-repair').tap();
+    assert.equal(await page.locator('#ops-repair-error').innerText(), '修復の手順を 1 つ以上選んでください。');
+    assert.equal(puts(genRequests).length, 0);
+    await page.locator('#ops-step-orient').check();
+    assert.equal(await page.locator('#ops-repair-error').isVisible(), false);
+    await page.locator('#ops-step-holes').check();
+    await page.locator('#ops-add-repair').tap();
+    await listCount(page, 1);
+    await ready(page);
+    assert.deepEqual(JSON.parse(puts(genRequests).at(-1).body).operations, [{ op: 'repair', steps: ['orient', 'holes'], holeEdges: 200 }], '手順は決まった順・holeEdges は既定');
+    const row = await page.locator('#ops-list li').first().innerText();
+    assert.match(row, /修復（orient・holes）/);
+    assert.match(row, /直す所は見つかりませんでした/);
+    assert.match(row, /修復後は閉じた形です/);
+    assert.doesNotMatch(row, /0 個/, '0 個の項目は並べない');
+    assert.match(row, /前 [\d.]+ × [\d.]+ × [\d.]+（単位なし）/);
+    assert.match(await page.locator('#ops-status').innerText(), /修復を反映しました。/);
+    // 修復は 1 件まで。大きさが未指定でも、2 件目は足せない
+    await pickKind(page, 'repair');
+    assert.equal(await whyOf(page, 'repair').innerText(), '修復は 1 件までです（手順は 1 件の中でまとめて選べます）。');
+    assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
+    await checkLayout(page, '20');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('21. 上限: 16 件に達すると、どの種類も足せない（理由つき）。穴あけは 8 件まで', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const put = async (operations) => (await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status;
+    const sized = { op: 'scale', axis: 'longest', to: 100 };
+    const drills = Array.from({ length: 8 }, (_, i) => ({ op: 'drill', axis: 'z', at: [-20 + i * 6, 0], diameter: 2 }));
+    assert.equal(await put([sized, ...drills]), 200);
+    await openPanel(page);
+    assert.equal(await page.locator('#ops-list li').count(), 9);
+    await pickKind(page, 'drill');
+    assert.equal(await whyOf(page, 'drill').innerText(), '穴あけは 8 件までです。');
+    assert.equal(await page.locator('#ops-add-drill').isVisible(), false);
+    await pickKind(page, 'orient'); // 向きは足せる
+    assert.equal(await whyOf(page, 'orient').isVisible(), false);
+    // 向きを 7 件足して 16 件にする（直接 PUT）。画面は開き直して読む
+    await page.keyboard.press('Escape');
+    assert.equal(await put([sized, ...drills.slice(0, 7), ...Array.from({ length: 8 }, (_, i) => ({ op: 'orient', up: ['+x', '+y'][i % 2] }))]), 200);
+    await openPanel(page);
+    assert.equal(await page.locator('#ops-list li').count(), 16);
+    for (const [name, text] of [['orient', '操作は 16 件までです。'], ['drill', '操作は 16 件までです。'], ['flatten', '操作は 16 件までです。']]) {
+      await pickKind(page, name);
+      assert.equal(await whyOf(page, name).innerText(), text, name);
+    }
+    assert.equal(await page.locator('#ops-kind option').evaluateAll((els) => els.filter((el) => el.textContent.includes('いまは足せません')).length), 5, '5 種類ともいまは足せない');
+    await checkLayout(page, '21');
+    const putsBefore = puts(genRequests).length;
+    await page.locator('#ops-add-orient').dispatchEvent('click');
+    await page.locator('#ops-add-drill').dispatchEvent('click');
+    await page.waitForTimeout(200);
+    assert.equal(puts(genRequests).length, putsBefore, '17 件目は送らない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 task_out_of_memory は決まった文で、実際の状態を確かめて「適用されていませんでした」。503 task_unlimited は実行できない旨（応答を差し替え）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    await openPanel(page);
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    const listBefore = await page.locator('#ops-list').innerText();
+    const putsBefore = puts(genRequests).length;
+    for (const [status, code, text] of [
+      [503, 'task_busy', 'いま混み合っています。少し待ってからもう一度試してください。'],
+      [504, 'task_timeout', '時間内に終わりませんでした。形が大きすぎる可能性があります。'],
+      [500, 'task_out_of_memory', 'この形は大きすぎて処理できませんでした。'],
+    ]) {
+      await page.route('**/api/gen/assets/*/operations', (route) => route.fulfill(json(status, { error: { code, message: `worker pool internal: ${code}` } })));
+      const getsBefore = gets(genRequests).length;
+      await pickKind(page, 'flatten');
+      await page.locator('#ops-depth').fill('2');
+      await page.locator('#ops-add-flatten').tap();
+      await page.waitForFunction((t) => document.getElementById('ops-status').innerText.includes(t) && document.getElementById('mesh-ops').dataset.state === 'ready', text);
+      const status2 = await page.locator('#ops-status').innerText();
+      assert.match(status2, new RegExp(`${text} 底面の平坦化は適用されていませんでした。もう一度試せます。`), code);
+      assert.doesNotMatch(status2, /worker|internal/, 'サーバーの文は出さない');
+      assert.equal(gets(genRequests).length, getsBefore + 1, `${code}: 適用されたか分からないので GET して確かめた`);
+      assert.equal(await page.locator('#ops-list').innerText(), listBefore);
+      await page.unroute('**/api/gen/assets/*/operations');
+    }
+    assert.equal(puts(genRequests).length, putsBefore + 3);
+    // 503 task_unlimited: このサーバーでは実行できない。一覧は前のまま・やり直しの案内は出さない
+    await page.route('**/api/gen/assets/*/operations', (route) => route.fulfill(json(503, { error: { code: 'task_unlimited', message: 'x' } })));
+    await page.locator('#ops-depth').fill('2');
+    await page.locator('#ops-add-flatten').tap();
+    await page.waitForSelector('#mesh-ops[data-state=rejected]');
+    assert.match(await page.locator('#ops-status').innerText(), /適用できません[\s\S]*このサーバーでは加工を実行できません。/);
+    assert.equal(await page.locator('#ops-list').innerText(), listBefore);
+    await page.unroute('**/api/gen/assets/*/operations');
+    // GET（パネルを開くとき）の失敗: 504 は「確かめられませんでした」＋もう一度。unlimited は開けない旨でやり直しなし
+    await page.keyboard.press('Escape');
+    await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.fulfill(json(504, { error: { code: 'task_timeout', message: 'x' } })) : route.fallback()));
+    await page.locator('#gen-ops').tap();
+    await page.waitForSelector('#mesh-ops[data-state=checking]');
+    assert.match(await page.locator('#ops-status').innerText(), /時間内に終わりませんでした。形が大きすぎる可能性があります。 実際の状態を確かめられませんでした。/);
+    assert.equal(await page.locator('#ops-retry').isVisible(), true);
+    await page.unroute('**/api/gen/assets/*');
+    await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.fulfill(json(503, { error: { code: 'task_unlimited', message: 'x' } })) : route.fallback()));
+    await page.locator('#ops-retry').tap();
+    await page.waitForSelector('#mesh-ops[data-state=unavailable]');
+    assert.match(await page.locator('#ops-status').innerText(), /開けません[\s\S]*このサーバーでは加工を実行できません。/);
+    assert.equal(await page.locator('#ops-retry').isVisible(), false);
+    await page.unroute('**/api/gen/assets/*');
+    // preview の失敗（保存は成功している）: 保存された旨と、形の表示を更新できない旨
+    await page.keyboard.press('Escape');
+    await openPanel(page);
+    await page.route('**/api/gen/assets/*/preview', (route) => route.fulfill(json(503, { error: { code: 'task_busy', message: 'x' } })));
+    await pickKind(page, 'flatten');
+    await page.locator('#ops-depth').fill('2');
+    await page.locator('#ops-add-flatten').tap();
+    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
+    assert.match(await page.locator('#ops-status').innerText(), /底面の平坦化は保存されましたが、形の表示を更新できませんでした。/);
+    await page.keyboard.press('Escape');
+    assert.doesNotMatch(await page.locator('#gen-dims-text').innerText(), /mm/, '古い寸法を出さない');
+    assert.deepEqual(problems.filter((p) => !/50[034]|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });

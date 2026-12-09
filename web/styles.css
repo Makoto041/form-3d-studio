@@ -423,6 +423,7 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 .compare-body { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 12px var(--pad-r) calc(20px + env(safe-area-inset-bottom)) var(--pad-l); }
 .compare-figure { margin: 0 0 10px; }
 .compare-image { display: block; max-width: 100%; max-height: min(30dvh, 240px); margin: 0 auto; object-fit: contain; border-radius: 12px; background: var(--surface); }
+.compare-broken { padding: 28px 0; text-align: center; font-size: 13px; color: var(--muted); background: var(--surface); border-radius: 12px; margin: 0 0 10px; }
 .compare-status { font-size: 14px; color: var(--ink-soft); overflow-wrap: anywhere; }
 .compare-changed, .compare-empty { margin-top: 6px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
 .compare-group { margin-top: 14px; }
@@ -433,6 +434,15 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 .compare-body > .fine { margin-top: 6px; }
 .msg-thumb-button { display: block; width: 96px; min-height: 44px; margin: 2px 0 6px auto; border-radius: 12px; }
 .msg-thumb-button .msg-thumb { margin: 0; }
+.msg-thumb-label { display: block; margin-top: 2px; font-size: 11px; line-height: 1.2; color: var(--muted); text-align: right; }
+/* 背の低い画面（小さな iPhone・横向き）: 参考画像の高さを抑え、観察の先頭が最初の画面に入るようにする */
+@media (max-height: 620px) { .compare-image { max-height: min(20dvh, 240px); } }
+@media (max-height: 520px) and (min-width: 600px) {
+  .compare-body { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 16px; align-content: start; }
+  .compare-body > .compare-figure, .compare-body > .compare-broken { grid-column: 1; grid-row: 1 / span 20; margin: 0; }
+  .compare-body > :not(.compare-figure):not(.compare-broken) { grid-column: 2; }
+  .compare-image { max-height: min(40dvh, 240px); }
+}
 @media (min-width: 900px) {
   .app[data-compare] { grid-template-rows: auto minmax(0, 1fr); }
   .compare { grid-column: 2; grid-row: 2; margin-top: 0; border-radius: 0; box-shadow: none; }

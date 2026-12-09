@@ -11,11 +11,25 @@ export const CERTAINTY_GROUPS = Object.freeze({ seen: '画像から分かる', i
 export const STATE_VIEW = Object.freeze({
   none: { badge: '画像なし', text: '比べる参考画像がありません。' },
   unsent: { badge: '未送信', text: 'まだ送っていません。指示と一緒に送ると、この画像が 1 回だけ送られます。' },
-  unanalyzed: { badge: '未解析', text: 'モックのため画像は解析していません。' },
+  sending: { badge: '送信中', text: '送信しています。結果が届くまでお待ちください。' },
+  cancelled: { badge: '中断', text: '送信を止めました。画像は届いている場合があります。' },
+  unanalyzed: { badge: '未解析', text: 'モックのため画像は解析していません。形は文章の指示だけから作りました。' },
   analyzed: { badge: '解析あり', text: '画像から読み取った特徴です。' },
-  failed: { badge: '送信できませんでした', text: '画像は付いたままです。指示を直すか、もう一度送れます。' },
+  failed: { badge: '送信できませんでした', text: '送信できませんでした。もう一度送れます。画像は付いたままです。' },
+  'failed-budget': { badge: '停止中', text: '今月の AI は停止中です。画像は解析されていません。' },
+  'failed-daily': { badge: '上限', text: '今日はもう送れません。画像は解析されていません。' },
+  'failed-image': { badge: '画像が使えません', text: 'この画像は使えませんでした。別の画像を付けてください。' },
   'offline-local': { badge: '端末内', text: '参考画像は送信していません。' },
 });
+export const IMAGE_BROKEN = '画像を表示できません。';
+/** 失敗の種類（failure.code から決まった 4 区分）。budget: 月の予算 / daily: 日次の上限 / image: 画像の問題 / other: それ以外。 */
+export function failureKind(code) {
+  if (code === 'budget_exceeded') return 'budget';
+  if (code === 'daily_limit') return 'daily';
+  if (code === 'invalid_image' || code === 'image_too_large') return 'image';
+  return 'other';
+}
+const FAILED_STATE = { budget: 'failed-budget', daily: 'failed-daily', image: 'failed-image', other: 'failed' };
 export const CHANGED_NOTE = '画像を送った後に形が変わっています。';
 export const NO_OBSERVATIONS = '読み取った特徴はありません。';
 
@@ -75,17 +89,19 @@ const fromMessage = (message) => {
     message,
   };
 };
-const sentOk = (m) => Boolean(m && m.thumb && m.imageResult && !m.imageResult.failed);
+const sentOk = (m) => Boolean(m && m.thumb && m.imageResult && !m.imageResult.failed && !m.imageResult.cancelled);
 
 /**
  * いま何を見せるか。優先順: 指定された送信済みの 1 件 → 添付中の画像（未送信 / 送信に失敗）→ 最新の送信済み。
- * 失敗した送信は、その画像がまだ付いているときだけ扱う（外した画像の URL は解放済み）。
+ * 失敗・中断した送信は、その画像がまだ付いているときだけ扱う（外した画像の URL は解放済み）。
+ * busy: その添付が送られている最中（送信中は「未送信」と言わず、外す操作も出さない）。
  */
-export function resolveView(messages, attachment, preferred = null) {
+export function resolveView(messages, attachment, preferred = null, busy = false) {
   if (preferred && messages.includes(preferred) && sentOk(preferred)) return fromMessage(preferred);
   if (attachment) {
-    const failed = messages.findLast((m) => m.imageResult?.failed && m.thumb === attachment.url);
-    return { state: failed ? 'failed' : 'unsent', url: attachment.url, observations: [], spec: null, message: failed ?? null };
+    const mark = messages.findLast((m) => (m.imageResult?.failed || m.imageResult?.cancelled) && m.thumb === attachment.url);
+    const state = busy ? 'sending' : !mark ? 'unsent' : mark.imageResult.cancelled ? 'cancelled' : FAILED_STATE[failureKind(mark.imageResult.code)];
+    return { state, url: attachment.url, observations: [], spec: null, message: mark ?? null };
   }
   const latest = messages.findLast(sentOk);
   if (latest) return fromMessage(latest);
@@ -108,10 +124,11 @@ const el = (tag, props = {}, ...children) => {
 
 /**
  * @param {object} deps
- *   getMessages / getAttachment / getSpec: 状態の読み取り（参照だけ）
+ *   getMessages / getAttachment / getSpec / isBusy: 状態の読み取り（参照だけ。isBusy は表示中の添付が送られている最中か）
+ *   closeDetails: 寸法の編集（#details）を閉じる（見比べと同時には開かない）
  *   onFix: 「指示を直す」で、入力欄へ戻す / onRemove: 「画像を外す」（添付の解除。URL の解放は呼び出し側）
  */
-export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRemove }) {
+export function createCompare({ getMessages, getAttachment, getSpec, isBusy = () => false, closeDetails = () => {}, onFix, onRemove }) {
   const root = document.getElementById('compare');
   const app = document.getElementById('app');
   const studio = document.getElementById('studio');
@@ -120,7 +137,8 @@ export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRe
   let preferred = null;
   let opener = null;
 
-  const view = () => resolveView(getMessages(), getAttachment(), preferred);
+  const broken = new Set(); // 読み込めなかった画像の URL
+  const view = () => resolveView(getMessages(), getAttachment(), preferred, isBusy());
   const available = () => view().state !== 'none';
 
   function syncEntry() {
@@ -136,8 +154,11 @@ export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRe
     const text = STATE_VIEW[state];
     const nodes = [];
     if (current.url) {
-      nodes.push(el('figure', { class: 'compare-figure' },
-        el('img', { class: 'compare-image', src: current.url, alt: '参考画像（縮小したもの）' })));
+      const url = current.url;
+      nodes.push(broken.has(url)
+        ? el('p', { class: 'compare-broken' }, IMAGE_BROKEN)
+        : el('figure', { class: 'compare-figure' },
+          el('img', { class: 'compare-image', src: url, alt: '参考画像（縮小したもの）', onerror: () => { broken.add(url); if (isOpen) render(); } })));
     }
     nodes.push(el('p', { class: 'compare-status', role: 'status' }, el('span', { class: 'badge' }, text.badge), text.text));
     if (current.spec && designChanged(current.spec, getSpec())) nodes.push(el('p', { class: 'compare-changed' }, CHANGED_NOTE));
@@ -151,9 +172,10 @@ export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRe
           el('ul', {}, ...groups[certainty].map((o) => el('li', {}, el('b', {}, o.feature), el('span', {}, o.value))))));
       }
     }
-    const canRemove = state === 'unsent' || state === 'failed';
+    const canRemove = ['unsent', 'cancelled', 'failed', 'failed-budget', 'failed-daily', 'failed-image'].includes(state);
+    const canFix = !['sending', 'failed-budget', 'failed-daily', 'failed-image', 'none'].includes(state);
     nodes.push(el('div', { class: 'compare-actions' },
-      el('button', { type: 'button', class: 'link', id: 'compare-fix', onclick: fix }, '指示を直す'),
+      canFix && el('button', { type: 'button', class: 'link', id: 'compare-fix', onclick: fix }, state === 'unsent' ? '指示を書く' : '指示を直す'),
       canRemove && el('button', { type: 'button', class: 'link', id: 'compare-remove', onclick: remove }, '画像を外す')));
     nodes.push(el('p', { class: 'fine' }, 'この画面は、画像と形が合っているかを判定しません。画像は保存せず、この画面を再読み込みすると消えます。'));
     body.replaceChildren(...nodes);
@@ -163,6 +185,7 @@ export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRe
     if (isOpen) return;
     preferred = message;
     if (!available()) return;
+    closeDetails(); // 寸法の編集と同時には開かない（閉じると、その焦点の戻しが先に済む）
     opener = document.activeElement;
     isOpen = true;
     root.hidden = false;
@@ -209,11 +232,15 @@ export function createCompare({ getMessages, getAttachment, getSpec, onFix, onRe
   /** 制作メモの縮小画像を、比較を開く 44px 以上のボタンにする（比較できる結果があるときだけ）。 */
   function wrapThumb(message, img, beforeOpen = () => {}) {
     if (!sentOk(message)) return img;
-    return el('button', { type: 'button', class: 'msg-thumb-button', 'aria-label': '参考画像と比べる', onclick: () => { beforeOpen(); open(message); } }, img);
+    return el('button', { type: 'button', class: 'msg-thumb-button', 'aria-label': '参考画像と比べる', onclick: () => { beforeOpen(); open(message); } }, img, el('span', { class: 'msg-thumb-label', 'aria-hidden': 'true' }, '比べる'));
   }
 
   document.getElementById('compare-close').addEventListener('click', () => close());
   document.getElementById('open-menu').addEventListener('click', syncEntry);
+  // ステージ（#view）などに焦点があっても Esc で閉じる。ダイアログが開いているとき・他の処理が受けたときは何もしない。
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isOpen && !e.defaultPrevented && !document.querySelector('dialog[open]')) { e.preventDefault(); close(); }
+  });
   root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
   // 模擬の形の結果・全画面の間は出さない（メニューも隠れるが、開いたまま入った場合に備える）
   new MutationObserver(() => { if (app.dataset.gen || app.hasAttribute('data-preview')) close({ focus: false }); })

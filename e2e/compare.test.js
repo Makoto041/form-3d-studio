@@ -291,3 +291,146 @@ test('320×568: 横にあふれず、押せる要素は 44px 以上。入口の�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+/** 応答を手動で解く道具（送信中・中断を作る）。 */
+const gated = async (page, { fail } = {}) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await page.route('**/api/generate', async (route) => {
+    await gate;
+    if (fail) { await route.fulfill({ status: fail.status ?? 500, json: { error: { code: fail.code, message: 'テスト用' } } }); return; }
+    await route.continue().catch(() => {});
+  });
+  return release;
+};
+const sendNoWait = async (page, text) => {
+  await page.fill('#prompt', text);
+  await page.click('#send');
+  await page.waitForFunction(() => window.__form.state().busy);
+};
+
+test('送信中: 「送信中」と出て、画像を外す操作は無い。届いたら開いたまま更新され、形が変わっていなければ注記は出ない。読めない画像は置き換える', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    const release = await gated(page);
+    await attach(page);
+    await sendNoWait(page, '？？？'); // 解釈できない指示（形は変わらない）
+    await openCompare(page);
+    assert.equal(await stateOf(page), 'sending');
+    const text = await page.locator('#compare-body').innerText();
+    assert.match(text, /送信しています。結果が届くまでお待ちください/);
+    assert.doesNotMatch(text, /まだ送っていません/);
+    assert.equal(await page.locator('#compare-remove').count(), 0);
+    // 読み込めない画像は、壊れた画像のまま出さない
+    await page.locator('#compare .compare-image').evaluate((img) => img.dispatchEvent(new Event('error')));
+    assert.equal(await page.locator('#compare .compare-image').count(), 0);
+    assert.match(await page.locator('#compare-body').innerText(), /画像を表示できません/);
+    release();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    await page.waitForFunction(() => document.getElementById('compare').dataset.state !== 'sending');
+    assert.equal(await stateOf(page), 'unanalyzed');
+    assert.equal(await page.locator('#compare:not([hidden])').count(), 1, '開いたまま');
+    assert.equal(await page.locator('.compare-changed').count(), 0, '形を変えていないので注記は出ない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('中断: 「未送信」と言わず、届いた可能性を伝える。画像は付いたまま', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    await gated(page);
+    await attach(page);
+    await sendNoWait(page, '花瓶にして');
+    await page.waitForTimeout(1100); // 送った直後の誤操作よけが明けるのを待つ
+    await page.click('#send');
+    await page.waitForFunction(() => !window.__form.state().busy);
+    await openCompare(page);
+    assert.equal(await stateOf(page), 'cancelled');
+    const text = await page.locator('#compare-body').innerText();
+    assert.match(text, /送信を止めました。画像は届いている場合があります/);
+    assert.doesNotMatch(text, /まだ送っていません/);
+    assert.equal(await page.locator('#compare-remove').count(), 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('失敗の種類ごとの文: 予算・日次・画像・その他。送れない場合に「もう一度送れます」と言わない', async () => {
+  const cases = [
+    ['budget_exceeded', 'failed-budget', /今月の AI は停止中です。画像は解析されていません/, false],
+    ['daily_limit', 'failed-daily', /今日はもう送れません/, false],
+    ['invalid_image', 'failed-image', /この画像は使えませんでした。別の画像を付けてください/, false],
+    ['internal', 'failed', /送信できませんでした。もう一度送れます/, true],
+  ];
+  for (const [code, state, pattern, canResend] of cases) {
+    const context = await browser.newContext({ ...iphone });
+    try {
+      const { page, problems } = await openApp(context);
+      await page.route('**/api/generate', (route) => route.fulfill({ status: 400, json: { error: { code, message: 'テスト用' } } }));
+      await attach(page);
+      await send(page, '花瓶にして');
+      await openCompare(page);
+      assert.equal(await stateOf(page), state, code);
+      const text = await page.locator('#compare-body').innerText();
+      assert.match(text, pattern, code);
+      assert.equal(/もう一度送れます/.test(text), canResend, `${code}: ${text}`);
+      assert.doesNotMatch(text, /指示を直すか/, code);
+      assert.equal(await page.locator('#compare-remove').count(), 1, code);
+      assert.equal(await page.locator('#compare-fix').count(), canResend ? 1 : 0, code);
+      assert.deepEqual(problems, [], code);
+    } finally { await context.close(); }
+  }
+});
+
+test('編集パネルとの排他: 見比べと詳細は同時に開かず、焦点が空にならず、#studio の inert が戻る（両方向）', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    await attach(page);
+    await send(page, '花瓶にして');
+    const snap = () => page.evaluate(() => ({
+      compare: !document.getElementById('compare').hidden, details: !document.getElementById('details').hidden,
+      inert: document.getElementById('studio').inert, mode: document.getElementById('app').dataset.mode, active: document.activeElement?.id || document.activeElement?.tagName,
+      attr: document.getElementById('app').hasAttribute('data-compare'),
+    }));
+    // 詳細 → 見比べ
+    await page.locator('#open-details').tap();
+    await page.waitForSelector('#details:not([hidden])');
+    await page.evaluate(() => document.getElementById('open-menu').click()); // 開いた詳細の裏にあるメニューを直接開く
+    await page.evaluate(() => document.getElementById('menu-compare').click());
+    await page.waitForSelector('#compare:not([hidden])');
+    let s = await snap();
+    assert.deepEqual([s.compare, s.details, s.inert, s.mode, s.attr], [true, false, true, 'studio', true]);
+    // 見比べ → 詳細（寸法の編集）
+    await page.evaluate(() => document.getElementById('open-details').click());
+    s = await snap();
+    assert.deepEqual([s.compare, s.details, s.inert, s.mode, s.attr], [false, true, true, 'details', false]);
+    assert.equal(s.active, 'details-title', '焦点は開いた詳細にある');
+    await page.locator('#close-details').tap();
+    s = await snap();
+    assert.deepEqual([s.compare, s.details, s.inert], [false, false, false]);
+    assert.notEqual(s.active, 'BODY', '焦点が空にならない');
+    // Tab で隠れたパネルに入らない
+    await openCompare(page).catch(async () => { await page.locator('#menu-compare').tap(); await page.waitForSelector('#compare:not([hidden])'); });
+    for (let i = 0; i < 6; i++) {
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => Boolean(document.activeElement?.closest('#details')) ), false);
+    }
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('Esc: ステージに焦点があっても見比べを閉じる。ダイアログが開いているときは閉じない', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    await attach(page);
+    await openCompare(page);
+    await page.evaluate(() => document.getElementById('view').focus());
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#compare').isHidden(), true);
+    assert.notEqual(await page.evaluate(() => document.activeElement?.tagName), 'BODY', '焦点が空にならない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

@@ -1181,7 +1181,10 @@ function setTab(tab, { focus = false } = {}) {
 }
 
 function openDetails(tab = state.tab) {
-  if (state.mode !== 'details') detailsOpener = document.activeElement;
+  // 見比べとは同時に開かない。見比べの中にあった焦点は、閉じた後の戻り先にしない（「編集」へ戻す）。
+  const active = document.activeElement;
+  compare?.close({ focus: false });
+  if (state.mode !== 'details') detailsOpener = $('compare').contains(active) ? null : active;
   state.mode = 'details';
   $('app').dataset.mode = 'details';
   $('details').hidden = false;
@@ -1260,6 +1263,7 @@ function syncSend() {
 const STOP_GRACE_MS = 1000;
 let stopArmedAt = 0;
 let stopRendered = false; // 状態の行に「停止中」を出しているか
+let sendingAttachment = null; // いま送っている添付（見比べの「送信中」の判定。送り終えたら外す）
 let pendingRequest = null; // 返答待ちの指示を止めるための AbortController
 const stopPending = () => pendingRequest?.abort();
 
@@ -1302,7 +1306,12 @@ async function attachFile(file) {
   }
 }
 
+// どの終わり方（成功・形が変わらない・適用されない・失敗・オフライン・中断）でも、開いている見比べの表示を更新する。
 async function sendPrompt(text) {
+  try { return await sendPromptInner(text); } finally { compare?.refresh(); }
+}
+
+async function sendPromptInner(text) {
   const prompt = text.trim();
   if (!prompt || state.busy) return;
   if (aiBlocked()) {
@@ -1321,6 +1330,7 @@ async function sendPrompt(text) {
     state.messages.splice(repeated ? failed - 1 : failed, repeated ? 2 : 1);
   }
   const attachment = state.attachment;
+  sendingAttachment = attachment;
   addMessage('user', prompt, attachment ? { thumb: attachment.url } : {});
   const userMessage = state.messages.at(-1);
   let usedLocal = false; // サーバーに届かず、端末内で処理した（画像は送っていない）
@@ -1365,6 +1375,8 @@ async function sendPrompt(text) {
     }
   }
   clearInterval(timer);
+  sendingAttachment = null;
+  const released = Boolean(attachment) && state.attachment !== attachment; // 待つ間に外された（URL は解放済み）。見比べには残さない
   pendingRequest = null;
   $('note').removeAttribute('aria-busy');
   state.messages = state.messages.filter((m) => m.role !== 'pending');
@@ -1375,11 +1387,12 @@ async function sendPrompt(text) {
   if (cancelled) {
     // 止めた指示は適用しない。実 API のときは、送信済みの処理がサーバー側で進むことがあるので、そのことも伝える。
     const billed = state.health?.provider?.billable ? '\n送信済みの処理はサーバー側で最後まで進み、利用量に数えられる場合があります。' : '';
+    if (attachment && !released) userMessage.imageResult = { cancelled: true }; // 届いた可能性があるので「未送信」とは言わない
     addMessage('system', `止めました。この指示は適用していません（形は変わっていません）。${billed}`, { retry: prompt, kind: 'unapplied' });
     return;
   }
   if (failure) {
-    if (attachment) userMessage.imageResult = { failed: true }; // 画像は付いたまま（見比べ画面の「送信できませんでした」）
+    if (attachment && !released) userMessage.imageResult = { failed: true, code: failure.code }; // 画像は付いたまま（見比べ画面の「送信できませんでした」）
     if (AI_STOP[failure.code]) {
       state.aiStop = makeAiStop(failure.code, state.health?.budget, attachment);
       syncSend();
@@ -1394,10 +1407,10 @@ async function sendPrompt(text) {
   if (attachment && state.attachment === attachment) clearAttachment({ keepUrl: true });
   if (result.budget && state.health) state.health.budget = result.budget;
   // 見比べ用に、画像の応答と、そのときの設計（参照だけ）を会話の 1 件にメモリ上で持つ。下書きには入れない。
-  const keepImage = (spec) => { if (attachment) userMessage.imageResult = makeImageResult(result.image, { local: usedLocal || isDeviceStorage(), spec }) ?? undefined; };
-  keepImage(state.spec);
+  const keepImage = (spec) => { if (attachment && !released) userMessage.imageResult = makeImageResult(result.image, { local: usedLocal || isDeviceStorage(), spec }) ?? undefined; };
   if (state.work !== basis.work || state.spec !== basis.spec) {
     // 別の作品や、編集後の設計へ古い返答を重ねない（別の作品の版として保存されるのを防ぐ）。
+    keepImage(basis.spec); // 画像を送った時点の設計（いまの設計とは違う）
     addMessage('system', '返答を待つ間に作品または設計が変わったため、この返答は適用していません。', { retry: prompt, kind: 'unapplied' });
     renderHeader();
     return;
@@ -2104,6 +2117,8 @@ async function start() {
   bind();
   compare = createCompare({
     getMessages: () => state.messages, getAttachment: () => state.attachment, getSpec: () => state.spec,
+    isBusy: () => state.busy && Boolean(state.attachment) && state.attachment === sendingAttachment,
+    closeDetails,
     onFix: () => $('prompt').focus(),
     onRemove: () => { clearAttachment(); toast('参考画像を外しました。'); },
   });

@@ -1,7 +1,7 @@
 // 参考画像と形の見比べの判定（web/js/compare.js の純粋な関数）。DOM・通信・実画像なし。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanObservations, groupObservations, makeImageResult, designChanged, resolveView, OBSERVATION_LIMITS } from '../web/js/compare.js';
+import { failureKind, cleanObservations, groupObservations, makeImageResult, designChanged, resolveView, OBSERVATION_LIMITS } from '../web/js/compare.js';
 
 const obs = (feature, value, certainty) => ({ feature, value, certainty });
 const spec = { name: 'a', n: 1 };
@@ -90,4 +90,29 @@ test('状態の優先順: 添付中の画像が先。指定された送信済み
   assert.equal(view.observations.length, 1);
   assert.equal(view.spec, spec);
   assert.equal(resolveView([sent(), sent({ local: true })], null).state, 'offline-local', '最新の送信済みを選ぶ');
+});
+
+test('失敗の種類: code から 4 区分。それぞれ別の状態になり、画像の外した後は引き継がない', () => {
+  assert.equal(failureKind('budget_exceeded'), 'budget');
+  assert.equal(failureKind('daily_limit'), 'daily');
+  assert.equal(failureKind('invalid_image'), 'image');
+  assert.equal(failureKind('image_too_large'), 'image');
+  for (const code of ['internal', 'timeout', 'unknown', undefined, 'ai_error']) assert.equal(failureKind(code), 'other');
+  const failed = (code) => ({ role: 'user', text: 't', thumb: 'blob:f', imageResult: { failed: true, code } });
+  const att = { url: 'blob:f' };
+  assert.equal(resolveView([failed('budget_exceeded')], att).state, 'failed-budget');
+  assert.equal(resolveView([failed('daily_limit')], att).state, 'failed-daily');
+  assert.equal(resolveView([failed('image_too_large')], att).state, 'failed-image');
+  assert.equal(resolveView([failed('internal')], att).state, 'failed');
+  assert.equal(resolveView([failed('budget_exceeded')], null).state, 'none');
+});
+
+test('送信中・中断: 送信中は「未送信」と言わない。中断した送信も未送信にしない。どちらも送信済みの結果としては扱わない', () => {
+  const att = { url: 'blob:s' };
+  assert.equal(resolveView([], att, null, true).state, 'sending');
+  assert.equal(resolveView([], att, null, false).state, 'unsent');
+  const cancelled = { role: 'user', text: 't', thumb: 'blob:s', imageResult: { cancelled: true } };
+  assert.equal(resolveView([cancelled], att).state, 'cancelled');
+  assert.equal(resolveView([cancelled], null).state, 'none');
+  assert.equal(resolveView([cancelled], att, cancelled).state, 'cancelled', '送信済みの結果ではないので、指定されても使わない');
 });

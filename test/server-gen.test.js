@@ -174,6 +174,39 @@ test('有料の方式: 承認つきで 1 回だけ実行し、実費を記録す
   } finally { await app.close(); }
 });
 
+test('冪等キー: 参考画像も依頼の一部。画像の追加・差し替え・削除は idempotency_conflict、同じ画像の再送は replayed', async () => {
+  const PNG_A = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  const bytesB = Buffer.from(PNG_A, 'base64');
+  bytesB[19] = 2; // 幅 2px（別の画像）
+  const imgA = { mediaType: 'image/png', data: PNG_A };
+  const imgB = { mediaType: 'image/png', data: bytesB.toString('base64') };
+  const app = await startTestApp();
+  try {
+    const send = (n, image) => app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(n), ...(image ? { image } : {}) });
+    const code = (r) => [r.status, r.data.error?.code];
+    // (a) 画像なし → 画像あり
+    assert.equal((await send(1)).status, 201);
+    assert.deepEqual(code(await send(1, imgA)), [409, 'idempotency_conflict']);
+    // (b) 画像 A → 画像 B
+    const first = await send(2, imgA);
+    assert.equal(first.status, 201);
+    assert.deepEqual(code(await send(2, imgB)), [409, 'idempotency_conflict']);
+    // (c) 画像あり → 画像なし
+    assert.deepEqual(code(await send(2)), [409, 'idempotency_conflict']);
+    // (d) 同じ画像の再送、画像なしの再送
+    const again = await send(2, imgA);
+    assert.deepEqual([again.status, again.data.replayed, again.data.job.id], [200, true, first.data.job.id]);
+    assert.deepEqual([(await send(1)).status, (await send(1)).data.replayed], [200, true]);
+    // 保存するのはハッシュだけ（画像の実体は DB に無い）
+    const row = app.db.prepare('SELECT image_sha256 FROM gen_jobs WHERE idempotency_key = ?').get(key(2));
+    assert.match(row.image_sha256, /^[0-9a-f]{64}$/);
+    // 旧い行（ハッシュ列が NULL）は、画像の有無だけで照合する
+    app.db.prepare('UPDATE gen_jobs SET image_sha256 = NULL WHERE idempotency_key = ?').run(key(2));
+    assert.equal((await send(2, imgB)).status, 200);
+    assert.deepEqual(code(await send(2)), [409, 'idempotency_conflict']);
+  } finally { await app.close(); }
+});
+
 test('有料の方式: 月間予算・方式ごとの上限を超える実行は、呼ぶ前に止める', async () => {
   const paid = fakePaid({ generate: async () => ({ bytes: goodBytes(), model: 'fake-model-1' }) }); // 実費の報告なし → 見積もり額で記録
   const app = await startTestApp({ env: { FORM_GEN_PROVIDER_MONTHLY_CAP_USD: '1.2' }, genProviders: [paid] });

@@ -470,7 +470,7 @@ function renderHeader() {
     ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
     detail.textContent = `${state.health.notice} ${GEN_STATIC_NOTE}`;
   }
-  $('menu-gen').hidden = isDeviceStorage(); // 生成方式の提案はサーバー版だけ（灰色の押せないボタンは置かない）
+  $('menu-gen').hidden = !state.health || isDeviceStorage(); // 生成方式の提案はサーバー版だけ（灰色の押せないボタンは置かない）
   // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
   if (aiBlocked()) {
     ai.textContent += ' · AI 停止中';
@@ -1125,7 +1125,7 @@ function renderNote() {
     if (!drift.length) {
       const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
       if (latest.retry && latest === state.messages.at(-1)) action = ['もう一度試す', () => sendPrompt(latest.retry)];
-      else if (latest === state.messages.at(-1) && genLinkOffered({ message: latest, online: state.online === true, device: isDeviceStorage() })) action = ['別の方式を見る', () => gen?.open({ from: 'note', prompt: latest.prompt }), 'この指示に合う生成方式を見る'];
+      else if (latest === state.messages.at(-1) && genLinkOffered({ message: latest, online: state.online === true, device: isDeviceStorage() })) action = ['方式を見る', () => gen?.open({ from: 'note', prompt: latest.prompt }), 'この指示に合う生成方式を見る'];
       else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
       else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
     }
@@ -1215,7 +1215,7 @@ async function checkHealth() {
     state.online = false;
   }
   renderHeader();
-  renderNote(); // 文脈リンク（別の方式を見る）は、接続の状態に合わせる
+  renderNote(); // 文脈リンク（方式を見る）は、接続の状態に合わせる
   return state.online;
 }
 

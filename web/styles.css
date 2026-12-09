@@ -629,6 +629,8 @@ dialog.sheet {
 .gen-methods[open] summary::after { margin-top: 4px; transform: rotate(-135deg); }
 .gen-methods summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 #gen-status { margin-top: 18px; overflow-wrap: anywhere; }
+#gen[data-state=empty] #gen-status { padding-left: 0; border-left: 0; }
+#gen-next { margin-top: 14px; }
 #gen-status .badge { margin-right: .6em; }
 #gen-foot { margin-top: 14px; }
 

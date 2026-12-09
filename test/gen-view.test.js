@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { ApiError } from '../web/js/api-error.js';
-import { genLinkOffered, pickTarget, planView, readPlan, failureView } from '../web/js/gen.js';
+import { genLinkOffered, pickTarget, planView, readPlan, failureView, latestOnly } from '../web/js/gen.js';
 
 const paid = defineProvider({ id: 'fake-paid', tier: 'ultra', label: '有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.5, available: true, sendsDataOut: true });
 const fake = { descriptor: paid, async generate() { throw new Error('呼ばれてはいけない'); } };
@@ -22,10 +22,11 @@ test('提案の状態: 自由造形は mock、精密設計は precision、希望
   assert.equal(cat.state, 'mock');
   assert.equal(cat.method, '自由造形（模擬）');
   assert.equal(cat.mock, true);
-  assert.match(cat.desc, /指示の内容は形に反映されません/);
+  assert.equal(cat.desc, '決まった形を返す模擬の方式です。指示の内容は形に反映されません。');
+  assert.equal(cat.next, 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。');
   assert.equal(cat.cost, '費用はかかりません。外部へは送りません。');
   assert.ok(cat.reasons.some((r) => r.includes('模擬')));
-  assert.equal(cat.action, null, '生成の操作は PR-B。この画面は読むだけ');
+  assert.deepEqual(cat.action, { kind: 'focus', label: '入力欄へ' }, '入力欄へフォーカスするだけ。生成の操作は PR-B');
   assert.equal(cat.foot, '方式の判定は、決まった規則による模擬です（AI は使っていません）。');
 
   const pot = planView(readPlan(await planOf('直径120mmの鉢')));
@@ -34,10 +35,12 @@ test('提案の状態: 自由造形は mock、精密設計は precision、希望
   assert.equal(pot.desc, '寸法を数値どおりに作る、いつもの作り方です。');
   assert.deepEqual(pot.action, { kind: 'input', label: '入力欄へ戻る' });
   assert.deepEqual(pot.offers, []);
+  assert.equal(pot.cost, null, '精密設計の実体は、実 API を有効にすると費用がかかり外部へ送るため、費用なしとは書かない');
+  assert.equal(pot.next, null);
 
   const dragon = planView(readPlan(await planOf('高品質なドラゴンの彫刻')));
   assert.equal(dragon.state, 'degraded');
-  assert.equal(dragon.degraded, '自由造形（有料） の代わりに、この方式を提案します。');
+  assert.equal(dragon.degraded, '自由造形（有料）の代わりに、この方式を提案します。');
 });
 
 test('creative off: 精密設計に倒れたことと理由を出し、操作は入力欄へ戻るだけ（有料の方式は一覧に出るが使えない）', async () => {
@@ -47,6 +50,8 @@ test('creative off: 精密設計に倒れたことと理由を出し、操作は
   assert.equal(view.method, '精密設計');
   assert.ok(view.reasons.some((r) => r.includes('この環境では自由造形の方式を使えない')));
   assert.equal(view.action.kind, 'input');
+  assert.equal(view.cost, null, '降格して精密設計に倒れたときも、費用なしとは書かない');
+  assert.match(view.next, /^いまは精密設計で作れます。/);
   assert.equal(view.offers.length, 1);
   assert.deepEqual(view.offers[0], { label: '有料（偽物）', sendsDataOut: true, estimate: '見積もり $0.50', note: '毎回の承認が必要なため、この画面からは使えません。' });
   assert.ok(view.methods.some((m) => m.status === '有料・この画面からは使えません'));
@@ -62,16 +67,22 @@ test('有料の方式の行: 使えない理由・見積もり不明・費用の
   };
   const view = planView(readPlan(base));
   assert.deepEqual(view.offers, [{ label: 'A', sendsDataOut: false, estimate: '見積もり不明', note: '利用不可: 予算を超えます。' }]);
-  assert.equal(view.cost, '費用はかかりません。外部へは送りません。');
+  assert.equal(view.cost, null, 'output が design（精密設計）なら出さない');
+  const mesh = structuredClone(base);
+  mesh.route.decision.output = 'mesh';
+  assert.equal(planView(readPlan(mesh)).cost, '費用はかかりません。外部へは送りません。');
   // 外部へ送る方式を選んでいるときは、「外部へは送りません」と書かない
   const out = structuredClone(base);
+  out.route.decision.output = 'mesh';
   out.providers[0].sendsDataOut = true;
   assert.equal(planView(readPlan(out)).cost, null);
   // 有料の方式が選ばれているとき・提供元が一覧に無いときも出さない
   const chosenPaid = structuredClone(base);
+  chosenPaid.route.decision.output = 'mesh';
   chosenPaid.route.decision.paid = true;
   assert.equal(planView(readPlan(chosenPaid)).cost, null);
   const unknown = structuredClone(base);
+  unknown.route.decision.output = 'mesh';
   unknown.providers = [];
   assert.equal(planView(readPlan(unknown)).cost, null);
   assert.equal(planView(readPlan(base)).methods[1].status, '有料・この画面からは使えません'); // 利用不可より「この画面からは使えない」を先に
@@ -83,7 +94,14 @@ test('応答の検証: 形が違う・型が違う応答は信用しない', asy
   for (const bad of [null, [], {}, { ...good, route: null }, { ...good, providers: 'x' },
     { ...good, route: { ...good.route, reasons: [1] } }, { ...good, route: { ...good.route, wanted: 'god' } },
     { ...good, route: { ...good.route, decision: { ...good.route.decision, paid: 'no' } } },
-    { ...good, route: { ...good.route, offers: [{ label: 1 }] } }]) {
+    { ...good, route: { ...good.route, offers: [{ label: 1 }] } },
+    { ...good, route: { ...good.route, wanted: 'constructor' } }, { ...good, route: { ...good.route, wanted: '__proto__' } },
+    { ...good, route: { ...good.route, decision: { ...good.route.decision, tier: 'constructor' } } },
+    { ...good, route: { ...good.route, decision: { ...good.route.decision, tier: '__proto__' } } },
+    { ...good, route: { ...good.route, decision: { ...good.route.decision, output: undefined } } },
+    { ...good, route: { ...good.route, decision: { ...good.route.decision, output: 1 } } },
+    { ...good, providers: [{ ...good.providers[0], unavailableReason: 1 }] },
+    { ...good, providers: [{ ...good.providers[0], unavailableReason: {} }] }]) {
     assert.equal(readPlan(bad), null);
   }
 });
@@ -115,6 +133,44 @@ test('通信の失敗: 404 は利用不可、通信失敗・時間切れは接�
     assert.equal(view.state, 'offline');
     assert.deepEqual(view.action, { kind: 'retry', label: 'もう一度試す' });
   }
-  assert.equal(failureView(new ApiError('http_error', '壊れた', 500)).state, 'unavailable');
-  assert.equal(failureView(new Error('x')).state, 'unavailable');
+  // 一時的と見なせる失敗は「もう一度試す」つきの failed-retry
+  for (const code of ['http_error', 'busy', 'internal', 'ai_timeout', 'unknown']) {
+    const view = failureView(new ApiError(code, '壊れた', 500));
+    assert.equal(view.state, 'failed-retry');
+    assert.equal(view.badge, '失敗');
+    assert.equal(view.solid, true);
+    assert.equal(view.text, '方式を確かめられませんでした。壊れた');
+    assert.deepEqual(view.action, { kind: 'retry', label: 'もう一度試す' });
+  }
+  assert.equal(failureView(new Error('x')).state, 'failed-retry');
+  // 応答の形が違う・要求が不正は、同じ指示では直らないので再試行を出さない
+  for (const code of ['invalid_response', 'invalid_request']) {
+    const view = failureView(new ApiError(code, 'ひどい応答'));
+    assert.equal(view.state, 'failed');
+    assert.equal(view.action, null);
+    assert.equal(view.text, '方式を確かめられませんでした。ひどい応答\n入力欄の指示を変えて、もう一度開いてください。');
+  }
+});
+
+test('古い応答の破棄: 中断しない遅い応答が 2 つあっても、最新の要求の結果だけを通す', async () => {
+  const requests = latestOnly();
+  const shown = [];
+  const slow = () => { let release; const promise = new Promise((resolve) => { release = resolve; }); return { promise, release }; };
+  const run = async (promise) => { const id = requests.begin(); const value = await promise; if (requests.isLatest(id)) shown.push(value); };
+  const first = slow();
+  const second = slow();
+  const a = run(first.promise);
+  const b = run(second.promise);
+  second.release('後');
+  await b;
+  first.release('先'); // 先の応答があとから届く（中断されていなくても捨てる）
+  await a;
+  assert.deepEqual(shown, ['後']);
+  // 閉じた後（invalidate）に届いた応答も捨てる
+  const third = slow();
+  const c = run(third.promise);
+  requests.invalidate();
+  third.release('閉じた後');
+  await c;
+  assert.deepEqual(shown, ['後']);
 });

@@ -93,6 +93,8 @@ async function checkSheet(page, label) {
   assert.deepEqual(ring, { inside: true, outline: true, focusVisible: true }, `${label}: フォーカスの輪`);
 }
 
+/** 通知（#gen-status）は、操作（#gen-alt）より DOM で上にある（読み上げも同じ順）。 */
+const statusBeforeAlt = (page) => page.evaluate(() => Boolean(document.getElementById('gen-status').compareDocumentPosition(document.getElementById('gen-alt')) & Node.DOCUMENT_POSITION_FOLLOWING));
 const genState = (page) => page.locator('#gen').getAttribute('data-state');
 
 test('1. 精密設計の動線は変わらない: 寸法の指示はそのまま適用され、/api/gen/* への要求は 0 件で、文脈リンクも出ない', async () => {
@@ -100,7 +102,7 @@ test('1. 精密設計の動線は変わらない: 寸法の指示はそのまま
   try {
     await say(page, '高さを150mmに');
     assert.equal((await page.evaluate(() => window.__form.state())).spec.params.height, 150);
-    assert.notEqual(await page.locator('#note-action').innerText(), '別の方式を見る');
+    assert.notEqual(await page.locator('#note-action').innerText(), '方式を見る');
     // 入力欄・送信・添付には何も足していない
     assert.equal(await page.locator('#composer > *').count(), 4); // 添付・ファイル入力・入力欄・送信（変更前と同じ）
     assert.deepEqual(genRequests, []);
@@ -108,15 +110,21 @@ test('1. 精密設計の動線は変わらない: 寸法の指示はそのまま
   } finally { await context.close(); }
 });
 
-test('2. 文脈の入口: 「変更なし」の後に「別の方式を見る」→ 模擬の提案（理由・札・費用の行）。jobs は呼ばない', async () => {
+test('2. 文脈の入口: 「変更なし」の後に「方式を見る」→ 模擬の提案（理由・札・費用の行）。jobs は呼ばない', async () => {
   for (const viewport of [null, SMALL]) {
     const { context, page, problems, genRequests } = await openApp(server.url, viewport);
     try {
       const specBefore = JSON.stringify((await page.evaluate(() => window.__form.state())).spec);
       await say(page, '猫の置物を作って');
       assert.equal(await page.locator('#note .badge').innerText(), '変更なし');
-      assert.equal(await page.locator('#note-action').innerText(), '別の方式を見る');
+      assert.equal(await page.locator('#note-action').innerText(), '方式を見る');
       assert.equal(await page.locator('#note-action').getAttribute('aria-label'), 'この指示に合う生成方式を見る');
+      // 320×568 でも、メモの見出し（Studio note）は切れない
+      assert.deepEqual(await page.evaluate(() => {
+        const heading = document.querySelector('h2.label:has(.label-text)');
+        const text = heading.querySelector('.label-text');
+        return { heading: heading.scrollWidth <= heading.clientWidth, text: text.scrollWidth <= text.clientWidth };
+      }), { heading: true, text: true }, `見出しが切れる ${viewport ? '320' : '390'}`);
       assert.deepEqual(genRequests, [], '開く前は /api/gen/* を呼ばない');
       const box = await page.locator('#note-action').boundingBox();
       assert.ok(box.width >= 44 && box.height >= 44);
@@ -128,6 +136,10 @@ test('2. 文脈の入口: 「変更なし」の後に「別の方式を見る」
       assert.ok((await page.locator('#gen-reasons li').allInnerTexts()).some((text) => text.includes('模擬')));
       assert.equal(await page.locator('#gen-cost').innerText(), '費用はかかりません。外部へは送りません。');
       assert.equal(await page.locator('#gen-foot').innerText(), '方式の判定は、決まった規則による模擬です（AI は使っていません）。');
+      assert.equal(await page.locator('#gen-desc').innerText(), '決まった形を返す模擬の方式です。指示の内容は形に反映されません。');
+      assert.equal(await page.locator('#gen-next').innerText(), 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。');
+      assert.equal(await page.locator('#gen-alt').innerText(), '入力欄へ');
+      assert.equal(await page.locator('#gen-decision').getAttribute('aria-live'), 'polite');
       assert.equal(await page.locator('#gen-run').count(), 0, '生成の操作はこの段階では出さない');
       assert.equal(await page.locator('#gen-offers').isVisible(), false);
       assert.equal(await page.locator('#gen-methods').evaluate((el) => el.open), false);
@@ -136,8 +148,12 @@ test('2. 文脈の入口: 「変更なし」の後に「別の方式を見る」
       await page.locator('#gen-methods summary').tap();
       assert.ok((await page.locator('#gen-method-list li').allInnerTexts()).some((text) => text.includes('使える・模擬')));
       await checkSheet(page, `2 mock ${viewport ? '320' : '390'}`);
+      // 「入力欄へ」: 文脈リンクから開いたときは、その指示を入力欄に入れず、フォーカスだけ移す
+      await page.locator('#gen-alt').tap();
+      assert.equal(await page.locator('#gen').evaluate((el) => el.open), false);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'prompt');
+      assert.equal(await page.inputValue('#prompt'), '');
       // 閉じても設計は変わらず、jobs は一度も呼ばれない
-      await page.locator('#close-gen').tap();
       assert.equal(JSON.stringify((await page.evaluate(() => window.__form.state())).spec), specBefore);
       assert.deepEqual(genRequests.map((r) => `${r.method} ${r.pathname}`), ['POST /api/gen/plan']);
       assert.deepEqual(JSON.parse(genRequests[0].body), { prompt: '猫の置物を作って', hasImage: false });
@@ -154,6 +170,9 @@ test('4. メニューの入口: 入力欄の指示が精密設計と判定され
     assert.equal(await genState(page), 'empty');
     assert.equal(genRequests.length, 0);
     assert.match(await page.locator('#gen-status').innerText(), /入力欄に書いてから/);
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'status');
+    assert.equal(await statusBeforeAlt(page), true);
+    assert.equal(await page.locator('#gen-status').evaluate((el) => parseFloat(getComputedStyle(el).borderLeftWidth)), 0, '空の案内は失敗の書式にしない');
     await checkSheet(page, '4 empty');
     await page.locator('#gen-alt').tap();
     assert.equal(await page.evaluate(() => document.activeElement.id), 'prompt');
@@ -223,7 +242,7 @@ test('5. 有料の方式は起動できない: 行の中に押せる要素は 0�
       await page.fill('#prompt', '高品質なドラゴンの彫刻');
       await openFromMenu(page);
       await page.waitForSelector('#gen[data-state=degraded]');
-      assert.equal(await page.locator('#gen-degraded').innerText(), '自由造形（有料） の代わりに、この方式を提案します。');
+      assert.equal(await page.locator('#gen-degraded').innerText(), '自由造形（有料）の代わりに、この方式を提案します。');
       assert.equal(await page.locator('#gen-method-mock').innerText(), '模擬');
       assert.equal(await page.locator('#gen-offers h3').innerText(), '有料の方式');
       const rows = page.locator('#gen-offer-list li');
@@ -253,6 +272,7 @@ test('5b. 通信の失敗: plan が 404 なら利用不可、通信が切れて�
     await openFromMenu(page);
     await page.waitForSelector('#gen[data-state=unavailable]');
     assert.match(await page.locator('#gen-status').innerText(), /利用不可[\s\S]*このサーバーでは生成方式の提案を使えません。/);
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
     assert.equal(await page.locator('#gen-alt').isVisible(), false);
     await checkSheet(page, '5b unavailable');
     await page.locator('#close-gen').tap();
@@ -263,6 +283,8 @@ test('5b. 通信の失敗: plan が 404 なら利用不可、通信が切れて�
     await page.waitForSelector('#gen[data-state=offline]');
     assert.match(await page.locator('#gen-status').innerText(), /接続なし[\s\S]*サーバーに接続できないため、方式を確かめられません。/);
     assert.equal(await page.locator('#gen-alt').innerText(), 'もう一度試す');
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
+    assert.equal(await statusBeforeAlt(page), true);
     await checkSheet(page, '5b offline');
     await page.keyboard.press('Escape');
     await page.unroute('**/api/gen/plan');
@@ -277,7 +299,8 @@ test('5b. 通信の失敗: plan が 404 なら利用不可、通信が切れて�
     await page.locator('#gen-alt').tap();
     await page.waitForSelector('#gen[data-state=mock]');
 
-    // 古い応答: 遅い応答の途中で閉じて別の指示を開くと、最初の応答は画面に出ない
+    // 古い応答（中断の経路を確かめている。中断されない遅い応答の破棄は test/gen-view.test.js の latestOnly で確かめる）:
+    // 遅い応答の途中で閉じて別の指示を開くと、最初の応答は画面に出ない
     await page.locator('#close-gen').tap();
     let release;
     const held = new Promise((resolve) => { release = resolve; });
@@ -299,6 +322,45 @@ test('5b. 通信の失敗: plan が 404 なら利用不可、通信が切れて�
   } finally { await context.close(); }
 });
 
+test('5c. 失敗の分け方: 5xx は「失敗」＋もう一度試す、応答の形が違うときは再試行なし。方式の一覧は開くたびに閉じる', async () => {
+  const { context, page, problems } = await openApp(server.url);
+  try {
+    await page.route('**/api/gen/plan', (route) => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'サーバーで問題が起きました。' } }) }));
+    await page.fill('#prompt', '猫の置物');
+    await openFromMenu(page);
+    await page.waitForSelector('#gen[data-state=failed-retry]');
+    assert.equal(await page.locator('#gen-status .badge.solid').innerText(), '失敗');
+    assert.match(await page.locator('#gen-status').innerText(), /方式を確かめられませんでした。サーバーで問題が起きました。/);
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
+    assert.equal(await page.locator('#gen-alt').innerText(), 'もう一度試す');
+    assert.equal(await statusBeforeAlt(page), true);
+    await checkSheet(page, '5c failed-retry');
+    await page.locator('#close-gen').tap();
+
+    await page.unroute('**/api/gen/plan');
+    await page.route('**/api/gen/plan', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ route: 'x' }) }));
+    await openFromMenu(page);
+    await page.waitForSelector('#gen[data-state=failed]');
+    assert.match(await page.locator('#gen-status').innerText(), /失敗[\s\S]*入力欄の指示を変えて、もう一度開いてください。/);
+    assert.equal(await page.locator('#gen-alt').isVisible(), false, '再試行のボタンは出さない');
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
+    await checkSheet(page, '5c failed');
+    await page.locator('#close-gen').tap();
+
+    await page.unroute('**/api/gen/plan');
+    await openFromMenu(page);
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'status');
+    await page.locator('#gen-methods summary').tap();
+    assert.equal(await page.locator('#gen-methods').evaluate((el) => el.open), true);
+    await page.locator('#close-gen').tap();
+    await openFromMenu(page);
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-methods').evaluate((el) => el.open), false, '開くたびに閉じた状態');
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|500/.test(p)), []);
+  } finally { await context.close(); }
+});
+
 test('7. 自由造形を切った環境: 精密設計に倒れたことと理由を出し、生成の操作は無い', async () => {
   const { context, page, problems, genRequests } = await openApp(offServer.url, SMALL);
   try {
@@ -311,6 +373,8 @@ test('7. 自由造形を切った環境: 精密設計に倒れたことと理由
     assert.equal(await page.locator('#gen-degraded').isVisible(), true);
     assert.equal(await page.locator('#gen-run').count(), 0);
     assert.equal(await page.locator('#gen-alt').innerText(), '入力欄へ戻る');
+    assert.equal(await page.locator('#gen-cost').isVisible(), false, '精密設計に倒れたときは費用なしと書かない');
+    assert.match(await page.locator('#gen-next').innerText(), /^いまは精密設計で作れます。/);
     await checkSheet(page, '7 degraded');
     assert.deepEqual(genRequests.map((r) => r.pathname), ['/api/gen/plan']);
     assert.deepEqual(problems, []);
@@ -322,12 +386,13 @@ test('8. 静的版（サーバーなし）: メニューの入口は出ず、説
   try {
     await page.locator('#open-menu').tap();
     assert.equal(await page.locator('#menu-gen').isVisible(), false);
+    assert.equal(await page.locator('#menu-gen').evaluate((el) => el.hidden), true);
     assert.equal(await page.locator('#menu .rows:visible').count(), 3, '空の区切りを残さない（元の 3 まとまり）');
     assert.match(await page.locator('#ai-detail').innerText(), /生成方式の提案と自由造形の模擬は、サーバー版だけの機能です。$/);
     await page.locator('#close-menu').tap();
     await say(page, '猫の置物を作って');
     assert.equal(await page.locator('#note .badge').innerText(), '変更なし');
-    assert.notEqual(await page.locator('#note-action').innerText(), '別の方式を見る');
+    assert.notEqual(await page.locator('#note-action').innerText(), '方式を見る');
     assert.deepEqual(genRequests, []);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }

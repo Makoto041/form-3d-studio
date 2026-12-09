@@ -12,15 +12,16 @@ const NOT_FOUND_TEXT = 'このサーバーでは生成方式の提案を使え�
 const OFFLINE_TEXT = 'サーバーに接続できないため、方式を確かめられません。';
 const DESC = {
   precision: '寸法を数値どおりに作る、いつもの作り方です。',
-  mock: '決まった作り方の形を表示します。指示の内容は形に反映されません。',
+  mock: '決まった形を返す模擬の方式です。指示の内容は形に反映されません。',
   creative: '自由な形を作ります。大きさ（mm）は決まっていません。',
 };
+const NEXT_TEXT = 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。';
 const usd = (value) => `$${value.toFixed(2)}`;
 
 // ---------------------------------------------------------------- 純粋な関数
 
 /**
- * 文脈リンク「別の方式を見る」を出すか。最新のメモが「変更なし」で、その指示が自由造形のとき（端末内の classifyIntent。通信しない）。
+ * 文脈リンク「方式を見る」を出すか。最新のメモが「変更なし」で、その指示が自由造形のとき（端末内の classifyIntent。通信しない）。
  * オフライン・サーバーなしの版では出さない。
  */
 export function genLinkOffered({ message, online, device }) {
@@ -48,8 +49,8 @@ const isText = (value) => typeof value === 'string';
 export function readPlan(raw) {
   if (!isObject(raw) || !isObject(raw.route) || !isObject(raw.route.decision) || !Array.isArray(raw.route.reasons) || !Array.isArray(raw.route.offers) || !Array.isArray(raw.providers)) return null;
   const { decision } = raw.route;
-  if (!isText(decision.label) || !isText(decision.providerId) || !isText(decision.tier) || typeof decision.paid !== 'boolean' || typeof decision.mock !== 'boolean') return null;
-  if (!isText(raw.route.wanted) || !(raw.route.wanted in TIERS) || typeof raw.route.degraded !== 'boolean') return null;
+  if (!isText(decision.label) || !isText(decision.providerId) || !isText(decision.tier) || !isText(decision.output) || typeof decision.paid !== 'boolean' || typeof decision.mock !== 'boolean') return null;
+  if (!isText(raw.route.wanted) || !Object.hasOwn(TIERS, raw.route.wanted) || !Object.hasOwn(TIERS, decision.tier) || typeof raw.route.degraded !== 'boolean') return null;
   if (!raw.route.reasons.every(isText)) return null;
   for (const offer of raw.route.offers) {
     if (!isObject(offer) || !isText(offer.label) || typeof offer.sendsDataOut !== 'boolean') return null;
@@ -57,9 +58,19 @@ export function readPlan(raw) {
     if (offer.blocked !== null && offer.blocked !== undefined && !(isObject(offer.blocked) && isText(offer.blocked.message))) return null;
   }
   for (const provider of raw.providers) {
-    if (!isObject(provider) || !isText(provider.id) || !isText(provider.label) || typeof provider.available !== 'boolean' || typeof provider.paid !== 'boolean' || typeof provider.mock !== 'boolean') return null;
+    if (!isObject(provider) || (provider.unavailableReason !== null && provider.unavailableReason !== undefined && !isText(provider.unavailableReason)) || !isText(provider.id) || !isText(provider.label) || typeof provider.available !== 'boolean' || typeof provider.paid !== 'boolean' || typeof provider.mock !== 'boolean') return null;
   }
   return raw;
+}
+
+/** 要求の番号。最新の要求だけを通し、閉じた後・指示が変わった後に届いた古い応答を捨てるために使う。 */
+export function latestOnly() {
+  let current = 0;
+  return {
+    begin: () => ++current, // 新しい要求の番号（それまでの番号は古くなる）
+    invalidate: () => { current++; }, // 進行中の要求をすべて古くする
+    isLatest: (id) => id === current,
+  };
 }
 
 /** 提案の結果から、画面に出す内容を決める。data-state・費用の行を出すか・各一覧の中身。 */
@@ -69,14 +80,15 @@ export function planView(plan) {
   const precision = decision.tier === 'precision';
   const provider = plan.providers.find((p) => p.id === decision.providerId);
   const state = route.degraded ? 'degraded' : precision ? 'precision' : decision.mock ? 'mock' : 'creative';
-  // 費用の行は値から作る（固定の文言にしない）。費用がかからず、外部へ送らない方式のときだけ。
-  const cost = decision.paid === false && provider?.sendsDataOut === false ? '費用はかかりません。外部へは送りません。' : null;
+  // 費用の行は値から作る（固定の文言にしない）。形を返す方式（mesh）で、費用がかからず、外部へ送らないときだけ。
+  // 精密設計の実体（/api/generate）は、実 API を有効にすると費用がかかり外部へ送るため、出さない。
+  const cost = decision.output === 'mesh' && decision.paid === false && provider?.sendsDataOut === false ? '費用はかかりません。外部へは送りません。' : null;
   return {
     state,
     method: decision.label,
     mock: decision.mock,
     desc: precision ? DESC.precision : decision.mock ? DESC.mock : DESC.creative,
-    degraded: route.degraded ? `${TIERS[route.wanted].label} の代わりに、この方式を提案します。` : null,
+    degraded: route.degraded ? `${TIERS[route.wanted].label}の代わりに、この方式を提案します。` : null,
     reasons: route.reasons.slice(),
     cost,
     offers: route.offers.map((offer) => ({
@@ -90,17 +102,27 @@ export function planView(plan) {
       status: p.paid ? '有料・この画面からは使えません' : !p.available ? `利用不可: ${p.unavailableReason ?? '設定されていません。'}` : p.mock ? '使える・模擬' : '使える',
     })),
     foot: plan.intentBy === 'mock-rules' ? '方式の判定は、決まった規則による模擬です（AI は使っていません）。' : null,
-    // 精密設計に決まったときは入力欄へ戻れる（指示は入れるだけで、自動では送らない）。模擬の形を表示する操作は PR-B。
-    action: precision ? { kind: 'input', label: '入力欄へ戻る' } : null,
+    // 模擬（降格して模擬に決まった場合を含む）と、降格して精密設計に倒れた場合は、次にできることを 1 行で示す。
+    next: decision.mock || (route.degraded && precision) ? NEXT_TEXT : null,
+    // 精密設計に決まったときは入力欄へ戻れる（指示は入れるだけで、自動では送らない）。模擬は入力欄へフォーカスするだけ。
+    action: precision ? { kind: 'input', label: '入力欄へ戻る' } : decision.mock ? { kind: 'focus', label: '入力欄へ' } : null,
   };
 }
 
-/** plan の通信が失敗したときの状態。404 は利用不可、通信の失敗（時間切れを含む）はオフライン。 */
+/**
+ * plan の通信が失敗したときの状態。
+ *  - 通信の失敗・時間切れ → offline（もう一度試す） / 404 → unavailable
+ *  - 応答の形が違う・要求が不正 → failed（同じ指示では直らないので、再試行は出さない）
+ *  - それ以外（5xx・busy など一時的と見なせるもの）→ failed-retry（もう一度試す）
+ */
 export function failureView(error) {
   const code = error instanceof ApiError ? error.code : 'unknown';
+  const message = error instanceof ApiError ? error.message : '';
   if (code === 'offline' || code === 'timeout') return { state: 'offline', badge: '接続なし', text: OFFLINE_TEXT, action: { kind: 'retry', label: 'もう一度試す' } };
   if (code === 'not_found') return { state: 'unavailable', badge: '利用不可', text: NOT_FOUND_TEXT, action: null };
-  return { state: 'unavailable', badge: '利用不可', text: `方式を確かめられませんでした。${error instanceof ApiError ? error.message : ''}`.trim(), action: null };
+  const head = `方式を確かめられませんでした。${message}`.trim();
+  if (code === 'invalid_response' || code === 'invalid_request') return { state: 'failed', badge: '失敗', solid: true, text: `${head}\n入力欄の指示を変えて、もう一度開いてください。`, action: null };
+  return { state: 'failed-retry', badge: '失敗', solid: true, text: head, action: { kind: 'retry', label: 'もう一度試す' } };
 }
 
 // ---------------------------------------------------------------- シートの描画
@@ -118,14 +140,15 @@ function el(tag, props = {}, ...children) {
  * @param {object} deps
  * @param {{genPlan?: Function}} deps.api
  * @param {() => boolean} deps.isDevice サーバーの無い版（端末内モック）か
- * @param {(text: string) => void} deps.toInput 入力欄へ戻る（空のときだけ指示を入れ、フォーカスする。送らない）
+ * @param {(text: string) => void} deps.toInput 入力欄へ戻る（text があり入力欄が空のときだけ指示を入れ、フォーカスする。送らない）
  */
 export function createGenSheet({ api, isDevice, toInput }) {
   const root = $('gen');
-  let seq = 0; // 要求の番号。閉じた後・指示が変わった後に届いた古い応答を捨てる
+  const requests = latestOnly(); // 閉じた後・指示が変わった後に届いた古い応答を捨てる
   let abort = null;
   let target = null;
   let action = null;
+  let fromNote = false; // 文脈リンクから開いた（その指示はすでに入力欄に送られて「変更なし」になっている）
 
   function setAction(next) {
     action = next;
@@ -146,6 +169,8 @@ export function createGenSheet({ api, isDevice, toInput }) {
     const loading = state === 'loading';
     if (loading) decision.setAttribute('aria-busy', 'true'); else decision.removeAttribute('aria-busy');
     decision.hidden = !(loading || view);
+    $('gen-next').hidden = !view?.next;
+    $('gen-next').textContent = view?.next ?? '';
     $('gen-degraded').hidden = !view?.degraded;
     $('gen-degraded').textContent = view?.degraded ?? '';
     $('gen-method').hidden = !view;
@@ -164,25 +189,26 @@ export function createGenSheet({ api, isDevice, toInput }) {
     $('gen-method-list').replaceChildren(...(view?.methods ?? []).map((m) => el('li', {}, el('b', {}, m.label), el('span', {}, m.status))));
     const status = $('gen-status');
     status.hidden = !notice;
-    status.replaceChildren(...(notice ? [notice.badge ? el('span', { class: 'badge' }, notice.badge) : '', notice.text].filter(Boolean) : []));
+    status.setAttribute('role', /^(failed|offline|unavailable)/.test(state) ? 'alert' : 'status');
+    status.replaceChildren(...(notice ? [notice.badge ? el('span', { class: notice.solid ? 'badge solid' : 'badge' }, notice.badge) : '', notice.text].filter(Boolean) : []));
     $('gen-foot').hidden = !view?.foot;
     $('gen-foot').textContent = view?.foot ?? '';
     setAction(notice?.action ?? view?.action ?? null);
   }
 
   async function load() {
-    const id = ++seq;
+    const id = requests.begin();
     abort?.abort();
     abort = new AbortController();
     paint({ state: 'loading' });
     try {
       const plan = readPlan(await api.genPlan({ prompt: target.prompt, hasImage: target.hasImage }, abort.signal));
-      if (id !== seq) return;
+      if (!requests.isLatest(id)) return;
       if (!plan) throw new ApiError('invalid_response', '応答の形が想定と違います。');
       const view = planView(plan);
       paint({ state: view.state, view });
     } catch (error) {
-      if (id !== seq || (error instanceof ApiError && error.code === 'cancelled')) return;
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       const failure = failureView(error);
       paint({ state: failure.state, notice: failure });
     }
@@ -191,8 +217,10 @@ export function createGenSheet({ api, isDevice, toInput }) {
   function open(source) {
     if (isDevice() || typeof api.genPlan !== 'function') return;
     target = pickTarget(source);
-    seq++; // 前の指示への応答は捨てる
+    requests.invalidate(); // 前の指示への応答は捨てる
     abort?.abort();
+    fromNote = source?.from === 'note';
+    $('gen-methods').open = false;
     if (target) {
       paint({ state: 'loading' });
     } else {
@@ -204,11 +232,12 @@ export function createGenSheet({ api, isDevice, toInput }) {
   }
 
   $('close-gen').addEventListener('click', () => root.close());
-  root.addEventListener('close', () => { seq++; abort?.abort(); });
+  root.addEventListener('close', () => { requests.invalidate(); abort?.abort(); });
   $('gen-alt').addEventListener('click', () => {
     if (action?.kind === 'retry') { load(); return; }
-    if (action?.kind !== 'input') return;
-    const text = target?.prompt ?? '';
+    if (action?.kind !== 'input' && action?.kind !== 'focus') return;
+    // 文脈リンクから開いたときは、その指示がすでに「変更なし」になっているので入力欄には入れず、フォーカスだけ移す。
+    const text = action.kind === 'input' && !fromNote ? target?.prompt ?? '' : '';
     root.close();
     toInput(text);
   });

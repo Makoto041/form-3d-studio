@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { loadKernel } from '../shared/kernel.js';
 import { checkMesh } from '../shared/mesh/check.js';
 import { HEAVY_OPERATIONS, MIN_MEAN_THICKNESS, applyOperations, assetReport, validateOperations } from '../shared/mesh/asset.js';
-import { FILL_WARN_PERCENT, HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from '../shared/mesh/repair.js';
+import { FILL_WARN_PERCENT, FILL_WORK_LIMIT, HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from '../shared/mesh/repair.js';
+import { triangulatePolygon } from '../shared/mesh/polygon.js';
 import { DRILL_MIN_DEPTH, acceptedAsSolid, contactArea, drillHole, flattenBase } from '../shared/mesh/solid.js';
 import { blobMesh } from '../server/gen/mock.js';
 import { startTestApp } from './helpers.js';
@@ -70,9 +71,10 @@ test('修復 holes: 単純な輪の穴を塞ぐ。長い縁（開いた形）と
   assert.ok(check.boundaryEdges > 0 && !check.watertight);
   assert.deepEqual(suggestRepair(check), { needed: ['holes'], optional: [], notes: [] });
   const { mesh, detail } = repairMesh(open, { steps: ['holes'] });
-  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.largestFilled, detail.skippedLong, detail.after.watertight], [2, 5, 4, 0, true]);
+  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.largestFilled, detail.skippedLong, detail.after.watertight], [2, 3, 4, 0, true]);
   near(checkMesh(mesh).volume, 8, 1e-9, '平らな穴を塞いでも体積は変わらない');
-  assert.equal(mesh.v.length, 9, '四角い穴の中心に頂点を 1 つ足す');
+  assert.equal(mesh.v.length, 8, '頂点は足さない（四角い穴は 2 枚、三角の穴は 1 枚の三角形で塞ぐ）');
+  assert.deepEqual([detail.skippedShape, detail.filledByCentre, detail.filledCurved], [0, 0, 0]);
   // 縁の長さの上限より長い穴は塞がない（器の口を塞いで別の形にしない）
   const limited = repairMesh(open, { steps: ['holes'], holeEdges: 3 });
   assert.deepEqual([limited.detail.filledHoles, limited.detail.skippedLong, limited.detail.after.watertight], [1, 1, false]);
@@ -464,4 +466,187 @@ test('F2 の残り: 平坦化で切り落とす体積がほぼ 0 なら断る（
   const cut = flattenBase(box, 2);
   near(cut.detail.removedVolume, 200, 1e-3);
   assert.equal(cut.check.watertight, true);
+});
+
+// ---------------------------------------------------------------- Codex の指摘（PR #8、holes の塞ぎ方）の回帰テスト
+
+/** 高さ h の柱。outline は断面（反時計回り）、cap は断面を分けた三角形（反時計回り）。open なら上端の面を付けない。 */
+const prismMesh = (outline, cap, h, { open = false } = {}) => {
+  const n = outline.length;
+  const v = [...outline.map(([x, y]) => [x, y, 0]), ...outline.map(([x, y]) => [x, y, h])];
+  const f = cap.map(([a, b, c]) => [a, c, b]);
+  if (!open) f.push(...cap.map((t) => t.map((i) => i + n)));
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    f.push([i, j, j + n], [i, j + n, i + n]);
+  }
+  return { v, f };
+};
+// 30 × 30mm の U 字（幅 10 × 深さ 20mm の切欠き）。面積 900 - 200 = 700
+const U_OUTLINE = [[0, 0], [30, 0], [30, 30], [20, 30], [20, 10], [10, 10], [10, 30], [0, 30]];
+const U_CAP = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [0, 4, 5], [0, 5, 7], [5, 6, 7]];
+const insidePolygon = (outline, [x, y]) => {
+  let inside = false;
+  for (let i = 0, j = outline.length - 1; i < outline.length; j = i++) {
+    const [xi, yi] = outline[i];
+    const [xj, yj] = outline[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+/** 半径 r の UV 球（閉じていて、面は外向き）。 */
+const sphereMesh = (around, rings, r) => {
+  const v = [[0, 0, -r]];
+  for (let j = 1; j < rings; j++) {
+    for (let i = 0; i < around; i++) {
+      const phi = (Math.PI * j) / rings;
+      const theta = (2 * Math.PI * i) / around;
+      v.push([r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), -r * Math.cos(phi)]);
+    }
+  }
+  v.push([0, 0, r]);
+  const top = v.length - 1;
+  const ring = (j, i) => 1 + (j - 1) * around + (i % around);
+  const f = [];
+  for (let i = 0; i < around; i++) {
+    f.push([0, ring(1, i + 1), ring(1, i)]);
+    for (let j = 1; j < rings - 1; j++) f.push([ring(j, i), ring(j, i + 1), ring(j + 1, i + 1)], [ring(j, i), ring(j + 1, i + 1), ring(j + 1, i)]);
+    f.push([ring(rings - 1, i), ring(rings - 1, i + 1), top]);
+  }
+  return { v, f };
+};
+const faceNormal = (v, [a, b, c]) => vecCross(vecSub(v[b], v[a]), vecSub(v[c], v[a]));
+const vecSub = (p, q) => [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+const vecCross = (p, q) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+
+test('Codex P1: 凹んだ穴（U 字の柱の上端）を、裏返った面・はみ出した面を作らずに塞ぐ', () => {
+  // 指摘の再現: 以前は頂点の重心への扇で塞ぎ、蓋の 8 枚のうち 3 枚が逆向き（面積の絶対値の合計 975 > 700）なのに level 'ok' だった
+  const H = 200;
+  const open = prismMesh(U_OUTLINE, U_CAP, H, { open: true });
+  assert.equal(checkMesh(prismMesh(U_OUTLINE, U_CAP, H)).volume, 700 * H, '元の柱');
+  const { mesh, detail } = repairMesh(open, { steps: ['orient', 'holes'] });
+  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.skippedShape, detail.filledByCentre, detail.filledCurved], [1, 6, 0, 0, 0]);
+  assert.equal(mesh.v.length, 16, '頂点は足さない');
+  const lid = mesh.f.filter((t) => t.every((i) => mesh.v[i][2] === H));
+  assert.equal(lid.length, 6);
+  let signed = 0;
+  for (const t of lid) {
+    const nz = faceNormal(mesh.v, t)[2] / 2;
+    assert.ok(nz > 0, `蓋の三角形 ${t} が外向き（+z）でない: ${nz}`);
+    const centre = [0, 1].map((k) => (mesh.v[t[0]][k] + mesh.v[t[1]][k] + mesh.v[t[2]][k]) / 3);
+    assert.ok(insidePolygon(U_OUTLINE, centre), `蓋の三角形 ${t} が U 字の外にある`);
+    signed += nz;
+  }
+  near(signed, 700, 1e-9, '蓋の面積の合計（すべて正なので、重なりがあれば 700 を超える）');
+  near(detail.filledArea, 700, 1e-9, '塞いだ面積');
+  const check = checkMesh(mesh);
+  assert.deepEqual([check.watertight, check.misorientedEdges, check.nonManifoldEdges], [true, 0, 0]);
+  near(check.volume, 700 * H, 1e-6, '体積 = U 字の面積 × 高さ');
+  // 大きさを指定して書き出せる
+  const report = fullReport(open, [{ op: 'repair', steps: ['orient', 'holes'] }, { op: 'scale', axis: 'z', to: H }]);
+  assert.deepEqual([report.level, report.solid, report.exportable], ['ok', true, true]);
+  // 決定論的
+  assert.deepEqual(repairMesh(open, { steps: ['orient', 'holes'] }).mesh, mesh);
+});
+
+test('Codex P1: 曲面にあいた平らでない穴（球の一部を欠いたもの）は、射影で重ならず外向きの三角形で塞ぐ', () => {
+  const sphere = sphereMesh(48, 24, 20);
+  const whole = checkMesh(sphere).volume;
+  // 経度 ±30°・緯度 ±30° の範囲の面を外す。縁は 2 本の緯線と 2 本の経線で、平面から大きく外れる
+  const cut = {
+    v: sphere.v,
+    f: sphere.f.filter(([a, b, c]) => {
+      const m = [0, 1, 2].map((k) => (sphere.v[a][k] + sphere.v[b][k] + sphere.v[c][k]) / 3);
+      const theta = (Math.atan2(m[1], m[0]) * 180) / Math.PI;
+      const phi = (Math.acos(-m[2] / Math.hypot(...m)) * 180) / Math.PI;
+      return !(Math.abs(theta) < 30 && phi > 60 && phi < 120);
+    }),
+  };
+  assert.equal(sphere.f.length - cut.f.length, 128);
+  const { mesh, detail } = repairMesh(cut, { steps: ['holes'] });
+  assert.deepEqual([detail.filledHoles, detail.filledCurved, detail.skippedShape, detail.filledByCentre, detail.largestFilled], [1, 1, 0, 0, 32]);
+  assert.equal(mesh.v.length, new Set(cut.f.flat()).size, '頂点は足さない（外した面の内側の頂点は、使われないので捨てる）');
+  const added = mesh.f.slice(cut.f.length);
+  assert.equal(added.length, detail.addedFaces);
+  // 射影の向き（対称なので +x）で、どの三角形も正の向き（外向き）。面積の合計が輪郭の面積に一致する（重ならない）
+  let sum = 0;
+  for (const t of added) {
+    const nx = faceNormal(mesh.v, t)[0] / 2;
+    assert.ok(nx > 0, `塞いだ三角形 ${t} が外向きでない`);
+    sum += nx;
+  }
+  // 塞いだ面の外周（向きつきの辺のうち、逆向きの辺が無いもの）= 穴の縁
+  const edges = new Map();
+  for (const t of added) {
+    for (let k = 0; k < 3; k++) {
+      const [a, b] = [t[k], t[(k + 1) % 3]];
+      if (edges.has(`${b},${a}`)) edges.delete(`${b},${a}`);
+      else edges.set(`${a},${b}`, [a, b]);
+    }
+  }
+  assert.equal(edges.size, checkMesh(cut).boundaryEdges);
+  assert.equal(edges.size, 32);
+  // 輪郭の射影面積（+x 向き。外周の辺を、縁の頂点の重心と結んだ三角形の和）
+  const rim = [...new Set(added.flat())];
+  const centre = rim.reduce((acc, i) => acc.map((x, k) => x + mesh.v[i][k] / rim.length), [0, 0, 0]);
+  let outline = 0;
+  for (const [a, b] of edges.values()) outline += vecCross(vecSub(mesh.v[a], centre), vecSub(mesh.v[b], centre))[0] / 2;
+  near(sum, outline, 1e-9 * outline, '射影した面積の合計 = 輪郭の面積');
+  const check = checkMesh(mesh);
+  assert.deepEqual([check.watertight, check.nonManifoldEdges], [true, 0]);
+  assert.ok(check.volume < whole && check.volume > 0.95 * whole, `${check.volume} / ${whole}`);
+  const report = fullReport(cut, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'longest', to: 40 }]);
+  assert.deepEqual([report.solid, report.exportable], [true, true]);
+  assert.deepEqual(repairMesh(cut, { steps: ['holes'] }).mesh, mesh, '決定論的');
+});
+
+test('Codex P1: 形を壊さずに塞げると確かめられない輪郭（射影すると 8 の字）は塞がずに残し、書き出せない', () => {
+  // 8 の字の縁（交点では高さが違うので、立体としては交わらない）を持つ錐。以前は重心への扇で塞ぎ、40 枚のうち 13 枚が逆向きだった
+  const N = 40;
+  const v = [];
+  for (let k = 0; k < N; k++) {
+    const t = (2 * Math.PI * (k + 0.5)) / N;
+    const s = t < Math.PI ? 20 : 10; // 2 つの輪の大きさを変える（射影の向きが 1 つに決まる）
+    v.push([s * Math.sin(t), s * Math.sin(t) * Math.cos(t), 2 * Math.cos(t)]);
+  }
+  v.push([0, 0, 30]);
+  const cone = { v, f: Array.from({ length: N }, (_, k) => [k, (k + 1) % N, N]) };
+  assert.equal(checkMesh(cone).boundaryEdges, N);
+  const { mesh, detail } = repairMesh(cone, { steps: ['holes'] });
+  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.skippedShape, detail.skippedTangled, detail.after.boundaryEdges], [0, 0, 1, 0, N]);
+  assert.equal(mesh.f.length, cone.f.length, '面は足さない');
+  const report = fullReport(cone, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'longest', to: 40 }]);
+  assert.deepEqual([report.exportable, report.blocking], [false, ['open']]);
+});
+
+test('Codex P1: 1 枚の面を閉じる場合（耳切り法の対角線が既存の辺と重なる）は、星形と確かめて重心から塞ぐ', () => {
+  // 格子のシートの角は 1 枚の三角形だけ: 耳切り法で塞ぐと、その三角形と裏表に重なる面ができる（3 面が共有する辺）
+  const sheet = sheetMesh(0.02);
+  const { mesh, detail } = repairMesh(sheet, { steps: ['holes'] });
+  assert.deepEqual([detail.filledHoles, detail.filledByCentre, detail.addedFaces, detail.skippedShape], [1, 1, 40, 0]);
+  assert.equal(mesh.v.length, sheet.v.length + 1);
+  const check = checkMesh(mesh);
+  assert.deepEqual([check.watertight, check.nonManifoldEdges], [true, 0]);
+  // 星形でない（U 字の）シートは、重心から塞ぐと面がはみ出すので塞がない
+  const uSheet = { v: U_OUTLINE.map(([x, y]) => [x, y, 0]), f: U_CAP.map(([a, b, c]) => [a, b, c]) };
+  const kept = repairMesh(uSheet, { steps: ['holes'] });
+  assert.deepEqual([kept.detail.filledHoles, kept.detail.skippedShape, kept.detail.after.boundaryEdges], [0, 1, 8]);
+});
+
+test('Codex P1: 縁の長さの上限（HOLE_EDGES.max = 5,000 本）の輪郭も、耳切り法で塞げる（計算量の上限の内側）', () => {
+  // 5,000 角形の柱の上端を外す（底は 5,000 角形の扇。全体で 20,000 面）
+  const n = HOLE_EDGES.max;
+  const outline = Array.from({ length: n }, (_, i) => [50 * Math.cos((2 * Math.PI * i) / n), 50 * Math.sin((2 * Math.PI * i) / n)]);
+  const cap = Array.from({ length: n - 2 }, (_, i) => [0, i + 1, i + 2]);
+  const open = prismMesh(outline, cap, 10, { open: true });
+  const started = performance.now();
+  const { mesh, detail } = repairMesh(open, { steps: ['holes'], holeEdges: HOLE_EDGES.max });
+  const ms = performance.now() - started;
+  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.largestFilled, detail.skippedShape], [1, n - 2, n, 0]);
+  assert.equal(checkMesh(mesh).watertight, true);
+  near(checkMesh(mesh).volume, checkMesh(prismMesh(outline, cap, 10)).volume, 1e-6);
+  assert.ok(ms < 10_000, `${ms} ms`);
+  // 計算量の上限を超える輪郭は分けない（理由を返す。回数で数えるので決定論的）
+  assert.deepEqual(triangulatePolygon(outline.map(([x, y]) => [x, y, 0]), { budget: 1000 }).error, '計算量の上限を超えました');
+  assert.ok(FILL_WORK_LIMIT >= 4 * n * n, '5,000 角形を数個は分けられる');
 });

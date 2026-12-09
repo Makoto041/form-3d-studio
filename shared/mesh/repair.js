@@ -7,12 +7,22 @@
 //            （外側の塊は外向き、空洞は内向き。深さは検査と同じ meshShells で求める）。
 //            閉じていない間は深さを求められないので、全体の体積が負なら全体を反転するだけにし、holes で閉じたあとで
 //            塊ごとの判定をやり直す（orient と holes を両方選んだとき）。
-//   holes  … 単純な輪になった縁（穴）を、三角形で塞ぐ。塞いだ面積（表面積に対する割合）を返す
+//   holes  … 単純な輪になった縁（穴）を三角形で塞ぐ。塞いだ面積（表面積に対する割合）を返す。形を壊さないと確かめられた穴だけを塞ぐ:
+//            1. 輪郭を最もよく合う平面（Newell 法の法線。射影した面積が最大になる向き）へ射影し、射影した輪郭が単純（自己交差・
+//               接触・折り返しが無い）なら、耳切り法で分ける（polygon.js。新しい頂点を足さない）。単純な多角形の耳切りなので、
+//               三角形は射影の上で重ならず、すべて周囲の面と合う向きになる（面積の合計でも確かめ直す）。
+//            2. 1 の分け方が、すでにメッシュの辺である対角線を使う場合（1 枚の面を袋のように閉じると、既存の面と裏表に重なる面ができる）は、
+//               代わりに輪郭の重心から扇形に塞ぐ。ただし扇のどの三角形も射影で正の向き（輪郭が重心から見て星形）の場合だけ。filledByCentre に数える。
+//            確かめられない穴（射影すると自己交差する 8 の字の輪郭・面積の無い輪郭・計算量の上限 FILL_WORK_LIMIT を超えた輪郭、
+//            2 で星形でない輪郭）は塞がずに残し、skippedShape に数える（メッシュは開いたままなので、検査で書き出し不可になる）。
+//            平らでない輪郭（曲面にあいた穴。平面からのずれが輪郭の大きさの FACE_FLATNESS を超えるもの）も、同じ確かめができれば塞ぎ、
+//            filledCurved に数える。
 // 直せないもの（そのまま残り、検査で「問題」として出る）:
 //   3 面以上が共有する辺、一直線につぶれた面、縁が枝分かれした穴、自己交差、薄すぎる壁。
 // 注意:
 //   - debris は、空洞の内側の面（別の塊）も取り除く。中空の形は中実になる。
-//   - holes は縁の頂点の重心へ向けて扇形に塞ぐ。平らでない大きな穴では、塞いだ面が形と交差することがある（未検証）。
+//   - holes で塞いだ面は、射影の上では重ならないが、立体としては形のほかの部分と交差することがある（自己交差は未検証）。
+//     平らでない穴では、塞いだ面は輪郭の頂点（2 では重心も）を結んだ三角形で、元の曲面を再現するものではない。
 //     器の口のような「開いた形」を塞がないよう、縁の長さ（辺の数）に上限を置く。ただし低ポリの器の口や 1 枚の面（シート）は
 //     縁が短いので上限では止まらない。塞いだ面積が表面積の FILL_WARN_PERCENT % を超えたら、検査（asset.js）が注意を出し、
 //     提案（suggestRepair）では holes を「任意」に回す（「穴」ではなく「開いた形」の可能性がある）。
@@ -21,6 +31,8 @@
 
 import { vec } from '../geometry/inspect.js';
 import { checkMesh, meshShells } from './check.js';
+import { FACE_FLATNESS } from './formats.js';
+import { triangulatePolygon } from './polygon.js';
 
 const { sub, cross, dot } = vec;
 
@@ -33,6 +45,13 @@ export const HOLE_EDGES = Object.freeze({ min: 3, max: 5000, default: 200 });
  * 本物の穴（読み込みで欠けた数枚の面など）は表面積のごく一部で、器の口・シートを塞ぐと数十 % 以上になる。
  */
 export const FILL_WARN_PERCENT = 5;
+/**
+ * 穴埋め 1 回（全部の穴の合計）で、輪郭の検査と耳切り法に使ってよい向きの判定の回数。
+ * 縁 5,000 本の輪郭 1 つで 2,500 万（円）〜1 億回（渦巻き）程度（実測、0.1〜1 秒）。耳切り法は最悪で頂点数の 3 乗に比例し、
+ * 長い輪郭が多い入力では合計も膨らむので、回数（時間ではない。結果は決定論的）で打ち切り、残りの穴は塞がずに
+ * skippedShape に数える。この上限を使い切るまでの時間は、実測で約 2 秒。
+ */
+export const FILL_WORK_LIMIT = 200_000_000;
 
 const brief = (mesh) => {
   const c = checkMesh(mesh);
@@ -272,6 +291,53 @@ function orient(mesh) {
   };
 }
 
+/**
+ * 耳切り法の結果を、別の計算で確かめ直す: どの三角形も射影した面積が正（輪郭と同じ向き）で、その合計が輪郭の面積（Newell 法）に
+ * 一致すること。重ならないことの主な根拠は「単純な多角形を耳切り法で分けた」ことで、これは数値の取り違えを拾うための確かめ直し。
+ */
+function coversOnce(points, { triangles, normal: u }) {
+  const area = (a, b, c) => dot(cross(sub(b, a), sub(c, a)), u) / 2;
+  let outline = 0;
+  for (let i = 1; i + 1 < points.length; i++) outline += area(points[0], points[i], points[i + 1]);
+  let sum = 0;
+  let scale = 0;
+  for (const [p, q, r] of triangles) {
+    const value = area(points[p], points[q], points[r]);
+    if (!(value > 0)) return false;
+    sum += value;
+    scale += Math.abs(value);
+  }
+  return outline > 0 && Math.abs(sum - outline) <= 1e-8 * scale;
+}
+
+/** 塞いだ三角形の辺のうち、輪郭の辺（隣り合う角）以外が、どれもメッシュに無い辺であること（耳切り法の結果を確かめ直す）。 */
+function newEdgesOnly(triangles, edgeOf) {
+  const n = triangles.length + 2;
+  for (const t of triangles) {
+    for (let k = 0; k < 3; k++) {
+      const p = t[k];
+      const q = t[(k + 1) % 3];
+      if ((p + 1) % n !== q && (q + 1) % n !== p && edgeOf(p, q)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 輪郭の頂点の重心が、射影した輪郭を星形に見る位置にあれば、その位置を返す（扇形のどの三角形も、射影で厳密に正の向き）。
+ * 前提: 射影した輪郭が単純であること（triangulatePolygon が確かめ済み）。単純な輪郭のまわりの回転数は 0 か 1 なので、
+ * 扇形の三角形がすべて正の向きなら、重心は輪郭の内側にあり、三角形は重ならない。
+ */
+function centreIfStar(points, { normal: u, size }) {
+  const centre = [0, 0, 0];
+  for (const p of points) for (let k = 0; k < 3; k++) centre[k] += p[k] / points.length;
+  for (let k = 0; k < points.length; k++) {
+    const twice = dot(cross(sub(points[k], centre), sub(points[(k + 1) % points.length], centre)), u);
+    if (!(twice > 1e-12 * size * size)) return null;
+  }
+  return centre;
+}
+
 const triangleArea = (v, [a, b, c]) => {
   const n = cross(sub(v[b], v[a]), sub(v[c], v[a]));
   return Math.hypot(n[0], n[1], n[2]) / 2;
@@ -301,7 +367,8 @@ function holes(mesh, maxEdges) {
   const v = mesh.v.slice();
   const f = mesh.f.slice();
   const used = new Set();
-  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, largestFilled: 0 };
+  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, skippedShape: 0, filledCurved: 0, filledByCentre: 0, largestFilled: 0 };
+  const work = { left: FILL_WORK_LIMIT };
   const firstAdded = f.length;
   for (const [start, first] of starts) {
     if (used.has(start * V + first)) continue;
@@ -319,18 +386,29 @@ function holes(mesh, maxEdges) {
     if (!simple) { result.skippedTangled += 1; continue; }
     if (loop.length < 3) { result.skippedTangled += 1; continue; }
     if (loop.length > maxEdges) { result.skippedLong += 1; continue; }
-    // 既存の面は縁を loop[i] → loop[i+1] の向きにたどる。塞ぐ面は逆向きにたどらせる。
-    if (loop.length === 3) {
-      f.push([loop[0], loop[2], loop[1]]);
-      result.addedFaces += 1;
+    // 既存の面は縁を loop[i] → loop[i+1] の向きにたどる。塞ぐ面は逆向きにたどらせる（逆順の輪郭を、その並びの向きで分ける）。
+    const ring = loop.slice().reverse();
+    const points = ring.map((i) => v[i]);
+    const split = triangulatePolygon(points, { budget: work.left });
+    work.left -= split.work;
+    if (split.error) { result.skippedShape += 1; continue; } // 射影すると単純でない・面積が無い・計算量の上限
+    // すでにメッシュの辺である対角線を使う分け方は採らない（既存の面と裏表に重なる面ができ、3 面が共有する辺になる）
+    const edgeOf = (p, q) => count.has(ring[p] < ring[q] ? ring[p] * V + ring[q] : ring[q] * V + ring[p]);
+    if (newEdgesOnly(split.triangles, edgeOf) && coversOnce(points, split)) {
+      for (const [p, q, r] of split.triangles) f.push([ring[p], ring[q], ring[r]]);
+      result.addedFaces += split.triangles.length;
     } else {
-      const centre = [0, 0, 0];
-      for (const i of loop) for (let k = 0; k < 3; k++) centre[k] += v[i][k] / loop.length;
+      // 代わりに、輪郭の重心から扇形に塞ぐ。輪郭は単純だと確かめてあるので、扇のどの三角形も射影で正の向きなら
+      // 輪郭は重心から見て星形で、三角形は重ならない。確かめられなければ塞がない。
+      const centre = centreIfStar(points, split);
+      if (!centre) { result.skippedShape += 1; continue; }
       const c = v.length;
       v.push(centre);
-      for (let i = 0; i < loop.length; i++) f.push([loop[(i + 1) % loop.length], loop[i], c]);
-      result.addedFaces += loop.length;
+      for (let k = 0; k < ring.length; k++) f.push([ring[k], ring[(k + 1) % ring.length], c]);
+      result.addedFaces += ring.length;
+      result.filledByCentre += 1;
     }
+    if (split.deviation > FACE_FLATNESS) result.filledCurved += 1;
     result.filledHoles += 1;
     result.largestFilled = Math.max(result.largestFilled, loop.length);
   }

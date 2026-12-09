@@ -40,8 +40,9 @@ after(async () => {
 });
 
 /** 画面を開き、/api/gen/* へのすべての要求を記録する。 */
-async function openApp(url, viewport = null) {
-  const context = await browser.newContext(viewport ? { ...iphone, viewport, screen: viewport } : iphone);
+async function openApp(url, viewport = null, setup = null) {
+  const context = await browser.newContext({ ...(viewport ? { ...iphone, viewport, screen: viewport } : iphone), ...(setup ? { serviceWorkers: 'block' } : {}) });
+  if (setup) await setup(context); // 読み込み前に仕込む（WebGL なし・カーネル読み込み失敗など）
   const page = await context.newPage();
   const problems = [];
   const genRequests = [];
@@ -138,9 +139,11 @@ test('2. 文脈の入口: 「変更なし」の後に「方式を見る」→ �
       assert.equal(await page.locator('#gen-foot').innerText(), '方式の判定は、決まった規則による模擬です（AI は使っていません）。');
       assert.equal(await page.locator('#gen-desc').innerText(), '決まった形を返す模擬の方式です。指示の内容は形に反映されません。');
       assert.equal(await page.locator('#gen-next').innerText(), 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。');
-      assert.equal(await page.locator('#gen-alt').innerText(), '入力欄へ');
+      assert.equal(await page.locator('#gen-alt').isVisible(), false, '操作は #gen-run の 1 つだけ');
       assert.equal(await page.locator('#gen-decision').getAttribute('aria-live'), 'polite');
-      assert.equal(await page.locator('#gen-run').count(), 0, '生成の操作はこの段階では出さない');
+      assert.equal(await page.locator('#gen-run').innerText(), '模擬の形を表示');
+      assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), null);
+      assert.equal(genRequests.filter((r) => r.pathname === '/api/gen/jobs').length, 0, '押すまで jobs は 0 件');
       assert.equal(await page.locator('#gen-offers').isVisible(), false);
       assert.equal(await page.locator('#gen-methods').evaluate((el) => el.open), false);
       assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-title');
@@ -148,10 +151,9 @@ test('2. 文脈の入口: 「変更なし」の後に「方式を見る」→ �
       await page.locator('#gen-methods summary').tap();
       assert.ok((await page.locator('#gen-method-list li').allInnerTexts()).some((text) => text.includes('使える・模擬')));
       await checkSheet(page, `2 mock ${viewport ? '320' : '390'}`);
-      // 「入力欄へ」: 文脈リンクから開いたときは、その指示を入力欄に入れず、フォーカスだけ移す
-      await page.locator('#gen-alt').tap();
+      // 閉じても jobs は呼ばれず、入力欄にも指示は入らない（文脈リンクから開いたときは、その指示がすでに「変更なし」になっている）
+      await page.locator('#close-gen').tap();
       assert.equal(await page.locator('#gen').evaluate((el) => el.open), false);
-      assert.equal(await page.evaluate(() => document.activeElement.id), 'prompt');
       assert.equal(await page.inputValue('#prompt'), '');
       // 閉じても設計は変わらず、jobs は一度も呼ばれない
       assert.equal(JSON.stringify((await page.evaluate(() => window.__form.state())).spec), specBefore);
@@ -183,7 +185,7 @@ test('4. メニューの入口: 入力欄の指示が精密設計と判定され
     assert.equal(await page.locator('#gen-method-name').innerText(), '精密設計');
     assert.equal(await page.locator('#gen-method-mock').isVisible(), false);
     assert.match(await page.locator('#gen-target').innerText(), /入力欄の指示/);
-    assert.equal(await page.locator('#gen-run').count(), 0);
+    assert.equal(await page.locator('#gen-run').isVisible(), false);
     await checkSheet(page, '4 precision');
     await page.keyboard.press('Escape'); // Tab で動いたフォーカスはそのままシートを閉じられる
     assert.equal(await page.locator('#gen').evaluate((el) => el.open), false);
@@ -251,7 +253,8 @@ test('5. 有料の方式は起動できない: 行の中に押せる要素は 0�
       const texts = await rows.allInnerTexts();
       assert.match(texts[0], /有料 A[\s\S]*有料[\s\S]*外部へ送信[\s\S]*見積もり \$0\.40[\s\S]*毎回の承認が必要なため、この画面からは使えません。/);
       assert.match(texts[1], /利用不可: 今月の予算の残り（\$0\.10）を超えます。/);
-      assert.equal(await page.locator('#gen-run').count(), 0);
+      // 起動できるのは、無料で形を返す「模擬」の 1 つだけ（有料の行は押せる要素を持たない）
+      assert.equal(await page.locator('#gen-run').innerText(), '模擬の形を表示');
       // 行を押しても何も起きない
       await rows.first().click();
       await page.locator('#gen-methods summary').tap();
@@ -371,7 +374,7 @@ test('7. 自由造形を切った環境: 精密設計に倒れたことと理由
     assert.equal(await page.locator('#gen-method-mock').isVisible(), false);
     assert.ok((await page.locator('#gen-reasons li').allInnerTexts()).some((t) => t.includes('この環境では自由造形の方式を使えない')));
     assert.equal(await page.locator('#gen-degraded').isVisible(), true);
-    assert.equal(await page.locator('#gen-run').count(), 0);
+    assert.equal(await page.locator('#gen-run').isVisible(), false);
     assert.equal(await page.locator('#gen-alt').innerText(), '入力欄へ戻る');
     assert.equal(await page.locator('#gen-cost').isVisible(), false, '精密設計に倒れたときは費用なしと書かない');
     assert.match(await page.locator('#gen-next').innerText(), /^いまは精密設計で作れます。/);
@@ -396,4 +399,523 @@ test('8. 静的版（サーバーなし）: メニューの入口は出ず、説
     assert.deepEqual(genRequests, []);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- PR-B: 模擬の形の生成と結果の表示
+
+const jobsOf = (genRequests) => genRequests.filter((r) => r.pathname === '/api/gen/jobs');
+const design = (page) => page.evaluate(() => ({ state: window.__form.state(), draft: localStorage.getItem('form-studio-draft-v2'), keys: Object.keys(localStorage).sort() }));
+const SERVER_BUSY = { status: 429, contentType: 'application/json', body: JSON.stringify({ error: { code: 'busy', message: '前の生成が終わっていません。少し待ってください。' } }) };
+
+/** 「猫の置物を作って」を送り、文脈リンクから提案（mock）を開く。 */
+async function openMock(page) {
+  await say(page, '猫の置物を作って');
+  await page.locator('#note-action').tap();
+  await page.waitForSelector('#gen[data-state=mock]');
+}
+
+test('3. 結果を表示して設計に戻る: 設計・下書き・undo は不変、保存・書き出し・編集は出ず、jobs の本体は 3 項目だけ', async () => {
+  for (const viewport of [null, SMALL]) {
+    const { context, page, problems, genRequests } = await openApp(server.url, viewport);
+    try {
+      await openMock(page);
+      await page.waitForTimeout(700); // 下書きの保存を待つ
+      const specLine = await page.locator('#spec-line').innerText();
+      const before = await design(page);
+      const stageBefore = await page.locator('#stage').boundingBox();
+      const designProbe = await page.evaluate(() => window.__form.probe());
+      assert.equal(jobsOf(genRequests).length, 0);
+      await checkSheet(page, `3 mock ${viewport ? '320' : '390'}`);
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+      assert.equal(await page.locator('#gen').evaluate((el) => el.open), false, '結果の表示に入るとシートは閉じる');
+      for (const id of ['composer', 'open-details', 'open-output', 'open-collection', 'open-menu', 'studio', 'work-name', 'spec-line', 'quality-note', 'note-action']) {
+        assert.equal(await page.locator(`#${id}`).isVisible(), false, `${id} は結果の表示中は隠れる`);
+      }
+      for (const id of ['gen-dock', 'gen-back', 'gen-detail', 'gen-badge', 'gen-dims', 'reset-view', ...(viewport ? [] : ['open-preview'])]) assert.equal(await page.locator(`#${id}`).isVisible(), true, `${id} は出る`);
+      assert.equal(await page.locator('#gen-badge').innerText(), '模擬');
+      assert.equal(await page.locator('#gen-dims').innerText(), '大きさ未指定（単位なし）');
+      // 背の低い画面（既定の 390×664）は短い副題、320×568 は副題なし。長い副題は 3h で確かめる
+      if (viewport) assert.equal(await page.locator('#gen-subtitle').isVisible(), false);
+      else assert.match(await page.locator('#gen-subtitle').innerText(), /^指示は形に反映されていません$/);
+      assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません · 大きさ未指定');
+      assert.match(await page.locator('#gen-note').innerText(), /模擬[\s\S]*指示は形に反映されません/);
+      assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。保存・書き出しはできません）');
+      assert.match(await page.locator('#view').getAttribute('aria-label'), /^模擬の形です。/);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'view');
+      assert.equal(await page.evaluate(() => /\d\s*mm/.test(document.getElementById('stage').innerText)), false, '大きさ未指定の形に mm を出さない');
+      // 塗りのボタンは設計に戻るだけ。押せる要素は 44px 以上・横にはみ出さない
+      const small = await page.evaluate(() => [...document.querySelectorAll('#gen-dock button')].filter((el) => el.getClientRects().length).map((el) => ({ id: el.id, box: el.getBoundingClientRect() })).filter(({ box }) => box.width < 43.5 || box.height < 43.5).map(({ id, box }) => `${id} ${Math.round(box.width)}x${Math.round(box.height)}`));
+      assert.deepEqual(small, []);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+      assert.equal(await page.locator('#gen-dock .primary').count(), 1);
+      // ステージの大きさは変わらず、実メッシュが描かれている
+      const stageDuring = await page.locator('#stage').boundingBox();
+      assert.deepEqual([stageDuring.width, stageDuring.height], [stageBefore.width, stageBefore.height]);
+      const shown = await page.evaluate(() => window.__form.probe());
+      assert.ok(shown.coverage > 0.02 && shown.triangles > 0, `模擬の形が描かれている（面積 ${shown.coverage}）`);
+      assert.notEqual(shown.checksum, designProbe.checksum);
+      // 設計・下書き・undo・版は、押す前と同じ
+      await page.waitForTimeout(700);
+      const during = await design(page);
+      assert.equal(JSON.stringify(during.state.spec), JSON.stringify(before.state.spec));
+      assert.equal(during.draft, before.draft);
+      assert.deepEqual(during.keys, before.keys);
+      assert.equal(during.state.undoCount, before.state.undoCount);
+      assert.equal(during.state.redoCount, before.state.redoCount);
+      assert.equal(during.state.versions, before.state.versions);
+      assert.equal(during.state.technical, before.state.technical, '技術表示の設定は変えない（描画だけ一時的に切る）');
+      assert.equal(during.state.mode, 'studio');
+      // jobs の要求: 3 項目だけ。image・approval は無い
+      const jobs = jobsOf(genRequests);
+      assert.equal(jobs.length, 1);
+      const body = JSON.parse(jobs[0].body);
+      assert.deepEqual(Object.keys(body).sort(), ['idempotencyKey', 'prompt', 'providerId']);
+      assert.equal(body.providerId, 'mock-creative');
+      assert.ok(!/image|approval/.test(jobs[0].body));
+      assert.deepEqual(genRequests.map((r) => `${r.method} ${r.pathname.replace(/[0-9a-f-]{36}/, ':id')}`), ['POST /api/gen/plan', 'POST /api/gen/jobs', 'GET /api/gen/assets/:id/preview'], '書き出し（model.stl）や保存は呼ばない');
+      // 詳細
+      await page.locator('#gen-detail').tap();
+      await page.waitForSelector('#gen[data-state=result]');
+      const detail = await page.locator('#gen-detail-list').innerText();
+      assert.match(detail, /方式: 自由造形（模擬）/);
+      assert.match(detail, /大きさ: 未指定（単位なし）/);
+      assert.match(detail, /書き出し: できません（大きさ（mm）が決まっていません）/);
+      assert.doesNotMatch(detail, /指定してください/, 'この画面でできない操作の指示は出さない');
+      assert.match(detail, /未検証: /);
+      assert.match(detail, /三角形 [\d,]+ 個/);
+      assert.match(detail, /印刷できることを保証しません。/);
+      assert.equal(await page.locator('#gen-run').isVisible(), false);
+      await checkSheet(page, `3 result ${viewport ? '320' : '390'}`);
+      await page.locator('#close-gen').tap();
+      assert.equal(await page.locator('#app').getAttribute('data-gen'), 'result', '詳細を閉じても結果の表示のまま');
+      // 設計に戻る（ボタン）
+      await page.locator('#gen-back').tap();
+      assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+      assert.equal(await page.locator('#spec-line').innerText(), specLine);
+      assert.equal(await page.locator('#gen-dock').isVisible(), false);
+      for (const id of ['composer', 'open-details', 'open-output', 'open-collection', 'open-menu']) assert.equal(await page.locator(`#${id}`).isVisible(), true, `${id} が戻る`);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'note-action', '開いた要素へフォーカスが戻る');
+      assert.match(await page.locator('#toast').innerText().catch(() => ''), /設計に戻りました。模擬の形は作品に保存していません。/);
+      assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー');
+      const stageAfter = await page.locator('#stage').boundingBox();
+      assert.deepEqual([stageAfter.width, stageAfter.height], [stageBefore.width, stageBefore.height]);
+      const back = await page.evaluate(() => window.__form.probe());
+      assert.equal(back.checksum, designProbe.checksum, '設計のメッシュが元どおり描き直された');
+      const after = await design(page);
+      assert.equal(JSON.stringify(after.state.spec), JSON.stringify(before.state.spec));
+      assert.equal(after.draft, before.draft);
+      assert.equal(after.state.undoCount, before.state.undoCount);
+      // もう一度開くと「もう一度表示」。同じキーなので再生成しない（jobs は 1 件のまま）。Esc でも戻る
+      await page.locator('#note-action').tap();
+      await page.waitForSelector('#gen[data-state=mock]');
+      assert.equal(await page.locator('#gen-run').innerText(), 'もう一度表示');
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+      assert.equal(jobsOf(genRequests).length, 1);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#app').getAttribute('data-gen'), null, 'Esc で設計に戻る');
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'note-action');
+      assert.equal(JSON.stringify((await design(page)).state.spec), JSON.stringify(before.state.spec));
+      // 再読み込みすると設計の画面に戻り、結果は残らない
+      await page.locator('#note-action').tap();
+      await page.waitForSelector('#gen[data-state=mock]');
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+      await page.reload();
+      await page.waitForFunction(() => window.__form?.state().online === true);
+      assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  }
+});
+
+test('3b. 全画面: 結果の表示から全画面に入り、Esc はまず全画面だけを閉じ、次の Esc で設計に戻る', async () => {
+  const { context, page, problems } = await openApp(server.url);
+  try {
+    await openMock(page);
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.locator('#open-preview').tap();
+    await page.waitForFunction(() => window.__form.state().preview === true);
+    // 全画面の間も「模擬」が見える（見出しが隠れるので、寸法の行に添える）
+    assert.equal(await page.locator('#gen-dims .gen-dims-badge').isVisible(), true);
+    assert.equal(await page.locator('#gen-dims .gen-dims-badge').innerText(), '模擬');
+    assert.equal(await page.locator('#gen-dims').isVisible(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__form.state().preview === false);
+    assert.equal(await page.locator('#gen-dims .gen-dims-badge').isVisible(), false, '全画面でなければ、見出しの札だけ（重ねて出さない）');
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), 'result', '全画面だけを閉じる');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('6. 待機・失敗・利用不可の区別: running は押せない形、busy は同じキー、gen_failed は新しいキー、invalid_output は再試行なし、404 は利用不可', async () => {
+  const { context, page, problems, genRequests } = await openApp(server.url, SMALL);
+  try {
+    // running: 2 秒遅らせる。aria-disabled（disabled にはしない）で、押しても二重に送らない
+    await page.route('**/api/gen/jobs', async (route) => { await new Promise((resolve) => setTimeout(resolve, 2000)); await route.continue(); });
+    await openMock(page);
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=running]');
+    assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), 'true');
+    assert.equal(await page.locator('#gen-decision').getAttribute('aria-busy'), 'true', '待機中は #gen-decision も busy');
+    assert.equal(await page.locator('#gen-run').evaluate((el) => el.disabled), false);
+    assert.match(await page.locator('#gen-run').innerText(), /^模擬の形を作っています…/);
+    assert.equal(await page.locator('#gen-cancel').isVisible(), false, '10 秒までは「待つのをやめる」を出さない');
+    await page.locator('#gen-run').click({ force: true });
+    await checkSheet(page, '6 running');
+    await page.waitForSelector('#app[data-gen=result]');
+    assert.equal(jobsOf(genRequests).length, 1, '待機中の押し直しは送らない');
+    await page.locator('#gen-back').tap();
+    await page.unroute('**/api/gen/jobs');
+
+    // busy（429）: failed-retry。もう一度で送る冪等キーは同じ
+    const keys = [];
+    await page.route('**/api/gen/jobs', async (route) => { keys.push(JSON.parse(route.request().postData()).idempotencyKey); if (keys.length === 1) await route.fulfill(SERVER_BUSY); else await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job: { status: 'failed', error: { code: 'gen_failed', message: '生成に失敗しました。' } } }) }); });
+    await say(page, 'ネコのぬいぐるみを作って');
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=failed-retry]');
+    assert.equal(await page.locator('#gen-status .badge.solid').innerText(), '失敗');
+    assert.match(await page.locator('#gen-status').innerText(), /前の生成が終わっていません。少し待ってから、もう一度押してください。/);
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
+    assert.equal(await page.locator('#gen-run').innerText(), 'もう一度');
+    assert.equal(await page.locator('#gen-run').isVisible(), true);
+    await checkSheet(page, '6 busy');
+    await page.locator('#gen-run').tap();
+    // gen_failed の job: failed-retry。2 回目の要求のキーは同じ（busy の再試行）。次の再試行は新しいキー
+    await page.waitForFunction(() => document.getElementById('gen-status').innerText.includes('生成に失敗しました。'));
+    assert.equal(keys[1], keys[0], 'busy の再試行は同じ冪等キー');
+    assert.equal(await genState(page), 'failed-retry');
+    await page.locator('#gen-run').tap();
+    await page.waitForTimeout(500);
+    assert.equal(keys.length, 3);
+    assert.notEqual(keys[2], keys[1], 'gen_failed の再試行は新しい冪等キー');
+    assert.match(keys[2], /^[A-Za-z0-9_-]{8,64}$/);
+    await page.unroute('**/api/gen/jobs');
+
+    // invalid_output: failed。再試行のボタンは出さず、方式の提案からやり直すよう案内する
+    await page.route('**/api/gen/jobs', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job: { status: 'failed', error: { code: 'invalid_output', message: '出力が不正です。' } } }) }));
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=failed]');
+    assert.equal(await page.locator('#gen-run').isVisible(), false);
+    assert.equal(await page.locator('#gen-alt').innerText(), '閉じる', '押せるものを残す（静かなボタン）');
+    assert.equal(await page.locator('#gen-alt').getAttribute('class'), 'quiet wide');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status', '消えた #gen-run からフォーカスが body に落ちない');
+    assert.match(await page.locator('#gen-status').innerText(), /失敗[\s\S]*方式の提案からやり直してください。/);
+    assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
+    await checkSheet(page, '6 failed');
+    await page.unroute('**/api/gen/jobs');
+
+    // jobs が 404: 利用不可（札と理由。再試行なし）
+    await page.route('**/api/gen/jobs', (route) => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: 'API が見つかりません。' } }) }));
+    await page.locator('#close-gen').tap();
+    await say(page, 'ウサギの置物を作って'); // 同じ指示では、直前の失敗（invalid_output）を覚えているため
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=unavailable]');
+    assert.match(await page.locator('#gen-status').innerText(), /利用不可[\s\S]*このサーバーでは模擬の形を作れません。/);
+    assert.doesNotMatch(await page.locator('#gen-status').innerText(), /生成方式の提案/, 'plan の 404 の文とは分ける');
+    assert.equal(await page.locator('#gen-run').isVisible(), false);
+    await checkSheet(page, '6 unavailable');
+    await page.unroute('**/api/gen/jobs');
+    // 失敗のどの段階でも、設計は変わらない・結果の表示には入らない
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+    assert.deepEqual(genRequests.filter((r) => /approval/.test(r.body ?? '') || /"image"/.test(r.body ?? '')), []);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|404|429/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('6b. 形のデータがおかしいときは描かずに失敗にする。10 秒を過ぎたら「待つのをやめる」', async () => {
+  const { context, page, problems } = await openApp(server.url, SMALL);
+  try {
+    await openMock(page);
+    // 面の添字が範囲外のメッシュ（サーバーの応答を書き換える）
+    await page.route('**/api/gen/assets/*/preview', async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.mesh.f[0] = [0, 1, data.mesh.v.length + 5];
+      await route.fulfill({ response, json: data });
+    });
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=failed]');
+    assert.match(await page.locator('#gen-status').innerText(), /形のデータが想定と違うため、表示しません。/);
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), null, '描かない');
+    assert.equal(await page.locator('#gen-run').isVisible(), false);
+    await page.unroute('**/api/gen/assets/*/preview');
+    await page.locator('#close-gen').tap();
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=failed]'); // 同じ指示・同じ方式の間は、失敗を覚えている
+    await page.locator('#close-gen').tap();
+    await say(page, 'ウサギの置物を作って');
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    // 待つのをやめる
+    await page.route('**/api/gen/jobs', async (route) => { await new Promise((resolve) => setTimeout(resolve, 14000)); await route.abort('failed').catch(() => {}); });
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=running]');
+    await page.waitForSelector('#gen-cancel', { state: 'visible', timeout: 13000 });
+    assert.match(await page.locator('#gen-run').innerText(), /（1\d 秒）/);
+    await checkSheet(page, '6b running 10s');
+    await page.locator('#gen-cancel').tap();
+    assert.equal(await genState(page), 'mock');
+    assert.match(await page.locator('#gen-status').innerText(), /サーバー側の処理は止まりません。/);
+    assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), null);
+    assert.match(await page.locator('#gen-status').innerText(), /もう一度押すと、続きの結果を受け取ります。/);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status', '消えた「待つのをやめる」からフォーカスが body に落ちない');
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|ABORTED/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+const jsonRoute = (status, body) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
+const stageHeight = async (page) => Math.round((await page.locator('#stage').boundingBox()).height * 10) / 10;
+
+test('6c. 同じキーの再試行で running が返る: 「まだ作っています」で同じキーを保つ。知らない code は出どころで分ける', async () => {
+  const { context, page, problems } = await openApp(server.url, SMALL);
+  try {
+    await openMock(page);
+    const keys = [];
+    let mode = 'busy';
+    await page.route('**/api/gen/jobs', async (route) => {
+      keys.push(JSON.parse(route.request().postData()).idempotencyKey);
+      if (mode === 'busy') return route.fulfill(SERVER_BUSY);
+      if (mode === 'running') return route.fulfill(jsonRoute(200, { job: { id: 'j-1', status: 'running' } }));
+      if (mode === 'weird-job') return route.fulfill(jsonRoute(200, { job: { status: 'failed', error: { code: 'weird_code', message: '知らない失敗' } } }));
+      if (mode === 'weird-http') return route.fulfill(jsonRoute(500, { error: { code: 'weird_code', message: '知らない失敗' } }));
+      return route.continue();
+    });
+    const press = async (next, count) => {
+      mode = next;
+      await page.locator('#gen-run').tap();
+      await page.waitForFunction((n) => document.getElementById('gen').dataset.state !== 'running' && n, count);
+      await page.waitForFunction(() => document.getElementById('gen').dataset.state !== 'running');
+    };
+    await press('busy', 1);
+    assert.equal(await genState(page), 'failed-retry');
+    // 同じキーの再試行で、処理中の job が返る → 再試行なしの失敗ではなく「待つ」扱い（同じキー・もう一度のボタン）
+    await press('running', 2);
+    assert.equal(keys[1], keys[0], 'running の再試行は同じ冪等キー');
+    assert.equal(await genState(page), 'failed-retry');
+    assert.match(await page.locator('#gen-status').innerText(), /まだ作っています。少し待ってから、もう一度押してください。/);
+    assert.equal(await page.locator('#gen-run').innerText(), 'もう一度');
+    // 失敗した job の知らない code → 次は新しいキー
+    await press('weird-job', 3);
+    assert.equal(keys[2], keys[1], 'running の次も同じキー');
+    assert.equal(await genState(page), 'failed-retry');
+    await press('weird-http', 4);
+    assert.notEqual(keys[3], keys[2], '失敗した job の知らない code は新しいキー');
+    // HTTP エラーの知らない code → 同じキー
+    assert.equal(await genState(page), 'failed-retry');
+    mode = 'real';
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    assert.equal(keys[4], keys[3], 'HTTP エラーの知らない code は同じキー');
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|429|500/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('3c. AI の返答待ちでシートを開いても、返答が成功でも失敗でも、終われば「模擬の形を表示」が出る', async () => {
+  for (const outcome of ['ok', 'fail']) {
+    const { context, page, problems } = await openApp(server.url, SMALL);
+    try {
+      await page.route('**/api/generate', async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (outcome === 'fail') await route.fulfill(jsonRoute(500, { error: { code: 'boom', message: '生成に失敗しました。' } }));
+        else await route.continue();
+      });
+      await page.fill('#prompt', '猫の置物を作って');
+      await page.click('#send');
+      await page.waitForFunction(() => window.__form.state().busy);
+      await openFromMenu(page);
+      await page.waitForSelector('#gen[data-state=busy-ai]');
+      assert.equal(await page.locator('#gen-run').isVisible(), false);
+      assert.match(await page.locator('#gen-status').innerText(), /AI の返答を待っています/);
+      await page.waitForSelector('#gen[data-state=mock]', { timeout: 10000 });
+      assert.equal(await page.locator('#gen-run').isVisible(), true, `返答が ${outcome} で終わったあとにボタンが出る`);
+      assert.equal(await page.locator('#gen-run').innerText(), '模擬の形を表示');
+      assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|500/.test(p)), []);
+    } finally { await context.close(); }
+  }
+});
+
+test('5d. decision が有料・模擬でないときは #gen-run を出さず、jobs も呼ばない', async () => {
+  for (const patch of [{ paid: true, estimatedUsd: 0.4 }, { mock: false }]) {
+    const { context, page, problems, genRequests } = await openApp(server.url, SMALL);
+    try {
+      await page.route('**/api/gen/plan', async (route) => {
+        const response = await route.fetch();
+        const data = await response.json();
+        Object.assign(data.route.decision, patch);
+        await route.fulfill({ response, json: data });
+      });
+      await page.fill('#prompt', '猫の置物を作って');
+      await openFromMenu(page);
+      await page.waitForFunction(() => !['loading', 'empty'].includes(document.getElementById('gen').dataset.state));
+      assert.equal(await page.locator('#gen-run').isVisible(), false, JSON.stringify(patch));
+      assert.deepEqual(jobsOf(genRequests), []);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  }
+});
+
+test('3d. 設計に戻ったとき設計の形がまだ無ければ、模擬の形をステージに残さない', async () => {
+  const { context, page } = await openApp(server.url, null, (ctx) => ctx.route('**/manifold.wasm', (route) => route.abort()));
+  try {
+    await page.locator('#open-collection').tap();
+    await page.locator('[data-sample=modular]').tap();
+    await page.waitForFunction(() => window.__form.state().spec.name === 'Modular');
+    assert.match(await page.locator('#stage-note').innerText(), /形状カーネル.*読み込めませんでした/);
+    await openMock(page);
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    assert.ok((await page.evaluate(() => window.__form.probe())).coverage > 0.02, '模擬の形が描かれている');
+    await page.locator('#gen-back').tap();
+    assert.equal(await page.locator('#app').getAttribute('data-gen'), null);
+    assert.equal((await page.evaluate(() => window.__form.probe())).coverage, 0, '設計の形が無いので、模擬の形を残さない');
+    assert.match(await page.locator('#stage-note').innerText(), /形状カーネル.*読み込めませんでした/);
+    assert.equal(await page.locator('#stage-note').isVisible(), true);
+  } finally { await context.close(); }
+});
+
+test('3e. WebGL が使えない端末: 結果の表示中は「寸法の編集と書き出しは使えます」を出さず、戻れば元に戻る', async () => {
+  const { context, page } = await openApp(server.url, null, (ctx) => ctx.addInitScript(() => {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function getContext(type, ...rest) { return /webgl/i.test(type) ? null : original.call(this, type, ...rest); };
+  }));
+  try {
+    assert.equal(await page.locator('#webgl-fallback').isVisible(), true);
+    await openMock(page);
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    assert.equal(await page.locator('#webgl-fallback').isVisible(), false, '結果の表示中は、設計向けの文を出さない');
+    assert.equal(await page.locator('#stage-note').innerText(), 'この端末では 3D 表示が使えないため、模擬の形は表示できません。');
+    assert.equal(await page.locator('#gen-back').isVisible(), true);
+    await page.locator('#gen-back').tap();
+    assert.equal(await page.locator('#webgl-fallback').isVisible(), true, '戻れば設計向けの文が戻る');
+  } finally { await context.close(); }
+});
+
+test('3f. 向き・高さが変わっても、結果のステージは同じ大きさの設計の画面と同じ高さで、見出しの位置もそろう', async () => {
+  const { context, page, problems } = await openApp(server.url);
+  try {
+    await say(page, '猫の置物を作って');
+    const title = (selector) => page.locator(selector).evaluate((el) => { const box = el.getBoundingClientRect(); return { top: Math.round(box.top * 10) / 10, size: getComputedStyle(el).fontSize }; });
+    const sizes = [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 390, height: 664 }, { width: 320, height: 568 }];
+    const enter = async () => {
+      await page.locator('#note-action').tap();
+      await page.waitForSelector('#gen[data-state=mock]');
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+    };
+    const dockHeight = async (selector) => Math.round((await page.locator(selector).boundingBox()).height * 10) / 10;
+    for (const size of sizes) {
+      await page.setViewportSize(size);
+      await page.waitForTimeout(250);
+      const design = { stage: await stageHeight(page), dock: await dockHeight('#studio'), title: await title('#work-name') };
+      await enter();
+      await page.waitForTimeout(250);
+      const result = { stage: await stageHeight(page), dock: await dockHeight('#gen-dock'), title: await title('.gen-h1 .title') };
+      const label = `${size.width}x${size.height}`;
+      assert.equal(result.stage, design.stage, `${label}: ステージの高さ`);
+      assert.equal(result.dock, design.dock, `${label}: ドックの高さ`);
+      assert.deepEqual(result.title, design.title, `${label}: 見出し（作品名の位置）`);
+      assert.equal(await page.locator('#gen-note').evaluate((el) => el.scrollHeight <= el.clientHeight + 0.5), true, `${label}: 説明が切れない`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+      if (size.width === 390 && size.height === 844) {
+        // 結果を見たまま向きを変える（px で固定していると潰れる）
+        await page.setViewportSize({ width: 844, height: 390 });
+        await page.waitForTimeout(300);
+        const rotated = { stage: await stageHeight(page), dock: await dockHeight('#gen-dock') };
+        await page.locator('#gen-back').tap();
+        await page.waitForTimeout(250);
+        assert.deepEqual(rotated, { stage: await stageHeight(page), dock: await dockHeight('#studio') }, '結果の表示のまま 844x390 に回したとき、同じ大きさの設計の画面と同じ');
+        await page.setViewportSize(size);
+        continue;
+      }
+      await page.locator('#gen-back').tap();
+    }
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('6d. 再試行なしの失敗は覚えておく: 「閉じる」で閉じ、開き直しても #gen-run を出さず、指示が変われば解く', async () => {
+  const { context, page, genRequests } = await openApp(server.url, SMALL);
+  try {
+    await openMock(page);
+    await page.route('**/api/gen/jobs', (route) => route.fulfill(jsonRoute(200, { job: { status: 'failed', error: { code: 'invalid_output', message: '出力が不正です。' } } })));
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#gen[data-state=failed]');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status');
+    await page.locator('#gen-alt').tap();
+    assert.equal(await page.locator('#gen').evaluate((el) => el.open), false);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'note-action', '閉じたら開いた要素へ');
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=failed]');
+    assert.equal(await page.locator('#gen-run').isVisible(), false, '同じ指示・同じ方式の間は、開き直しても再試行を出さない');
+    assert.match(await page.locator('#gen-status').innerText(), /失敗[\s\S]*方式の提案からやり直してください。/);
+    assert.equal(await page.locator('#gen-alt').innerText(), '閉じる');
+    assert.equal(jobsOf(genRequests).length, 1);
+    await checkSheet(page, '6d failed reopen');
+    await page.locator('#close-gen').tap();
+    // 指示が変わったら解く
+    await page.unroute('**/api/gen/jobs');
+    await say(page, 'ネコのぬいぐるみを作って');
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-run').isVisible(), true);
+    assert.equal(await page.locator('#gen-run').innerText(), '模擬の形を表示');
+  } finally { await context.close(); }
+});
+
+test('3g. 「もう一度表示」で入ったときは、今回開いた要素へフォーカスが戻る', async () => {
+  const { context, page, genRequests } = await openApp(server.url, SMALL);
+  try {
+    await openMock(page);
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.locator('#gen-back').tap();
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'note-action');
+    await openFromMenu(page);
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-run').innerText(), 'もう一度表示');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.locator('#gen-back').tap();
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'open-menu', '今回開いた要素へ戻る');
+    assert.equal(jobsOf(genRequests).length, 1);
+  } finally { await context.close(); }
+});
+
+test('3h. 画面の細部: 小さい画面では費用の行を実行ボタンの直下に、背の低い画面の副題は肝心の文だけ、区切りの各部分は折り返さない', async () => {
+  // 320×568: #gen-cost は #gen-run の直下
+  {
+    const { context, page } = await openApp(server.url, SMALL);
+    try {
+      await openMock(page);
+      const run = await page.locator('#gen-run').boundingBox();
+      const cost = await page.locator('#gen-cost').boundingBox();
+      assert.ok(cost.y >= run.y + run.height - 0.5 && cost.y - (run.y + run.height) < 24, `費用の行が実行ボタンの直下（隙間 ${cost.y - run.y - run.height}）`);
+      assert.ok(run.y + run.height <= 568, '#gen-run は画面内');
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+      for (const part of await page.locator('#gen-dock-status .part').all()) assert.equal(await part.evaluate((el) => el.getClientRects().length), 1, '語の途中で折り返さない');
+    } finally { await context.close(); }
+  }
+  for (const [viewport, expected] of [[{ width: 390, height: 664 }, /^指示は形に反映されていません$/], [{ width: 390, height: 844 }, /^指示: 猫の置物を作って・内容は形に反映されていません$/]]) {
+    const { context, page } = await openApp(server.url, viewport);
+    try {
+      await openMock(page);
+      await page.locator('#gen-run').tap();
+      await page.waitForSelector('#app[data-gen=result]');
+      assert.match(await page.locator('#gen-subtitle').innerText(), expected, `${viewport.height}`);
+      assert.equal(await page.locator('#gen-subtitle').evaluate((el) => el.scrollWidth <= el.clientWidth), true, '切れない');
+    } finally { await context.close(); }
+  }
 });

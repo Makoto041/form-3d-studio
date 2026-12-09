@@ -245,15 +245,15 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 
 /* ---------- 全画面プレビュー: キャンバスだけにする（閉じる・視点を戻す・寸法だけ残す） ---------- */
 .app[data-preview] { grid-template-rows: minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); }
-.app[data-preview] .topbar, .app[data-preview] .dock, .app[data-preview] .details,
+.app[data-preview] .topbar, .app[data-preview] .dock, .app[data-preview] .gen-dock, .app[data-preview] .details,
 .app[data-preview] .stage-head, .app[data-preview] #open-preview, .app[data-preview] #open-details { display: none; }
 .app[data-preview] .stage { grid-column: 1; grid-row: 1; --fit-width: .86; --fit-top: calc(64px + env(safe-area-inset-top)); --fit-bottom: calc(60px + env(safe-area-inset-bottom)); }
 .app[data-preview] .stage-foot { bottom: max(11px, env(safe-area-inset-bottom)); }
 .app[data-preview] .hint { bottom: calc(66px + env(safe-area-inset-bottom)); }
 
 /* ---------- 下部ドック: 最新のメモ / 入力欄 / 保存・書き出し ---------- */
-.dock, .details { grid-column: 1; grid-row: 3; min-height: 0; }
-.dock {
+.dock, .gen-dock, .details { grid-column: 1; grid-row: 3; min-height: 0; }
+.dock, .gen-dock {
   align-self: end;
   /* 下の行（44px）の中に余白があるので、ホームインジケーターぶんは少し食い込ませてキャンバスを広く保つ */
   padding: 20px var(--pad-r) max(20px, calc(env(safe-area-inset-bottom) - 6px)) var(--pad-l);
@@ -370,7 +370,7 @@ body:has(dialog.sheet[open]) .stage-foot { opacity: 0; }
 .app.keyboard .stage { --title-size: 28px; }
 .app.keyboard .title { margin-top: 0; }
 .app.keyboard .stage-foot { bottom: 2px; }
-.app.keyboard .dock { padding-top: 4px; padding-bottom: 8px; }
+.app.keyboard .dock, .app.keyboard .gen-dock { padding-top: 4px; padding-bottom: 8px; }
 .app.keyboard .dock-foot { display: none; }
 .app.keyboard .ai-inline { display: inline; } /* 下の行を畳む間も、モックであることは見せる */
 .app.keyboard .note-box { margin-top: 0; }
@@ -634,6 +634,48 @@ dialog.sheet {
 #gen-status .badge { margin-right: .6em; }
 #gen-foot { margin-top: 14px; }
 
+/* 生成の操作（#gen-run）: 塗りのボタンはシートの中で 1 つだけ。待機中は押せない形（破線の枠）にして、色以外でも区別する。 */
+#gen-run { justify-content: center; width: 100%; margin-top: 18px; padding: 0 12px; font-size: 14px; white-space: nowrap; }
+#gen-run[aria-disabled="true"] { background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--ink); cursor: progress; }
+#gen-cancel { display: block; margin-top: 4px; font-size: 13px; }
+#gen[data-state=busy-ai] #gen-status { padding-left: 0; border-left: 0; }
+#gen-detail-list li { line-height: 1.6; }
+
+/* ---------- 模擬の形の結果（#app[data-gen]）: 同じステージを使い、設計の操作はすべて隠す ---------- */
+.gen-only { display: none; }
+.app[data-gen] h1.gen-only { display: block; }
+.app[data-gen] .kicker.gen-only { display: flex; align-items: center; height: 16px; } /* 札（17px）で行を押し広げない（作品名の位置を設計とそろえる） */
+.app[data-gen] .subtitle.gen-only, .app[data-gen] .dims.gen-only { display: block; }
+.app[data-gen] .stage-head .kicker:not(.gen-only), .app[data-gen] .stage-head h1:not(.gen-only), .app[data-gen] .stage-head .subtitle:not(.gen-only),
+.app[data-gen] .dims:not(.gen-only), .app[data-gen] #quality-note, .app[data-gen] #open-details, .app[data-gen] #gesture-hint,
+.app[data-gen] #open-collection, .app[data-gen] #open-menu, .app[data-gen] #studio { display: none; }
+/* ドックの高さは、設計のドック（見出し 44 / メモ 50 / 入力欄 59 / 下の行 44）と同じ規則・同じ行の高さでそろえる。px で固定しないので、向きや高さが変わっても追従する。 */
+.app[data-gen]:not([data-preview]) .gen-dock { display: block; box-sizing: border-box; }
+.gen-dock .note-text { height: 50px; min-height: 0; margin-top: 6px; font-size: 14px; line-height: 25px; font-weight: 400; color: var(--ink-soft); overflow: hidden; overflow-wrap: anywhere; }
+.gen-dock .note-text .badge { margin-right: .6em; }
+.gen-dock .primary { display: flex; align-items: center; justify-content: center; height: 44px; min-height: 44px; margin-top: 23.5px; } /* 入力欄（上の余白 16 + 内側 7.5）と同じ位置。下の 7.5 は、下の行の上余白に足してある */
+.gen-status-line { display: flex; align-items: center; margin-top: 19.5px; min-height: 44px; min-width: 0; font-size: 12px; line-height: 1.35; color: var(--muted); letter-spacing: .02em; overflow-wrap: anywhere; }
+.gen-status-line .part { white-space: nowrap; } /* 「 · 」で区切った各部分は、語の途中で折り返さない */
+.gen-dock #gen-detail { margin-left: 0; }
+.gen-h1 .title { display: block; cursor: default; }
+.gen-kicker-label { overflow: hidden; text-overflow: ellipsis; }
+.app[data-gen] .stage-head .badge.mock { margin-right: 0; }
+.gen-dims-badge { display: none; }
+.app[data-preview][data-gen] .gen-dims-badge { display: inline-block; margin-right: .6em; } /* 全画面では見出しが隠れるので、寸法の行に「模擬」を添える */
+.gen-only .sub-short { display: none; }
+#gen-status:focus { outline: none; }
+/* 背の低い画面: 「模擬の形を表示」を理由より上に出し、スクロールせずに押せるようにする（理由は下にそのまま残す） */
+@media (max-height: 620px) {
+  #gen[open] { display: flex; flex-direction: column; }
+  #gen > * { flex: none; order: 1; }
+  #gen > .sheet-head, #gen > #gen-target, #gen > #gen-decision, #gen > #gen-status, #gen > #gen-cancel, #gen > #gen-run, #gen > #gen-alt, #gen > #gen-cost { order: 0; }
+  #gen-run { margin-top: 12px; }
+}
+@media (max-height: 620px) {
+  .gen-kicker-label, .app[data-gen] .subtitle.gen-only { display: none; }
+  .gen-dock .note-text { font-size: 13px; line-height: 19px; }
+}
+
 /* ---------- コレクション（独立した画面） ---------- */
 dialog.view {
   width: 100%;
@@ -733,10 +775,16 @@ dialog.prompt {
   .subtitle { margin-top: 0; }
   .stage-foot { bottom: 4px; }
   .hint { bottom: 56px; }
-  .dock { padding-top: 6px; padding-bottom: max(10px, calc(env(safe-area-inset-bottom) + 2px)); }
+  .dock, .gen-dock { padding-top: 6px; padding-bottom: max(10px, calc(env(safe-area-inset-bottom) + 2px)); }
   .note-box { margin-top: 0; }
   .composer { margin-top: 10px; }
   .dock-foot { margin-top: 4px; }
+  .gen-dock .note-text { margin-top: 0; }
+  .gen-dock .primary { margin-top: 17.5px; }
+  .gen-status-line { margin-top: 11.5px; }
+  /* 副題は肝心の部分（反映されていないこと）が切れないよう、短い文にする */
+  .gen-only .sub-long { display: none; }
+  .gen-only .sub-short { display: inline; }
 }
 /* 背の低い画面（iPhone SE 相当）: さらに詰める。 */
 @media (max-height: 620px) {
@@ -750,10 +798,12 @@ dialog.prompt {
   .title { margin: 0 0 0 -2px; }
   #object-mark, .subtitle { display: none; }
   .stage-foot { bottom: 2px; }
-  .dock { padding-top: 2px; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  .dock, .gen-dock { padding-top: 2px; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
   .dock-head { min-height: 40px; }
   .composer { margin-top: 8px; }
   .dock-foot { margin-top: 2px; }
+  .gen-dock .primary { margin-top: 15.5px; }
+  .gen-status-line { margin-top: 9.5px; }
 }
 @media (min-width: 600px) {
   .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -763,7 +813,7 @@ dialog.prompt {
   .app, .app[data-mode="details"] { grid-template-columns: minmax(0, 1fr) 420px; grid-template-rows: auto minmax(0, 1fr); }
   .topbar { grid-column: 1 / -1; }
   .stage { grid-column: 1; grid-row: 2; }
-  .dock, .details { grid-column: 2; grid-row: 2; }
+  .dock, .gen-dock, .details { grid-column: 2; grid-row: 2; }
   .note-body { --note-lines: 8; }
   .note-text.has-changes .note-body { --note-lines: 6; }
   .note-changes { height: auto; white-space: normal; }

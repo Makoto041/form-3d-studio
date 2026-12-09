@@ -23,7 +23,19 @@ export const MESH_LIMITS = Object.freeze({
   maxNodes: 4096,
   maxDepth: 32,
   maxAbs: 1e6, // 座標の絶対値の上限（単位は不明だが、これを超える値は壊れたデータとみなす）
+  // OBJ の面 1 つの頂点数の上限。多角形の分割（耳切り法）は頂点数の 2〜3 乗に比例するので、ここで計算量を抑える。
+  maxFaceVertices: 64,
 });
+
+/**
+ * OBJ の多角形の面が、平面からどこまで外れてよいか（面の大きさ＝角の外接直方体の対角線に対する比）。
+ * - 平らな面は、文字で書かれた数値の丸め（有効数字 6〜7 桁）でも 1e-6 程度しかずれないので、十分に下回る。
+ * - 曲面を四角形で覆ったメッシュ（リメッシュされた生成モデルの出力など）は、少しねじれた四角形を含むことがある。
+ *   分割は面の平面への射影で行い、射影で重ならない三角形だけを作るので、ねじれていても面が重なることはない。
+ * - ただし、ずれが大きいと分け方（どの対角線を使うか）で形が変わる（差は最大でずれの約 2 倍）。
+ *   面の大きさの 5% を超えるもの（折れ曲がった面など）は、形が一つに決まらないものとして拒否する。
+ */
+export const FACE_FLATNESS = 0.05;
 
 export const MESH_FORMATS = Object.freeze(['glb', 'stl', 'obj']);
 
@@ -70,41 +82,281 @@ function parseBinaryStl(bytes, limits) {
   return out;
 }
 
-const NUMBER = '[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?';
+const NUMBER = '[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][-+]?\\d+)?';
 
+// 正しい facet 1 つ（頂点ちょうど 3 つ）。現在の位置から照合する（sticky）。法線は使わないので書式だけ見る（省略・nan も許す）。
+const VERTEX = `\\s+vertex\\s+(${NUMBER})\\s+(${NUMBER})\\s+(${NUMBER})`;
+const STL_FACET = new RegExp(`facet(?:\\s+normal\\s+\\S+\\s+\\S+\\s+\\S+)?\\s+outer\\s+loop${VERTEX}${VERTEX}${VERTEX}\\s+endloop\\s+endfacet(?=\\s|$)`, 'y');
+const STL_WORD = /\s*(\S+)/y;
+const STL_SOLID = /^(?:end)?solid\b/;
+const LINE_END = /[\r\n]/g;
+
+/** 読めなかった k 番目の facet の、拒否の理由（頂点の数が違う・閉じていない・書式が違う）。 */
+function badFacet(text, at, k) {
+  const end = text.indexOf('endfacet', at + 5);
+  const body = text.slice(at + 5, end === -1 ? text.length : end);
+  if (end === -1 || /(?:^|\s)facet(?=\s|$)/.test(body)) bad('malformed', `STL の ${k} 番目の facet が endfacet で閉じていません。`);
+  const count = body.match(/(?:^|\s)vertex(?=\s|$)/g)?.length ?? 0;
+  if (count !== 3) bad('malformed', `STL の ${k} 番目の facet の頂点が ${count} 個です（3 個である必要があります）。`);
+  bad('malformed', `STL の ${k} 番目の facet の書式が不正です（outer loop・endloop、座標の数値など）。`);
+}
+
+/**
+ * ASCII の STL を facet（facet … outer loop … endloop … endfacet）の単位で読む。
+ * 頂点を 3 つずつ数えるだけの読み方では、規格外の facet（4 頂点など）があると以降の組が黙ってずれ、別の形になる。
+ * そこで 1 つの facet の頂点が 3 つでない・閉じていない・facet の外に語がある場合は、ファイル全体を拒否する。
+ * solid / endsolid の行の残りは名前として読まない（名前の中の vertex などを拾わない）。
+ */
 function parseAsciiStl(text, limits) {
   const out = builder(limits);
-  const vertex = new RegExp(`vertex\\s+(${NUMBER})\\s+(${NUMBER})\\s+(${NUMBER})`, 'g');
-  let ids = [];
-  for (let m; (m = vertex.exec(text));) {
-    ids.push(out.point(Number(m[1]), Number(m[2]), Number(m[3])));
-    if (ids.length === 3) {
-      out.triangle(ids[0], ids[1], ids[2]);
-      ids = [];
+  let pos = 0;
+  let facets = 0;
+  for (;;) {
+    STL_WORD.lastIndex = pos;
+    const word = STL_WORD.exec(text);
+    if (!word) break; // 残りは空白だけ
+    const at = STL_WORD.lastIndex - word[1].length;
+    if (word[1] === 'facet') {
+      facets += 1;
+      STL_FACET.lastIndex = at;
+      const m = STL_FACET.exec(text);
+      if (!m) badFacet(text, at, facets);
+      const a = out.point(Number(m[1]), Number(m[2]), Number(m[3]));
+      const b = out.point(Number(m[4]), Number(m[5]), Number(m[6]));
+      const c = out.point(Number(m[7]), Number(m[8]), Number(m[9]));
+      out.triangle(a, b, c);
+      pos = STL_FACET.lastIndex;
+    } else if (STL_SOLID.test(word[1])) {
+      LINE_END.lastIndex = at;
+      pos = LINE_END.exec(text) ? LINE_END.lastIndex : text.length;
+    } else {
+      // 入力の文字列はメッセージに入れない
+      bad('malformed', `STL の facet の外に、読めない語があります（${facets} 番目の facet の後）。`);
     }
   }
-  if (ids.length) bad('malformed', 'STL の頂点の数が 3 の倍数ではありません。');
   return out;
 }
 
 // ---------------------------------------------------------------- OBJ
 
+/**
+ * 平面から外れすぎず、4 つの角がすべて同じ向きに（厳密に）曲がる四角形か。そうなら凸で自己交差しないので、
+ * これまでどおり先頭の頂点からの扇形で分けてよい。最も多い面なので、配列を作らずに計算する（判定の基準は triangulateFace と同じ）。
+ */
+function isConvexQuad(p0, p1, p2, p3) {
+  const points = [p0, p1, p2, p3];
+  const cx = (p0[0] + p1[0] + p2[0] + p3[0]) / 4;
+  const cy = (p0[1] + p1[1] + p2[1] + p3[1]) / 4;
+  const cz = (p0[2] + p1[2] + p2[2] + p3[2]) / 4;
+  const size = Math.hypot(
+    Math.max(p0[0], p1[0], p2[0], p3[0]) - Math.min(p0[0], p1[0], p2[0], p3[0]),
+    Math.max(p0[1], p1[1], p2[1], p3[1]) - Math.min(p0[1], p1[1], p2[1], p3[1]),
+    Math.max(p0[2], p1[2], p2[2], p3[2]) - Math.min(p0[2], p1[2], p2[2], p3[2]),
+  );
+  // 四角形の Newell 法の法線は、2 本の対角線の外積に等しい
+  const ax = p2[0] - p0[0]; const ay = p2[1] - p0[1]; const az = p2[2] - p0[2];
+  const bx = p3[0] - p1[0]; const by = p3[1] - p1[1]; const bz = p3[2] - p1[2];
+  const nx = ay * bz - az * by;
+  const ny = az * bx - ax * bz;
+  const nz = ax * by - ay * bx;
+  const length = Math.hypot(nx, ny, nz);
+  if (!(length > 1e-10 * size * size)) return false;
+  const ux = nx / length; const uy = ny / length; const uz = nz / length;
+  const eps = 1e-12 * size * size;
+  for (let i = 0; i < 4; i++) {
+    const a = points[(i + 3) % 4];
+    const b = points[i];
+    const c = points[(i + 1) % 4];
+    if (Math.abs((b[0] - cx) * ux + (b[1] - cy) * uy + (b[2] - cz) * uz) > FACE_FLATNESS * size) return false;
+    const e1x = b[0] - a[0]; const e1y = b[1] - a[1]; const e1z = b[2] - a[2];
+    const e2x = c[0] - b[0]; const e2y = c[1] - b[1]; const e2z = c[2] - b[2];
+    if (!((e1y * e2z - e1z * e2y) * ux + (e1z * e2x - e1x * e2z) * uy + (e1x * e2y - e1y * e2x) * uz > eps)) return false;
+  }
+  return true;
+}
+
+/**
+ * 4 頂点以上の面（多角形）を三角形に分ける。返すのは角の番号（0 始まり）の組で、向きは元の頂点の並びと同じ。
+ *
+ * 先頭の頂点からの扇形分割は、凹んだ多角形（U 字・L 字など）では面の外へはみ出す三角形と裏返った三角形を作る。
+ * 辺のつながりと体積の合計は正しいままなので検査をすり抜け、形を壊したまま書き出せてしまう。そこで:
+ * 1. 面の法線を Newell 法で求め（凹んでいても、ねじれていても安定）、面をその平面へ射影する。
+ * 2. 輪郭が自己交差・接触・折り返していないことを確かめる（頂点数 n に対して O(n²)）。
+ * 3. 耳切り法で分ける（O(n³) まで。n は maxFaceVertices で抑える）。凸な多角形では先頭の頂点からの扇形と同じ結果になる。
+ * 三角形にできない面（面積が無い・平面から大きく外れる・輪郭が自己交差する）は、読み取り全体を拒否する。
+ * @param {number[][]} points 角の位置
+ * @param {number} line OBJ の行番号（メッセージ用）
+ * @returns {number[][]}
+ */
+export function triangulateFace(points, line = 0) {
+  const n = points.length;
+  if (n === 4 && isConvexQuad(points[0], points[1], points[2], points[3])) return [[0, 1, 2], [0, 2, 3]];
+  const where = line ? `OBJ の ${line} 行目の面` : 'OBJ の面';
+  const fail = (why) => bad('bad_face', `${where}を三角形に分けられません（${why}）。`);
+
+  // 角の重心と大きさ（外接直方体の対角線）。座標は重心からの差で扱い、桁落ちを抑える。
+  const c = [0, 0, 0];
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (const p of points) {
+    for (let k = 0; k < 3; k++) {
+      c[k] += p[k] / n;
+      if (p[k] < lo[k]) lo[k] = p[k];
+      if (p[k] > hi[k]) hi[k] = p[k];
+    }
+  }
+  const size = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  const rel = points.map((p) => [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
+
+  // Newell 法の法線（長さは面積の 2 倍。向きは頂点の並びの向き）
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  for (let i = 0; i < n; i++) {
+    const p = rel[i];
+    const q = rel[(i + 1) % n];
+    nx += (p[1] - q[1]) * (p[2] + q[2]);
+    ny += (p[2] - q[2]) * (p[0] + q[0]);
+    nz += (p[0] - q[0]) * (p[1] + q[1]);
+  }
+  const length = Math.hypot(nx, ny, nz);
+  // 面積が大きさの 2 乗に比べて無視できる（一直線に並んだ角・つぶれた面）。size が 0 のときもここで止まる。
+  if (!(length > 1e-10 * size * size)) fail('面積がありません');
+  const u = [nx / length, ny / length, nz / length];
+  for (const p of rel) {
+    if (Math.abs(p[0] * u[0] + p[1] * u[1] + p[2] * u[2]) > FACE_FLATNESS * size) fail('平面から大きく外れています');
+  }
+
+  // 平面の座標軸 e1, e2（e1 × e2 = u）。頂点の並びは、この座標で反時計回り（符号つき面積が正）になる。
+  const a = Math.abs(u[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const dot = a[0] * u[0] + a[1] * u[1] + a[2] * u[2];
+  const e1raw = [a[0] - dot * u[0], a[1] - dot * u[1], a[2] - dot * u[2]];
+  const e1len = Math.hypot(...e1raw);
+  const e1 = e1raw.map((x) => x / e1len);
+  const e2 = [u[1] * e1[2] - u[2] * e1[1], u[2] * e1[0] - u[0] * e1[2], u[0] * e1[1] - u[1] * e1[0]];
+  const x = new Float64Array(n);
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = rel[i];
+    x[i] = p[0] * e1[0] + p[1] * e1[1] + p[2] * e1[2];
+    y[i] = p[0] * e2[0] + p[1] * e2[1] + p[2] * e2[2];
+  }
+  // 向きの判定の許容（大きさの 2 乗に対する比。倍精度の丸めより十分大きく、意味のある角度より十分小さい）
+  const eps = 1e-12 * size * size;
+  const orient = (i, j, k) => (x[j] - x[i]) * (y[k] - y[i]) - (y[j] - y[i]) * (x[k] - x[i]);
+  const sign = (value) => (value > eps ? 1 : value < -eps ? -1 : 0);
+
+  // 輪郭の検査: 隣り合う辺が折り返していないこと、隣り合わない辺が交わらず触れてもいないこと。
+  const between = (i, j, k) => Math.min(x[i], x[j]) - x[k] <= 1e-9 * size && x[k] - Math.max(x[i], x[j]) <= 1e-9 * size
+    && Math.min(y[i], y[j]) - y[k] <= 1e-9 * size && y[k] - Math.max(y[i], y[j]) <= 1e-9 * size;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const k = (i + 2) % n;
+    if (sign(orient(i, j, k)) === 0 && (x[j] - x[i]) * (x[k] - x[j]) + (y[j] - y[i]) * (y[k] - y[j]) < 0) fail('輪郭が折り返しています');
+  }
+  for (let i = 0; i < n; i++) {
+    const i2 = (i + 1) % n;
+    for (let j = i + 2; j < n; j++) {
+      const j2 = (j + 1) % n;
+      if (j2 === i) continue; // 隣り合う辺（最後の辺と最初の辺）
+      const o1 = sign(orient(i, i2, j));
+      const o2 = sign(orient(i, i2, j2));
+      const o3 = sign(orient(j, j2, i));
+      const o4 = sign(orient(j, j2, i2));
+      const touch = (o1 * o2 < 0 && o3 * o4 < 0)
+        || (o1 === 0 && between(i, i2, j)) || (o2 === 0 && between(i, i2, j2))
+        || (o3 === 0 && between(j, j2, i)) || (o4 === 0 && between(j, j2, i2));
+      if (touch) fail('輪郭が自己交差しています');
+    }
+  }
+
+  // 耳切り法。耳 = 厳密に凸な角で、その三角形の中（縁を含む）にほかの角が無いもの。
+  const next = new Int32Array(n);
+  const prev = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    next[i] = (i + 1) % n;
+    prev[i] = (i + n - 1) % n;
+  }
+  const isEar = (p, i, q) => {
+    if (orient(p, i, q) <= eps) return false;
+    for (let r = next[q]; r !== p; r = next[r]) {
+      if (orient(p, i, r) >= -eps && orient(i, q, r) >= -eps && orient(q, p, r) >= -eps) return false;
+    }
+    return true;
+  };
+  const triangles = [];
+  let remaining = n;
+  let i = 1; // 1 から始めると、凸な多角形は先頭の頂点からの扇形と同じ分け方になる
+  let misses = 0;
+  while (remaining > 3) {
+    const p = prev[i];
+    const q = next[i];
+    if (isEar(p, i, q)) {
+      triangles.push([p, i, q]);
+      next[p] = q;
+      prev[q] = p;
+      remaining -= 1;
+      misses = 0;
+    } else if (++misses > remaining) {
+      fail('耳が見つかりません'); // 単純な多角形では起きない（上の検査をすり抜けた数値的に際どい輪郭）
+    }
+    i = q;
+  }
+  if (orient(prev[i], i, next[i]) <= eps) fail('面積の無い三角形が残りました');
+  triangles.push([prev[i], i, next[i]]);
+  return triangles;
+}
+
+const SPACE = /\s/;
+
+/**
+ * OBJ の位置（v）と面（f）だけを読む。
+ * - 行の区切りは LF・CRLF・CR のどれでもよい。行末の \ は次の行へ続く（OBJ の仕様の継続行。間は空白 1 つとして扱う）。
+ * - キーワードと値の区切りは任意の空白（タブを含む）。「v」「f」とちょうど一致する語だけを読み、vn・vt・vp などと取り違えない。
+ *   区切りを空白 1 文字に限ると、タブの行が黙って読み飛ばされ、以降の頂点の番号もずれて別の形になる。
+ */
 function parseObj(text, limits) {
   const out = builder(limits);
   const ids = []; // OBJ の頂点番号（1 始まり）→ まとめた後の番号
+  // CR だけの改行は LF にそろえる（CRLF の CR は行の trim で落ちるので、写し直さない）
+  if (text.includes('\r') && /\r(?!\n)/.test(text)) text = text.replace(/\r\n?/g, '\n');
   let start = 0;
-  while (start < text.length) {
+  let count = 0; // 読んだ物理的な行の数
+  const nextRow = () => {
     let end = text.indexOf('\n', start);
     if (end === -1) end = text.length;
-    const line = text.slice(start, end).trim();
+    const row = text.slice(start, end).trim();
     start = end + 1;
-    if (line.startsWith('v ')) {
-      const parts = line.split(/\s+/);
+    count += 1;
+    return row;
+  };
+  while (start < text.length) {
+    const line = count + 1; // メッセージに出す行番号（継続行は、始まりの行）
+    let row = nextRow();
+    const head = row.charCodeAt(0);
+    // 継続行は v / f で始まる行（読む行）だけに効かせる。コメントなどの行末の \（Windows のパスなど）が、次の行を飲み込まない。
+    if (head !== 118 && head !== 102) continue;
+    let continued = false;
+    while (row.endsWith('\\')) {
+      continued = true;
+      row = row.slice(0, -1);
+      if (start >= text.length) break;
+      row = `${row} ${nextRow()}`;
+    }
+    if (continued) row = row.trim();
+    if (row.length === 1) bad('malformed', `OBJ の ${line} 行目に値がありません。`);
+    // v / f の後に空白（タブなど）が続く行だけを読む。vn・vt・vp・fo などは 2 文字目が空白でないので読まない。
+    const second = row.charCodeAt(1);
+    if (second !== 32 && second !== 9 && !SPACE.test(row[1])) continue;
+    if (head === 118) {
+      const parts = row.split(/\s+/);
       if (parts.length < 4) bad('malformed', 'OBJ の頂点の行が不正です。');
+      // 継続した行は、次の行を誤って飲み込んでいないこと（例: 行末の \ の次が別の v 行）を、すべての値が数であることで確かめる
+      if (continued && parts.some((part, k) => k > 0 && !Number.isFinite(Number(part)))) bad('malformed', `OBJ の ${line} 行目から続く頂点の行（行末の \\）に、数でない値があります。`);
       ids.push(out.point(Number(parts[1]), Number(parts[2]), Number(parts[3])));
-    } else if (line.startsWith('f ')) {
-      const parts = line.split(/\s+/).slice(1);
-      if (parts.length < 3 || parts.length > 64) bad('malformed', 'OBJ の面の頂点数が不正です（3〜64）。');
+    } else {
+      const parts = row.split(/\s+/).slice(1);
+      if (parts.length < 3 || parts.length > limits.maxFaceVertices) bad('malformed', `OBJ の面の頂点数が不正です（3〜${limits.maxFaceVertices}）。`);
       const corner = parts.map((part) => {
         const raw = Number(part.split('/')[0]);
         if (!Number.isInteger(raw) || raw === 0) bad('malformed', 'OBJ の面の頂点番号が不正です。');
@@ -112,7 +364,23 @@ function parseObj(text, limits) {
         if (at < 0 || at >= ids.length) bad('index_out_of_range', 'OBJ の面が、存在しない頂点を参照しています。');
         return ids[at];
       });
-      for (let i = 1; i + 1 < corner.length; i++) out.triangle(corner[0], corner[i], corner[i + 1]);
+      if (corner.length === 3) {
+        // 三角形はそのまま（面積ゼロなどは検査 checkMesh が数える）
+        out.triangle(corner[0], corner[1], corner[2]);
+        continue;
+      }
+      if (corner.length === 4) {
+        // 最も多い凸な四角形は、配列を作らずに判定して、これまでどおり扇形で分ける
+        const [a, b, c, d] = corner;
+        if (a !== b && a !== c && a !== d && b !== c && b !== d && c !== d && isConvexQuad(out.v[a], out.v[b], out.v[c], out.v[d])) {
+          out.triangle(a, b, c);
+          out.triangle(a, c, d);
+          continue;
+        }
+      }
+      // 同じ位置の角が 2 回現れる多角形は、輪郭が自分自身に触れている（または長さ 0 の辺がある）。分け方が一つに決まらない。
+      if (corner.some((id, k) => corner.indexOf(id) !== k)) bad('bad_face', `OBJ の ${line} 行目の面を三角形に分けられません（同じ位置の頂点が 2 回使われています）。`);
+      for (const [p, q, r] of triangulateFace(corner.map((id) => out.v[id]), line)) out.triangle(corner[p], corner[q], corner[r]);
     }
   }
   return out;
@@ -220,6 +488,7 @@ function parseGlb(bytes, limits) {
 
   const out = builder(limits);
   let skipped = 0;
+  let stitches = 0;
   const visited = new Set();
   const walk = (index, parent, depth) => {
     if (depth > limits.maxDepth) bad('too_complex', 'ノードの入れ子が深すぎます。');
@@ -234,7 +503,10 @@ function parseGlb(bytes, limits) {
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
-        if (uint(primitive.mode, 4) !== 4) { skipped += 1; continue; } // 点・線など、面でないものは読まない
+        // 0〜3 は点・線（面でないので読まない）、4 は三角形、5 は三角形の帯、6 は三角形の扇。それ以外は glTF に無い。
+        const mode = uint(primitive.mode, 4);
+        if (mode > 6) bad('malformed', 'glTF のプリミティブの種類（mode）が不正です。');
+        if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
         const ids = new Array(position.count);
         for (let i = 0; i < position.count; i++) {
@@ -249,15 +521,41 @@ function parseGlb(bytes, limits) {
         }
         const indices = primitive.indices === undefined ? null : accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]);
         const count = indices ? indices.count : position.count;
-        if (count % 3 !== 0) bad('malformed', '三角形の頂点の数が 3 の倍数ではありません。');
-        const at = (i) => {
+        const vertex = (i) => {
           const id = indices ? indices.read(i, 0) : i;
           if (id >= position.count) bad('index_out_of_range', '面が、存在しない頂点を参照しています。');
-          return ids[id];
+          return id;
         };
-        for (let i = 0; i < count; i += 3) {
-          if (mirrored) out.triangle(at(i), at(i + 2), at(i + 1));
-          else out.triangle(at(i), at(i + 1), at(i + 2));
+        if (mode === 4) {
+          if (count % 3 !== 0) bad('malformed', '三角形の頂点の数が 3 の倍数ではありません。');
+          for (let i = 0; i < count; i += 3) {
+            if (mirrored) out.triangle(ids[vertex(i)], ids[vertex(i + 2)], ids[vertex(i + 1)]);
+            else out.triangle(ids[vertex(i)], ids[vertex(i + 1)], ids[vertex(i + 2)]);
+          }
+          continue;
+        }
+        // 帯・扇は glTF 2.0 の定義どおりに三角形へ展開する（三角形の数の上限は、展開した後の数を builder で数える）。
+        // - 帯: i 番目の三角形は (i, i+1, i+2)。奇数番目は (i, i+2, i+1) と並びを入れ替える（入れ替えないと 1 枚おきに裏返る）。
+        // - 扇: i 番目の三角形は (i+1, i+2, 0)。
+        // 同じ頂点（添字）を 2 回使う三角形は、帯どうしをつなぐための面積の無いもので、面ではないので読まない（数は知らせる）。
+        if (count === 0) continue;
+        if (count < 3) bad('malformed', '三角形の帯・扇の頂点が 3 つ未満です。');
+        const strip = mode === 5;
+        let x = vertex(0); // 帯: v[t]（窓の古い方）。扇: v[0]（中心、動かない）
+        let y = vertex(1); // 帯: v[t+1]。扇: v[t+1]
+        for (let t = 0; t + 2 < count; t++) {
+          const z = vertex(t + 2);
+          let p; let q; let r;
+          if (strip) {
+            if (t % 2) { p = x; q = z; r = y; } else { p = x; q = y; r = z; }
+            x = y;
+          } else {
+            p = y; q = z; r = x;
+          }
+          y = z;
+          if (p === q || q === r || r === p) stitches += 1;
+          else if (mirrored) out.triangle(ids[p], ids[r], ids[q]);
+          else out.triangle(ids[p], ids[q], ids[r]);
         }
       }
     }
@@ -278,7 +576,7 @@ function parseGlb(bytes, limits) {
     roots = nodes.map((_, i) => i).filter((i) => !children.has(i));
   }
   for (const root of roots) walk(root, IDENTITY, 0);
-  return { ...out, skipped };
+  return { ...out, skipped, stitches };
 }
 
 // ---------------------------------------------------------------- 入口
@@ -340,6 +638,7 @@ export function parseMesh(bytes, { limits: overrides = {} } = {}) {
   if (!built.f.length) bad('empty', '三角形が 1 つも含まれていません。');
   const notes = [];
   if (built.skipped) notes.push(`面でない要素（点・線）${built.skipped} 個は読み込みませんでした。`);
+  if (built.stitches) notes.push(`三角形の帯・扇の中の、同じ頂点を 2 回使う面積の無い三角形 ${built.stitches} 個（帯をつなぐためのもの）は読み込みませんでした。`);
   // どの面にも使われていない頂点は捨てる。残すと外寸に数えられ、大きさ・置き方・加工の位置が実際の形とずれる。
   const mesh = dropUnusedVertices(built.v, built.f);
   if (mesh.dropped) notes.push(`どの面にも使われていない頂点 ${mesh.dropped} 個は読み込みませんでした。`);

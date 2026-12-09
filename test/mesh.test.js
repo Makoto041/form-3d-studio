@@ -545,3 +545,340 @@ test('検査（シェル）: 内外を判定できない・計算の上限を超
   }
   assert.equal(meshShells(hollow, { pairs: 1, work: 1e9 }).shells.every((shell) => shell.unresolved && shell.depth === null), true);
 });
+
+// ---------------------------------------------------------------- OBJ の多角形の面（凹んだ面の分割）
+
+const encode = (text) => new TextEncoder().encode(text);
+/** 頂点の一覧と面（1 始まりの番号）から OBJ の文字列を作る。 */
+const objText = (vertices, faces) => `${vertices.map((p) => `v ${p.join(' ')}`).join('\n')}\n${faces.map((f) => `f ${f.join(' ')}`).join('\n')}\n`;
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+/** 三角形の面積ベクトル（向きつき） */
+const areaVector = (mesh, [a, b, c]) => cross(sub(mesh.v[b], mesh.v[a]), sub(mesh.v[c], mesh.v[a])).map((x) => x / 2);
+/** 多角形の面積ベクトル（Newell 法。凹んでいても正しい） */
+const polygonArea = (points) => {
+  const sum = [0, 0, 0];
+  for (let i = 0; i < points.length; i++) {
+    const c = cross(points[i], points[(i + 1) % points.length]);
+    for (let k = 0; k < 3; k++) sum[k] += c[k] / 2;
+  }
+  return sum;
+};
+/**
+ * 1 つの多角形の面だけの OBJ を読み、分けた三角形が面からはみ出していない（すべて元の面と同じ向きで、面積の絶対値の合計が
+ * 元の面積と一致する＝重なりも隙間も無い）ことを確かめる。
+ */
+function assertPolygonSplit(points, message) {
+  const { mesh } = parseMesh(encode(objText(points, [points.map((_, i) => i + 1)])));
+  const want = polygonArea(points);
+  const wantArea = Math.hypot(...want);
+  assert.equal(mesh.f.length, points.length - 2, `${message}: 三角形の数`);
+  let total = 0;
+  for (const t of mesh.f) {
+    const area = areaVector(mesh, t);
+    const size = Math.hypot(...area);
+    assert.ok(dot3(area, want) > 0, `${message}: 裏返った三角形 ${t}`);
+    total += size;
+  }
+  assert.ok(Math.abs(total - wantArea) < 1e-9 * Math.max(1, wantArea), `${message}: 面積 ${total} ≠ ${wantArea}`);
+  return mesh;
+}
+
+/** U 字形の柱（外形 30 × 30、切り欠き x 10〜20・y 10〜30、高さ 10）。上下の面は 8 頂点の 1 つの面、側面は四角形。 */
+const U_OUTLINE = [[0, 0], [30, 0], [30, 30], [20, 30], [20, 10], [10, 10], [10, 30], [0, 30]];
+function uPrismObj(bottomStart = 0) {
+  const n = U_OUTLINE.length;
+  const vertices = [...U_OUTLINE.map(([x, y]) => [x, y, 0]), ...U_OUTLINE.map(([x, y]) => [x, y, 10])];
+  const bottom = U_OUTLINE.map((_, i) => ((bottomStart - i + n) % n) + 1); // 下向き（上から見て時計回り）
+  const top = U_OUTLINE.map((_, i) => n + i + 1);
+  const sides = U_OUTLINE.map((_, i) => [i + 1, ((i + 1) % n) + 1, n + ((i + 1) % n) + 1, n + i + 1]);
+  return objText(vertices, [bottom, top, ...sides]);
+}
+
+test('読み取り（OBJ）: 凹んだ多角形の面（U 字形の柱）を、面からはみ出さずに三角形へ分ける', () => {
+  // 以前の扇形分割では、上の面に面の外へはみ出す三角形と裏返った三角形ができ、面積の絶対値の合計が 700 → 1100 になっていた
+  // （符号つきでは打ち消し合うので、体積と辺のつながりは正しく見え、検査を通って書き出せてしまっていた）。
+  const inside = (x, y) => x > 0 && x < 30 && y > 0 && y < 30 && !(x > 10 && x < 20 && y > 10);
+  for (let start = 0; start < U_OUTLINE.length; start++) {
+    const { mesh } = parseMesh(encode(uPrismObj(start)));
+    assert.equal(mesh.f.length, 6 + 6 + 16, `底の先頭 ${start}: 三角形の数`);
+    let capAbs = 0;
+    for (const t of mesh.f) {
+      const z = t.map((i) => mesh.v[i][2]);
+      if (z[0] !== z[1] || z[1] !== z[2]) continue; // 側面
+      const area = areaVector(mesh, t);
+      assert.equal(Math.sign(area[2]), z[0] === 0 ? -1 : 1, `底の先頭 ${start}: 上下の面の三角形が外向き`);
+      capAbs += Math.abs(area[2]);
+      const cx = t.reduce((s, i) => s + mesh.v[i][0], 0) / 3;
+      const cy = t.reduce((s, i) => s + mesh.v[i][1], 0) / 3;
+      assert.ok(inside(cx, cy), `底の先頭 ${start}: 三角形 ${t} の重心 (${cx}, ${cy}) が U 字の外`);
+    }
+    assert.ok(Math.abs(capAbs - 2 * 700) < 1e-9, `底の先頭 ${start}: 上下の面の面積 ${capAbs}`);
+    const check = checkMesh(mesh);
+    assert.deepEqual([check.watertight, check.degenerate, check.dimensions], [true, 0, [30, 30, 10]], `底の先頭 ${start}`);
+    assert.ok(Math.abs(check.volume - 7000) < 1e-6, `底の先頭 ${start}: 体積 ${check.volume}`);
+  }
+  // X を 100mm に合わせても、正しい形として書き出せる（体積は 7000 × (100/30)³）
+  const { mesh } = parseMesh(encode(uPrismObj()));
+  const asset = validateAsset(assetDoc({ operations: [{ op: 'scale', axis: 'x', to: 100 }] })).asset;
+  const report = assetReport(asset, applyOperations(mesh, asset.operations).mesh, printer);
+  assert.deepEqual([report.level, report.exportable, report.metrics.dimensions], ['ok', true, [100, 100, 33.33]]);
+  assert.equal(report.metrics.volumeMm3, Math.round(7000 * (100 / 30) ** 3));
+});
+
+test('読み取り（OBJ）: 凸な多角形は従来どおり先頭の頂点からの扇形。凹んだ面は時計回り・反時計回り・斜めの平面でも正しく分ける', () => {
+  // 凸な六角形と四角形: 扇形（先頭の頂点からの分割）と同じ三角形の並び
+  const hexagon = Array.from({ length: 6 }, (_, i) => [Math.cos(i * Math.PI / 3), Math.sin(i * Math.PI / 3), 0]);
+  assert.deepEqual(parseMesh(encode(objText(hexagon, [[1, 2, 3, 4, 5, 6]]))).mesh.f, [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]]);
+  assert.deepEqual(parseMesh(encode(objText([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], [[1, 2, 3, 4]]))).mesh.f, [[0, 1, 2], [0, 2, 3]]);
+  // 少しねじれた四角形（1 つの角が面の大きさの約 0.7% 浮く）は、許容の内側なので読める
+  assert.equal(parseMesh(encode(objText([[0, 0, 0], [1, 0, 0], [1, 1, 0.01], [0, 1, 0]], [[1, 2, 3, 4]]))).mesh.f.length, 2);
+
+  // 凹んだ四角形（矢じり形）。先頭の頂点が凹んだ角でないと、扇形の対角線は面の外を通る
+  const dart = [[0, 0, 0], [2, 1, 0], [0, 2, 0], [0.5, 1, 0]];
+  const L = [[0, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0], [1, 2, 0], [0, 2, 0]];
+  const rotate = (list, k) => list.map((_, i) => list[(i + k) % list.length]);
+  // 斜めの平面へ回す（軸 (1, 2, 3)、0.7 ラジアン）と、ずらす
+  const axis = [1, 2, 3].map((x) => x / Math.hypot(1, 2, 3));
+  const [s, c] = [Math.sin(0.7), Math.cos(0.7)];
+  const tilt = (p) => {
+    const d = dot3(axis, p);
+    const k = cross(axis, p);
+    return [0, 1, 2].map((i) => p[i] * c + k[i] * s + axis[i] * d * (1 - c) + [5, -3, 7][i]);
+  };
+  for (const [name, shape] of [['矢じり', dart], ['L 字', L], ['U 字', U_OUTLINE.map(([x, y]) => [x, y, 0])]]) {
+    for (let k = 0; k < shape.length; k++) {
+      const ccw = rotate(shape, k);
+      assertPolygonSplit(ccw, `${name}（反時計回り、先頭 ${k}）`);
+      assertPolygonSplit(ccw.slice().reverse(), `${name}（時計回り、先頭 ${k}）`);
+      assertPolygonSplit(ccw.map(tilt), `${name}（斜めの平面、先頭 ${k}）`);
+    }
+  }
+  // 星形の多角形（中心から見える形なので単純）を、乱数の種を固定して 60 個: 向き・先頭・頂点数を変えても、はみ出さない
+  let seed = 7;
+  const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  for (let trial = 0; trial < 60; trial++) {
+    const n = 4 + Math.floor(random() * 61); // 4〜64
+    let star = Array.from({ length: n }, (_, i) => {
+      const r = 0.2 + random();
+      const a = (2 * Math.PI * i) / n;
+      return [r * Math.cos(a), r * Math.sin(a), 0];
+    });
+    if (trial % 2) star = star.reverse();
+    if (trial % 3 === 0) star = star.map(tilt);
+    assertPolygonSplit(star, `星形 ${trial}（${n} 頂点）`);
+  }
+});
+
+test('読み取り（OBJ）: 三角形にできない面（自己交差・面積ゼロ・平面から大きく外れる・同じ頂点の重複）があれば、ファイル全体を拒否する', () => {
+  const square = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]];
+  const cases = [
+    // 左右対称の蝶ネクタイ形は、2 つの輪の面積が打ち消し合って面積ゼロになる
+    ['自己交差（蝶ネクタイ形）', [[0, 0, 0], [1, 1, 0], [1, 0, 0], [0, 1, 0]], [1, 2, 3, 4], '面積がありません'],
+    ['自己交差（非対称の蝶ネクタイ形）', [[0, 0, 0], [2, 2, 0], [2, 0, 0], [0, 1, 0]], [1, 2, 3, 4], '自己交差'],
+    ['自己交差（5 頂点の星形）', Array.from({ length: 5 }, (_, i) => [Math.cos(i * 4 * Math.PI / 5), Math.sin(i * 4 * Math.PI / 5), 0]), [1, 2, 3, 4, 5], '自己交差'],
+    ['頂点が別の辺に触れる', [[0, 0, 0], [2, 0, 0], [2, 2, 0], [1, 0, 0], [0, 2, 0]], [1, 2, 3, 4, 5], '自己交差'],
+    ['折り返す辺', [[0, 0, 0], [2, 0, 0], [1, 0, 0], [0, 1, 0]], [1, 2, 3, 4], '折り返し'],
+    ['面積ゼロ（一直線）', [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], [1, 2, 3, 4], '面積がありません'],
+    ['平面から大きく外れる（折れた四角形）', [[0, 0, 0], [1, 0, 0], [1, 1, 0.5], [0, 1, 0]], [1, 2, 3, 4], '平面から大きく外れ'],
+    ['平面から大きく外れる（凹んだ面のねじれ）', [[0, 0, 0], [2, 0, 0], [2, 1, 0.4], [1, 1, 0], [1, 2, -0.4], [0, 2, 0]], [1, 2, 3, 4, 5, 6], '平面から大きく外れ'],
+    ['同じ頂点が 2 回', square, [1, 2, 3, 1, 4], '同じ位置の頂点'],
+    ['同じ位置の別の頂点', [...square, [1, 1, 0]], [1, 2, 3, 4, 5], '同じ位置の頂点'],
+  ];
+  for (const [name, vertices, face, reason] of cases) {
+    // 正しい立方体に、問題の面を 1 つ足しただけでも、一部だけ読んで続けずに全体を拒否する
+    const box = cube();
+    const text = objText([...box.v, ...vertices], [...box.f.map((t) => t.map((i) => i + 1)), face.map((i) => i + box.v.length)]);
+    let error = null;
+    try { parseMesh(encode(text)); } catch (caught) { error = caught; }
+    assert.ok(error instanceof MeshInputError, `${name}: 拒否されない`);
+    assert.equal(error.code, 'bad_face', `${name}: ${error.message}`);
+    assert.match(error.message, new RegExp(`OBJ の ${box.f.length + box.v.length + vertices.length + 1} 行目の面を三角形に分けられません（.*${reason}`), name);
+  }
+});
+
+test('読み取り（OBJ）: 1 つの面の頂点数には上限がある（分割の計算量を抑える）', () => {
+  const star = (n) => Array.from({ length: n }, (_, i) => {
+    const r = i % 2 ? 0.3 : 1;
+    const a = (2 * Math.PI * i) / n;
+    return [r * Math.cos(a), r * Math.sin(a), 0];
+  });
+  const ids = (n) => Array.from({ length: n }, (_, i) => i + 1);
+  assert.equal(MESH_LIMITS.maxFaceVertices, 64);
+  assert.equal(parseMesh(encode(objText(star(64), [ids(64)]))).mesh.f.length, 62);
+  assert.equal(code(() => parseMesh(encode(objText(star(65), [ids(65)])))), 'malformed');
+  assert.equal(code(() => parseMesh(encode(objText(star(8), [ids(8)])), { limits: { maxFaceVertices: 7 } })), 'malformed');
+  // 上限いっぱいの凹んだ面を、三角形の上限まで並べても止まらない（時間は環境に依存するので測らず、終わって数が合うことだけ見る）
+  const faces = Math.floor(20_000 / 62);
+  const parsed = parseMesh(encode(objText(star(64), Array(faces).fill(ids(64)))), { limits: { maxTriangles: 20_000 } });
+  assert.equal(parsed.mesh.f.length, faces * 62);
+  assert.equal(code(() => parseMesh(encode(objText(star(64), Array(faces + 1).fill(ids(64)))), { limits: { maxTriangles: 20_000 } })), 'too_many_triangles');
+});
+
+// ---------------------------------------------------------------- 読み取りが黙って形を変えないこと（帯・扇・空白・facet）
+
+/** 位置（と添字）から、1 つのプリミティブだけの GLB を作る。 */
+function primitiveGlb(positions, { mode, indices = null, indexType = 5123, node = {} } = {}) {
+  const pos = new Uint8Array(new Float32Array(positions.flat()).buffer);
+  const Index = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array }[indexType];
+  const idx = indices ? new Uint8Array(new Index(indices).buffer) : new Uint8Array(0);
+  const padded = Math.ceil(pos.length / 4) * 4;
+  const bin = new Uint8Array(padded + idx.length);
+  bin.set(pos);
+  bin.set(idx, padded);
+  const primitive = { attributes: { POSITION: 0 }, ...(mode === undefined ? {} : { mode }) };
+  const json = {
+    asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, ...node }],
+    meshes: [{ primitives: [primitive] }],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: pos.length }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: positions.length, type: 'VEC3' }],
+  };
+  if (indices) {
+    json.bufferViews.push({ buffer: 0, byteOffset: padded, byteLength: idx.length });
+    json.accessors.push({ bufferView: 1, componentType: indexType, count: indices.length, type: 'SCALAR' });
+    primitive.indices = 1;
+  }
+  return glb(json, bin);
+}
+
+test('読み取り（GLB）: 三角形の帯（TRIANGLE_STRIP）と扇（TRIANGLE_FAN）を、向きを保って三角形に展開する', () => {
+  // 四面体（glTF の座標。Y が上）。帯 0,1,2,3,0,1 の 4 枚で閉じる（帯の奇数番目の三角形は並びを入れ替えると向きがそろう）。
+  const p = [[0, 0, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0]];
+  const strips = {
+    添字なし: primitiveGlb([p[0], p[1], p[2], p[3], p[0], p[1]], { mode: 5 }),
+    添字あり: primitiveGlb(p, { mode: 5, indices: [0, 1, 2, 3, 0, 1] }),
+    添字あり8bit: primitiveGlb(p, { mode: 5, indices: [0, 1, 2, 3, 0, 1], indexType: 5121 }),
+    添字あり32bit: primitiveGlb(p, { mode: 5, indices: [0, 1, 2, 3, 0, 1], indexType: 5125 }),
+    鏡映: primitiveGlb(p, { mode: 5, indices: [0, 1, 2, 3, 0, 1], node: { scale: [-1, 1, 1] } }),
+  };
+  for (const [name, bytes] of Object.entries(strips)) {
+    const parsed = parseMesh(bytes);
+    assert.equal(parsed.mesh.f.length, 4, name);
+    assert.deepEqual(parsed.notes, [], name);
+    const check = checkMesh(parsed.mesh);
+    assert.equal(check.watertight, true, name);
+    assert.ok(Math.abs(check.volume - 1 / 6) < 1e-9, `${name}: 体積 ${check.volume}`);
+  }
+
+  // 帯をつなぐための添字の重複（面積の無い三角形）は面として読まず、その数を知らせる。2 枚の四角形がどちらも同じ向きになる。
+  const quads = [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0], [3, 0, 0], [3, 1, 0], [4, 0, 0], [4, 1, 0]];
+  const stitched = parseMesh(primitiveGlb(quads, { mode: 5, indices: [0, 1, 2, 3, 3, 4, 4, 5, 6, 7] }));
+  assert.equal(stitched.mesh.f.length, 4);
+  assert.ok(stitched.notes.some((note) => note.includes('面積の無い三角形 4 個')), JSON.stringify(stitched.notes));
+  const normals = stitched.mesh.f.map((face) => areaVector(stitched.mesh, face));
+  for (const n of normals) assert.ok(dot3(n, normals[0]) > 0 && Math.abs(Math.hypot(...n) - 0.5) < 1e-9, JSON.stringify(normals));
+
+  // 扇: 上下 2 つの扇で閉じた双角錐（六角形の縁）。上は縁を反時計回り、下は時計回りに並べる（どちらも外向き）。
+  const rim = Array.from({ length: 6 }, (_, i) => [Math.cos((Math.PI * i) / 3), 0, -Math.sin((Math.PI * i) / 3)]);
+  const fanGlb = (apex, ring, options) => primitiveGlb([apex, ...ring, ring[0]], { mode: 6, ...options });
+  const top = parseMesh(fanGlb([0, 1, 0], rim)).mesh;
+  const bottom = parseMesh(fanGlb([0, -1, 0], [...rim].reverse(), { indices: [0, 1, 2, 3, 4, 5, 6, 7], indexType: 5121 })).mesh;
+  assert.deepEqual([top.f.length, bottom.f.length], [6, 6]);
+  // 別々に読んだ 2 つの扇を、同じ位置の頂点でつないで 1 つの立体として検査する（体積 = 六角形の面積 × 高さ 2 ÷ 3）
+  const both = mergeMeshes(top, bottom);
+  const key = new Map();
+  const weld = both.v.map((q) => { const k = q.join(); if (!key.has(k)) key.set(k, key.size); return key.get(k); });
+  const bipyramid = checkMesh({ v: [...key.keys()].map((k) => k.split(',').map(Number)), f: both.f.map((t) => t.map((i) => weld[i])) });
+  assert.equal(bipyramid.watertight, true);
+  assert.ok(Math.abs(bipyramid.volume - (3 * Math.sqrt(3)) / 2 * (2 / 3)) < 1e-6, `体積 ${bipyramid.volume}`);
+
+  // 点・線（mode 0〜3）は今までどおり読まずに知らせる。glTF に無い種類（7 以上）・頂点の足りない帯は不正として拒否する。
+  for (const mode of [0, 1, 2, 3]) {
+    const mixed = triangleGltf();
+    mixed.json.meshes[0].primitives.push({ attributes: { POSITION: 0 }, mode });
+    const parsed = parseMesh(glb(mixed.json, mixed.bin));
+    assert.equal(parsed.mesh.f.length, 1);
+    assert.ok(parsed.notes.some((note) => note.includes('面でない要素（点・線）1 個')), `mode ${mode}`);
+  }
+  assert.equal(code(() => parseMesh(primitiveGlb(p, { mode: 7 }))), 'malformed');
+  assert.equal(code(() => parseMesh(primitiveGlb(p.slice(0, 2), { mode: 5 }))), 'malformed');
+  assert.equal(code(() => parseMesh(primitiveGlb(p.slice(0, 2), { mode: 6 }))), 'malformed');
+  assert.equal(code(() => parseMesh(primitiveGlb(p, { mode: 5, indices: [0, 1, 2, 9] }))), 'index_out_of_range');
+  assert.equal(code(() => parseMesh(primitiveGlb(p, { mode: 6, indices: [0, 1, 9] }))), 'index_out_of_range');
+  // 三角形の数の上限は、展開した後の三角形で数える
+  const long = Array.from({ length: 12 }, (_, i) => [i >> 1, i & 1, 0]);
+  assert.equal(parseMesh(primitiveGlb(long, { mode: 5 }), { limits: { maxTriangles: 10 } }).mesh.f.length, 10);
+  assert.equal(code(() => parseMesh(primitiveGlb([...long, [6, 0, 0]], { mode: 5 }), { limits: { maxTriangles: 10 } })), 'too_many_triangles');
+  assert.equal(code(() => parseMesh(primitiveGlb([[0, 0, 0], ...rim, rim[0], rim[1]], { mode: 6 }), { limits: { maxTriangles: 6 } })), 'too_many_triangles');
+});
+
+test('読み取り（OBJ）: キーワードの後の区切りはタブなど任意の空白。CRLF・CR・行末の \\ による継続行も同じ形に読む', () => {
+  // 四面体（外向き）。区切りが空白 1 つのものを基準にする。
+  const plain = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n';
+  const reference = parseMesh(encode(plain));
+  assert.equal(checkMesh(reference.mesh).watertight, true);
+  const variants = {
+    タブ: 'v\t0 0 0\nv 1 0 0\nv 0 1 0\nv\t0 0 1\nf 1 3 2\nf\t1 2 4\nf 1 4 3\nf\t2\t3\t4\n',
+    空白の混在: 'v \t 0\t0  0\nv  1 0 0\n  v\t0 1 0 \nv\f0 0 1\nf\t 1 3 2\nf 1 2 4\t\nf 1\t4 3\nf 2 3 4\n',
+    CRLF: plain.replace(/\n/g, '\r\n'),
+    CRだけ: plain.replace(/\n/g, '\r'),
+    継続行: 'v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 0 0 1\nf 1 3 \\\n 2\nf 1 \\\r\n2 \\\n4\nf 1 4 3\nf 2 3 4\\\n',
+    // vn / vt / vp（法線・テクスチャ・曲線のパラメータ）を頂点と取り違えない。番号もずれない。
+    似たキーワード: 'v 0 0 0\nvn\t0 0 1\nvt\t0 0\nvp\t0.5\nv 1 0 0\nvn 9 9 9\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n',
+  };
+  for (const [name, text] of Object.entries(variants)) {
+    const parsed = parseMesh(encode(text));
+    assert.deepEqual(parsed.mesh, reference.mesh, name);
+    assert.deepEqual(parsed.notes, [], name);
+  }
+  // 継続行は v / f の行だけ。行末が \ のコメント（Windows のパスなど）は次の行を飲み込まない。
+  assert.deepEqual(parseMesh(encode(`# C:\\models\\\n${plain}`)).mesh, reference.mesh);
+  assert.deepEqual(parseMesh(encode(`o part\\\n${plain}`)).mesh, reference.mesh);
+  // 継続した行が次の行を飲み込んだもの（行末の \ の後が別の v・f 行）は、頂点や面を黙って落とさずに拒否する
+  assert.equal(code(() => parseMesh(encode(plain.replace('v 1 0 0\n', 'v 1 0 0 \\\n')))), 'malformed');
+  assert.equal(code(() => parseMesh(encode(plain.replace('f 1 3 2\n', 'f 1 3 2 \\\n')))), 'malformed');
+  assert.equal(code(() => parseMesh(encode(`v\n${plain}`))), 'malformed');
+  // 修正前の不具合の形: タブの行を読み飛ばすと、後ろの頂点の番号がずれて別の形になっていた
+  const shifted = parseMesh(encode('v 0 0 0\nv 1 0 0\nv 0 1 0\nv\t0 0 1\nv 9 9 9\nf 1 3 2\nf 1 2 4\nf\t1 4 3\nf 2 3 4\n'));
+  assert.equal(shifted.mesh.f.length, 4);
+  assert.deepEqual(checkMesh(shifted.mesh).dimensions, [1, 1, 1]);
+  assert.ok(shifted.notes.some((note) => note.includes('使われていない頂点 1 個')));
+});
+
+test('読み取り（ASCII STL）: facet ごとに読み、頂点が 3 つでない facet があればファイル全体を拒否する', () => {
+  const facet = (...points) => `facet normal 0 0 0\n outer loop\n${points.map((p) => `  vertex ${p.join(' ')}`).join('\n')}\n endloop\nendfacet\n`;
+  const tri = (z) => facet([0, 0, z], [1, 0, z], [0, 1, z]);
+  const quad = facet([0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]);
+  const pair = facet([0, 0, 5], [1, 0, 5]);
+  const stl = (body, name = 't') => encode(`solid ${name}\n${body}endsolid ${name}\n`);
+  assert.equal(parseMesh(stl(tri(0) + tri(1))).mesh.f.length, 2);
+  // 頂点の合計が 3 の倍数でも、facet ごとの数が違えば拒否する（修正前は組がずれた三角形を黙って作っていた）
+  for (const [name, body, at, count] of [
+    ['4 頂点のあと 2 頂点', quad + pair, 1, 4],
+    ['4 頂点 × 3', quad + quad + quad, 1, 4],
+    ['途中の 4 頂点', tri(0) + quad + tri(1) + tri(2), 2, 4],
+    ['2 頂点', tri(0) + pair + tri(1), 2, 2],
+  ]) {
+    let error = null;
+    try { parseMesh(stl(body)); } catch (caught) { error = caught; }
+    assert.ok(error instanceof MeshInputError, `${name}: 拒否されない`);
+    assert.equal(error.code, 'malformed', name);
+    assert.match(error.message, new RegExp(`${at} 番目の facet の頂点が ${count} 個`), `${name}: ${error.message}`);
+  }
+  // facet の外の頂点・閉じていない facet・数値でない座標・知らない語も、読み飛ばさずに拒否する
+  const rejected = {
+    'facet の外の頂点': stl(`${tri(0)}vertex 5 5 5\n`),
+    '閉じていない facet': stl(`${tri(0)}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\n`),
+    'endloop が無い': stl(`facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\nendfacet\n`),
+    数値でない座標: stl(tri(0) + facet([0, 0, 0], ['0x10', 0, 0], [0, 1, 0])),
+    知らない語: stl(`${tri(0)}color 1 0 0\n${tri(1)}`),
+  };
+  for (const [name, bytes] of Object.entries(rejected)) assert.equal(code(() => parseMesh(bytes)), 'malformed', name);
+  // 名前の中の語は読まない。法線は書式だけ見て使わない。solid が複数並んだファイル、CRLF、法線の省略も読める。
+  assert.equal(parseMesh(stl(tri(0), 'vertex 9 9 9 facet')).mesh.f.length, 1);
+  assert.equal(parseMesh(encode(`solid a\n${tri(0)}endsolid a\nsolid b\n${tri(1)}endsolid b\n`)).mesh.f.length, 2);
+  assert.equal(parseMesh(encode(`solid a\r\n${tri(0)}${tri(1)}endsolid a\r\n`.replace(/\n/g, '\r\n'))).mesh.f.length, 2);
+  assert.equal(parseMesh(stl('facet outer loop vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endloop endfacet\n')).mesh.f.length, 1);
+  assert.equal(parseMesh(stl('facet normal nan nan nan\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n')).mesh.f.length, 1);
+});
+
+test('読み取り: 長い数字の列を含む ASCII STL でも、すぐに拒否できる（後戻りで時間が伸びない）', () => {
+  // 数値の正規表現が後戻りすると、桁数の 2 乗で時間が伸びる（8 万桁で約 2.4 秒だった）。
+  const digits = '1'.repeat(400000);
+  const text = `solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex ${digits}x 1 0\nendloop\nendfacet\nendsolid a\n`;
+  const started = performance.now();
+  assert.throws(() => parseMesh(new TextEncoder().encode(text)), (error) => error instanceof MeshInputError && error.code === 'malformed');
+  assert.ok(performance.now() - started < 1000, '1 秒以内に拒否する');
+});

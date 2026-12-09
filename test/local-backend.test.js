@@ -9,6 +9,12 @@ import { MODEL_LINK, STORE_KEY, createLocalBackend, installModelLinks, parseMode
 import { ApiError } from '../web/js/api-error.js';
 import { startTestApp } from './helpers.js';
 import { defaultSpec } from '../shared/spec.js';
+import { getSample } from '../shared/model/samples.js';
+import { MOCK_IMAGE_NOTE } from '../server/providers/mock.js';
+import { readImage as serverReadImage } from '../server/image.js';
+import { IMAGE_LIMITS, readImage } from '../web/js/local-backend.js';
+
+const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -45,7 +51,9 @@ test('プレビュー版: health はモックであること・課金が無い�
   assert.match(health.notice, /実際の AI は呼ばず/);
   assert.match(health.notice, /この端末/);
   assert.match(health.notice, /同期しません/);
-  assert.deepEqual(health.printer.build, [256, 256, 256]);
+  assert.deepEqual(health.printer.build, [256, 256, 260]); // サーバーの既定（server/config.js）と同じ
+  assert.equal(health.provider.vision, false);
+  assert.equal(health.provider.model, 'mock-rules-v2');
   assert.deepEqual([health.budget.spentUsd, health.budget.monthlyBudgetUsd], [0, 0]);
 });
 
@@ -101,7 +109,7 @@ test('プレビュー版: 作成 → 版の追加 → 取得 → 一覧 → 削�
   assert.deepEqual(got, a2);
   const list = (await backend.listWorks()).works;
   assert.deepEqual(list.map((w) => [w.id, w.name, w.type, w.versionCount]), [[a.id, '玄関の鉢', 'planter', 2], [b.id, defaultSpec('tray').name, 'tray', 1]]);
-  assert.deepEqual(Object.keys(list[0]).sort(), ['color', 'createdAt', 'id', 'material', 'name', 'type', 'updatedAt', 'versionCount']);
+  assert.deepEqual(Object.keys(list[0]).sort(), ['color', 'createdAt', 'id', 'kind', 'material', 'name', 'type', 'updatedAt', 'versionCount']);
 
   // 保存先は 1 つのキーで、ほかの端末やサーバーへは何も送らない（保存領域の中身だけが変わる）
   assert.deepEqual([...storage.items.keys()], [STORE_KEY]);
@@ -243,7 +251,7 @@ test('プレビュー版: 壊れたデータは捨てずに退避し、読める
   odd.works[0].versions.push({ id: 'v', seq: 9, spec: { type: 'teapot' }, source: 'manual', prompt: null, reply: null, createdAt: '2026-12-08T00:00:00.000Z' });
   storage.setItem(STORE_KEY, JSON.stringify(odd));
   assert.equal((await backend.listWorks()).works[0].type, 'teapot');
-  assert.throws(() => backend.modelFile(good.id, 'v', 'stl'), (error) => error.code === 'invalid_spec'); // 不正な設計は書き出さない
+  await rejects(backend.modelFile(good.id, 'v', 'stl'), 'invalid_spec'); // 不正な設計は書き出さない
 });
 
 test('プレビュー版: 保存済みの版の書き出しは、サーバーの出力と同じバイト列になる', async () => {
@@ -253,15 +261,15 @@ test('プレビュー版: 保存済みの版の書き出しは、サーバーの
     const spec = { ...defaultSpec('tray'), name: 'ペン皿' };
     const local = (await backend.createWork(version(spec))).work;
     const remote = (await app.call('POST', '/api/works', version(spec))).data.work;
-    for (const ext of ['stl', 'glb']) {
-      const file = backend.modelFile(local.id, local.versions[0].id, ext);
+    for (const ext of ['stl', 'glb', '3mf']) {
+      const file = await backend.modelFile(local.id, local.versions[0].id, ext);
       const served = await app.call('GET', `/api/works/${remote.id}/model.${ext}?version=${remote.versions[0].id}`);
       assert.equal(file.name, 'ペン皿-v1');
       assert.equal(file.type, served.headers.get('content-type'));
       assert.ok(Buffer.from(file.data).equals(served.data), `${ext} の内容がサーバーと違う`);
     }
-    assert.throws(() => backend.modelFile(local.id, local.versions[0].id, 'exe'), (error) => error.code === 'invalid_request');
-    assert.throws(() => backend.modelFile(local.id, '22222222-2222-4222-8222-222222222222', 'stl'), (error) => error.code === 'not_found');
+    await rejects(backend.modelFile(local.id, local.versions[0].id, 'exe'), 'invalid_request');
+    await rejects(backend.modelFile(local.id, '22222222-2222-4222-8222-222222222222', 'stl'), 'not_found');
   } finally { await app.close(); }
 });
 
@@ -366,4 +374,85 @@ test('プレビュー版: 履歴の書き出しリンクは端末内の生成に
   assert.equal(await click({ getAttribute: () => href }), true);
   assert.deepEqual(notices, [['作品が見つかりません。', 'error']]);
   assert.equal(delivered.length, 1);
+});
+
+test('プレビュー版: 設計モデル（version 2）の生成・保存・書き出しは、サーバーと同じ結果とバイト列になる', async () => {
+  const { backend } = setup();
+  const app = await startTestApp();
+  try {
+    // 新規作成（プラン方式の指示）と、その修正。生成結果はサーバーのモックと一致する
+    let current = null;
+    let remoteCurrent = null;
+    for (const prompt of ['花瓶を作って、仕切りも追加', '上部を少し絞って', 'サイズを 20% 小さく']) {
+      const remote = (await app.call('POST', '/api/generate', remoteCurrent ? { prompt, spec: remoteCurrent } : { prompt })).data;
+      const local = await backend.generate(prompt, current);
+      for (const key of ['reply', 'spec', 'changed', 'created', 'changes', 'image', 'provider', 'model']) assert.deepEqual(local[key], remote[key], `${prompt}: ${key}`);
+      current = local.spec;
+      remoteCurrent = remote.spec;
+    }
+    assert.equal(current.version, 2);
+
+    const local = (await backend.createWork(version(current, { source: 'ai' }))).work;
+    const remote = (await app.call('POST', '/api/works', version(current, { source: 'ai' }))).data.work;
+    const listed = (await backend.listWorks()).works[0];
+    assert.deepEqual([listed.type, listed.kind], [null, (await app.call('GET', '/api/works')).data.works[0].kind]);
+    for (const ext of ['stl', 'glb', '3mf']) {
+      const file = await backend.modelFile(local.id, local.versions[0].id, ext);
+      const served = await app.call('GET', `/api/works/${remote.id}/model.${ext}?version=${remote.versions[0].id}`);
+      assert.equal(served.status, 200, ext);
+      assert.equal(file.type, served.headers.get('content-type'));
+      assert.ok(Buffer.from(file.data).equals(served.data), `${ext} の内容がサーバーと違う`);
+    }
+  } finally { await app.close(); }
+});
+
+test('プレビュー版: 品質レポートに「問題」がある版は書き出せない（not_exportable）。保存はできる', async () => {
+  const { backend } = setup();
+  const app = await startTestApp();
+  try {
+    // 強くひねった設計は、サーバーでも保存できるが書き出しは 422 で止まる
+    const twisted = structuredClone(getSample('modular').model);
+    Object.assign(twisted.parts[0].surface, { kind: 'flutes', count: 80, depth: 1, twist: 360, fade: 'none' });
+    twisted.parts[0].form.twist = 180;
+    const remote = (await app.call('POST', '/api/works', version(twisted))).data.work;
+    const remoteResponse = await app.call('GET', `/api/works/${remote.id}/model.stl`);
+    assert.equal(remoteResponse.status, 422);
+    const local = (await backend.createWork(version(twisted))).work;
+    for (const ext of ['stl', 'glb', '3mf']) {
+      await assert.rejects(backend.modelFile(local.id, local.versions[0].id, ext), (error) => error instanceof ApiError && error.code === 'not_exportable' && error.status === 422 && error.message === remoteResponse.data.error.message);
+    }
+  } finally { await app.close(); }
+});
+
+test('プレビュー版: 参考画像は検査するが解析しない。サーバーのモックと同じ文言・同じ扱い・同じ拒否', async () => {
+  const { backend } = setup();
+  const app = await startTestApp();
+  try {
+    const image = { mediaType: 'image/png', data: PNG_1X1 };
+    const prompt = 'この写真のような花瓶を作って';
+    const remote = (await app.call('POST', '/api/generate', { prompt, image })).data;
+    const local = await backend.generate(prompt, null, image);
+    assert.deepEqual(local.image, { received: true, analyzed: false, observations: [] });
+    assert.ok(local.reply.includes(MOCK_IMAGE_NOTE));
+    for (const key of ['reply', 'spec', 'image', 'changes']) assert.deepEqual(local[key], remote[key], key);
+    assert.equal((await backend.generate(prompt, null)).image, null);
+    assert.ok(!(await backend.generate(prompt, null)).reply.includes(MOCK_IMAGE_NOTE));
+
+    // 拒否の規則はサーバーの readImage と同じ（コードも一致）
+    const cases = [
+      { mediaType: 'image/gif', data: PNG_1X1 }, { mediaType: 'image/jpeg', data: PNG_1X1 }, 'https://example.com/a.png', [], { ...image, extra: 1 },
+      { mediaType: 'image/png', data: '***' }, { mediaType: 'image/png', data: 'AAAA' },
+      { mediaType: 'image/png', data: `${PNG_1X1.slice(0, -4)}${'A'.repeat(1_700_000)}` },
+    ];
+    for (const input of cases) {
+      let expected;
+      try { serverReadImage(input); } catch (error) { expected = error.code; }
+      assert.ok(expected, JSON.stringify(input).slice(0, 60));
+      await rejects(backend.generate(prompt, null, input), expected);
+    }
+    assert.equal(readImage(null), null);
+    assert.deepEqual(IMAGE_LIMITS, (await import('../server/image.js')).IMAGE_LIMITS);
+    const { data: _data, ...serverSide } = serverReadImage(image);
+    assert.deepEqual(readImage(image), serverSide);
+  } finally { await app.close(); }
 });

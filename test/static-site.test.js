@@ -62,11 +62,15 @@ test('プレビュー版の配信物: サーバーと同じ URL 構成で、違�
 
   // Service Worker: サーバーと同じ一覧をキャッシュし、キャッシュ名だけプレビュー版用
   const worker = await fs.readFile(path.join(out, 'sw.js'), 'utf8');
-  const served = await buildServiceWorker();
+  const expectedWorker = await buildServiceWorker();
   assert.match(worker, /const CACHE = 'form-studio-[0-9a-f]{16}-preview';/);
-  assert.equal(worker.replace("-preview';", "';"), served);
+  assert.equal(worker.replace("-preview';", "';"), expectedWorker);
   const assets = JSON.parse(/const ASSETS = (\[.*\]);/.exec(worker)[1]);
-  assert.deepEqual(assets.filter((url) => url !== '/').map((url) => url.slice(1)).sort(), files.filter((file) => file !== 'sw.js' && file !== 'index.html'));
+  // 事前キャッシュに入れるのは配信できる種類だけ（サーバーと同じ規則）。形状カーネルの WASM は含む。ライセンス文書（LICENSE・README.md）は配信物には置くが、キャッシュはしない。
+  const served = (file) => /\.(html|js|css|json|webmanifest|png|svg|ico|wasm)$/.test(file);
+  assert.deepEqual(assets.filter((url) => url !== '/').map((url) => url.slice(1)).sort(), files.filter((file) => file !== 'sw.js' && file !== 'index.html' && served(file)));
+  assert.ok(assets.includes('/shared/vendor/manifold/manifold.wasm') && assets.includes('/shared/model/plan.js'));
+  assert.ok(files.includes('shared/vendor/manifold/LICENSE'));
 
   // 作り直しても同じ内容になる（時刻や乱数を含まない）
   const again = await buildSite(t);

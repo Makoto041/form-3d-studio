@@ -302,3 +302,37 @@ test('サーバー版は変わらない: 作品はサーバーに保存し、端
     await server.close();
   }
 });
+
+test('プレビュー版（サーバーなし）: 設計モデル（v2）の生成 → 保存 → 履歴から 3MF 出力 → 一覧の種類表示。参考画像は解析していないと正直に返す。CSP 違反・WASM 失敗が出ない', async () => {
+  const context = await browser.newContext({ ...iphone, acceptDownloads: true });
+  try {
+    const { page, problems } = await openApp(context, site.url);
+    await page.waitForFunction(() => window.__form.state().kernel === 'ready'); // 形状カーネル（WASM）が CSP の下で読み込めている
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+    await page.locator('#attach-input').setInputFiles({ name: 'ref.png', mimeType: 'image/png', buffer: png });
+    await page.waitForFunction(() => window.__form.probe && document.querySelector('#attach img'));
+    const reply = await say(page, '花瓶を作って、仕切りも追加');
+    assert.match(reply, /画像を解析していません/);
+    const state = await formState(page);
+    assert.equal(state.spec.version, 2);
+    assert.ok((await probe(page)).triangles > 1000);
+
+    await save(page, 1);
+    await page.locator('#open-details').tap();
+    await page.locator('#tab-history').tap();
+    const [mf] = await Promise.all([page.waitForEvent('download'), page.getByRole('link', { name: 'v1 の 3MF' }).tap()]);
+    assert.match(mf.suggestedFilename(), /-v1\.3mf$/);
+    const bytes = await fs.readFile(await mf.path());
+    assert.deepEqual([...bytes.subarray(0, 2)], [0x50, 0x4b]); // ZIP
+    await page.locator('#close-details').tap();
+
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work');
+    assert.doesNotMatch(await page.locator('.work').first().innerText(), /undefined|null/);
+    await page.locator('#close-collection').tap();
+    assert.deepEqual(site.requests.filter((line) => line.includes('/api/')), []);
+    assert.deepEqual(problems, []); // CSP 違反・WASM の読み込み失敗はコンソールの error になる
+  } finally {
+    await context.close();
+  }
+});

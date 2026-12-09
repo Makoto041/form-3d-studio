@@ -1,7 +1,9 @@
 // プレビュー版（サーバーなし）の裏側。web/js/api.js と同じ窓口を、このブラウザの中だけで満たす。
-//  - 指示の解釈: サーバーのモックと同じ決定論的な規則（shared/interpret.js）。AI は呼ばない。
+//  - 指示の解釈: サーバーのモックと同じ決定論的な規則（shared/assistant.js の respond。旧形式の指示と、プラン方式の設計モデル v2 の両方）。AI は呼ばない。
 //  - 作品と版: この端末の localStorage に保存する（ほかの端末やサーバーとは同期しない）。
-//  - 検証: サーバーと同じ（validateSpec とメッシュの基本検証）。通らない設計は保存しない。
+//  - 検証: サーバーと同じ（shared/design.js の窓口、保存時は書き出し解像度でも組み立てる）。通らない設計は保存しない。
+//  - 書き出し: STL / GLB / 3MF。品質レポートに「問題」があれば not_exportable で止める（サーバーと同じ）。
+//  - 参考画像: 形式と寸法は検証するが、解析はしない（サーバーのモックと同じ文言で、解析していないと返す）。
 // 応答の形・版の番号（最大 + 1）・並び順・エラーコードは server/app.js と server/db.js に合わせている。
 //
 // localStorage を選んだ理由: 設計データは 1 版あたり 1KB に満たない JSON で、容量（およそ 5MB）に対して十分小さい。
@@ -9,18 +11,63 @@
 // 下書きと同じ仕組みなので、消える条件（ブラウザのデータ削除など）も同じになる。
 // 画像のような大きなデータを保存するようになったら IndexedDB へ移す。
 import { ApiError } from './api-error.js';
-import { NAME_MAX, PROMPT_MAX, buildMesh, normalizeSpec, validateSpec } from '../../shared/spec.js';
+import { NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
+import { MOCK_IMAGE_NOTE, respond } from '../../shared/assistant.js';
+import { buildDesign, checkDesign, kindLabel, normalizeDesign, reportDesign, validateDesign } from '../../shared/design.js';
 import { inspectMesh } from '../../shared/geometry/inspect.js';
-import { interpret } from '../../shared/interpret.js';
 import { DEFAULT_PRINTER } from '../../shared/quality.js';
 import { toGlb, toStl } from '../../shared/geometry/export.js';
+import { to3mf } from '../../shared/geometry/threemf.js';
+import { loadKernel } from '../../shared/kernel.js';
 
 export const STORE_KEY = 'form-studio-works-v1';
 export const MODEL_LINK = '#form-model/';
 export const MAX_VERSIONS_RETURNED = 100;
 const SOURCES = ['ai', 'manual', 'restore'];
 const ID = /^[0-9a-f-]{36}$/;
-const MODEL = 'mock-rules-v1';
+const MODEL = 'mock-rules-v2'; // server/providers/mock.js と同じ（test/local-backend.test.js が一致を確かめる）
+const EXPORT_TYPES = { stl: 'model/stl', glb: 'model/gltf-binary', '3mf': 'model/3mf' };
+
+// 参考画像の検査。server/image.js の readImage と同じ規則・同じエラーコード（Buffer を使わずブラウザで動かすため、別に書いている。test が両者の一致を確かめる）。
+export const IMAGE_LIMITS = Object.freeze({ bytes: 1_200_000, side: 1600, types: ['image/jpeg', 'image/png'] });
+const u16 = (b, at) => (b[at] << 8) | b[at + 1];
+const u32 = (b, at) => ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
+function pngSize(b) {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (b.length < 24 || sig.some((x, i) => b[i] !== x) || String.fromCharCode(b[12], b[13], b[14], b[15]) !== 'IHDR') return null;
+  return { width: u32(b, 16), height: u32(b, 20) };
+}
+function jpegSize(b) {
+  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
+  let at = 2;
+  while (at + 9 < b.length) {
+    if (b[at] !== 0xff) return null;
+    const marker = b[at + 1];
+    if (marker === 0xff) { at += 1; continue; }
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return { height: u16(b, at + 5), width: u16(b, at + 7) };
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) { at += 2; continue; }
+    at += 2 + u16(b, at + 2);
+  }
+  return null;
+}
+export function readImage(input) {
+  if (input === undefined || input === null) return null;
+  const bad = (message) => new ApiError('invalid_image', message, 400);
+  if (typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some((key) => !['mediaType', 'data'].includes(key))) throw bad('画像の形式が不正です。');
+  if (!IMAGE_LIMITS.types.includes(input.mediaType)) throw bad('参考画像は JPEG か PNG にしてください。');
+  if (typeof input.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(input.data) || input.data.length % 4 !== 0) throw bad('画像データを読み取れませんでした。');
+  const bytes = Uint8Array.from(atob(input.data), (c) => c.charCodeAt(0));
+  if (bytes.length > IMAGE_LIMITS.bytes) throw new ApiError('image_too_large', '参考画像が大きすぎます。', 413);
+  const size = input.mediaType === 'image/png' ? pngSize(bytes) : jpegSize(bytes);
+  if (!size || !(size.width > 0 && size.height > 0)) throw bad('画像の中身が、指定された形式（JPEG / PNG）と一致しません。');
+  if (size.width > IMAGE_LIMITS.side || size.height > IMAGE_LIMITS.side) throw new ApiError('image_too_large', `参考画像は 1 辺 ${IMAGE_LIMITS.side}px 以内にしてください。`, 413);
+  return { mediaType: input.mediaType, width: size.width, height: size.height, bytes: bytes.length };
+}
+
+/** 形状カーネル（WASM）の読み込み。失敗は画面に理由が出るエラーにする。 */
+async function ready() {
+  try { await loadKernel(); } catch { throw new ApiError('kernel_unavailable', '形を作る部品（形状カーネル）を読み込めませんでした。通信を確認して、ページを開き直してください。', 503); }
+}
 const NOTICE = 'プレビュー版: サーバーを使わず、このブラウザだけで動いています。指示はモック応答（実際の AI は呼ばず、決まった規則で解釈）で処理し、作品はこの端末のブラウザ内に保存します。ほかの端末や自宅サーバーとは同期しません。ブラウザのデータを消すと作品も消えます。';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -99,7 +146,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
   const find = (data, id) => (typeof id === 'string' && ID.test(id) ? data.works.find((work) => work.id === id) : undefined);
 
   function requireSpec(input) {
-    const result = validateSpec(input);
+    const result = validateDesign(input);
     if (!result.ok) throw new ApiError('invalid_spec', '設計データが不正です: ' + result.errors.map((e) => `${e.path} ${e.message}`).join(' '), 400);
     return result.spec;
   }
@@ -121,7 +168,9 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
     onlyKeys(body, ['spec', 'source', 'prompt', 'reply']);
     if (!SOURCES.includes(body.source)) throw new ApiError('invalid_request', `source は ${SOURCES.join(' / ')} のいずれかです。`, 400);
     const spec = requireSpec(body.spec);
-    if (!inspectMesh(buildMesh(spec, 'preview')).valid) throw new ApiError('invalid_spec', 'この設計からは正しいメッシュを生成できません。', 400);
+    // 保存の入口では、実際に書き出す解像度でも組み立てて確かめる（サーバーと同じ）。
+    const problem = checkDesign(spec, { thorough: true });
+    if (problem) throw new ApiError('invalid_spec', problem, 400);
     return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000) };
   }
 
@@ -138,7 +187,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
       }
       return {
         ok: true,
-        provider: { name: 'mock', model: MODEL, billable: false, reason: 'プレビュー版（サーバーなし）のため、モック応答で動作します。' },
+        provider: { name: 'mock', model: MODEL, billable: false, vision: false, reason: 'プレビュー版（サーバーなし）のため、モック応答で動作します。' },
         budget: budget(),
         printer: DEFAULT_PRINTER,
         limits: { promptMax: PROMPT_MAX, nameMax: NAME_MAX },
@@ -148,21 +197,40 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
       };
     },
 
-    /** サーバーのモックと同じ規則で解釈する。外部には何も送らない。 */
-    async generate(prompt, spec) {
+    /** サーバーのモックと同じ規則で解釈する（server/app.js の generate とモックプロバイダーと同じ経路）。外部には何も送らない。 */
+    async generate(prompt, spec, imageInput = null) {
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > PROMPT_MAX) {
         throw new ApiError('invalid_request', `指示は 1〜${PROMPT_MAX} 文字で入力してください。`, 400);
       }
       const current = spec === undefined || spec === null ? null : requireSpec(spec);
-      const result = interpret(prompt.trim(), current);
-      const normalized = normalizeSpec(result.spec);
-      if (!normalized.ok || typeof result.reply !== 'string' || !inspectMesh(buildMesh(normalized.spec, 'preview')).valid) {
-        throw new ApiError('ai_invalid_output', '指示から正しい形を作れませんでした。現在の形は変更していません。', 502);
+      const image = readImage(imageInput);
+      await ready();
+      const result = respond(prompt.trim(), current);
+      const invalid = (detail) => new ApiError('ai_invalid_output', `AI の出力が仕様に合いませんでした。現在の形は変更していません。${detail ? `（${detail}）` : ''}`, 502);
+      // モックプロバイダー（server/providers/mock.js）と同じ形に包む。respond() が適用まで済ませた設計を返す（plan は返さない）。
+      const candidate = result.spec;
+      const reply = image ? `${result.reply}\n${MOCK_IMAGE_NOTE}` : result.reply;
+      const created = result.changed && result.plan ? result.plan.start !== 'current' : false;
+      const changes = result.changes ?? [];
+      if (typeof reply !== 'string') throw invalid();
+      let next = current;
+      let notes = [];
+      if (candidate !== null && candidate !== undefined) {
+        const normalized = normalizeDesign(candidate);
+        if (!normalized.ok) throw invalid();
+        const problem = checkDesign(normalized.spec, { thorough: true });
+        if (problem) throw new ApiError('ai_invalid_output', `AI の出力からは形を作れませんでした。現在の形は変更していません。（${problem}）`, 502);
+        next = normalized.spec;
+        notes = normalized.notes;
       }
+      const changed = next !== null && JSON.stringify(next) !== JSON.stringify(current);
       return {
-        reply: [result.reply, ...normalized.notes].join('\n'),
-        spec: normalized.spec,
-        changed: JSON.stringify(normalized.spec) !== JSON.stringify(current),
+        reply: [reply, ...notes].join('\n'),
+        spec: next,
+        changed,
+        created: changed && (created || current === null),
+        changes: changes.map((change) => change.text).filter((text) => typeof text === 'string').slice(0, 60),
+        image: image ? { received: true, analyzed: false, observations: [] } : null,
         provider: 'mock',
         model: MODEL,
         usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
@@ -178,7 +246,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
       return {
         works: ordered.map(({ work }) => {
           const { spec } = latest(work);
-          return { id: work.id, name: work.name, type: spec.type, color: spec.color, material: spec.material, createdAt: work.createdAt, updatedAt: work.updatedAt, versionCount: work.versions.length };
+          return { id: work.id, name: work.name, type: spec.type ?? null, kind: kindLabel(spec), color: spec.color, material: spec.material, createdAt: work.createdAt, updatedAt: work.updatedAt, versionCount: work.versions.length };
         }),
       };
     },
@@ -190,6 +258,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
     },
 
     async createWork(version) {
+      await ready();
       const input = versionInput(version);
       return exclusive(() => {
         const data = read(); // ロックを取ったあとに読む（最新の状態から変える）
@@ -202,6 +271,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
     },
 
     async addVersion(id, version) {
+      await ready();
       const input = versionInput(version);
       return exclusive(() => {
         const data = read();
@@ -231,22 +301,28 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
     /** 履歴の「STL / GLB」リンクの行き先。サーバーが無いので、押されたときに modelFile() で作る（installModelLinks）。 */
     modelUrl: (id, versionId, ext) => `${MODEL_LINK}${id}/${versionId}.${ext}`,
 
-    /** 保存済みの版から書き出しファイルを作る。サーバーの /api/works/:id/model.(stl|glb) と同じ検証を通す。 */
-    modelFile(id, versionId, ext) {
-      if (ext !== 'stl' && ext !== 'glb') throw new ApiError('invalid_request', '書き出しの形式が不正です。', 400);
+    /** 保存済みの版から書き出しファイルを作る。サーバーの /api/works/:id/model.(stl|glb|3mf) と同じ検証（メッシュの基本検証と品質レポートのゲート）を通す。 */
+    async modelFile(id, versionId, ext) {
+      if (!(ext in EXPORT_TYPES)) throw new ApiError('invalid_request', '書き出しの形式が不正です。', 400);
       const work = find(read(), id);
       if (!work) throw notFound();
       const version = versionId ? work.versions.find((v) => v.id === versionId) : latest(work);
       if (!version) throw notFound('指定の版が見つかりません。');
       const spec = requireSpec(version.spec);
-      const mesh = buildMesh(spec, 'export');
-      if (!inspectMesh(mesh).valid) throw new ApiError('invalid_mesh', 'メッシュの基本検証に失敗したため、出力を中止しました。', 500);
-      return {
-        name: `${spec.name}-v${version.seq}`,
-        ext,
-        type: ext === 'stl' ? 'model/stl' : 'model/gltf-binary',
-        data: ext === 'stl' ? toStl(mesh) : toGlb(mesh, { color: spec.color, name: spec.name }),
-      };
+      await ready();
+      let design;
+      try { design = buildDesign(spec, 'export', { measure: true }); } catch { throw new ApiError('invalid_mesh', 'この版からメッシュを生成できなかったため、出力を中止しました。', 500); }
+      if (!design.parts.every((part) => inspectMesh(part.mesh).valid)) throw new ApiError('invalid_mesh', 'メッシュの基本検証に失敗したため、出力を中止しました。', 500);
+      const report = reportDesign(spec, DEFAULT_PRINTER, design);
+      if (!report.exportable) {
+        const blocking = report.blocking ?? [];
+        throw new ApiError('not_exportable', `品質レポートに「問題」があるため、出力を中止しました${blocking.length ? `（${blocking.join('、')}）` : ''}。設計を直してから書き出してください。`, 422);
+      }
+      // STL と 3MF は造形用（部品を並べた姿勢）、GLB は表示用（組み立てた姿勢）。
+      const data = ext === 'stl' ? toStl(design.plate)
+        : ext === 'glb' ? toGlb(design.display, { color: spec.color, name: spec.name })
+          : await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title: spec.name });
+      return { name: `${spec.name}-v${version.seq}`, ext, type: EXPORT_TYPES[ext], data };
     },
   };
 }
@@ -254,7 +330,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
 /** modelUrl() のリンクから作品・版・形式を取り出す（形式が違えば null）。 */
 export function parseModelLink(href) {
   const at = String(href).indexOf(MODEL_LINK);
-  const m = at < 0 ? null : /^([0-9a-f-]{36})\/([0-9a-f-]{36})\.(stl|glb)$/.exec(String(href).slice(at + MODEL_LINK.length));
+  const m = at < 0 ? null : /^([0-9a-f-]{36})\/([0-9a-f-]{36})\.(stl|glb|3mf)$/.exec(String(href).slice(at + MODEL_LINK.length));
   return m ? { id: m[1], versionId: m[2], ext: m[3] } : null;
 }
 
@@ -272,7 +348,7 @@ export function installModelLinks(doc, backend, deliver, notify) {
     if (!target) return;
     event.preventDefault();
     try {
-      await deliver(backend.modelFile(target.id, target.versionId, target.ext));
+      await deliver(await backend.modelFile(target.id, target.versionId, target.ext));
     } catch (error) {
       notify(error instanceof ApiError ? error.message : '書き出しに失敗しました。', 'error');
     }

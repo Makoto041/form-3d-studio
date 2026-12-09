@@ -36,6 +36,44 @@ const MIGRATIONS = [
      status TEXT NOT NULL
    );
    CREATE INDEX usage_at ON usage(at);`,
+  // 自由造形（外部で作られたメッシュ）。設計データ（works / versions）とは別の表に持ち、互いに変換しない。
+  // mesh_originals は生成されたままのバイト列（内容のハッシュが主キー。書き換えない）。
+  // mesh_assets は「元のメッシュ + 来歴 + 決定論的な操作の一覧」の文書。gen_jobs は生成 1 回ぶんの記録（費用と冪等キー）。
+  `CREATE TABLE mesh_originals (
+     sha256 TEXT PRIMARY KEY,
+     format TEXT NOT NULL,
+     data BLOB NOT NULL,
+     created_at TEXT NOT NULL
+   );
+   CREATE TABLE mesh_assets (
+     id TEXT PRIMARY KEY,
+     original_sha256 TEXT NOT NULL REFERENCES mesh_originals(sha256),
+     doc_json TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE gen_jobs (
+     id TEXT PRIMARY KEY,
+     idempotency_key TEXT NOT NULL UNIQUE,
+     provider TEXT NOT NULL,
+     tier TEXT NOT NULL,
+     model TEXT,
+     status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+     prompt TEXT NOT NULL,
+     has_image INTEGER NOT NULL DEFAULT 0,
+     estimated_usd REAL NOT NULL DEFAULT 0,
+     cost_usd REAL NOT NULL DEFAULT 0,
+     cost_estimated INTEGER NOT NULL DEFAULT 0,
+     asset_id TEXT REFERENCES mesh_assets(id),
+     note TEXT,
+     error_code TEXT,
+     error_message TEXT,
+     created_at TEXT NOT NULL,
+     finished_at TEXT
+   );`,
+  // 冪等キーの内容照合に、参考画像の内容（SHA-256）を加える。画像そのものは保存しない。
+  // 既存の行（この列が無かった行）は NULL になる。照合では、画像の有無（has_image）だけを比べる。
+  'ALTER TABLE gen_jobs ADD COLUMN image_sha256 TEXT;',
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;
@@ -61,6 +99,15 @@ export function openDb(file) {
 }
 
 const versionRow = (r) => ({ id: r.id, seq: r.seq, spec: JSON.parse(r.spec_json), source: r.source, prompt: r.prompt, reply: r.reply, createdAt: r.created_at });
+
+// 一覧に出す種類の名前。読めない spec が 1 件あっても一覧全体を落とさない（名前が出せないときは null。web/js/local-backend.js と同じ）。
+function safeKind(spec) {
+  try {
+    return kindLabel(spec);
+  } catch {
+    return null;
+  }
+}
 
 export class WorkStore {
   constructor(db, now = () => new Date()) {
@@ -88,7 +135,7 @@ export class WorkStore {
        FROM works w ORDER BY w.updated_at DESC, w.rowid DESC`,
     ).all().map((r) => {
       const spec = JSON.parse(r.spec_json);
-      return { id: r.id, name: r.name, type: spec.type ?? null, kind: kindLabel(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
+      return { id: r.id, name: r.name, type: spec.type ?? null, kind: safeKind(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
     });
   }
 

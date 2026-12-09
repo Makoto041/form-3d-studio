@@ -32,6 +32,11 @@ export function loadConfig(env = process.env) {
   const effort = env.FORM_AI_EFFORT || 'low';
   if (!EFFORTS.includes(effort)) throw new Error(`FORM_AI_EFFORT は ${EFFORTS.join(' / ')} のいずれかです。`);
 
+  // 自由造形の生成方式。既定は模擬（決まった形を返す。通信なし・費用なし）。off にすると、自由造形の依頼も精密設計で受ける。
+  // 実際のローカル生成・有料 API のアダプタはまだ同梱していないので、ここで選べるのは mock と off だけ。
+  const creative = (env.FORM_GEN_CREATIVE || 'mock').toLowerCase();
+  if (!['mock', 'off'].includes(creative)) throw new Error('FORM_GEN_CREATIVE は mock か off です。');
+
   const build = (env.FORM_PRINTER_BUILD_MM || '256,256,260').split(',').map(Number);
   if (build.length !== 3 || build.some((n) => !Number.isFinite(n) || n <= 0)) throw new Error('FORM_PRINTER_BUILD_MM は "256,256,260" の形式です。');
 
@@ -58,6 +63,12 @@ export function loadConfig(env = process.env) {
       maxRetries: number(env, 'FORM_AI_MAX_RETRIES', 1, { min: 0, max: 3, integer: true }),
       monthlyBudgetUsd: number(env, 'FORM_AI_MONTHLY_BUDGET_USD', 20, { min: 0, max: 1000 }),
       dailyRequestLimit: number(env, 'FORM_AI_DAILY_REQUEST_LIMIT', 100, { min: 0, max: 10000, integer: true }),
+    },
+    gen: {
+      creative,
+      // 有料の生成方式 1 つが、1 か月に使える上限（全体の月間予算 FORM_AI_MONTHLY_BUDGET_USD の内側で効く）。
+      providerCapUsd: number(env, 'FORM_GEN_PROVIDER_MONTHLY_CAP_USD', 5, { min: 0, max: 1000 }),
+      timeoutMs: number(env, 'FORM_GEN_TIMEOUT_MS', 180000, { min: 1000, max: 900000, integer: true }),
     },
   };
 }

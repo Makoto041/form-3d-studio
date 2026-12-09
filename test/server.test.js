@@ -164,3 +164,18 @@ test('ログ: API のメソッド・パス・結果だけを記録し、指示�
     assert.ok(!text.includes('秘密の指示文'));
   } finally { await app.close(); }
 });
+
+test('DB: 今の形式で読めない設計（古い版）が 1 件あっても、作品の一覧は返り、その作品の kind は null', async () => {
+  const { openDb, WorkStore } = await import('../server/db.js');
+  const db = openDb(':memory:');
+  const works = new WorkStore(db);
+  const good = works.create({ spec: defaultSpec('planter'), source: 'manual' });
+  const bad = works.create({ spec: defaultSpec('planter'), source: 'manual' });
+  const goodId = good.id ?? good.work?.id;
+  const badId = bad.id ?? bad.work?.id;
+  db.prepare('UPDATE versions SET spec_json = ? WHERE work_id = ?').run(JSON.stringify({ version: 2, parts: [{ id: 'body' }] }), badId);
+  const list = works.list();
+  assert.equal(list.length, 2);
+  assert.equal(list.find((w) => w.id === badId).kind, null);
+  assert.equal(typeof list.find((w) => w.id === goodId).kind, 'string');
+});

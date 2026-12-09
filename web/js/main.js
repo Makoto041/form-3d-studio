@@ -995,10 +995,19 @@ function renderHistory() {
     h('p', { class: 'fine' }, `保存した版は ${state.work.versions.length} 件です。過去の版へ戻しても、履歴は消えません。`),
     ...state.work.versions.map((version) => {
       const same = JSON.stringify(version.spec) === currentJson;
+      // 今の形式で読めない版（形式を変えたあとの古い版）は、例外にせず読めない旨だけを出す。戻す・書き出しは出さない。
+      let summary = null;
+      try { summary = describeDesign(version.spec); } catch { summary = null; }
+      if (summary === null) {
+        return h('article', { class: 'version' },
+          h('header', {}, h('b', {}, `v${version.seq}`),
+            h('span', {}, [SOURCE_LABEL[version.source], formatDate(version.createdAt)].filter(Boolean).join(' · '))),
+          h('p', { class: 'fine' }, 'この版は今の形式では読めません'));
+      }
       return h('article', { class: same ? 'version current' : 'version' },
         h('header', {}, h('b', {}, `v${version.seq}`),
           h('span', {}, [SOURCE_LABEL[version.source], formatDate(version.createdAt), same && '表示中'].filter(Boolean).join(' · '))),
-        h('p', {}, version.prompt ? `「${version.prompt}」→ ` : '', describeDesign(version.spec)),
+        h('p', {}, version.prompt ? `「${version.prompt}」→ ` : '', summary),
         h('div', { class: 'version-actions' },
           !same && h('button', { type: 'button', class: 'link', onclick: () => restoreVersion(version) }, 'この版に戻す'),
           h('a', { class: 'link', href: api.modelUrl(state.work.id, version.id, 'stl'), download: '', 'aria-label': `v${version.seq} の STL` }, 'STL'),

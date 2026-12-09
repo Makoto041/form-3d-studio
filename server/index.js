@@ -6,14 +6,19 @@ import { openDb, WorkStore } from './db.js';
 import { Budget } from './budget.js';
 import { createProvider } from './providers/index.js';
 import { createApp } from './app.js';
+import { createGenProviders } from './gen/registry.js';
+import { GenJobs } from './gen/jobs.js';
+import { createGenApi } from './gen/api.js';
 
 export async function startServer(env = process.env, { log = (entry) => console.log(JSON.stringify(entry)) } = {}) {
   const config = loadConfig(env);
   const db = openDb(env.FORM_DB_FILE || path.join(config.dataDir, 'form-studio.sqlite'));
   const { provider, use, reason } = await createProvider(config.ai);
-  const handler = await createApp({ config, works: new WorkStore(db), budget: new Budget(db, config.ai), provider, providerReason: reason, log });
+  const budget = new Budget(db, config.ai);
+  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen) });
+  const handler = await createApp({ config, works: new WorkStore(db), budget, provider, providerReason: reason, genApi: createGenApi({ jobs }), log });
   const server = http.createServer(handler);
-  server.requestTimeout = Math.max(120000, config.ai.timeoutMs * (config.ai.maxRetries + 1) + 30000);
+  server.requestTimeout = Math.max(120000, config.ai.timeoutMs * (config.ai.maxRetries + 1) + 30000, config.gen.timeoutMs + 30000);
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, resolve);

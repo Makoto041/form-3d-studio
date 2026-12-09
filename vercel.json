@@ -9,7 +9,8 @@
   "trailingSlash": false,
   "git": {
     "deploymentEnabled": {
-      "main": false
+      "main": false,
+      "claude/pm-bridge-lock": false
     }
   },
   "headers": [

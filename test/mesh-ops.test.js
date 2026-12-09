@@ -650,3 +650,147 @@ test('Codex P1: 縁の長さの上限（HOLE_EDGES.max = 5,000 本）の輪郭�
   assert.deepEqual(triangulatePolygon(outline.map(([x, y]) => [x, y, 0]), { budget: 1000 }).error, '計算量の上限を超えました');
   assert.ok(FILL_WORK_LIMIT >= 4 * n * n, '5,000 角形を数個は分けられる');
 });
+
+// ---------------------------------------------------------------- Codex の指摘（PR #8、入れ子の穴・原点から離れた入力）の回帰テスト
+
+/** 角筒（外寸 outer × outer、内寸 inner × inner、中心をそろえる、高さ h）。上端の環状の面を付けない。innerTop は内周の上端の高さ（既定は h）。 */
+const openTube = (outer, inner, h, { innerTop = h } = {}) => {
+  const lo = (outer - inner) / 2;
+  const O = [[0, 0], [outer, 0], [outer, outer], [0, outer]];
+  const I = [[lo, lo], [lo + inner, lo], [lo + inner, lo + inner], [lo, lo + inner]];
+  // 0-3: 下の外周、4-7: 下の内周、8-11: 上の外周、12-15: 上の内周
+  const v = [...O.map(([x, y]) => [x, y, 0]), ...I.map(([x, y]) => [x, y, 0]), ...O.map(([x, y]) => [x, y, h]), ...I.map(([x, y]) => [x, y, innerTop])];
+  const f = [];
+  for (let k = 0; k < 4; k++) {
+    const j = (k + 1) % 4;
+    f.push([k, 4 + j, j], [k, 4 + k, 4 + j]); // 下の環（-z）
+    f.push([k, j, 8 + j], [k, 8 + j, 8 + k]); // 外の壁
+    f.push([4 + k, 12 + k, 12 + j], [4 + k, 12 + j, 4 + j]); // 内の壁（穴の側を向く）
+  }
+  return { v, f };
+};
+/** 上面を n × n のます目（1 辺 cell）にした箱（高さ h）。open に入れたます目 [i, j] の上面を付けない。 */
+const gridBox = (n, cell, h, open = []) => {
+  const id = (i, j, top) => (top ? (n + 1) ** 2 : 0) + j * (n + 1) + i;
+  const v = [];
+  for (const z of [0, h]) for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) v.push([i * cell, j * cell, z]);
+  const f = [];
+  const removed = new Set(open.map(([i, j]) => `${i},${j}`));
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      f.push([id(i, j, false), id(i + 1, j + 1, false), id(i + 1, j, false)], [id(i, j, false), id(i, j + 1, false), id(i + 1, j + 1, false)]);
+      if (!removed.has(`${i},${j}`)) f.push([id(i, j, true), id(i + 1, j, true), id(i + 1, j + 1, true)], [id(i, j, true), id(i + 1, j + 1, true), id(i, j + 1, true)]);
+    }
+  }
+  const rim = [];
+  for (let i = 0; i < n; i++) rim.push([i, 0]);
+  for (let j = 0; j < n; j++) rim.push([n, j]);
+  for (let i = n; i > 0; i--) rim.push([i, n]);
+  for (let j = n; j > 0; j--) rim.push([0, j]);
+  for (let k = 0; k < rim.length; k++) {
+    const [a, b] = [rim[k], rim[(k + 1) % rim.length]];
+    f.push([id(...a, false), id(...b, false), id(...b, true)], [id(...a, false), id(...b, true), id(...a, true)]);
+  }
+  return { v, f };
+};
+
+test('Codex P1: 同じ平面で入れ子になった縁（角筒の上端の環状の欠け）は、別々の蓋で塞がずに残し、書き出せない', () => {
+  // 指摘の再現: 外寸 30 × 30・内寸 10 × 10・高さ 200mm の角筒の上端の環を外す。以前は外周と内周を別々に塞ぎ、
+  // 塞いだ面積 1,000 mm²（正しくは 800）、中央 100 mm² に表裏の面が重なるのに level 'ok'・書き出し可だった
+  const H = 200;
+  const tube = openTube(30, 10, H);
+  assert.equal(checkMesh(tube).boundaryEdges, 8);
+  const { mesh, detail } = repairMesh(tube, { steps: ['orient', 'holes'] });
+  assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.skippedNested, detail.filledArea], [0, 0, 2, 0]);
+  assert.equal(mesh.f.length, tube.f.length, '面は足さない');
+  assert.equal(detail.after.boundaryEdges, 8);
+  const report = fullReport(tube, [{ op: 'repair', steps: ['orient', 'holes'] }, { op: 'scale', axis: 'z', to: H }]);
+  assert.deepEqual([report.level, report.exportable, report.blocking], ['error', false, ['open']]);
+  assert.equal(report.solid, null, '閉じていないので、カーネルでは確かめていない');
+  // ほぼ同じ平面（内周が 0.01mm 低い。輪郭の大きさの 1/1000 未満）も同じ扱い
+  assert.equal(repairMesh(openTube(30, 10, H, { innerTop: H - 0.01 }), { steps: ['orient', 'holes'] }).detail.skippedNested, 2);
+  // 内周がはっきり低い（5mm）なら、蓋は重ならないので塞ぐ: 上は 30 × 30 の蓋、内周は下から掘った穴の天井
+  const stepped = repairMesh(openTube(30, 10, H, { innerTop: H - 5 }), { steps: ['orient', 'holes'] });
+  assert.deepEqual([stepped.detail.filledHoles, stepped.detail.skippedNested, stepped.detail.after.watertight], [2, 0, true]);
+  near(stepped.detail.filledArea, 900 + 100, 1e-9);
+  near(checkMesh(stepped.mesh).volume, 900 * H - 100 * (H - 5), 1e-6);
+  // 決定論的
+  assert.deepEqual(repairMesh(tube, { steps: ['orient', 'holes'] }).mesh, mesh);
+});
+
+test('Codex P1: 同じ平面の入れ子でない複数の穴（外接直方体が重なる L 字と正方形を含む）は、これまでどおり塞ぐ', () => {
+  // 5 × 5 のます目の上面: L 字の穴（5 ます）、L の外接直方体の中にある正方形の穴（頂点は共有しない）、離れた正方形の穴
+  const holesAt = [[0, 0], [1, 0], [2, 0], [0, 1], [0, 2], [2, 2], [4, 4]];
+  const box = gridBox(5, 10, 15, holesAt);
+  const whole = checkMesh(gridBox(5, 10, 15)).volume;
+  near(whole, 50 * 50 * 15, 1e-6);
+  assert.equal(checkMesh(box).boundaryEdges, 12 + 4 + 4);
+  const { mesh, detail } = repairMesh(box, { steps: ['orient', 'holes'] });
+  assert.deepEqual([detail.filledHoles, detail.skippedNested, detail.skippedShape, detail.skippedTangled, detail.after.watertight], [3, 0, 0, 0, true]);
+  near(detail.filledArea, 700, 1e-9, '塞いだ面積 = 7 ます');
+  near(checkMesh(mesh).volume, whole, 1e-6);
+  assert.deepEqual(fullReport(box, [{ op: 'repair', steps: ['orient', 'holes'] }, { op: 'scale', axis: 'x', to: 50 }]).exportable, true);
+});
+
+const farCube = () => cube(2, [100000, 100000, 100000]);
+const placedHeight = (mesh) => checkMesh(mesh).dimensions[2];
+
+test('Codex P1: 原点から離れた入力でも、平坦化の寸法が丸めで消えない（高さ 100mm → 99.8mm）', () => {
+  // 指摘の再現: 最小の角が (100000, 100000, 100000) の 1 辺 2 の立方体を 100mm にして 0.2mm 切り落とす。
+  // 以前は座標 500 万 mm 付近で形状カーネル（float32、刻み 0.5mm）に渡し、高さが 100mm のまま成功・書き出し可だった
+  const list = ops([{ op: 'scale', axis: 'z', to: 100 }, { op: 'flatten', depth: 0.2 }]);
+  const far = applyOperations(farCube(), list);
+  near(placedHeight(far.mesh), 99.8, 1e-4, '高さ');
+  assert.deepEqual([far.steps[1].before[2], far.steps[1].after[2]], [100, 99.8]);
+  near(far.steps[1].detail.removedVolume, 100 * 100 * 0.2, 0.01, '切り落とした体積');
+  const near0 = applyOperations(cube(2), list);
+  near(checkMesh(far.mesh).volume, checkMesh(near0.mesh).volume, 0.05, '原点付近の入力と同じ結果');
+  const report = assetReport(assetOf(list), far.mesh, printer, far.steps);
+  assert.deepEqual([report.level, report.exportable, report.metrics.dimensions[2]], ['ok', true, 99.8]);
+  // 上下限: 最小の深さ 0.2mm と、最大の深さ 50mm
+  near(placedHeight(applyOperations(farCube(), ops([{ op: 'scale', axis: 'z', to: 100 }, { op: 'flatten', depth: 50 }])).mesh), 50, 1e-4);
+  // 直接呼んでも、返すメッシュは入力と同じ座標系（原点へ移したまま返さない）
+  const direct = flattenBase(cube(100, [5e6, 5e6, 5e6]), 0.2);
+  near(Math.min(...direct.mesh.v.map((p) => p[2])), 5e6 + 0.2, 1e-6);
+  near(Math.max(...direct.mesh.v.map((p) => p[2])), 5e6 + 100, 1e-6);
+  assert.deepEqual([direct.check.min[2], direct.check.max[2]].map((x) => Math.round(x * 1e3) / 1e3), [5e6 + 0.2, 5e6 + 100], '検査結果も元の座標系');
+  // 原点へ移しても丸めで寸法が消える大きさ（外寸 1 万 km、float32 の刻み 0.5mm）では、返ってきたメッシュで確かめて断る
+  assert.throws(() => flattenBase(cube(1e7), 0.2), /底が指定の高さから -0\.200mm.*丸め/);
+});
+
+test('Codex P1: 原点から離れた入力でも、修復の前後の検査（体積・閉じているか）が桁落ちで狂わない', () => {
+  // 検査の体積は座標そのもので計算するので、1,000 万 mm 離れた形では桁落ちで「閉じていない」と出ていた（修復の after.watertight が false）
+  const blob = blobMesh(7);
+  const far = { v: blob.v.map((p) => p.map((x) => x + 1e7)), f: blob.f.map(([a, b, c]) => [a, c, b]) };
+  const list = ops([{ op: 'repair', steps: ['orient'] }, { op: 'scale', axis: 'z', to: 100 }]);
+  const applied = applyOperations(far, list);
+  const detail = applied.steps[0].detail;
+  assert.deepEqual([detail.before.inverted, detail.after.watertight, detail.after.inverted, detail.flippedFaces], [true, true, false, blob.f.length]);
+  const report = assetReport(assetOf(list), applied.mesh, printer, applied.steps);
+  assert.deepEqual([report.level, report.exportable], ['ok', true]);
+  near(checkMesh(applied.mesh).volume, checkMesh(applyOperations(inverted(blob), list).mesh).volume, 1e-3, '原点付近の入力と同じ体積');
+});
+
+test('Codex P1: 原点から離れた入力でも、直径 1mm の穴が丸めで変形しない', () => {
+  const polygonArea = (d) => 0.5 * 64 * (d / 2) ** 2 * Math.sin((2 * Math.PI) / 64);
+  for (const axis of ['x', 'y', 'z']) {
+    const list = ops([{ op: 'scale', axis: 'z', to: 100 }, { op: 'drill', axis, at: [0, 0], diameter: 1 }]);
+    const far = applyOperations(farCube(), list);
+    // 以前は取り除いた体積 41〜46 mm³（正しくは 78.4）で、穴の断面が崩れていた
+    near(far.steps[1].detail.removedVolume, polygonArea(1) * 100, 0.01, `${axis}: 取り除いた体積`);
+    near(checkMesh(far.mesh).volume, 100 ** 3 - polygonArea(1) * 100, 0.05, `${axis}: 体積`);
+    // 穴の壁: 中心の軸からの距離が、64 角形の内接円〜外接円の間にある頂点が 128 個（上下の縁に 64 個ずつ）
+    const k = ['x', 'y', 'z'].indexOf(axis);
+    const c = [0, 0, 50]; // 造形面に置いた形の中心（穴の軸が通る）
+    const radial = (p) => Math.hypot(p[(k + 1) % 3] - c[(k + 1) % 3], p[(k + 2) % 3] - c[(k + 2) % 3]);
+    const wall = far.mesh.v.filter((p) => radial(p) < 0.5 + 1e-4);
+    assert.equal(wall.length, 128, `${axis}: 穴の壁の頂点`);
+    assert.ok(wall.every((p) => radial(p) > 0.5 * Math.cos(Math.PI / 64) - 1e-4), `${axis}: 穴の中に頂点が無い`);
+    const report = assetReport(assetOf(list), far.mesh, printer, far.steps);
+    assert.deepEqual([report.level, report.exportable], ['ok', true]);
+  }
+  // 直接呼んでも、返すメッシュは入力と同じ座標系
+  const direct = drillHole(cube(100, [5e6, 5e6, 5e6]), { axis: 'z', at: [0, 0], diameter: 1 });
+  assert.ok(direct.mesh.v.every((p) => p[0] >= 5e6 - 1e-6 && p[0] <= 5e6 + 100 + 1e-6));
+  near(direct.detail.removedVolume, polygonArea(1) * 100, 0.01);
+});

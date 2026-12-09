@@ -17,6 +17,10 @@
 //            2 で星形でない輪郭）は塞がずに残し、skippedShape に数える（メッシュは開いたままなので、検査で書き出し不可になる）。
 //            平らでない輪郭（曲面にあいた穴。平面からのずれが輪郭の大きさの FACE_FLATNESS を超えるもの）も、同じ確かめができれば塞ぎ、
 //            filledCurved に数える。
+//            3. 蓋が重なり得る輪郭の組（同じ平面・ほぼ同じ平面〔隙間 STACKED_GAP 未満〕で、射影すると一方が他方の内側にある・重なる。
+//               例: 角筒の上端の環状の欠けの外周と内周）は、どちらも塞がずに残し、skippedNested に数える。輪郭ごとに塞ぐと表裏の蓋が
+//               重なり、体積と辺のつながりは正しいので検査をすり抜ける。穴のある多角形として 1 枚の蓋にする分け方は実装していない。
+//               平面が十分に離れた組（段のある縁）は、蓋どうしが重ならないので塞ぐ。
 // 直せないもの（そのまま残り、検査で「問題」として出る）:
 //   3 面以上が共有する辺、一直線につぶれた面、縁が枝分かれした穴、自己交差、薄すぎる壁。
 // 注意:
@@ -343,6 +347,127 @@ const triangleArea = (v, [a, b, c]) => {
   return Math.hypot(n[0], n[1], n[2]) / 2;
 };
 
+/**
+ * 2 つの輪郭の蓋が「重なる」とみなす、平面どうしの隙間（2 つの輪郭の大きさの大きいほうに対する比）。推定値:
+ * 隙間がこれ未満の蓋は、表裏が重なる（同じ平面）か、厚みがほぼ無い層になる。外寸 30mm の輪郭で 0.03mm（ノズル径の 1/10 未満）。
+ */
+export const STACKED_GAP = 1e-3;
+
+/** 輪郭の平面（Newell 法の単位法線 u、重心 c）、その平面の座標軸 e1, e2、平面からの符号つきの距離の範囲 [lo, hi]、大きさ、外接直方体。 */
+function loopPlane(points) {
+  const n = points.length;
+  const c = [0, 0, 0];
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const p of points) {
+    for (let k = 0; k < 3; k++) {
+      c[k] += p[k] / n;
+      if (p[k] < min[k]) min[k] = p[k];
+      if (p[k] > max[k]) max[k] = p[k];
+    }
+  }
+  const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  const normal = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const p = sub(points[i], c);
+    const q = sub(points[(i + 1) % n], c);
+    normal[0] += (p[1] - q[1]) * (p[2] + q[2]);
+    normal[1] += (p[2] - q[2]) * (p[0] + q[0]);
+    normal[2] += (p[0] - q[0]) * (p[1] + q[1]);
+  }
+  const length = Math.hypot(...normal);
+  if (!(length > 1e-10 * size * size)) return null; // 面積の無い輪郭（塞がないので、重なりも調べない）
+  const u = normal.map((x) => x / length);
+  const a = Math.abs(u[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const e1raw = sub(a, u.map((x) => x * dot(a, u)));
+  const e1 = e1raw.map((x) => x / Math.hypot(...e1raw));
+  const e2 = cross(u, e1);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of points) {
+    const d = dot(sub(p, c), u);
+    if (d < lo) lo = d;
+    if (d > hi) hi = d;
+  }
+  return { points, c, u, e1, e2, lo, hi, size, min, max };
+}
+
+/**
+ * 輪郭 B の蓋が、輪郭 A の蓋と重なり得るか（A の平面を基準に調べる）。
+ * 1. B のどの角も、A の平面からの距離が A の角の範囲 [lo, hi] から隙間の許容（STACKED_GAP）以上離れていれば、重ならない（別の高さの蓋）。
+ * 2. そうでなければ、A の平面へ射影して、輪郭どうしが重なるか（一方の角が他方の内側にある・辺が交わる）を調べる。
+ * 戻り値: 重なり得るなら true。count は向きの判定の回数（計算量の上限に数える）。
+ */
+function stackedOn(A, B, gap, count) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of B.points) {
+    const d = dot(sub(p, A.c), A.u);
+    if (d < lo) lo = d;
+    if (d > hi) hi = d;
+  }
+  if (lo > A.hi + gap || hi < A.lo - gap) return false;
+  const flat = (points) => points.map((p) => {
+    const r = sub(p, A.c);
+    return [dot(r, A.e1), dot(r, A.e2)];
+  });
+  const a = flat(A.points);
+  const b = flat(B.points);
+  const inside = (polygon, [x, y]) => { // 偶奇の規則
+    let result = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const [xi, yi] = polygon[i];
+      const [xj, yj] = polygon[j];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) result = !result;
+    }
+    return result;
+  };
+  count(a.length * b.length * 3);
+  if (b.some((p) => inside(a, p)) || a.some((p) => inside(b, p))) return true;
+  const orient = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  for (let i = 0; i < a.length; i++) {
+    const [p, q] = [a[i], a[(i + 1) % a.length]];
+    for (let j = 0; j < b.length; j++) {
+      const [r, s] = [b[j], b[(j + 1) % b.length]];
+      if (orient(p, q, r) * orient(p, q, s) < 0 && orient(r, s, p) * orient(r, s, q) < 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 輪郭の組のうち、蓋が重なり得る組（同じ平面・ほぼ同じ平面で、一方が他方の内側にある・重なる）を探し、その輪郭の番号の集合を返す。
+ * 例: 角筒の上端の環状の欠け（外周と内周）。輪郭ごとに塞ぐと、内周の内側に外周の蓋と内周の蓋が表裏に重なる。
+ * 穴のある多角形として 1 つの蓋にする分け方は実装していないので、こうした輪郭は塞がずに残す（skippedNested）。
+ * 外接直方体（隙間の許容ぶん広げる）が重なる組だけを、x の小さい順に掃いて調べる。計算量の上限を超えたら、
+ * 調べきれなかった輪郭も重なり得るものとして扱う（塞がない。budget に数える）。
+ */
+function stackedLoops(planes, work) {
+  const stacked = new Set();
+  const unchecked = new Set();
+  const order = planes.map((plane, i) => i).filter((i) => planes[i]).sort((i, j) => planes[i].min[0] - planes[j].min[0] || i - j);
+  for (let s = 0; s < order.length; s++) {
+    const A = planes[order[s]];
+    for (let t = s + 1; t < order.length; t++) {
+      const B = planes[order[t]];
+      work.left -= 1; // 外接直方体の比較も数える（小さな穴が非常に多い入力で、時間に上限を置く）
+      const gap = STACKED_GAP * Math.max(A.size, B.size);
+      if (B.min[0] > A.max[0] + gap) break;
+      let apart = false;
+      for (let k = 1; k < 3; k++) if (B.min[k] > A.max[k] + gap || A.min[k] > B.max[k] + gap) apart = true;
+      if (apart) continue;
+      if (work.left < 2 * A.points.length * B.points.length * 3) { // 2 方向 × 角の数の積 × (内外 2 回 + 辺の交差)
+        unchecked.add(order[s]).add(order[t]);
+        continue;
+      }
+      const count = (n) => { work.left -= n; };
+      if (stackedOn(A, B, gap, count) || stackedOn(B, A, gap, count)) stacked.add(order[s]).add(order[t]);
+    }
+  }
+  for (const i of stacked) unchecked.delete(i);
+  return { stacked, unchecked };
+}
+
 function holes(mesh, maxEdges) {
   const V = mesh.v.length;
   const count = new Map();
@@ -367,9 +492,10 @@ function holes(mesh, maxEdges) {
   const v = mesh.v.slice();
   const f = mesh.f.slice();
   const used = new Set();
-  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, skippedShape: 0, filledCurved: 0, filledByCentre: 0, largestFilled: 0 };
+  const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, skippedShape: 0, skippedNested: 0, filledCurved: 0, filledByCentre: 0, largestFilled: 0 };
   const work = { left: FILL_WORK_LIMIT };
   const firstAdded = f.length;
+  const rings = []; // 塞ぐ候補の輪郭（見つけた順）
   for (const [start, first] of starts) {
     if (used.has(start * V + first)) continue;
     used.add(start * V + first);
@@ -387,7 +513,14 @@ function holes(mesh, maxEdges) {
     if (loop.length < 3) { result.skippedTangled += 1; continue; }
     if (loop.length > maxEdges) { result.skippedLong += 1; continue; }
     // 既存の面は縁を loop[i] → loop[i+1] の向きにたどる。塞ぐ面は逆向きにたどらせる（逆順の輪郭を、その並びの向きで分ける）。
-    const ring = loop.slice().reverse();
+    rings.push(loop.slice().reverse());
+  }
+  // 蓋が重なり得る輪郭の組（同じ平面で入れ子になった外周と内周など）は、どちらも塞がない
+  const { stacked, unchecked } = stackedLoops(rings.map((ring) => loopPlane(ring.map((i) => v[i]))), work);
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
+    if (stacked.has(r)) { result.skippedNested += 1; continue; }
+    if (unchecked.has(r)) { result.skippedShape += 1; continue; } // 計算量の上限で、重なりを調べきれなかった
     const points = ring.map((i) => v[i]);
     const split = triangulatePolygon(points, { budget: work.left });
     work.left -= split.work;
@@ -410,7 +543,7 @@ function holes(mesh, maxEdges) {
     }
     if (split.deviation > FACE_FLATNESS) result.filledCurved += 1;
     result.filledHoles += 1;
-    result.largestFilled = Math.max(result.largestFilled, loop.length);
+    result.largestFilled = Math.max(result.largestFilled, ring.length);
   }
   // 塞いだ面積と、塞ぐ前の表面積に対する割合。面積は元のメッシュの単位（mm とは限らない）で、割合だけが単位によらない。
   let filledArea = 0;

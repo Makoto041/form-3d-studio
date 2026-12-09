@@ -254,6 +254,12 @@ export function applyOperations(original, operations) {
       const [sx, sy, sz] = operation.factors;
       v = v.map((p) => [p[0] * sx, p[1] * sy, p[2] * sz]);
     } else {
+      // 修復・加工の前に、外接直方体の中心を原点へ移す。原点から離れた入力では、座標の丸め（カーネルの float32、検査の体積の
+      // 桁落ち）で加工の寸法が消えたり判定が狂ったりするため。最後に造形面へ置き直すので、結果の位置・外寸には影響しない
+      // （平坦化・穴あけは solid.js でも同じように移してからカーネルへ渡す。直接呼ばれる場合のため）。
+      const { min, max } = bounds(v);
+      const centre = min.map((value, k) => (value + max[k]) / 2);
+      v = v.map((p) => [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]]);
       const result = operation.op === 'repair' ? repairMesh({ v, f }, operation)
         : operation.op === 'flatten' ? flattenBase({ v, f }, operation.depth, { check })
           : drillHole({ v, f }, operation, { check });

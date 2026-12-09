@@ -55,6 +55,9 @@ const server = {
   // 生成方式の提案（読むだけ。費用なし・外部へ送らない）。生成の実行（/api/gen/jobs）はここには置かない。
   genProviders: () => request('GET', '/api/gen/providers', undefined, 10000),
   genPlan: ({ prompt, hasImage }, cancel) => request('POST', '/api/gen/plan', { prompt, hasImage: hasImage === true }, 10000, cancel),
+  // 模擬の形の生成（費用なし）。送るのは 3 項目だけ（画像・approval は、ここで取り除く）。表示専用のメッシュ取得は GET のみ。
+  genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
+  genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

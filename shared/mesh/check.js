@@ -88,8 +88,8 @@ function facesAngle(X, F, faces, start, end, px, py, pz, eps) {
   return sum;
 }
 
-/** 面の並びを、重心の座標 key で k 番目が決まるように並べ替える（quickselect）。 */
-function select(order, key, lo, hi, k) {
+/** 面の並びを、重心の座標 key で k 番目が決まるように並べ替える（quickselect）。穴埋めの交差判定の木（contact.js）でも使う。 */
+export function select(order, key, lo, hi, k) {
   while (hi > lo) {
     const mid = (lo + hi) >> 1;
     // 3 点の中央値を軸にする

@@ -10,6 +10,8 @@
 // - 出力はアプリ共通のメッシュ {v: [[x,y,z]], f: [[a,b,c]]}（同じ位置の頂点は 1 つにまとめる。Z が上）。
 // 単位は分からない（生成モデルの出力は、たいてい 1 前後に正規化された無次元の大きさ）。mm への換算は asset.js の操作で行う。
 
+import { triangulatePolygon } from './polygon.js';
+
 export class MeshInputError extends Error {
   constructor(code, message) {
     super(message);
@@ -186,6 +188,7 @@ function isConvexQuad(p0, p1, p2, p3) {
  * 2. 輪郭が自己交差・接触・折り返していないことを確かめる（頂点数 n に対して O(n²)）。
  * 3. 耳切り法で分ける（O(n³) まで。n は maxFaceVertices で抑える）。凸な多角形では先頭の頂点からの扇形と同じ結果になる。
  * 三角形にできない面（面積が無い・平面から大きく外れる・輪郭が自己交差する）は、読み取り全体を拒否する。
+ * 1〜3 の本体は polygon.js の triangulatePolygon（修復の穴埋めと共用。ここでは平面からのずれを FACE_FLATNESS に限る）。
  * @param {number[][]} points 角の位置
  * @param {number} line OBJ の行番号（メッセージ用）
  * @returns {number[][]}
@@ -193,120 +196,12 @@ function isConvexQuad(p0, p1, p2, p3) {
 export function triangulateFace(points, line = 0) {
   const n = points.length;
   if (n === 4 && isConvexQuad(points[0], points[1], points[2], points[3])) return [[0, 1, 2], [0, 2, 3]];
-  const where = line ? `OBJ の ${line} 行目の面` : 'OBJ の面';
-  const fail = (why) => bad('bad_face', `${where}を三角形に分けられません（${why}）。`);
-
-  // 角の重心と大きさ（外接直方体の対角線）。座標は重心からの差で扱い、桁落ちを抑える。
-  const c = [0, 0, 0];
-  const lo = [Infinity, Infinity, Infinity];
-  const hi = [-Infinity, -Infinity, -Infinity];
-  for (const p of points) {
-    for (let k = 0; k < 3; k++) {
-      c[k] += p[k] / n;
-      if (p[k] < lo[k]) lo[k] = p[k];
-      if (p[k] > hi[k]) hi[k] = p[k];
-    }
+  const result = triangulatePolygon(points, { flatness: FACE_FLATNESS });
+  if (result.error) {
+    const where = line ? `OBJ の ${line} 行目の面` : 'OBJ の面';
+    bad('bad_face', `${where}を三角形に分けられません（${result.error}）。`);
   }
-  const size = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
-  const rel = points.map((p) => [p[0] - c[0], p[1] - c[1], p[2] - c[2]]);
-
-  // Newell 法の法線（長さは面積の 2 倍。向きは頂点の並びの向き）
-  let nx = 0;
-  let ny = 0;
-  let nz = 0;
-  for (let i = 0; i < n; i++) {
-    const p = rel[i];
-    const q = rel[(i + 1) % n];
-    nx += (p[1] - q[1]) * (p[2] + q[2]);
-    ny += (p[2] - q[2]) * (p[0] + q[0]);
-    nz += (p[0] - q[0]) * (p[1] + q[1]);
-  }
-  const length = Math.hypot(nx, ny, nz);
-  // 面積が大きさの 2 乗に比べて無視できる（一直線に並んだ角・つぶれた面）。size が 0 のときもここで止まる。
-  if (!(length > 1e-10 * size * size)) fail('面積がありません');
-  const u = [nx / length, ny / length, nz / length];
-  for (const p of rel) {
-    if (Math.abs(p[0] * u[0] + p[1] * u[1] + p[2] * u[2]) > FACE_FLATNESS * size) fail('平面から大きく外れています');
-  }
-
-  // 平面の座標軸 e1, e2（e1 × e2 = u）。頂点の並びは、この座標で反時計回り（符号つき面積が正）になる。
-  const a = Math.abs(u[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-  const dot = a[0] * u[0] + a[1] * u[1] + a[2] * u[2];
-  const e1raw = [a[0] - dot * u[0], a[1] - dot * u[1], a[2] - dot * u[2]];
-  const e1len = Math.hypot(...e1raw);
-  const e1 = e1raw.map((x) => x / e1len);
-  const e2 = [u[1] * e1[2] - u[2] * e1[1], u[2] * e1[0] - u[0] * e1[2], u[0] * e1[1] - u[1] * e1[0]];
-  const x = new Float64Array(n);
-  const y = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = rel[i];
-    x[i] = p[0] * e1[0] + p[1] * e1[1] + p[2] * e1[2];
-    y[i] = p[0] * e2[0] + p[1] * e2[1] + p[2] * e2[2];
-  }
-  // 向きの判定の許容（大きさの 2 乗に対する比。倍精度の丸めより十分大きく、意味のある角度より十分小さい）
-  const eps = 1e-12 * size * size;
-  const orient = (i, j, k) => (x[j] - x[i]) * (y[k] - y[i]) - (y[j] - y[i]) * (x[k] - x[i]);
-  const sign = (value) => (value > eps ? 1 : value < -eps ? -1 : 0);
-
-  // 輪郭の検査: 隣り合う辺が折り返していないこと、隣り合わない辺が交わらず触れてもいないこと。
-  const between = (i, j, k) => Math.min(x[i], x[j]) - x[k] <= 1e-9 * size && x[k] - Math.max(x[i], x[j]) <= 1e-9 * size
-    && Math.min(y[i], y[j]) - y[k] <= 1e-9 * size && y[k] - Math.max(y[i], y[j]) <= 1e-9 * size;
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    const k = (i + 2) % n;
-    if (sign(orient(i, j, k)) === 0 && (x[j] - x[i]) * (x[k] - x[j]) + (y[j] - y[i]) * (y[k] - y[j]) < 0) fail('輪郭が折り返しています');
-  }
-  for (let i = 0; i < n; i++) {
-    const i2 = (i + 1) % n;
-    for (let j = i + 2; j < n; j++) {
-      const j2 = (j + 1) % n;
-      if (j2 === i) continue; // 隣り合う辺（最後の辺と最初の辺）
-      const o1 = sign(orient(i, i2, j));
-      const o2 = sign(orient(i, i2, j2));
-      const o3 = sign(orient(j, j2, i));
-      const o4 = sign(orient(j, j2, i2));
-      const touch = (o1 * o2 < 0 && o3 * o4 < 0)
-        || (o1 === 0 && between(i, i2, j)) || (o2 === 0 && between(i, i2, j2))
-        || (o3 === 0 && between(j, j2, i)) || (o4 === 0 && between(j, j2, i2));
-      if (touch) fail('輪郭が自己交差しています');
-    }
-  }
-
-  // 耳切り法。耳 = 厳密に凸な角で、その三角形の中（縁を含む）にほかの角が無いもの。
-  const next = new Int32Array(n);
-  const prev = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    next[i] = (i + 1) % n;
-    prev[i] = (i + n - 1) % n;
-  }
-  const isEar = (p, i, q) => {
-    if (orient(p, i, q) <= eps) return false;
-    for (let r = next[q]; r !== p; r = next[r]) {
-      if (orient(p, i, r) >= -eps && orient(i, q, r) >= -eps && orient(q, p, r) >= -eps) return false;
-    }
-    return true;
-  };
-  const triangles = [];
-  let remaining = n;
-  let i = 1; // 1 から始めると、凸な多角形は先頭の頂点からの扇形と同じ分け方になる
-  let misses = 0;
-  while (remaining > 3) {
-    const p = prev[i];
-    const q = next[i];
-    if (isEar(p, i, q)) {
-      triangles.push([p, i, q]);
-      next[p] = q;
-      prev[q] = p;
-      remaining -= 1;
-      misses = 0;
-    } else if (++misses > remaining) {
-      fail('耳が見つかりません'); // 単純な多角形では起きない（上の検査をすり抜けた数値的に際どい輪郭）
-    }
-    i = q;
-  }
-  if (orient(prev[i], i, next[i]) <= eps) fail('面積の無い三角形が残りました');
-  triangles.push([prev[i], i, next[i]]);
-  return triangles;
+  return result.triangles;
 }
 
 const SPACE = /\s/;

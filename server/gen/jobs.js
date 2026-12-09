@@ -18,6 +18,13 @@ import { MeshInputError, parseMesh } from '../../shared/mesh/formats.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
+/**
+ * 組み立て結果（操作を適用したメッシュ・手順・検査結果）を持っておく件数。表示（GET）と書き出しのたびに
+ * 全操作を適用し直さないため。キーは（元のメッシュの sha256, 操作一覧の JSON）で、同じキーなら結果は同じ（決定論的）。
+ * メモリの上限: 1 件は面の数に比例し、上限の 40 万面で実測 約 47MB（JS の配列のメッシュ。検査結果は 1KB ほど）。
+ * 2 件で 約 100MB。元のメッシュの読み取り結果（meshes、3 件まで）とは別に持つ。
+ */
+export const BUILD_CACHE_ENTRIES = 2;
 
 export class GenJobs {
   /**
@@ -32,6 +39,7 @@ export class GenJobs {
     Object.assign(this, { db, budget, gen, printer, providers, now });
     this.running = false;
     this.meshes = new Map(); // 読み取り済みの元メッシュ（sha256 → mesh）。直近の数個だけ持つ
+    this.builds = new Map(); // 組み立て結果（キー → {mesh, steps, report}）。直近の BUILD_CACHE_ENTRIES 件だけ持つ
     // 前回の起動中に終わらなかったジョブを閉じる。予約した費用は最大のまま残す（過小に計上しない）。
     this.db.prepare("UPDATE gen_jobs SET status = 'failed', error_code = 'interrupted', error_message = ?, finished_at = ? WHERE status = 'running'")
       .run('サーバーが止まったため、生成は完了しませんでした。有料の方式では、費用が発生している可能性があります。', this.now().toISOString());
@@ -239,11 +247,32 @@ export class GenJobs {
     return { row, asset: validated.asset };
   }
 
-  /** 操作を適用したメッシュと、その検査結果。 */
+  static #buildKey(asset) {
+    return `${asset.original.sha256}\n${JSON.stringify(asset.operations)}`;
+  }
+
+  #keepBuild(key, entry) {
+    this.builds.delete(key);
+    this.builds.set(key, entry);
+    while (this.builds.size > BUILD_CACHE_ENTRIES) this.builds.delete(this.builds.keys().next().value);
+  }
+
+  /**
+   * 操作を適用したメッシュと、その検査結果。同じ元のメッシュ・同じ操作一覧の結果は持っておいたものを返す
+   * （返すメッシュ・検査結果は共有なので、呼び出し側で書き換えない）。
+   */
   build(id) {
     const { row, asset } = this.#assetRow(id);
-    const { mesh, steps } = applyOperations(this.#original(asset.original.sha256), asset.operations);
-    return { id, asset, mesh, steps, report: assetReport(asset, mesh, this.printer), updatedAt: row.updated_at };
+    const key = GenJobs.#buildKey(asset);
+    let entry = this.builds.get(key);
+    if (entry) {
+      this.#keepBuild(key, entry); // 最近使ったものとして残す
+    } else {
+      const { mesh, steps } = applyOperations(this.#original(asset.original.sha256), asset.operations);
+      entry = { mesh, steps, report: assetReport(asset, mesh, this.printer, steps) };
+      this.#keepBuild(key, entry);
+    }
+    return { id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at };
   }
 
   view(id) {
@@ -251,18 +280,26 @@ export class GenJobs {
     return { id, asset, steps, report, updatedAt };
   }
 
-  /** 操作の一覧を置き換える（大きさ・向きの変更。生成はやり直さない。空にすれば元のメッシュに戻る）。 */
+  /**
+   * 操作の一覧を置き換える（向き・大きさ・修復・平坦化・穴あけ。生成はやり直さない。空にすれば元のメッシュに戻る）。
+   * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない。
+   */
   setOperations(id, input) {
     const { asset } = this.#assetRow(id);
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
     const next = { ...asset, operations: operations.operations };
+    let applied;
     try {
-      applyOperations(this.#original(asset.original.sha256), next.operations);
+      applied = applyOperations(this.#original(asset.original.sha256), next.operations);
     } catch (error) {
       throw new AppError(400, 'invalid_request', error.message);
     }
-    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), this.now().toISOString(), id);
-    return this.view(id);
+    const report = assetReport(next, applied.mesh, this.printer, applied.steps);
+    const updatedAt = this.now().toISOString();
+    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
+    // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。
+    this.#keepBuild(GenJobs.#buildKey(next), { mesh: applied.mesh, steps: applied.steps, report });
+    return { id, asset: next, steps: applied.steps, report, updatedAt };
   }
 }

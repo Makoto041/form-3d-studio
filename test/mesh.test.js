@@ -329,7 +329,7 @@ test('アセットの検査: 大きさが未指定・造形範囲の外・壊れ
   assert.deepEqual([unsized.exportable, unsized.blocking, unsized.sized, unsized.metrics.volumeMm3], [false, ['unsized'], false, null]);
   assert.equal(hasSizing([{ op: 'stretch', factors: [2, 2, 2] }]), false, '引き伸ばしだけでは mm が決まらない');
   const sized = report([{ op: 'scale', axis: 'z', to: 100 }]);
-  assert.deepEqual([sized.exportable, sized.level, sized.kind, sized.editable], [true, 'ok', 'mesh-asset', 'transform-only']);
+  assert.deepEqual([sized.exportable, sized.level, sized.kind, sized.editable], [true, 'ok', 'mesh-asset', 'operations-only']);
   assert.equal(sized.metrics.dimensions[2], 100);
   assert.ok(sized.metrics.volumeMm3 > 0);
   assert.deepEqual(sized.unverified, ['自己交差', '肉厚', '内部に隠れた面', '印刷できるかどうか']);

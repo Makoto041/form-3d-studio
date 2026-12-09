@@ -4,6 +4,7 @@
   "installCommand": "",
   "buildCommand": "npm run build:static",
   "outputDirectory": "dist/site",
+  "ignoreCommand": "node scripts/vercel-ignore.js",
   "cleanUrls": false,
   "trailingSlash": false,
   "git": {

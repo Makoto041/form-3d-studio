@@ -126,22 +126,34 @@ iPhone の Safari ──Vercel ログイン──▶ PR ごとのプレビュー
 先に取り込むと、設定のないままリポジトリの中身がそのまま配信される。
 
 もう 1 つ大事なこと: Vercel は**新しいプロジェクトの最初のデプロイを、どのブランチからでも必ず本番（production）として扱う**。
-本番ドメインは既定の保護（Standard Protection）の対象外なので、4 の設定を済ませるまで、その URL は誰でも開ける状態になり得る。
-出るのはモックで動く静的な画面だけで、鍵も作品も含まないが、**取り込んだらすぐ 4 と 6 を行う**。
+本番ドメインは既定の保護（Standard Protection）の対象外なので、保護の設定より先に URL ができると、その URL は誰でも開ける状態になり得る。
+これを防ぐため、`vercel.json` の `ignoreCommand`（`scripts/vercel-ignore.js`）が、環境変数 `FORM_PREVIEW_PROTECTED` が `1` でない限りビルドをスキップする（fail-closed）。
+スキップされたデプロイでは配信物ができないので、最初の取り込みでは開ける URL ができない見込み。
+**この変数は秘密ではなく、「保護を設定して確認した」という本人の合図にすぎない。** API キーなどの秘密は一切設定しない。
+**この仕組みの Vercel 上での実動作は未検証**（実環境で確かめていない）。公式文書で確かめられたのは「終了コード 0 でスキップ（状態は CANCELED）、1 で続行」まで。
+次の 3 点は公式文書から確かめられていない: (a) スキップされたデプロイに URL が発行されないこと、(b) Preview 環境に入れた変数がこの判定から見えること
+（文書は「ビルド時に使えるシステム環境変数」とだけ書いている。見えない場合はビルドが常にスキップされる＝公開はされないがプレビューも作れないので、知らせてほしい）、
+(c) 新しいプロジェクトの保護の既定値。なお、スキップされたデプロイも Hobby の 1 日あたりのデプロイ数に数えられる。
+そのため、②のあとで③の前に、必ず URL の保護を自分の目で確かめる。
 
-1. Vercel に個人アカウント（Hobby プラン・無料）でログインする。支払い方法は登録しない。
-2. アカウント（チーム）の設定で、**Model Training（コンテンツを AI の学習に使う許可）をオプトアウトする**。
-   利用規約上、Hobby プランでは既定でコンテンツが学習に使われ得る（設定で外せる）。設定画面の正確な場所は未確認。
-3. 「Add New… → Project」で GitHub の `form-3d-studio` を取り込む。Vercel の GitHub アプリには、このリポジトリだけを許可する。
-   - 設定は変えない（`vercel.json` が Build Command・Output Directory・Install Command を決める）。
-   - **環境変数は 1 つも入れない**。API キーは絶対に入れない（プレビュー版は実 API を呼ばないので不要）。
-4. プロジェクトの Settings → **Deployment Protection** → Vercel Authentication を有効にし、対象を **All Deployments** にして Save。
+1. **① プロジェクトを作る。**
+   1. Vercel に個人アカウント（Hobby プラン・無料）でログインする。支払い方法は登録しない。
+   2. アカウント（チーム）の設定で、**Model Training（コンテンツを AI の学習に使う許可）をオプトアウトする**。
+      利用規約上、Hobby プランでは既定でコンテンツが学習に使われ得る（設定で外せる）。設定画面の正確な場所は未確認。
+   3. 「Add New… → Project」で GitHub の `form-3d-studio` を取り込む。Vercel の GitHub アプリには、このリポジトリだけを許可する。
+      - 設定は変えない（`vercel.json` が Build Command・Output Directory・Install Command・Ignored Build Step を決める）。
+      - この時点では**環境変数を入れない**。最初のビルドはスキップされ、URL はできない（見込み）。Deployments 一覧で「Canceled / Ignored」などになっていることを見る。
+2. **② Deployment Protection を設定する。** プロジェクトの Settings → **Deployment Protection** → Vercel Authentication を有効にし、対象を **All Deployments** にして Save。
    （新しいプロジェクトの既定は Standard Protection で、本番ドメインだけは保護されない。All Deployments も Hobby で使える。）
-5. Shareable Links と Protection Bypass for Automation は作らない（どちらも保護を通り抜ける経路になる）。Password Protection は Hobby では使えない。
-6. **ログアウトした別のブラウザ（またはプライベートブラウズ）で、プロジェクトの URL を全部開き、Vercel のログイン画面になることを確かめる**。
-   アプリの画面が出たら公開されている。その場合はデプロイを削除し、4 をやり直す。
-7. PR を開く（または既存の PR に push する）と、Vercel がプレビューを作る。PR の Vercel のコメントか、Vercel の Deployments 一覧から URL を開く。
-8. プレビューが作られない場合: 開発エージェントのコミットは作者が本人の GitHub アカウントではない。Hobby では「コミットの作者がチームの所有者であること」を
+   Shareable Links と Protection Bypass for Automation は作らない（どちらも保護を通り抜ける経路になる）。Password Protection は Hobby では使えない。
+3. **③ 保護を確認してから、スイッチを入れる。**
+   1. **ログアウトした別のブラウザ（またはプライベートブラウズ）で、プロジェクトの URL を全部開き、Vercel のログイン画面になることを確かめる**
+      （ビルドがスキップされているので、「見つからない」などの表示になることもある。アプリの画面が出たら公開されている。その場合はデプロイを削除し、②をやり直す）。
+   2. Settings → Environment Variables で、**Preview 環境だけ**に `FORM_PREVIEW_PROTECTED` = `1` を追加する。Production には付けない（main は `vercel.json` でもデプロイしない設定）。
+      API キーなどほかの変数は入れない。
+4. **④ PR を再デプロイする。** PR を開く（または既存の PR に push する、または Vercel の Deployments から Redeploy する）と、Vercel がプレビューを作る。
+   PR の Vercel のコメントか、Deployments 一覧から URL を開く。ログアウトしたブラウザで、この URL もログイン画面になることを再確認する。
+5. プレビューが作られない場合: 開発エージェントのコミットは作者が本人の GitHub アカウントではない。Hobby では「コミットの作者がチームの所有者であること」を
    求める記述があり（個人アカウントのリポジトリには適用しないとも書かれていて、**どちらになるかは不明**）、止められる可能性がある。
    そのときは Vercel の Deployments → **Create Deployment** でブランチ名を指定して作る（この操作も未確認）。それでも作れなければ、この方式は成り立たないので知らせてほしい。
 

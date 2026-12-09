@@ -88,10 +88,10 @@ test('vercel.json: 静的な配信だけ（関数・鍵・デプロイ先の秘�
   assert.ok(scripts['build:static'].includes('scripts/build-static.js'));
   assert.equal(config.outputDirectory, 'dist/site');
   // main へのマージでは自動でデプロイしない（本番の更新を止め、使うのは PR のプレビューだけ）。
-  // 最初のデプロイは Vercel の規則で必ず本番になるので、公開を防ぐのはこの設定ではなく Deployment Protection（docs/deploy.md 5 章）
+  // 最初のデプロイは Vercel の規則で必ず本番になるので、公開を防ぐのは ignoreCommand（FORM_PREVIEW_PROTECTED=1 までスキップ）と Deployment Protection（docs/deploy.md 5 章）
   assert.deepEqual(config.git, { deploymentEnabled: { main: false } });
   // 関数・定期実行・書き換え・環境変数など、静的な配信以外の設定は置かない
-  assert.deepEqual(Object.keys(config).sort(), ['$schema', 'buildCommand', 'cleanUrls', 'framework', 'git', 'headers', 'installCommand', 'outputDirectory', 'trailingSlash']);
+  assert.deepEqual(Object.keys(config).sort(), ['$schema', 'buildCommand', 'cleanUrls', 'framework', 'git', 'headers', 'ignoreCommand', 'installCommand', 'outputDirectory', 'trailingSlash']);
   assert.doesNotMatch(JSON.stringify(config), /token|secret|api[_-]?key|ANTHROPIC/i);
 
   const all = headersFor(config, '/js/main.js');

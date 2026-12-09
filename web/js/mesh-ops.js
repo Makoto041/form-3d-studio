@@ -350,6 +350,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-save').textContent = showSave ? blockedText(sizing) : '';
     if (result.length || state === 'applying' || state === 'checking' || state === 'unavailable') $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
     $('ops-retry').hidden = pending || !((state === 'checking' || state === 'unavailable') && failure?.retry);
+    setBusy($('close-ops'), state === 'applying'); // 本文を出さない状態（開けません）でも必ず戻す。残すと、タップでは閉じられなくなる
     const showBody = Boolean(view) && state !== 'unavailable' && state !== 'loading';
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
     if (showBody) renderBody(view);
@@ -379,7 +380,6 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     setBusy($('ops-undo'), locked || !view.operations.length);
     setBusy($('ops-reset'), locked || !view.operations.length);
     for (const id of ['ops-add-scale', 'ops-add-orient']) setBusy($(id), locked);
-    setBusy($('close-ops'), state === 'applying');
     const issues = issueRows(view);
     $('ops-issues').replaceChildren(...issues.map((issue) => el('li', {}, el('span', { class: issue.level === 'error' ? 'badge solid' : 'badge' }, LEVEL_BADGE[issue.level]), issue.text)));
     $('ops-issues-none').hidden = issues.length > 0;

@@ -11,7 +11,8 @@
 //   作品一覧 … 保存した作品とサンプルの一覧（独立した画面）。実メッシュの縮小表示つき。
 import { api, ApiError } from './api.js';
 import { createViewer } from './viewer.js';
-import { deliverFile, safeFileName } from './deliver.js';
+import { deliverFile, exportVersion, safeFileName } from './deliver.js';
+import { aiStopBlocks, makeAiStop } from './ai-stop.js';
 import { hydrateIcons, icon } from './icons.js';
 import { readReferenceImage } from './attach.js';
 import { SHAPES, SHAPE_TYPES } from '/shared/shapes/index.js';
@@ -130,6 +131,8 @@ const state = {
   kernel: 'loading', // 形状カーネル（WASM）の状態: 'loading' | 'ready' | 'failed'
 };
 
+/** いま要求を出すと止められるか（画像つきの予算停止は、画像を外した要求ならサーバーに任せる）。 */
+const aiBlocked = () => aiStopBlocks(state.aiStop, Boolean(state.attachment));
 const isDirty = () => JSON.stringify(state.spec) !== state.work.savedJson;
 /**
  * 破棄すると失われる内容があるか。保存済みの作品は最後の保存との差、未保存の作品は始めた時点の設計との差で決める。
@@ -458,7 +461,7 @@ function renderHeader() {
     detail.textContent = state.health.notice;
   }
   // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
-  if (state.aiStop) {
+  if (aiBlocked()) {
     ai.textContent += ' · AI 停止中';
     detail.textContent = `${AI_STOP[state.aiStop.code][1]} ${detail.textContent}`;
   }
@@ -1227,10 +1230,10 @@ function syncSend() {
     if (mode === 'sending') setTimeout(syncSend, STOP_GRACE_MS + 20);
   }
   if (mode === 'sending') send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
-  const stopShown = Boolean(state.aiStop);
+  const stopShown = aiBlocked();
   if (stopShown !== stopRendered) { stopRendered = stopShown; renderHeader(); }
-  send.disabled = !state.busy && (!prompt.value.trim() || Boolean(state.aiStop));
-  prompt.placeholder = state.aiStop ? AI_STOP[state.aiStop.code][0] : PROMPT_PLACEHOLDER;
+  send.disabled = !state.busy && (!prompt.value.trim() || stopShown);
+  prompt.placeholder = stopShown ? AI_STOP[state.aiStop.code][0] : PROMPT_PLACEHOLDER;
 }
 
 const STOP_GRACE_MS = 1000;
@@ -1260,6 +1263,7 @@ function clearAttachment({ keepUrl = false } = {}) {
   state.attachment = null;
   $('attach-input').value = '';
   renderAttachment();
+  syncSend();
 }
 
 async function attachFile(file) {
@@ -1269,6 +1273,7 @@ async function attachFile(file) {
     clearAttachment();
     state.attachment = image;
     renderAttachment();
+    syncSend();
     const vision = state.health?.provider.vision === true;
     toast(vision ? '参考画像を添えました。指示と一緒に送ります。' : '参考画像を添えました。\nいまはモック応答のため、画像は解析されません（文章の指示だけを反映します）。');
   } catch (error) {
@@ -1279,7 +1284,7 @@ async function attachFile(file) {
 async function sendPrompt(text) {
   const prompt = text.trim();
   if (!prompt || state.busy) return;
-  if (state.aiStop) {
+  if (aiBlocked()) {
     // 止まっている間は要求を出さず、止まっていることと、いまできることを返す。
     toast(AI_STOP[state.aiStop.code][1]);
     return;
@@ -1350,7 +1355,7 @@ async function sendPrompt(text) {
   }
   if (failure) {
     if (AI_STOP[failure.code]) {
-      state.aiStop = { code: failure.code, budget: state.health?.budget ?? null };
+      state.aiStop = makeAiStop(failure.code, state.health?.budget, attachment);
       syncSend();
     }
     // 「もう一度試す」は、もう一度送れば通る見込みのあるときだけ。上限や設定による停止では、次にできることを示す。
@@ -1358,6 +1363,7 @@ async function sendPrompt(text) {
     addMessage('error', next ? `${failure.text}\n${next}` : failure.text, RETRYABLE.has(failure.code) ? { retry: prompt } : {});
     return;
   }
+  state.aiStop = null; // 通ったので、止まっていた理由（画像つきの予算停止）は解けている
   // 送った画像は 1 回かぎり。会話の縮小画像は残すので、URL は解放しない。
   if (attachment && state.attachment === attachment) clearAttachment({ keepUrl: true });
   if (result.budget && state.health) state.health.budget = result.budget;
@@ -1489,10 +1495,15 @@ async function exportModel(kind) {
   state.exporting = kind;
   exportNote = null;
   renderOutput();
+  // 書き出すのは、押した時点で表示している設計（state.spec）そのもの。
+  // 版の番号・保存済みかどうか・作品も同じ瞬間に確定し、待ちのあとは state.work を読み直さない
+  // （待つ間にシートを閉じて別の作品を開いても、別の作品の版番号やメモを付けない）。
+  const spec = state.spec;
+  const work = state.work;
+  const version = exportVersion({ id: work.id, dirty: isDirty(), seq: latestSeq() });
+  const setNote = (note) => { if (state.work === work) exportNote = note; }; // 別の作品の画面に結果を出さない
   try {
     await new Promise((resolve) => setTimeout(resolve, 30)); // 「書き出し中」を先に描画させる
-    // 書き出すのは、押した時点で表示している検証済みの設計（state.spec）そのもの。
-    const spec = state.spec;
     let design;
     let report;
     try {
@@ -1519,25 +1530,24 @@ async function exportModel(kind) {
       : kind === 'glb' ? toGlb(design.display, { color: spec.color, name: title })
         : await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title });
     // ファイル名に、どの版の形か（保存していない形なら draft）を入れる。あとからファイルだけ見ても分かるように。
-    const seq = latestSeq();
-    const saved = Boolean(state.work.id && !isDirty() && seq);
-    const filename = safeFileName(title, kind, saved ? `-v${seq}` : '-draft');
+    const { saved, seq, suffix } = version;
+    const filename = safeFileName(title, kind, suffix);
     const outcome = await deliverFile(filename, data, EXPORT_TYPES[kind]);
     if (outcome === 'cancelled') {
-      exportNote = { text: '書き出しをキャンセルしました。ファイルは渡していません。' };
+      setNote({ text: '書き出しをキャンセルしました。ファイルは渡していません。' });
       return;
     }
     // 何を書き出したかを、ファイル名・寸法・面の数・どの版の形かで示す（印刷できるとは言わない）。
     const origin = saved ? `v${seq} と同じ形` : '保存していない形（下書き）';
     const { text: issues } = issueSummary(report);
-    exportNote = {
+    setNote({
       // 書き出しは成功しているので「エラー」とは言わない。検証に問題が残っていることは、札と文で示す。
       kind: { error: 'issue', warn: 'caution' }[report.level] ?? null,
       text: `${filename} を${report.level === 'error' ? `、検証の${issues}のまま` : ''}書き出しました。\n${sizeText(spec)} ・ ${report.metrics.triangles.toLocaleString('ja-JP')} 面 ・ ${origin}\n${issues ? `検証: ${issues}。` : ''}印刷前に Bambu Studio で確認してください。`,
-    };
+    });
   } catch (error) {
     console.error(error);
-    exportNote = { kind: 'error', text: '書き出しに失敗しました。ファイルは作られていません。もう一度試せます。' };
+    setNote({ kind: 'error', text: '書き出しに失敗しました。ファイルは作られていません。もう一度試せます。' });
   } finally {
     state.exporting = null;
     if ($('output').open) {
@@ -1917,7 +1927,7 @@ function bind() {
     const text = prompt.value;
     if (!text.trim() || state.busy) return;
     // 上限で止まっている間は、打った文を消さずに、止まっていることを伝える（要求は出さない）。
-    if (state.aiStop) { toast(AI_STOP[state.aiStop.code][1]); return; }
+    if (aiBlocked()) { toast(AI_STOP[state.aiStop.code][1]); return; }
     prompt.value = '';
     prompt.style.height = '';
     // 送信ボタンは無効になるので、キーボード操作のフォーカスは入力欄へ戻す（タッチではキーボードを出し直さない）。

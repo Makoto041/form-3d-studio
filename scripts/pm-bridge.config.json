@@ -6,7 +6,7 @@
   "limits": {
     "maxBodyChars": 12000,
     "maxAttemptsPerIssue": 2,
-    "maxClaimsPerDay": 5,
+    "maxClaimsPerDay": 15,
     "maxRejectsPerDay": 10,
     "maxTasksPerSession": 1,
     "staleClaimHours": 6,

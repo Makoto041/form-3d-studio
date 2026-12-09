@@ -5,7 +5,7 @@
 // 応答の形・版の番号（最大 + 1）・並び順・エラーコードは server/app.js と server/db.js に合わせている。
 //
 // localStorage を選んだ理由: 設計データは 1 版あたり 1KB に満たない JSON で、容量（およそ 5MB）に対して十分小さい。
-// 読み書きが同期なので「読んで、足して、書く」が途中で割り込まれず、1 つのキーへの 1 回の書き込みで全体が切り替わる。
+// 1 つのキーへの 1 回の書き込みで全体が切り替わる。更新は read → write の間に await を挟まず、さらにタブ間ロックで排他する（下の exclusive）。
 // 下書きと同じ仕組みなので、消える条件（ブラウザのデータ削除など）も同じになる。
 // 画像のような大きなデータを保存するようになったら IndexedDB へ移す。
 import { ApiError } from './api-error.js';
@@ -28,11 +28,35 @@ const isVersion = (v) => isObject(v) && typeof v.id === 'string' && Number.isInt
 const isWork = (w) => isObject(w) && typeof w.id === 'string' && ID.test(w.id) && typeof w.name === 'string'
   && typeof w.createdAt === 'string' && typeof w.updatedAt === 'string' && Array.isArray(w.versions) && w.versions.length > 0 && w.versions.every(isVersion);
 
+export const LOCK_NAME = 'form-studio-works-v1-write';
+
+// 更新（読む → 変える → 書く）の排他。localStorage 自体は、複数のタブ（別プロセスのことがある）にまたがる
+// 「読んで書く」の不可分性を保証しない。そこで更新はすべて、ロックを取ってから最新を読み直して行う。
+//  - Web Locks API（navigator.locks）があれば、同じオリジンのタブ間で排他する（iOS Safari 15.4+）。
+//  - 無い環境（古いブラウザ・Node のテスト）では、同じ JS コンテキストの中だけで直列化する（下の連鎖）。
+//    この場合、タブ間の排他はできない（従来と同じ水準）。
+let fallbackChain = Promise.resolve();
+function fallbackLocks() {
+  return {
+    request(_name, fn) {
+      const run = fallbackChain.then(() => fn());
+      fallbackChain = run.catch(() => {});
+      return run;
+    },
+  };
+}
+function defaultLocks() {
+  const locks = globalThis.navigator?.locks;
+  return locks && typeof locks.request === 'function' ? locks : fallbackLocks();
+}
+
 /**
- * @param {{storage: Storage, now?: () => Date, uuid?: () => string}} deps
+ * @param {{storage: Storage, now?: () => Date, uuid?: () => string, locks?: {request: (name: string, fn: () => unknown) => Promise<unknown>}}} deps
  *   storage は localStorage と同じ getItem / setItem を持つもの（テストでは偽物を渡す）。
+ *   locks は navigator.locks と同じ request(name, fn) を持つもの（省略時は Web Locks、無ければ同一コンテキスト内の直列化）。
  */
-export function createLocalBackend({ storage, now = () => new Date(), uuid = () => globalThis.crypto.randomUUID() }) {
+export function createLocalBackend({ storage, now = () => new Date(), uuid = () => globalThis.crypto.randomUUID(), locks = defaultLocks() }) {
+  const exclusive = (fn) => locks.request(LOCK_NAME, fn);
   /** 保存されている全体を読む。壊れている部分は捨てずに残し、読める作品だけを返す。 */
   function read() {
     let raw;
@@ -167,35 +191,41 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
 
     async createWork(version) {
       const input = versionInput(version);
-      const data = read();
-      const at = now().toISOString();
-      const work = { id: uuid(), name: input.spec.name, createdAt: at, updatedAt: at, versions: [newVersion(1, input, at)] };
-      data.works.push(work);
-      write(data);
-      return { work: workView(work) };
+      return exclusive(() => {
+        const data = read(); // ロックを取ったあとに読む（最新の状態から変える）
+        const at = now().toISOString();
+        const work = { id: uuid(), name: input.spec.name, createdAt: at, updatedAt: at, versions: [newVersion(1, input, at)] };
+        data.works.push(work);
+        write(data);
+        return { work: workView(work) };
+      });
     },
 
     async addVersion(id, version) {
       const input = versionInput(version);
-      const data = read();
-      const work = find(data, id);
-      if (!work) throw notFound();
-      const at = now().toISOString();
-      // 版は追記のみ。番号は「いまある最大 + 1」（途中の版が欠けていても重複しない）。
-      work.versions.push(newVersion(latest(work).seq + 1, input, at));
-      work.name = input.spec.name;
-      work.updatedAt = at;
-      write(data);
-      return { work: workView(work) };
+      return exclusive(() => {
+        const data = read();
+        const work = find(data, id);
+        if (!work) throw notFound();
+        const at = now().toISOString();
+        // 版は追記のみ。番号は「いまある最大 + 1」（途中の版が欠けていても重複しない）。
+        work.versions.push(newVersion(latest(work).seq + 1, input, at));
+        work.name = input.spec.name;
+        work.updatedAt = at;
+        write(data);
+        return { work: workView(work) };
+      });
     },
 
     async deleteWork(id) {
-      const data = read();
-      const index = data.works.findIndex((work) => work.id === id);
-      if (index < 0) throw notFound();
-      data.works.splice(index, 1);
-      write(data);
-      return { ok: true };
+      return exclusive(() => {
+        const data = read();
+        const index = data.works.findIndex((work) => work.id === id);
+        if (index < 0) throw notFound();
+        data.works.splice(index, 1);
+        write(data);
+        return { ok: true };
+      });
     },
 
     /** 履歴の「STL / GLB」リンクの行き先。サーバーが無いので、押されたときに modelFile() で作る（installModelLinks）。 */

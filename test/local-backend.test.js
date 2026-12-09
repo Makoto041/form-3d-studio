@@ -265,6 +265,78 @@ test('プレビュー版: 保存済みの版の書き出しは、サーバーの
   } finally { await app.close(); }
 });
 
+/** 同じ名前の更新を 1 つずつ実行する偽の navigator.locks（タブ間の排他の代わり。2 つのバックエンドで共有する）。 */
+function fakeLocks() {
+  let chain = Promise.resolve();
+  const names = [];
+  return { names, request(name, fn) { names.push(name); const run = chain.then(() => fn()); chain = run.catch(() => {}); return run; } };
+}
+
+/** 1 回だけ、読み取りの直後（書き込みの前）に別タブの保存を割り込ませる。 */
+function interruptingStorage(base, onFirstRead) {
+  let armed = true;
+  return {
+    items: base.items,
+    getItem(key) {
+      const value = base.getItem(key);
+      if (armed && key === STORE_KEY) { armed = false; onFirstRead(); }
+      return value;
+    },
+    setItem: (key, value) => base.setItem(key, value),
+  };
+}
+
+test('プレビュー版: 2 つのタブが同時に保存しても、先に保存された作品を上書きして失わない（タブ間ロック）', async () => {
+  const base = fakeStorage();
+  const locks = fakeLocks();
+  let other; // 別タブの裏側（同じ保存領域・同じロックを共有）
+  const storageA = interruptingStorage(base, () => { pending = other.createWork(version({ ...defaultSpec('tray'), name: 'B の作品' })); });
+  let pending = null;
+  const a = createLocalBackend({ storage: storageA, locks });
+  other = createLocalBackend({ storage: base, locks });
+
+  // A の読み取りの直後に B の保存が割り込む。ロックが無ければ A の書き込みが B の作品を消す。
+  await a.createWork(version({ ...defaultSpec('planter'), name: 'A の作品' }));
+  await pending;
+  const names = (await a.listWorks()).works.map((w) => w.name).sort();
+  assert.deepEqual(names, ['A の作品', 'B の作品']);
+  assert.ok(locks.names.length >= 2 && locks.names.every((n) => n === locks.names[0])); // 更新は共通のロック名
+
+  // 版の追加も同じ: 同じ作品へ同時に追加しても、番号が重複せず両方の版が残る
+  const { work } = await a.createWork(version(defaultSpec()));
+  let pendingAdd = null;
+  const storageC = interruptingStorage(base, () => { pendingAdd = other.addVersion(work.id, version({ ...defaultSpec(), name: '別タブの版' })); });
+  const c = createLocalBackend({ storage: storageC, locks });
+  await c.addVersion(work.id, version({ ...defaultSpec(), name: 'こちらの版' }));
+  await pendingAdd;
+  const seqs = (await a.getWork(work.id)).work.versions.map((v) => [v.seq, v.spec.name]);
+  assert.deepEqual(seqs.map(([seq]) => seq), [3, 2, 1]);
+  assert.deepEqual(seqs.slice(0, 2).map(([, name]) => name).sort(), ['こちらの版', '別タブの版']);
+
+  // 削除も同じ: 削除の読み取り中に別タブが作った作品は残る
+  let pendingCreate = null;
+  const storageD = interruptingStorage(base, () => { pendingCreate = other.createWork(version({ ...defaultSpec('tray'), name: '削除中に作成' })); });
+  const d = createLocalBackend({ storage: storageD, locks });
+  await d.deleteWork(work.id);
+  await pendingCreate;
+  const left = (await a.listWorks()).works.map((w) => w.name);
+  assert.ok(left.includes('削除中に作成') && !left.includes('こちらの版'));
+  assert.equal(left.length, 3);
+});
+
+test('プレビュー版: ロック無し（Web Locks の無い環境）でも、同じコンテキストの更新は 1 つずつ実行される', async () => {
+  const { backend, storage } = setup();
+  const spec = defaultSpec();
+  const { work } = await backend.createWork(version(spec));
+  // 同時に投げても、番号は重複せず全部残る
+  await Promise.all([1, 2, 3].map((n) => backend.addVersion(work.id, version({ ...spec, name: `v${n}` }))));
+  assert.deepEqual((await backend.getWork(work.id)).work.versions.map((v) => v.seq), [4, 3, 2, 1]);
+  assert.equal(JSON.parse(storage.getItem(STORE_KEY)).works.length, 1);
+  // 失敗した更新が、あとの更新を止めない
+  await rejects(backend.addVersion('33333333-3333-4333-8333-333333333333', version(spec)), 'not_found');
+  assert.equal((await backend.addVersion(work.id, version(spec))).work.versions.length, 5);
+});
+
 test('プレビュー版: 履歴の書き出しリンクは端末内の生成に差し替わり、失敗は理由を知らせる', async () => {
   const { backend } = setup();
   const { work } = await backend.createWork(version(defaultSpec()));

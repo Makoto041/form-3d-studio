@@ -1,38 +1,37 @@
-// Claude API アダプタ（サーバー側限定）。公式 SDK を使い、構造化出力で JSON だけを受け取る。
+// Claude API アダプタ（サーバー側限定）。公式 SDK を使い、構造化出力で「プラン」だけを受け取る。
 // - このモジュールはブラウザへ配信されない（静的配信は web/ と shared/ のみ）。
 // - API キーは SDK が環境変数 ANTHROPIC_API_KEY から読む。コードやログでは扱わない。
-// - 受け取った JSON は呼び出し側で normalizeSpec により検証される。コードとして実行する経路はない。
+// - AI が返すのは設計意図と変更操作（shared/model/ai.js のスキーマ）。設計への適用・丸め・差分の算出は
+//   呼び出し側（server/app.js → applyPlan）が行う。AI の出力をコードとして実行する経路はない。
 // 実 API での動作は未検証（鍵を設定していないため）。テストは注入した偽クライアントで行う。
 import { AppError } from '../errors.js';
-import { SHAPES, SHAPE_TYPES } from '../../shared/shapes/index.js';
-import { COLORS, MATERIALS, PROMPT_MAX, aiOutputSchema, specFromAiOutput } from '../../shared/spec.js';
+import { MATERIALS, PROMPT_MAX } from '../../shared/spec.js';
+import { planSchema, planVocabulary } from '../../shared/model/ai.js';
+import { validatePlan } from '../../shared/model/plan.js';
+import { upgradeSpec } from '../../shared/model/upgrade.js';
 import { costUsd } from '../budget.js';
+import { IMAGE_TOKEN_CAP } from '../image.js';
 
 export function buildSystemPrompt() {
-  const shapes = SHAPE_TYPES.map((type) => {
-    const s = SHAPES[type];
-    const fields = s.fields.map((f) => `  - ${f.key}: ${f.label} ${f.min}〜${f.max}${f.unit}（刻み ${f.step}）`).join('\n');
-    return `- ${type}（${s.label}）: ${s.description}\n${fields}`;
-  }).join('\n');
   const materials = Object.entries(MATERIALS).map(([id, m]) => `- ${id}: ${m.note}`).join('\n');
-  const colors = COLORS.map((c) => `${c.label} ${c.hex}`).join('、');
   return `あなたは個人用 3D プリント設計ツール「FORM / 3D Studio」の設計アシスタントです。
-利用者の指示 (instruction) と現在の設計 (current_design、新規なら null) を受け取り、更新後の設計全体を返します。
-返した値はパラメトリックな形状エンジンにそのまま渡され、メッシュが生成されます。
+利用者の指示 (instruction) と現在の設計 (current_design、新規なら null) を受け取り、「どこから始めて、何を変えるか」を返します。
+設計の全体は返しません。返した変更操作は、決定論的な形状エンジンが現在の設計に適用してメッシュを生成します。
 
-作れる形状は次の ${SHAPE_TYPES.length} 種類だけです。寸法の単位は mm です。
-${shapes}
+${planVocabulary()}
 
 素材:
 ${materials}
 
-色は #rrggbb 形式です。迷ったら次から選んでください: ${colors}
-
 方針:
-- 指示で触れられていない値は、現在の設計の値をそのまま保ちます。
-- 範囲外の値を求められたら最も近い範囲内の値にし、そのことを reply で伝えます。
-- 上の形状で表現できない要求（自由形状、取っ手、仕切りなど）には、設計を変えずに reply で対応できない旨と近い代案を伝えます。
-- reply は日本語で 1〜3 文。何をどう変えたかを具体的な数値で書きます。印刷できることの保証はしません。`;
+- 指示で触れられていない値には触れません（changes に書かなければ、元の値がそのまま残ります）。
+- 既存の形を直す指示では start は current にします。別の種類のものを求められたときだけ、原型から作り直します。
+- 曖昧な指示は合理的な値で進め、置いた前提を intent.assumptions に書きます。
+- 上の語彙で表せない要求（文字の刻印、蓋、ねじ山、輪になった取っ手、側面の透かし、自由な彫刻など）は、
+  changes に入れず、reply で対応できないことと近い代案を伝えます。できないことをできたかのように書きません。
+- 参考画像がある場合は、読み取った特徴を observations に書き、はっきり分かること (seen)・推測 (inferred)・
+  画像からは分からないこと (unknown。実寸、肉厚、写っていない側など) を区別します。画像がなければ observations は空にします。
+- reply は日本語で 1〜3 文。印刷できることの保証はしません。`;
 }
 
 function defaultErrors(Anthropic) {
@@ -61,12 +60,15 @@ export async function createAnthropicProvider(ai, deps = {}) {
   errors ??= {};
   const is = (error, name) => Boolean(errors[name]) && error instanceof errors[name];
   const system = buildSystemPrompt();
-  const schema = aiOutputSchema();
+  const schema = planSchema();
   const schemaChars = JSON.stringify(schema).length;
+  // AI には常に設計モデル（version 2）の語彙で現在の設計を見せる。
+  const shown = (spec) => (spec ? upgradeSpec(spec) : null);
 
   // 送信前に上限を見積もる。日本語は 1 文字 1 トークンを超え得るので、文字数の 2 倍で見積もる。
-  const worstCaseUsage = (spec) => ({
-    inputTokens: Math.ceil((system.length + schemaChars + PROMPT_MAX + JSON.stringify(spec ?? null).length) * 2),
+  // 画像は 1 枚あたりの視覚トークンの上限をそのまま足す。
+  const worstCaseUsage = (spec, image) => ({
+    inputTokens: Math.ceil((system.length + schemaChars + PROMPT_MAX + JSON.stringify(shown(spec)).length) * 2) + (image ? IMAGE_TOKEN_CAP : 0),
     outputTokens: ai.maxOutputTokens,
   });
 
@@ -74,10 +76,15 @@ export async function createAnthropicProvider(ai, deps = {}) {
     name: 'anthropic',
     model: ai.model,
     billable: true,
+    vision: true,
     /** 1 回の generate で発生し得る最大コスト。失敗した試行にも課金される前提で再試行ぶんを掛ける。 */
-    worstCaseUsd: (spec) => costUsd(worstCaseUsage(spec), ai.price) * (ai.maxRetries + 1),
+    worstCaseUsd: (spec, image = null) => costUsd(worstCaseUsage(spec, image), ai.price) * (ai.maxRetries + 1),
 
-    async generate({ prompt, spec }) {
+    async generate({ prompt, spec, image = null }) {
+      const payload = JSON.stringify({ instruction: prompt, current_design: shown(spec), reference_image: image ? 'attached' : 'none' });
+      const content = image
+        ? [{ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } }, { type: 'text', text: payload }]
+        : payload;
       let response;
       try {
         response = await client.messages.create({
@@ -85,7 +92,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
           max_tokens: ai.maxOutputTokens,
           system,
           output_config: { effort: ai.effort, format: { type: 'json_schema', schema } },
-          messages: [{ role: 'user', content: JSON.stringify({ instruction: prompt, current_design: spec ?? null }) }],
+          messages: [{ role: 'user', content }],
         });
       } catch (error) {
         // 利用量が分からない失敗（タイムアウト・接続断・5xx）は、最大コストを使ったものとして記録させる。
@@ -123,11 +130,21 @@ export async function createAnthropicProvider(ai, deps = {}) {
       } catch {
         throw new AppError(502, 'ai_invalid_output', 'AI の出力を解釈できませんでした。現在の形は変更していません。', { usage });
       }
-      const candidate = specFromAiOutput(output);
-      if (!candidate || typeof output.reply !== 'string') {
-        throw new AppError(502, 'ai_invalid_output', 'AI の出力が仕様に合いませんでした。現在の形は変更していません。', { usage });
-      }
-      return { reply: output.reply.slice(0, 1000), spec: candidate, usage };
+      const invalid = () => new AppError(502, 'ai_invalid_output', 'AI の出力が仕様に合いませんでした。現在の形は変更していません。', { usage });
+      if (output === null || typeof output !== 'object' || typeof output.reply !== 'string') throw invalid();
+      const observations = Array.isArray(output.observations) ? output.observations : [];
+      const okObservation = (o) => o && typeof o.feature === 'string' && typeof o.value === 'string' && ['seen', 'inferred', 'unknown'].includes(o.certainty);
+      if (!observations.every(okObservation)) throw invalid();
+      // 構造だけをここで確かめる（値の範囲・項目の存在・形の成立は、適用する側が確かめる）。
+      const plan = { start: output.start, changes: output.changes, intent: output.intent };
+      if (validatePlan(plan)) throw invalid();
+      return {
+        reply: output.reply.slice(0, 1000),
+        plan,
+        // 画像を送っていないのに「読み取った特徴」が返っても採用しない。
+        image: image ? { received: true, analyzed: true, observations: observations.slice(0, 8).map((o) => ({ feature: o.feature.slice(0, 60), value: o.value.slice(0, 200), certainty: o.certainty })) } : null,
+        usage,
+      };
     },
   };
 }

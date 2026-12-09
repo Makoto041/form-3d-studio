@@ -73,8 +73,9 @@ test('UI の色はすべて無彩色（白・黒・灰）。色を持つのは�
 test('グラデーションはキャンバスと奥行きの表現にだけ使う（部品ごとの飾りにしない）', () => {
   const uses = css.split('\n').filter((line) => /gradient\(/.test(line));
   // キャンバスの地 / 作品一覧の縮小表示の地（キャンバスと同じ） / 切れたメモの末尾を紙の色へ溶かす下地
-  for (const line of uses) assert.match(line, /^\s*background: radial-gradient\(ellipse|^\.thumb \{|^\s*background: linear-gradient\(to right, rgba\(255, 255, 255, 0\), var\(--paper\)/, `グラデーションの用途が広がっている: ${line.trim()}`);
-  assert.ok(uses.length <= 3);
+  // / 横に流れる選択肢の列の右端を薄くする透明度のマスク（続きがあることを示す。色は使わない）
+  for (const line of uses) assert.match(line, /^\s*background: radial-gradient\(ellipse|^\.thumb \{|^\s*background: linear-gradient\(to right, rgba\(255, 255, 255, 0\), var\(--paper\)|^\s*-webkit-mask-image: linear-gradient\(to right, #000 calc\(100% - 28px\), transparent\); mask-image: linear-gradient\(to right, #000 calc\(100% - 28px\), transparent\); \}$/, `グラデーションの用途が広がっている: ${line.trim()}`);
+  assert.ok(uses.length <= 4);
 });
 
 test('状態は色だけに頼らず、文言・記号・線・太さ・形で見分ける', () => {

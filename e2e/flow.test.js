@@ -95,6 +95,9 @@ async function saveFromSheet(page, versions) {
   await page.locator('#open-output').tap();
   await page.locator('#save').tap();
   await page.waitForFunction((n) => window.__form.state().versions === n && !window.__form.state().dirty, versions);
+  // 保存の約 0.35 秒後に、検証の表示の更新でシートが描き直される。保存の知らせは、それでも残っていること
+  // （以前はここで「保存済みです」に置き換わり、遅い環境でだけ失敗していた）。
+  await page.waitForTimeout(500);
   const status = await page.locator('#output-status').innerText();
   await page.locator('#close-output').tap();
   return status;
@@ -578,6 +581,13 @@ test('PWA: マニフェストとアイコンが配信され、Service Worker 登
     assert.equal((await formState(page)).spec.params.height, 150); // 下書きから復元
     assert.ok((await probe(page)).coverage > 0.08); // オフラインでも実メッシュを描画
     assert.match(await say(page, 'もう少し高く'), /端末内の簡易解釈/);
+    // 形状カーネル（WebAssembly）もキャッシュから読み込め、加工のある形をオフラインで作れる
+    await page.waitForFunction(() => window.__form.state().kernel === 'ready');
+    assert.match(await say(page, '排水穴のある植木鉢を作って'), /端末内の簡易解釈/);
+    const offline = await formState(page);
+    assert.ok(offline.spec.version === 2 && offline.spec.parts[0].features.drain);
+    assert.ok((await probe(page)).coverage > 0.08);
+    assert.equal(await page.locator('#stage-note').isVisible(), false);
     // オフラインで起動した後に接続が戻れば、そのまま保存できる
     await context.setOffline(false);
     await page.locator('#open-output').tap();
@@ -1016,6 +1026,33 @@ test('AI の返答は送信した時点の作品と設計にだけ適用する�
   }
 });
 
+test('画面構成: 全画面の表示中でも、検証の札を押すと検証の内容が見える', async () => {
+  const small = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:', FORM_PRINTER_BUILD_MM: '120,120,120' }, { log: () => {} });
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page } = await openApp(context, small.url);
+    await page.waitForFunction(() => window.__form.state().quality === 'error');
+    await page.locator('#open-preview').tap();
+    await settle(page);
+    assert.equal((await formState(page)).preview, true);
+    assert.equal(await page.locator('#quality-note').isVisible(), true); // 全画面でも札は残る
+    await page.locator('#quality-note').tap();
+    await settle(page);
+    // 札を押したら、全画面を抜けて検証の内容が見える（押しても何も出ない状態にしない）
+    const state = await formState(page);
+    assert.deepEqual([state.mode, state.tab, state.preview], ['details', 'quality', false]);
+    assert.equal(await page.locator('#details').isVisible(), true);
+    assert.equal(await page.locator('#verdict').isVisible(), true);
+    assert.match(await page.locator('.checks li[data-level=error]').first().innerText(), /造形範囲に収まる/);
+    // 閉じたあとは通常の画面（下の操作が使える）へ戻る
+    await closeDetails(page);
+    assert.equal(await page.locator('.dock').isVisible(), true);
+  } finally {
+    await context.close();
+    await small.close();
+  }
+});
+
 test('画面構成: 検証の注意や問題は既定の画面に現れ、問題があれば書き出しを止める', async () => {
   // 造形範囲を小さく設定したサーバーで「造形範囲に収まらない」状態を作る。
   const small = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:', FORM_PRINTER_BUILD_MM: '120,120,120' }, { log: () => {} });
@@ -1340,7 +1377,7 @@ test('エラーと復旧の是正: 古い失敗の「もう一度試す」は残
     });
     await page.locator('#open-menu').focus();
     await page.locator('#prompt').focus();
-    await page.waitForFunction(() => document.getElementById('prompt').placeholder === '形や寸法を言葉で伝える…');
+    await page.waitForFunction(() => document.getElementById('prompt').placeholder === '形や寸法を伝える…');
     assert.equal(await page.locator('#send').isEnabled(), true);
     await page.click('#send');
     await page.waitForFunction(() => window.__form.state().spec.params.height === 170 && !window.__form.state().busy);
@@ -1613,7 +1650,9 @@ test('作品一覧: 空のときは作る操作 1 つだけを見せ、未保存
     await page.locator('#open-collection').tap();
     await page.waitForSelector('.empty-state');
     assert.match(await page.locator('.empty-state').innerText(), /保存した作品はまだありません/);
-    assert.equal(await page.locator('#collection button:visible:not(#close-collection)').count(), 1);
+    // サンプル（別の見出しの下の選択肢）を除いて、作品の一覧としての操作は 1 つだけ
+    assert.equal(await page.locator('#collection button:visible:not(#close-collection):not(.sample .open)').count(), 1);
+    assert.equal(await page.locator('#sample-list .sample .open').count(), 6);
     assert.equal(await page.locator('#empty-create').innerText(), '作品をつくる');
     assert.deepEqual(await overflowing(page), []);
     await page.locator('#empty-create').tap();

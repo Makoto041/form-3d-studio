@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
+import { createTaskPool, createTaskPoolForTest, heapCeilingMb } from '../server/tasks/pool.js';
 import { findTask, taskNames } from '../shared/tasks.js';
 import { loadConfig } from '../server/config.js';
 import { AppError } from '../server/errors.js';
@@ -192,7 +192,9 @@ test('ヒープ上限: 効いていれば heap_size_limit は上限の近くで�
   assert.equal(r.status, 0, r.stderr);
   const { limit, oom } = JSON.parse(r.stdout);
   const mb = limit.value / 1048576;
-  assert.ok(mb >= 32 && mb <= 2 * 32 + 128, `heap_size_limit ${mb}MB`);
+  assert.ok(mb >= 32 && mb <= heapCeilingMb(32), `heap_size_limit ${mb}MB`);
+  // young generation を明示しているので、合計は Node の版の既定値によらない（Node 22 の実測は old + 48MB）。
+  assert.equal(heapCeilingMb(32), 224);
   assert.equal(oom.code, 'task_out_of_memory');
 });
 

@@ -546,7 +546,8 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 ヒープ上限の範囲と既知の制約:
 
 - 上限は V8 の old generation（`resourceLimits.maxOldGenerationSizeMb`）だけ。**`ArrayBuffer` / `Buffer` などヒープ外のメモリは対象外**で、transfer した大きなバッファや WASM のメモリは上限に数えられない。
-- **`NODE_OPTIONS=--max-old-space-size=…` があると、ワーカーの上限が黙って無効になる**（実測: Node 22 で `NODE_OPTIONS=--max-old-space-size=8192` のとき、`maxOldGenerationSizeMb: 32` を指定してもワーカーの `heap_size_limit` は約 8.6GB）。`new Worker` の `env` で `NODE_OPTIONS` を空にしても、`execArgv: []` でも効かず、`execArgv` でのヒープ指定は `ERR_WORKER_INVALID_EXEC_ARGV` で拒否される（V8 のフラグはプロセス全体のため）。そこで、ワーカーが起動時に知らせた `heap_size_limit` が「指定した上限の 2 倍 + 128MB」を超えるときは、そのワーカーを使わず、以後の `run()` を `task_unlimited`（503）で拒否する（fail closed）。指定が上限より小さい `NODE_OPTIONS` は、実際のヒープがさらに小さくなるだけなので実行する。
+- **`NODE_OPTIONS=--max-old-space-size=…` があると、ワーカーの上限が黙って無効になる**（実測: Node 22 で `NODE_OPTIONS=--max-old-space-size=8192` のとき、`maxOldGenerationSizeMb: 32` を指定してもワーカーの `heap_size_limit` は約 8.6GB）。`new Worker` の `env` で `NODE_OPTIONS` を空にしても、`execArgv: []` でも効かず、`execArgv` でのヒープ指定は `ERR_WORKER_INVALID_EXEC_ARGV` で拒否される（V8 のフラグはプロセス全体のため）。そこで、ワーカーが起動時に知らせた `heap_size_limit` が「指定した上限 + 192MB」（次の項目）を超えるときは、そのワーカーを使わず、以後の `run()` を `task_unlimited`（503）で拒否する（fail closed）。指定が上限より小さい `NODE_OPTIONS` は、実際のヒープがさらに小さくなるだけなので実行する。
+- ヒープ全体の上限（`heap_size_limit`）は old generation の上限に young generation の分が加わる。young generation の既定値は Node の版で違うので、`maxYoungGenerationSizeMb: 32` も明示し、合計が「old の上限 + 4 × 32 + 64MB」以内なら上限が効いていると見なす（実測は Node 22 だけ: old + 48MB。**Node 24 以降での実測はしていない**。外部レビューの報告では、young generation を明示しない場合に Node 24 で old 32 → 合計 224MB）。
 - 既知の制約: ワーカーが結果を返した直後に落ちた場合、そのワーカーを割り当てられた次の無関係な件が `task_crashed` になりうる（ワーカーの終了を、結果を返した件ではなく次の件に結びつけるため）。挙動は変えていない。
 
 ## 既知の弱点

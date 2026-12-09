@@ -20,10 +20,15 @@ const ERRORS = {
 };
 
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout の上限
-// 指定した上限のとき、ワーカーの heap_size_limit は上限 + 数十 MB 程度（実測: 256 → 約 319MB）。
+// ヒープ全体の上限（heap_size_limit）は「old generation の上限 + young generation の分」。young generation の既定値は
+// Node の版で違う（Node 22 は 32MB で、合計は old + 約 48MB。より新しい版では既定が大きく、old 32 で合計 224MB になる例がある）ので、
+// young generation も明示して、合計が版によらず見積もれるようにする（実測 Node 22: young 32 → old + 48MB、young 16 → old + 24MB）。
 // NODE_OPTIONS=--max-old-space-size=… は、ワーカーの resourceLimits を黙って上書きする（実測: 約 8.6GB になる）。
-// 上限の 2 倍 + 128MB を超えるときは、上限が効いていないと見なして使わない。
-const HEAP_SLACK_MB = 128;
+// 合計が「old の上限 + young の 4 倍 + 64MB」を超えるときは、上限が効いていないと見なして使わない。
+const YOUNG_GENERATION_MB = 32;
+const HEAP_SLACK_MB = 64;
+/** 上限が効いていると見なす heap_size_limit の最大（MB）。 */
+export const heapCeilingMb = (maxOldGenerationSizeMb) => maxOldGenerationSizeMb + 4 * YOUNG_GENERATION_MB + HEAP_SLACK_MB;
 
 function integer(name, value, min, max) {
   if (!Number.isInteger(value)) throw new TypeError(`${name} は整数にしてください。`);
@@ -67,14 +72,14 @@ function makePool(options, { file, custom, checkHeap }) {
   let nextId = 1;
 
   function spawn(slot) {
-    const worker = new Worker(file, { resourceLimits: { maxOldGenerationSizeMb } });
+    const worker = new Worker(file, { resourceLimits: { maxOldGenerationSizeMb, maxYoungGenerationSizeMb: YOUNG_GENERATION_MB } });
     slot.worker = worker;
     slot.ready = false;
     worker.on('message', (msg) => {
       if (slot.worker !== worker) return;
       if (msg?.ready === true) {
         const limitMb = Number(msg.heapLimit) / 1048576;
-        if (checkHeap && !(limitMb <= 2 * maxOldGenerationSizeMb + HEAP_SLACK_MB)) {
+        if (checkHeap && !(limitMb <= heapCeilingMb(maxOldGenerationSizeMb))) {
           unlimited = true;
           discard(slot, ERRORS.unlimited());
           return;

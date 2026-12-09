@@ -1,0 +1,219 @@
+// メッシュの自己交差の検査（面どうしの交差・接触・同じ平面での重なり）。決定論的で、Node の API を使わない（ブラウザとサーバーで共用）。
+// まだどこにも配線していない（書き出しの関門・検査のレポート・画面は、この検査の結果を使っていない）。
+//
+// 判定: 三角形の組ごとに contact.js の trianglesConflict（分離軸）で調べる。候補は外接直方体の木（boxTree）で絞る。
+//   - 頂点・辺を番号で共有する組（隣り合う面）は、共有する頂点・辺で接するだけなら交差としない。メッシュの面は必ず隣と頂点・辺を
+//     共有するので、ここを数えると正しい閉じた形がすべて「交差」になる。共有 1 なら向かいの辺が相手に触れるか、共有 2 なら同じ平面で
+//     同じ側へ折り返して重なるか、だけを見る（contact.js の説明）。共有 3（同じ頂点の組の面。向きによらない）は表裏の重なりなので交差。
+//   - 番号の違う頂点・辺・面どうしが触れる（距離が許容以内）組は、接するだけでも交差に数える（安全側）。STL には頂点の番号が無く、
+//     読み手は同じ座標の頂点を 1 つにまとめるので、別々の塊が点・辺・面で接する形は、書き出すと 3 面以上が共有する辺や
+//     表裏の重なりになる。座標が同じでも番号が違えば接触として数える（番号でまとめ直すのは読み取り側の仕事）。
+//   - 許容は穴埋め（repair.js）と同じ: 接触は形の大きさ（使われている頂点の外接直方体の最大の辺）の CONTACT_TOLERANCE 倍、
+//     ほぼ同じ平面の重なりは FLAT_OVERLAP_TOLERANCE 倍。理由も同じで、倍精度では離れていても、書き出しの float32 の丸め
+//     （形の大きさの約 6e-8 倍）で交差・重なりになる組を通さないため。座標は外接直方体の中心からの差で扱う（原点から離れた入力でも同じ判定）。
+//   - 面積ゼロの面（同じ頂点を 2 度使う面、外積の長さが DEGENERATE_CROSS 未満の面。checkMesh の degenerate と同じ基準）は調べずに
+//     degenerate に数える。面積ゼロの面は向きも内側も無く、隣の面との交わりが定まらない（数えると、正しい形の隣どうしが交差に出る）。
+//     checkMesh が面積ゼロの面を「問題」にするので、書き出しの関門ではそちらで止まる。
+//
+// 計算量: 時計ではなく数える量で上限を置く（結果は回数で決まり、決定論的）。木の節 1 つを 1、葉で三角形と箱を比べる候補 1 組を
+// SELF_CANDIDATE_WEIGHT、trianglesConflict 1 回を SELF_TEST_WEIGHT（交差した組はさらに SELF_FOUND_WEIGHT）と数え、合計が workLimit を超えたら打ち切る。
+// 打ち切ったら、交差が見つかっていなければ status は 'limited'（'clear' にはしない）、見つかっていれば 'found' で limited: true。
+//
+// 結果の pairs は mesh.f の番号の組 [i, j]（i < j）で、(i, j) の辞書順。maxPairs を超えた分は数える（count）だけで並べない。
+// 結果は面の並びの順序によらない（同じ面の組が見つかる。上限で打ち切った場合を除く）。
+
+import { DEGENERATE_CROSS } from './check.js';
+import { boxTree, triangleMeetsBox, trianglesConflict } from './contact.js';
+import { CONTACT_TOLERANCE, FLAT_OVERLAP_TOLERANCE } from './repair.js';
+
+/**
+ * 計算量の上限の既定値（数え方は上の説明）。読み取りの上限（MESH_LIMITS.maxTriangles = 40 万面）の滑らかな閉じた形を調べ終えられる量:
+ * 開発機の実測で、閉じた曲面 39.9 万面が 6,150 万（3.0〜4.3 秒）、形状エンジンの書き出し用の形（2〜9 万面）が 860〜1,360 万
+ * （0.3〜1.2 秒）。使い切るまでの時間は、交差だらけの乱数の三角形 2 万枚で約 3.6〜4.9 秒、外接直方体が重なり合う傾いた三角形 2 万枚で
+ * 約 2.1〜2.4 秒。推定値（端末・ブラウザでの時間は未計測）。
+ */
+export const SELF_INTERSECT_WORK_LIMIT = 64_000_000;
+/** 結果に並べる交差の組の数の既定値（数は count で全部数える）。 */
+export const SELF_INTERSECT_MAX_PAIRS = 100;
+/**
+ * 重み（木の節 1 つに対する時間の比。開発機の実測でおおよそそろえた。節 1 つは約 50〜200 ナノ秒、trianglesConflict は離れていると
+ * 分かる組で約 0.3 マイクロ秒、交差する組で約 1.2〜1.8 マイクロ秒）。
+ */
+export const SELF_CANDIDATE_WEIGHT = 2;
+export const SELF_TEST_WEIGHT = 10;
+export const SELF_FOUND_WEIGHT = 20;
+
+const invalid = (code, detail, base) => ({ ...base, status: 'invalid', reason: { code, ...detail } });
+
+const isCount = (value) => typeof value === 'number' && (Number.isInteger(value) || value === Infinity) && value >= 0;
+
+/**
+ * メッシュの自己交差を調べる。
+ * @param {{v: number[][], f: number[][]}} mesh 頂点（座標 3 つ）と面（頂点の番号 3 つ）
+ * @param {{workLimit?: number, maxPairs?: number}} [options]
+ * @returns {{
+ *   status: 'clear' | 'found' | 'limited' | 'invalid',
+ *   pairs: number[][], count: number, truncated: boolean, limited: boolean,
+ *   checked: number, work: number, workLimit: number, maxPairs: number,
+ *   triangles: number, tested: number, scanned: number, degenerate: number,
+ *   tolerance: {contact: number, flat: number} | null,
+ *   reason?: {code: string, face?: number, vertex?: number},
+ * }}
+ *   status: clear = 調べた面（面積ゼロの面を除く）のどの組も交差しない（最後まで調べた）。found = 交差する組がある
+ *   （limited なら途中までで見つかった分）。limited = 上限で打ち切り、それまでに交差は見つかっていない（交差が無いとは言えない）。
+ *   invalid = 入力が読めない（reason。例外は投げない）。
+ *   count は見つかった組の数（limited なら途中まで）、truncated は maxPairs で pairs を切ったこと。checked は trianglesConflict で
+ *   調べた組の数、work は使った計算量、tested は調べた面の数、scanned はそのうち、自分より後ろの面との組を調べ終えた面の数。
+ *   tolerance は使った許容（入力の長さの単位。mm）。
+ */
+export function selfIntersections(mesh, { workLimit = SELF_INTERSECT_WORK_LIMIT, maxPairs = SELF_INTERSECT_MAX_PAIRS } = {}) {
+  const base = {
+    status: 'clear', pairs: [], count: 0, truncated: false, limited: false,
+    checked: 0, work: 0, workLimit, maxPairs,
+    triangles: 0, tested: 0, scanned: 0, degenerate: 0, tolerance: null,
+  };
+  if (!isCount(workLimit) || !isCount(maxPairs)) return invalid('options', {}, base);
+  if (mesh === null || typeof mesh !== 'object' || !Array.isArray(mesh.v) || !Array.isArray(mesh.f)) return invalid('shape', {}, base);
+  const { v, f } = mesh;
+  const V = v.length;
+  const N = f.length;
+  base.triangles = N;
+  // 1. 面の番号と、使われている頂点の座標を確かめる（範囲外・整数でない番号、数でない・無限の座標は invalid）
+  const used = new Uint8Array(V);
+  for (let i = 0; i < N; i++) {
+    const t = f[i];
+    if (!Array.isArray(t) || t.length !== 3) return invalid('face', { face: i }, base);
+    for (let j = 0; j < 3; j++) {
+      const a = t[j];
+      if (!Number.isInteger(a) || a < 0 || a >= V) return invalid('index', { face: i }, base);
+      used[a] = 1;
+    }
+  }
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < V; i++) {
+    if (!used[i]) continue;
+    const p = v[i];
+    if (!Array.isArray(p) || p.length !== 3) return invalid('vertex', { vertex: i }, base);
+    for (let k = 0; k < 3; k++) {
+      const x = p[k];
+      if (typeof x !== 'number' || !Number.isFinite(x)) return invalid('coordinate', { vertex: i }, base);
+      if (x < min[k]) min[k] = x;
+      if (x > max[k]) max[k] = x;
+    }
+  }
+  // 2. 面積ゼロの面を除いた面の一覧（mesh.f の番号の昇順）
+  const ids = new Int32Array(N);
+  let K = 0;
+  for (let i = 0; i < N; i++) {
+    const [a, b, c] = f[i];
+    if (a === b || b === c || c === a) continue;
+    const A = v[a], B = v[b], C = v[c];
+    const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2];
+    const wx = C[0] - A[0], wy = C[1] - A[1], wz = C[2] - A[2];
+    if (Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx) < DEGENERATE_CROSS) continue;
+    ids[K++] = i;
+  }
+  base.tested = K;
+  base.degenerate = N - K;
+  if (N === 0) return base;
+  const mid = min.map((x, k) => (x + max[k]) / 2);
+  const extent = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  const tol = CONTACT_TOLERANCE * extent;
+  const slab = FLAT_OVERLAP_TOLERANCE * extent; // 木の箱は slab だけ広げてたどる（slab ≥ tol。trianglesConflict が true なら距離は slab 以内）
+  base.tolerance = { contact: tol, flat: slab };
+  if (K < 2) {
+    base.scanned = K;
+    return base;
+  }
+  const X = new Float64Array(3 * V);
+  for (let i = 0; i < V; i++) if (used[i]) for (let k = 0; k < 3; k++) X[3 * i + k] = v[i][k] - mid[k];
+  // 3. 面の外接直方体の木。節ごとに、含む面（一覧の位置）の最大を持ち、自分より後ろの面を含まない枝は数えずに飛ばす
+  const F = new Int32Array(3 * K);
+  const box = new Float64Array(6 * K);
+  for (let m = 0; m < K; m++) {
+    const t = f[ids[m]];
+    for (let j = 0; j < 3; j++) F[3 * m + j] = t[j];
+    for (let k = 0; k < 3; k++) {
+      const p = X[3 * t[0] + k], q = X[3 * t[1] + k], s = X[3 * t[2] + k];
+      box[6 * m + k] = Math.min(p, q, s);
+      box[6 * m + 3 + k] = Math.max(p, q, s);
+    }
+  }
+  const tree = boxTree(K, box);
+  const last = new Int32Array(tree.count);
+  // 節の番号は親が子より小さい（前順に作る）ので、後ろから埋めれば子が先に決まる
+  for (let id = tree.count - 1; id >= 0; id--) {
+    if (tree.left[id] >= 0) {
+      last[id] = Math.max(last[tree.left[id]], last[tree.right[id]]);
+    } else {
+      let top = -1;
+      for (let s = tree.start[id]; s < tree.end[id]; s++) if (tree.order[s] > top) top = tree.order[s];
+      last[id] = top;
+    }
+  }
+  // 4. 面 m ごとに、木をたどって m より後ろの面との組を調べる（各組を 1 回だけ）。節は外接直方体どうし（slab 広げる）で絞り、
+  //    葉の面は三角形と箱（triangleMeetsBox）で絞ってから trianglesConflict（節で triangleMeetsBox を使うより約 2 倍速い。実測）
+  const T = new Float64Array(9);
+  const stack = new Int32Array(256); // 木の深さは約 log2(K)（中央値で分ける）
+  const found = [];
+  let work = 0;
+  let count = 0;
+  let checked = 0;
+  let scanned = 0;
+  let exhausted = false;
+  const pairs = [];
+  for (let m = 0; m < K - 1 && !exhausted; m++) {
+    const a0 = F[3 * m], a1 = F[3 * m + 1], a2 = F[3 * m + 2];
+    for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) T[3 * j + k] = X[3 * F[3 * m + j] + k];
+    const lo0 = box[6 * m] - slab, lo1 = box[6 * m + 1] - slab, lo2 = box[6 * m + 2] - slab;
+    const hi0 = box[6 * m + 3] + slab, hi1 = box[6 * m + 4] + slab, hi2 = box[6 * m + 5] + slab;
+    found.length = 0;
+    let top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+      const id = stack[--top];
+      if (last[id] <= m) continue;
+      if (++work > workLimit) { exhausted = true; break; }
+      const o = 6 * id;
+      if (tree.box[o] > hi0 || tree.box[o + 1] > hi1 || tree.box[o + 2] > hi2 || tree.box[o + 3] < lo0 || tree.box[o + 4] < lo1 || tree.box[o + 5] < lo2) continue;
+      if (tree.left[id] >= 0) {
+        stack[top++] = tree.right[id];
+        stack[top++] = tree.left[id];
+        continue;
+      }
+      for (let s = tree.start[id]; s < tree.end[id]; s++) {
+        const n = tree.order[s];
+        if (n <= m) continue;
+        if ((work += SELF_CANDIDATE_WEIGHT) > workLimit) { exhausted = true; break; }
+        if (!triangleMeetsBox(T, box, 6 * n, slab)) continue;
+        if ((work += SELF_TEST_WEIGHT) > workLimit) { exhausted = true; break; }
+        checked += 1;
+        if (trianglesConflict(X, a0, a1, a2, F[3 * n], F[3 * n + 1], F[3 * n + 2], tol, slab)) {
+          found.push(n);
+          work += SELF_FOUND_WEIGHT; // 見つかった組は判定が最後まで進むぶん重い（ここでは打ち切らない。見つかった組は数える）
+        }
+      }
+      if (exhausted) break;
+    }
+    // 途中で打ち切った面でも、見つかった組は本物の交差なので数える
+    found.sort((p, q) => p - q);
+    for (const n of found) {
+      count += 1;
+      if (pairs.length < maxPairs) pairs.push([ids[m], ids[n]]);
+    }
+    if (!exhausted) scanned += 1;
+  }
+  if (!exhausted) scanned = K; // 最後の面は、後ろに面が無いので調べ終えている
+  return {
+    ...base,
+    status: count > 0 ? 'found' : exhausted ? 'limited' : 'clear',
+    pairs,
+    count,
+    truncated: count > pairs.length,
+    limited: exhausted,
+    checked,
+    work: Math.min(work, workLimit),
+    scanned,
+  };
+}

@@ -2,6 +2,7 @@
 // 3MF は ZIP の中に XML を入れた形式で、STL と違って単位（mm）と複数の物体を保持できる。
 // 複数部品の作品は、部品ごとに別の object / build item として書く（スライサーで個別に配置できる）。
 // 依存を増やさないため ZIP も自前で書く。圧縮は標準の CompressionStream があれば使い、なければ無圧縮で格納する。
+import { DEGENERATE_LIMIT, vec } from './inspect.js';
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -81,7 +82,44 @@ export async function zip(files) {
 }
 
 const escapeXml = (text) => String(text).replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[ch]));
-const coordinate = (x) => String(Number(x.toFixed(4)));
+
+/**
+ * 座標の表記。値を float32 に丸め、その float32 にちょうど戻る最短（6〜9 桁）の 10 進で書く。
+ * - 形状カーネルの頂点はもともと float32 なので、書かれる値はメッシュの座標そのもの（STL / GLB と同じ精度）。
+ *   スライサーも頂点を float32 で持つと見込んでいる（推定。Bambu Studio での読み込みは未検証）。
+ * - 小数点以下の桁数で丸めると、3e-5mm ほどしか離れていない別々の頂点が同じ座標になり、退化面ができる（以前の不具合）。
+ * - 0 に非常に近い値（1e-7 など）も指数表記にせず、同じ値の小数で書く（以前の出力と同じく、読み手を選ばない形）。
+ */
+export function coordinate(x) {
+  const value = Math.fround(x);
+  for (let digits = 6; digits <= 9; digits++) {
+    const text = String(Number(value.toPrecision(digits)));
+    if (Math.fround(Number(text)) === value) return withoutExponent(text);
+  }
+  return withoutExponent(String(value)); // 9 桁で必ず戻るので通らないが、念のため float64 の最短表記（必ず戻る）
+}
+
+/** "1.2e-14" → "0.000000000000012"。mm の座標で正の指数（1e21 以上）は出ない。 */
+function withoutExponent(text) {
+  const m = /^(-?)(\d)(?:\.(\d+))?e-(\d+)$/.exec(text);
+  return m ? `${m[1]}0.${'0'.repeat(Number(m[4]) - 1)}${m[2]}${m[3] ?? ''}` : text;
+}
+
+/**
+ * 書き出す頂点（float32 に丸めた座標）で、元のメッシュでは面積のあった三角形が潰れていないかを確かめる。
+ * 頂点の番号は変えないので、閉じているか・向きは元のメッシュと同じ。変わりうるのは退化面だけなので、それを検算する。
+ * 潰れる面があれば、検証した形と違うファイルになるため、書き出さずに理由つきで断る。
+ */
+function checkRounding(name, mesh) {
+  const rounded = mesh.v.map((p) => p.map(Math.fround));
+  if (rounded.every((p, i) => p[0] === mesh.v[i][0] && p[1] === mesh.v[i][1] && p[2] === mesh.v[i][2])) return; // 丸めで値が変わらない
+  const area2 = (points, [a, b, c]) => {
+    const n = vec.cross(vec.sub(points[b], points[a]), vec.sub(points[c], points[a]));
+    return Math.hypot(n[0], n[1], n[2]);
+  };
+  const collapsed = mesh.f.filter((face) => area2(mesh.v, face) >= DEGENERATE_LIMIT && area2(rounded, face) < DEGENERATE_LIMIT).length;
+  if (collapsed) throw new Error(`「${name}」は、座標を書き出す精度（float32）に丸めると面が潰れる三角形が ${collapsed} 枚あるため、3MF の書き出しを中止しました。`);
+}
 
 /**
  * 行を少しずつバイト列へ変換してためる。三角形が数十万ある設計でも、全行の配列や 1 本の巨大な文字列を作らない。
@@ -117,6 +155,7 @@ function lineWriter(batch = 4096) {
  * @returns {Promise<ArrayBuffer>}
  */
 export async function to3mf(objects, { title = 'FORM model' } = {}) {
+  for (const object of objects) checkRounding(object.name, object.mesh);
   const out = lineWriter();
   out.line(
     '<?xml version="1.0" encoding="UTF-8"?>',

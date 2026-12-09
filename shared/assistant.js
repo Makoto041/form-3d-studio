@@ -47,9 +47,12 @@ export function respond(prompt, current = null) {
   const applied = applyPlan(current, plan);
   if (!applied.ok) return failure(`その指示は適用できませんでした。${applied.message}`);
   if (!applied.created && !applied.changes.length) {
+    // 適用しなかった理由が分かっているとき（「持ち手の厚みは指定できません」など）は、決まり文句ではなくその理由を返す。
+    const reasons = plan.intent.assumptions;
     return failure(unsupported.length
       ? `未対応のため反映していません: ${unsupported.join('、')}。形は変えていません。`
-      : `指示を形の変更に結び付けられませんでした（すでにその状態の可能性もあります）。${HINT}`);
+      : reasons.length ? `形は変えていません。${reasons.join(' ')}`
+        : `指示を形の変更に結び付けられませんでした（すでにその状態の可能性もあります）。${HINT}`);
   }
   const problem = checkDesign(applied.spec);
   if (problem) return failure(`その組み合わせでは形が成立しません。${problem}`);

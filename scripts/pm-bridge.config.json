@@ -1,0 +1,6 @@
+{
+  "repo": "Makoto041/form-3d-studio",
+  "allowedActors": ["Makoto041"],
+  "labels": { "ready": "claude:ready" },
+  "limits": { "maxBodyChars": 12000, "maxAttemptsPerIssue": 2, "maxClaimsPerDay": 5, "staleClaimHours": 6 }
+}

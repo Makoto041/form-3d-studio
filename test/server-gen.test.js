@@ -8,6 +8,7 @@ import { parseMesh } from '../shared/mesh/formats.js';
 import { checkMesh } from '../shared/mesh/check.js';
 import { toGlb } from '../shared/geometry/export.js';
 import { blobMesh } from '../server/gen/mock.js';
+import { PREVIEW_MAX_TRIANGLES, PREVIEW_MAX_VERTICES } from '../server/gen/api.js';
 
 const key = (n) => `test-key-${String(n).padStart(4, '0')}`;
 const goodBytes = () => new Uint8Array(toGlb(blobMesh(3)));
@@ -405,6 +406,7 @@ test('表示専用の取得（preview）: 大きさ未指定でも形を返し�
     // 大きさ未指定のとき、mm の寸法や内部の値は返さない
     assert.deepEqual(Object.keys(p).sort(), ['color', 'counts', 'displayOnly', 'exportable', 'id', 'mesh', 'mock', 'name', 'report', 'sized', 'unit']);
     assert.deepEqual(Object.keys(p.report).sort(), ['blocking', 'level', 'unverified']);
+    // 応答の項目名に prompt は無い（name は指示の先頭から作られ、指示の一部を含みうるが、GET /api/gen/assets/:id がすでに返している値で、新しく出る情報ではない）
     const text = JSON.stringify({ ...p, mesh: null });
     assert.ok(!/sha256|doc_json|bytes|dimensions|volumeMm3|prompt|\/home|\.sqlite|api[_-]?key/i.test(text), text);
     // 書き出しの関門は変わらない
@@ -462,9 +464,10 @@ test('表示専用の取得（preview）: 存在しない・形式の違う ID�
     assert.equal((await app.call('POST', `/api/gen/assets/${id}/preview`, {}, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
     const hostA = await app.raw(`/api/gen/assets/${id}/preview`, { Host: 'evil.example' });
     const hostB = await app.raw(`/api/gen/assets/${id}/model.stl`, { Host: 'evil.example' });
-    assert.equal(hostA.status, hostB.status);
+    assert.equal(hostA.status, 421);
+    assert.equal(hostB.status, 421);
     // 認証の仕組みはこのアプリに無い（アクセス制御は Host・同一オリジンの確認）。経路ごとの差が無いことだけを確かめた
-    // 検査で「問題」のある形（閉じていない）も、見るためには返す。壊れた保存データは既存どおり 500
+    // 壊れた保存データ（形式の違う doc_json）は、資産の取得と同じく 500。（検査で「問題」のある形を返すことは別のテストで確かめる）
     app.db.prepare('UPDATE mesh_assets SET doc_json = ? WHERE id = ?').run('{"format":"x"}', id);
     const broken = await app.call('GET', `/api/gen/assets/${id}/preview`);
     const brokenView = await app.call('GET', `/api/gen/assets/${id}`);
@@ -473,7 +476,7 @@ test('表示専用の取得（preview）: 存在しない・形式の違う ID�
   } finally { await app.close(); }
 });
 
-test('表示専用の取得（preview）: FORM_GEN_CREATIVE=off では、資産が無いので既存の資産の経路と同じく 404。面の数の上限を超える結果は決まったエラー', async () => {
+test('表示専用の取得（preview）: FORM_GEN_CREATIVE=off では、資産が無いので既存の資産の経路と同じく 404', async () => {
   const off = await startTestApp({ env: { FORM_GEN_CREATIVE: 'off' } });
   try {
     const id = '00000000-0000-0000-0000-000000000000';
@@ -481,13 +484,110 @@ test('表示専用の取得（preview）: FORM_GEN_CREATIVE=off では、資産�
     const b = await off.call('GET', `/api/gen/assets/${id}`);
     assert.deepEqual([a.status, a.data.error.code], [b.status, b.data.error.code]);
   } finally { await off.close(); }
+});
 
-  const app = await startTestApp();
+// ---- preview の上限（表示専用。書き出しの関門とは別）と、開いた形 ----
+/** 三角形を 1 つずつ別の頂点で持つ STL（面の数だけ合わせた単純なメッシュ。頂点は面の 3 倍）。 */
+function soupStl(n) {
+  const buf = new Uint8Array(84 + 50 * n);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(80, n, true);
+  for (let i = 0; i < n; i++) {
+    const o = 84 + i * 50 + 12;
+    [[i * 0.01, 0, 0], [i * 0.01 + 0.005, 0, 0], [i * 0.01, 0.005, 0.003]].forEach((p, k) => p.forEach((c, j) => dv.setFloat32(o + k * 12 + j * 4, c + 0.123456, true)));
+  }
+  return buf;
+}
+/** 格子に区切った直方体（a × b × c 区画）。閉じていて、面の数は 4(ab + bc + ca)。faces で面を間引ける（開いた形）。 */
+function boxStl(a, b, c, { skipTop = false } = {}) {
+  const tris = [];
+  const dims = { x: a, y: b, z: c };
+  // [固定する軸, その位置, du の軸, dv の軸]。du × dv が外向き
+  const faces = [['z', 0, 'y', 'x'], ['z', c, 'x', 'y'], ['x', 0, 'z', 'y'], ['x', a, 'y', 'z'], ['y', 0, 'x', 'z'], ['y', b, 'z', 'x']];
+  faces.forEach(([fixed, at, du, dv], index) => {
+    if (skipTop && index === 1) return;
+    const p = (i, j) => ({ [fixed]: at * 0.1, [du]: i * 0.1, [dv]: j * 0.1 });
+    for (let i = 0; i < dims[du]; i++) {
+      for (let j = 0; j < dims[dv]; j++) {
+        const q = [p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)].map((o) => [o.x, o.y, o.z]);
+        tris.push([q[0], q[1], q[2]], [q[0], q[2], q[3]]);
+      }
+    }
+  });
+  const buf = new Uint8Array(84 + 50 * tris.length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(80, tris.length, true);
+  tris.forEach((t, i) => t.forEach((pt, k) => pt.forEach((cc, j) => dv.setFloat32(84 + i * 50 + 12 + k * 12 + j * 4, cc, true))));
+  return buf;
+}
+async function appWithMesh(bytes) {
+  const paid = fakePaid({ costUsd: 0.5, generate: async () => ({ bytes, model: 'fake-model-1', costUsd: 0.1, license: 'test licence' }) });
+  const app = await startTestApp({ genProviders: [paid] });
+  const created = await app.call('POST', '/api/gen/jobs', { prompt: '偽の形', providerId: 'fake-paid', idempotencyKey: key(7), approval: { providerId: 'fake-paid', maxUsd: 0.5 } });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  return { app, id: created.data.job.assetId };
+}
+
+test('preview の上限: 面 15 万・頂点 45 万ちょうどは 200、面が 1 つ超えたら 422 preview_too_large（実データ）', { timeout: 120_000 }, async () => {
+  assert.equal(PREVIEW_MAX_TRIANGLES, 150_000);
+  assert.equal(PREVIEW_MAX_VERTICES, 450_000);
+  const exact = await appWithMesh(soupStl(150_000));
   try {
-    const id = (await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) })).data.job.assetId;
+    const r = await fetch(`${exact.app.base}/api/gen/assets/${exact.id}/preview`);
+    const text = await r.text();
+    assert.equal(r.status, 200);
+    const p = JSON.parse(text);
+    assert.deepEqual(p.counts, { triangles: PREVIEW_MAX_TRIANGLES, vertices: PREVIEW_MAX_VERTICES });
+    assert.equal(p.mesh.f.length, PREVIEW_MAX_TRIANGLES);
+    assert.equal(p.mesh.v.length, PREVIEW_MAX_VERTICES);
+    assert.equal(r.headers.get('content-encoding'), null, '圧縮は無い');
+  } finally { await exact.app.close(); }
+
+  const over = await appWithMesh(soupStl(150_001));
+  try {
+    const r = await over.app.call('GET', `/api/gen/assets/${over.id}/preview`);
+    assert.deepEqual([r.status, r.data.error.code], [422, 'preview_too_large']);
+    assert.match(r.data.error.message, /150,001/);
+    assert.match(r.data.error.message, /150,000/);
+    assert.deepEqual(Object.keys(r.data), ['error']);
+  } finally { await over.app.close(); }
+});
+
+test('preview の上限: 頂点の数だけが超えた場合も 422（頂点の上限）', async () => {
+  const { app, id } = await appWithMesh(soupStl(10));
+  try {
     const real = app.jobs.build.bind(app.jobs);
-    app.jobs.build = (assetId) => { const out = real(assetId); return { ...out, mesh: { v: out.mesh.v, f: { length: 400_001 } } }; };
+    // 面の数は上限内のまま、頂点の数だけを超えさせる（読み取りでは面より頂点が多い形は作りにくいため、組み立て結果だけ差し替える）
+    app.jobs.build = (assetId) => { const out = real(assetId); return { ...out, mesh: { v: { length: PREVIEW_MAX_VERTICES + 1 }, f: out.mesh.f } }; };
     const r = await app.call('GET', `/api/gen/assets/${id}/preview`);
     assert.deepEqual([r.status, r.data.error.code], [422, 'preview_too_large']);
+  } finally { await app.close(); }
+});
+
+test('preview の上限は表示だけの関門: 上限を超える閉じた形でも、書き出し（model.stl）は検査結果で別に判定される', { timeout: 120_000 }, async () => {
+  const { app, id } = await appWithMesh(boxStl(150, 150, 51)); // 151,200 面
+  try {
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'longest', to: 100 }] });
+    assert.deepEqual([sized.status, sized.data.asset.report.exportable], [200, true]);
+    const view = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([view.status, view.data.error.code], [422, 'preview_too_large']);
+    const stl = await app.call('GET', `/api/gen/assets/${id}/model.stl`);
+    assert.equal(stl.status, 200);
+    assert.equal(checkMesh(parseMesh(new Uint8Array(stl.data)).mesh).watertight, true);
+  } finally { await app.close(); }
+});
+
+test('preview: 開いた形（上面の無い立方体）は見られる（200）が、exportable:false・blocking に open・model.stl は 422', async () => {
+  const { app, id } = await appWithMesh(boxStl(5, 5, 5, { skipTop: true }));
+  try {
+    // 大きさを合わせて、「大きさ未指定」以外の理由（開いている）で止まることを確かめる
+    await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'longest', to: 50 }] });
+    const r = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.data.displayOnly, r.data.exportable, r.data.sized, r.data.unit], [true, false, true, 'mm']);
+    assert.ok(r.data.report.blocking.includes('open'), JSON.stringify(r.data.report.blocking));
+    assert.ok(r.data.mesh.f.length > 0);
+    const stl = await app.call('GET', `/api/gen/assets/${id}/model.stl`);
+    assert.deepEqual([stl.status, stl.data.error.code], [422, 'not_exportable']);
   } finally { await app.close(); }
 });

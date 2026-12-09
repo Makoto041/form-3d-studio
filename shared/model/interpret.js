@@ -243,7 +243,8 @@ export function planFromPrompt(prompt, current, archetypes) {
   let rest = text;
   const scaleRe = new RegExp(`(?:サイズ|大きさ|全体|スケール)?\\s*(?:を|は)?\\s*(\\d+(?:\\.\\d+)?)\\s*(%|％|パーセント|割)\\s*(?:ほど|くらい|だけ)?\\s*(${UP}|${DOWN}|縮小|拡大)`);
   const scaled = scaleRe.exec(rest);
-  const dimensionBefore = scaled && /(幅|奥行|高さ|直径|肉厚|底厚|深さ)\s*(?:を|は)?\s*$/.test(rest.slice(0, scaled.index));
+  // 寸法の名前の直後の百分率は、その寸法だけの指定（下の 9 で扱う）。語彙は倍率と同じ DIMENSION_WORD を使う（「仕切りの厚さを 20% 厚く」を全体の拡大にしない）。
+  const dimensionBefore = scaled && new RegExp(`${DIMENSION_WORD}\\s*(?:を|は|が)?\\s*(?:約)?\\s*$`).test(rest.slice(0, scaled.index));
   if (scaled && !dimensionBefore) {
     const ratio = Number(scaled[1]) * (scaled[2] === '割' ? 0.1 : 0.01);
     const down = new RegExp(`${DOWN}|縮小`).test(scaled[3]);

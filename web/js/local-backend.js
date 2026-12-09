@@ -113,7 +113,10 @@ function safeKind(spec) {
  *   locks は navigator.locks と同じ request(name, fn) を持つもの（省略時は Web Locks、無ければ同一コンテキスト内の直列化）。
  */
 export function createLocalBackend({ storage, now = () => new Date(), uuid = () => globalThis.crypto.randomUUID(), locks = defaultLocks() }) {
-  const exclusive = (fn) => locks.request(LOCK_NAME, fn);
+  // fn は同期の関数で、not_found や保存の失敗を同期で throw する。async で包んで、必ず「拒否された Promise」にして返す。
+  // 同期の throw をそのまま渡すと、実装によってはロックが解放されない（Node 24 の navigator.locks で実測。
+  // 以後、同じ名前の更新がすべて待ち続ける。Chromium は仕様どおり解放する）。
+  const exclusive = (fn) => locks.request(LOCK_NAME, async () => fn());
   /** 保存されている全体を読む。壊れている部分は捨てずに残し、読める作品だけを返す。 */
   function read() {
     let raw;

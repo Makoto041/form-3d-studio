@@ -537,11 +537,17 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 メッシュの検査・修復・書き出しは、いまリクエストのスレッドで同期に動き、重い入力ではサーバー全体が止まる（「既知の弱点」参照）。
 その対策の土台として、`worker_threads` で隔離して時間切れで止められる部品を、**配線せずに**独立して置いた。`server/app.js` と `server/gen/*` からは呼ばず、起動時にプールも作らない（配線は後続の PR）。
 
-- `shared/tasks.js`: 実行してよい処理の固定の一覧（名前 → 純粋な関数）。名前は一覧との照合だけで解決し、任意のコードやモジュールのパスは渡せない。ブラウザでも読める（Node の API を使わない）。
-- `server/tasks/worker.js` / `serve.js`: ワーカー側。`{id, task, input}` を受けて `{id, ok, result}` か `{id, ok:false, error}` を返す。エラーの文言は固定で、入力の中身を含めない。
-- `server/tasks/pool.js`: `createTaskPool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue })` → `run / close / stats`。時間切れは `terminate()` して `task_timeout`、ヒープ超過は `task_out_of_memory`、異常終了は `task_crashed`、待ち行列の超過は `task_busy`、`close()` 後は `task_closed`。壊れたワーカーは捨て、次の割り当てで補充する。ワーカーは `unref()` され、プロセスの終了を妨げない。
-- 設定は `FORM_TASK_WORKERS` / `FORM_TASK_TIMEOUT_MS` / `FORM_TASK_HEAP_MB` / `FORM_TASK_MAX_QUEUE`（`server/config.js` の `tasks`）。
-- 試験用に、ワーカーの入口を `createTaskPool` の `workerFile` で差し替えられる。設定・HTTP の入力からは届かない（試験で確認）。
+- `shared/tasks.js`: 実行してよい処理の固定の一覧（名前 → 純粋な関数）。いまは `mesh.check` だけ。名前は一覧との照合だけで解決し、任意のコードやモジュールのパスは渡せない。ブラウザでも読める（Node の API を使わない）。試験用のタスク（echo・sum・spin など）は `test/task-worker.fixture.js` にだけある。
+- `server/tasks/worker.js` / `serve.js`: ワーカー側。起動時に `{ready, heapLimit}`（`v8.getHeapStatistics().heap_size_limit`）を親へ送り、以後 `{id, task, input}` を受けて `{id, ok, result}` か `{id, ok:false, error}` を返す。エラーの文言は固定で、入力の中身を含めない。
+- `server/tasks/pool.js`: `createTaskPool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue })` → `run / close / stats`。options と `run` の `timeoutMs` は整数・範囲を検証する（不正な options は `TypeError` / `RangeError`、不正な `run` の `timeoutMs` は `task_bad_input`。タイマーの上限 2^31-1 を超えない）。時間切れは `terminate()` して `task_timeout`、ヒープ超過は `task_out_of_memory`、異常終了は `task_crashed`、待ち行列の超過は `task_busy`、`close()` 後は `task_closed`。壊れたワーカーは捨て、次の割り当てで補充する。`unref()` は listener を付け終えたあとに行う（先に呼ぶと、あとから `on('message')` を付けた時点で再び ref され、空いているプールがプロセスの終了を止める。Node 22 で実測）。実行中の件は各件のタイマーがプロセスを保持する。
+- 設定は `FORM_TASK_WORKERS` / `FORM_TASK_TIMEOUT_MS` / `FORM_TASK_HEAP_MB` / `FORM_TASK_MAX_QUEUE`。`server/config.js` の `tasks` は `{ size, timeoutMs, maxOldGenerationSizeMb, maxQueue }` で、`createTaskPool` にそのまま渡せる（環境変数の名前は変えていない）。
+- 試験用に、ワーカーの入口を差し替える `createTaskPoolForTest({ workerFile, checkHeap })` を `pool.js` から別に export している。製品の `createTaskPool` は `workerFile` を受け取らない。製品のコード（`app.js` `config.js` `index.js` ほか）がこの export を import していないことは試験で確認する。
+
+ヒープ上限の範囲と既知の制約:
+
+- 上限は V8 の old generation（`resourceLimits.maxOldGenerationSizeMb`）だけ。**`ArrayBuffer` / `Buffer` などヒープ外のメモリは対象外**で、transfer した大きなバッファや WASM のメモリは上限に数えられない。
+- **`NODE_OPTIONS=--max-old-space-size=…` があると、ワーカーの上限が黙って無効になる**（実測: Node 22 で `NODE_OPTIONS=--max-old-space-size=8192` のとき、`maxOldGenerationSizeMb: 32` を指定してもワーカーの `heap_size_limit` は約 8.6GB）。`new Worker` の `env` で `NODE_OPTIONS` を空にしても、`execArgv: []` でも効かず、`execArgv` でのヒープ指定は `ERR_WORKER_INVALID_EXEC_ARGV` で拒否される（V8 のフラグはプロセス全体のため）。そこで、ワーカーが起動時に知らせた `heap_size_limit` が「指定した上限の 2 倍 + 128MB」を超えるときは、そのワーカーを使わず、以後の `run()` を `task_unlimited`（503）で拒否する（fail closed）。指定が上限より小さい `NODE_OPTIONS` は、実際のヒープがさらに小さくなるだけなので実行する。
+- 既知の制約: ワーカーが結果を返した直後に落ちた場合、そのワーカーを割り当てられた次の無関係な件が `task_crashed` になりうる（ワーカーの終了を、結果を返した件ではなく次の件に結びつけるため）。挙動は変えていない。
 
 ## 既知の弱点
 

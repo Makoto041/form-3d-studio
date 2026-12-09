@@ -4,16 +4,6 @@
 import { checkMesh } from './mesh/check.js';
 
 const TASKS = Object.freeze({
-  // 往復の確認用。入力をそのまま返す。
-  echo: (input) => input,
-  // 数える処理の例（試験用）。0 から n までの和。
-  sum: (input) => {
-    const n = input?.n;
-    if (!Number.isInteger(n) || n < 0 || n > 1e9) throw new TypeError('invalid input');
-    let total = 0;
-    for (let i = 0; i <= n; i++) total += i;
-    return total;
-  },
   // 既存の純粋な関数を包んだ例: メッシュの検査。入力は { mesh: {v, f} }。
   'mesh.check': (input) => checkMesh(input.mesh),
 });

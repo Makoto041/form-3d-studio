@@ -5,10 +5,12 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_WORK_LIMIT, selfIntersections,
+  SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES, SELF_INTERSECT_WORK_LIMIT, selfIntersections,
 } from '../shared/mesh/intersect.js';
-import { CONTACT_TOLERANCE } from '../shared/mesh/repair.js';
-import { checkMesh } from '../shared/mesh/check.js';
+import { CONTACT_TOLERANCE, FLAT_OVERLAP_TOLERANCE } from '../shared/mesh/repair.js';
+import { DEGENERATE_CROSS, checkMesh } from '../shared/mesh/check.js';
+import { trianglesConflict } from '../shared/mesh/contact.js';
+import { MESH_LIMITS } from '../shared/mesh/formats.js';
 import { blobMesh } from '../server/gen/mock.js';
 import { SHAPES, SHAPE_TYPES } from '../shared/shapes/index.js';
 import { buildMesh, defaultSpec } from '../shared/spec.js';
@@ -280,4 +282,147 @@ test('intersect: 決定論的 — 同じ入力で同じ結果。面の並びを�
   const key = (pairs) => pairs.map(([i, j]) => (i < j ? `${i},${j}` : `${j},${i}`)).sort();
   assert.deepEqual(key(c.pairs.map(([i, j]) => [order[i], order[j]])), key(a.pairs));
   assert.equal(c.count, a.count);
+});
+
+test('intersect: 大きさの上限 — length だけ大きい疎な配列は、配列を確保する前に invalid（size）。上限は読み取りの上限にそろえる', () => {
+  assert.equal(SELF_INTERSECT_MAX_TRIANGLES, MESH_LIMITS.maxTriangles);
+  assert.equal(SELF_INTERSECT_MAX_VERTICES, 3 * MESH_LIMITS.maxTriangles);
+  const tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]];
+  for (const length of [SELF_INTERSECT_MAX_VERTICES + 1, 2 ** 30, 2 ** 32 - 1]) {
+    const v = [...tri];
+    v.length = length;
+    const r = selfIntersections({ v, f: [[0, 1, 2], [0, 1, 2]] });
+    assert.deepEqual([r.status, r.reason.code, r.count, r.limited], ['invalid', 'size', 0, false], `v.length ${length}`);
+  }
+  for (const length of [SELF_INTERSECT_MAX_TRIANGLES + 1, 2 ** 32 - 1]) {
+    const f = [[0, 1, 2]];
+    f.length = length;
+    const r = selfIntersections({ v: tri, f });
+    assert.deepEqual([r.status, r.reason.code, r.triangles], ['invalid', 'size', length], `f.length ${length}`);
+  }
+  // 上限ちょうどの頂点数（使われていない頂点を含む）は調べる
+  const v = [...tri];
+  v.length = SELF_INTERSECT_MAX_VERTICES;
+  assert.equal(selfIntersections({ v, f: [[0, 1, 2], [0, 1, 2]] }).status, 'found');
+});
+
+test('intersect: 入力は 1 度だけ読む — 後から値が変わる getter でも確かめた値で調べる。例外を投げる getter・Proxy は invalid（read）', () => {
+  const far = [[5, 5, 5], [6, 5, 5], [5, 6, 5]];
+  const plain = selfIntersections({ v: [[0, 0, 0], [1, 0, 0], [0, 1, 0], ...far], f: [[0, 1, 2], [3, 4, 5]] });
+  assert.equal(plain.status, 'clear');
+  // 座標: 1 度目は 1、2 度目から NaN
+  let reads = 0;
+  const p = [1, 0, 0];
+  Object.defineProperty(p, 0, { get: () => (++reads > 1 ? NaN : 1) });
+  assert.deepEqual(selfIntersections({ v: [[0, 0, 0], p, [0, 1, 0], ...far], f: [[0, 1, 2], [3, 4, 5]] }), plain, '座標');
+  assert.equal(reads, 1, '座標は 1 度だけ読む');
+  // 面の番号: 1 度目は 5、2 度目から範囲外
+  let faceReads = 0;
+  const face = [3, 4, 5];
+  Object.defineProperty(face, 2, { get: () => (++faceReads > 1 ? 1e9 : 5) });
+  assert.deepEqual(selfIntersections({ v: [[0, 0, 0], [1, 0, 0], [0, 1, 0], ...far], f: [[0, 1, 2], face] }), plain, '面の番号');
+  assert.equal(faceReads, 1, '面の番号は 1 度だけ読む');
+  // 反復子は使わない（例外を投げる反復子でも、番号で読んだ値で調べる）
+  const iterating = [3, 4, 5];
+  iterating[Symbol.iterator] = function* () { throw new Error('iterator'); };
+  assert.deepEqual(selfIntersections({ v: [[0, 0, 0], [1, 0, 0], [0, 1, 0], ...far], f: [[0, 1, 2], iterating] }), plain, '反復子');
+  // 例外を投げる getter・Proxy・options
+  const tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]];
+  const boom = () => { throw new Error('boom'); };
+  const throwingFace = [0, 1, 2];
+  Object.defineProperty(throwingFace, 0, { get: boom });
+  const throwingPoint = [0, 0, 0];
+  Object.defineProperty(throwingPoint, 1, { get: boom });
+  const revoked = Proxy.revocable([], {});
+  revoked.revoke();
+  const cases = [
+    ['面の番号', { v: tri, f: [throwingFace] }, undefined],
+    ['座標', { v: [throwingPoint, tri[1], tri[2]], f: [[0, 1, 2]] }, undefined],
+    ['mesh.v', { get v() { return boom(); }, f: [] }, undefined],
+    ['mesh.f の length', { v: tri, f: new Proxy([[0, 1, 2]], { get: (t, k) => (k === 'length' ? boom() : t[k]) }) }, undefined],
+    ['取り消した Proxy', { v: revoked.proxy, f: [] }, undefined],
+    ['options', tri, { get workLimit() { return boom(); } }],
+  ];
+  for (const [label, mesh, options] of cases) {
+    let r;
+    assert.doesNotThrow(() => { r = selfIntersections(mesh, options); }, label);
+    assert.deepEqual([r.status, r.reason.code, r.count, r.limited], ['invalid', 'read', 0, false], label);
+  }
+  assert.equal(selfIntersections({ v: tri, f: [[0, 1, 2]] }, null).reason.code, 'options');
+});
+
+test('intersect: 総当たりとの一致 — 種を固定した乱数のメッシュで、全組に trianglesConflict を当てた結果と pairs が同じ', () => {
+  let seed = 2024;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const point = (s) => [rnd() * s, rnd() * s, rnd() * s];
+  const gens = {
+    // 乱数の三角形（頂点を共有しない）
+    random: (n) => {
+      const v = [];
+      const f = [];
+      for (let i = 0; i < n; i++) {
+        const c = point(10);
+        const s = rnd() * 3;
+        for (let k = 0; k < 3; k++) v.push(c.map((x) => x + (rnd() - 0.5) * s));
+        f.push([3 * i, 3 * i + 1, 3 * i + 2]);
+      }
+      return { v, f };
+    },
+    // 少ない頂点を共有する面（共有 1・2・3 の組と、同じ頂点を 2 度使う面積ゼロの面を含む）
+    shared: (n) => {
+      const v = Array.from({ length: n }, () => point(5));
+      const f = Array.from({ length: 2 * n }, () => [0, 1, 2].map(() => Math.floor(rnd() * n)));
+      return { v, f };
+    },
+    // ほぼ同じ平面（z の差が形の大きさの 1e-7 倍程度）
+    coplanar: (n) => {
+      const v = [];
+      const f = [];
+      for (let i = 0; i < n; i++) {
+        for (let k = 0; k < 3; k++) v.push([rnd() * 10, rnd() * 10, (rnd() - 0.5) * 1e-6]);
+        f.push([3 * i, 3 * i + 1, 3 * i + 2]);
+      }
+      return { v, f };
+    },
+  };
+  function brute({ v, f }) {
+    const used = [...new Set(f.flat())];
+    const min = [0, 1, 2].map((k) => Math.min(...used.map((i) => v[i][k])));
+    const max = [0, 1, 2].map((k) => Math.max(...used.map((i) => v[i][k])));
+    const mid = min.map((x, k) => (x + max[k]) / 2);
+    const extent = Math.max(...max.map((x, k) => x - min[k]));
+    const X = new Float64Array(3 * v.length);
+    for (const i of used) for (let k = 0; k < 3; k++) X[3 * i + k] = v[i][k] - mid[k];
+    const ok = f.map(([a, b, c]) => {
+      if (a === b || b === c || c === a) return false;
+      const u = [0, 1, 2].map((k) => v[b][k] - v[a][k]);
+      const w = [0, 1, 2].map((k) => v[c][k] - v[a][k]);
+      return Math.hypot(u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]) >= DEGENERATE_CROSS;
+    });
+    const out = [];
+    for (let i = 0; i < f.length; i++) {
+      for (let j = i + 1; j < f.length; j++) {
+        if (ok[i] && ok[j] && trianglesConflict(X, ...f[i], ...f[j], CONTACT_TOLERANCE * extent, FLAT_OVERLAP_TOLERANCE * extent)) out.push([i, j]);
+      }
+    }
+    return { pairs: out, degenerate: ok.filter((x) => !x).length };
+  }
+  let found = 0;
+  let degenerate = 0;
+  for (const [name, gen] of Object.entries(gens)) {
+    for (let t = 0; t < 12; t++) {
+      const mesh = gen(5 + Math.floor(rnd() * 40));
+      const r = check(mesh, { maxPairs: Infinity }, `${name} ${t}`);
+      const b = brute(mesh);
+      assert.deepEqual(r.pairs, b.pairs, `${name} ${t}`);
+      assert.equal(r.count, b.pairs.length);
+      assert.equal(r.degenerate, b.degenerate);
+      assert.equal(r.limited, false);
+      found += b.pairs.length;
+      degenerate += b.degenerate;
+    }
+  }
+  // 試験が空回りしていないこと（交差する組も、面積ゼロの面も含む）
+  assert.ok(found > 100, `found ${found}`);
+  assert.ok(degenerate > 0, `degenerate ${degenerate}`);
 });

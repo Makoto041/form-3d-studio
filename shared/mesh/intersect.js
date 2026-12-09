@@ -21,9 +21,22 @@
 //
 // 結果の pairs は mesh.f の番号の組 [i, j]（i < j）で、(i, j) の辞書順。maxPairs を超えた分は数える（count）だけで並べない。
 // 結果は面の並びの順序によらない（同じ面の組が見つかる。上限で打ち切った場合を除く）。
+//
+// 入力: 面の番号と座標は最初に 1 度だけ読んで内部の TypedArray へ写し、以降は写したものだけを使う。大きさは読み取りの上限
+// （MESH_LIMITS）にそろえた SELF_INTERSECT_MAX_TRIANGLES / SELF_INTERSECT_MAX_VERTICES まで（超えたら invalid の 'size'）。
+// 読む途中で getter・Proxy が例外を投げたら invalid の 'read'（例外は外へ出さない）。
+//
+// 配線する側の条件（書き出しの関門・レポート・画面へつなぐとき）:
+//   - degenerate > 0（tested < triangles）のときの clear は「調べた面には交差なし」であり、面積ゼロの面は調べていない。
+//     この場合は「自己交差なし（検証済み）」と表示しない（面積ゼロの面は checkMesh の問題として別に止める）。
+//   - workLimit と maxPairs に Infinity を渡すと上限が外れる（時間・メモリに上限が無くなる）。信頼できない入力（読み込んだ外部の
+//     メッシュ・AI の出力から作った形）には渡さず、既定値か有限の値を使う。
+//   - 組み立て姿勢（assembledMesh。部品が面で接する）ではなく、造形姿勢（plateMesh など、実際に書き出す形）を調べる。
+//     組み立て姿勢では、接するだけの部品どうしが found になる。
 
 import { DEGENERATE_CROSS } from './check.js';
 import { boxTree, triangleMeetsBox, trianglesConflict } from './contact.js';
+import { MESH_LIMITS } from './formats.js';
 import { CONTACT_TOLERANCE, FLAT_OVERLAP_TOLERANCE } from './repair.js';
 
 /**
@@ -43,9 +56,58 @@ export const SELF_CANDIDATE_WEIGHT = 2;
 export const SELF_TEST_WEIGHT = 10;
 export const SELF_FOUND_WEIGHT = 20;
 
+/**
+ * 入力の大きさの上限。読み取りの上限（formats.js の MESH_LIMITS.maxTriangles）にそろえる。頂点は、面ごとに頂点を持つ形
+ * （STL を番号でまとめずに読んだ形）まで通すよう面の 3 倍。これを超える入力は、配列を確保する前に invalid（reason.code 'size'）にする
+ * （疎な配列で length だけ大きい入力が、巨大な配列の確保で RangeError を投げる・メモリを使い切るのを防ぐ）。
+ */
+export const SELF_INTERSECT_MAX_TRIANGLES = MESH_LIMITS.maxTriangles;
+export const SELF_INTERSECT_MAX_VERTICES = 3 * MESH_LIMITS.maxTriangles;
+
 const invalid = (code, detail, base) => ({ ...base, status: 'invalid', reason: { code, ...detail } });
 
 const isCount = (value) => typeof value === 'number' && (Number.isInteger(value) || value === Infinity) && value >= 0;
+
+/**
+ * 入力を 1 度だけ読み、内部の TypedArray へ写す（以降は写したものだけを使う。getter などで途中から値が変わる入力でも、
+ * 確かめた値と使う値が同じになる）。読めなければ {code, face?, vertex?}。
+ * 頂点は面が使うものだけを読む（使われていない頂点の値は問わない）。
+ */
+function readMesh(mesh) {
+  if (mesh === null || typeof mesh !== 'object') return { code: 'shape' };
+  const v = mesh.v;
+  const f = mesh.f;
+  if (!Array.isArray(v) || !Array.isArray(f)) return { code: 'shape' };
+  const V = v.length;
+  const N = f.length;
+  if (N > SELF_INTERSECT_MAX_TRIANGLES || V > SELF_INTERSECT_MAX_VERTICES) return { code: 'size', N };
+  // 1. 面の番号（範囲外・整数でない番号は invalid）
+  const faces = new Int32Array(3 * N);
+  const used = new Uint8Array(V);
+  for (let i = 0; i < N; i++) {
+    const t = f[i];
+    if (!Array.isArray(t) || t.length !== 3) return { code: 'face', face: i, N };
+    for (let j = 0; j < 3; j++) {
+      const a = t[j];
+      if (!Number.isInteger(a) || a < 0 || a >= V) return { code: 'index', face: i, N };
+      faces[3 * i + j] = a;
+      used[a] = 1;
+    }
+  }
+  // 2. 使われている頂点の座標（数でない・無限の座標は invalid）
+  const P = new Float64Array(3 * V);
+  for (let i = 0; i < V; i++) {
+    if (!used[i]) continue;
+    const p = v[i];
+    if (!Array.isArray(p) || p.length !== 3) return { code: 'vertex', vertex: i, N };
+    for (let k = 0; k < 3; k++) {
+      const x = p[k];
+      if (typeof x !== 'number' || !Number.isFinite(x)) return { code: 'coordinate', vertex: i, N };
+      P[3 * i + k] = x;
+    }
+  }
+  return { V, N, faces, used, P };
+}
 
 /**
  * メッシュの自己交差を調べる。
@@ -61,43 +123,43 @@ const isCount = (value) => typeof value === 'number' && (Number.isInteger(value)
  * }}
  *   status: clear = 調べた面（面積ゼロの面を除く）のどの組も交差しない（最後まで調べた）。found = 交差する組がある
  *   （limited なら途中までで見つかった分）。limited = 上限で打ち切り、それまでに交差は見つかっていない（交差が無いとは言えない）。
- *   invalid = 入力が読めない（reason。例外は投げない）。
+ *   invalid = 入力が読めない（reason。例外は投げない）。reason.code は options / shape / size（上限を超える大きさ）/ face / index /
+ *   vertex / coordinate / read（読む途中で getter などが例外を投げた）。
  *   count は見つかった組の数（limited なら途中まで）、truncated は maxPairs で pairs を切ったこと。checked は trianglesConflict で
  *   調べた組の数、work は使った計算量、tested は調べた面の数、scanned はそのうち、自分より後ろの面との組を調べ終えた面の数。
  *   tolerance は使った許容（入力の長さの単位。mm）。
  */
-export function selfIntersections(mesh, { workLimit = SELF_INTERSECT_WORK_LIMIT, maxPairs = SELF_INTERSECT_MAX_PAIRS } = {}) {
+export function selfIntersections(mesh, options = {}) {
   const base = {
     status: 'clear', pairs: [], count: 0, truncated: false, limited: false,
-    checked: 0, work: 0, workLimit, maxPairs,
+    checked: 0, work: 0, workLimit: SELF_INTERSECT_WORK_LIMIT, maxPairs: SELF_INTERSECT_MAX_PAIRS,
     triangles: 0, tested: 0, scanned: 0, degenerate: 0, tolerance: null,
   };
-  if (!isCount(workLimit) || !isCount(maxPairs)) return invalid('options', {}, base);
-  if (mesh === null || typeof mesh !== 'object' || !Array.isArray(mesh.v) || !Array.isArray(mesh.f)) return invalid('shape', {}, base);
-  const { v, f } = mesh;
-  const V = v.length;
-  const N = f.length;
-  base.triangles = N;
-  // 1. 面の番号と、使われている頂点の座標を確かめる（範囲外・整数でない番号、数でない・無限の座標は invalid）
-  const used = new Uint8Array(V);
-  for (let i = 0; i < N; i++) {
-    const t = f[i];
-    if (!Array.isArray(t) || t.length !== 3) return invalid('face', { face: i }, base);
-    for (let j = 0; j < 3; j++) {
-      const a = t[j];
-      if (!Number.isInteger(a) || a < 0 || a >= V) return invalid('index', { face: i }, base);
-      used[a] = 1;
-    }
+  // 入力（options と mesh）は、ここで 1 度だけ読む。getter・Proxy が例外を投げても外へ出さず invalid（以降は写した値だけを使い、入力には触れない）
+  let read;
+  try {
+    if (options === null || typeof options !== 'object') return invalid('options', {}, base);
+    const { workLimit = SELF_INTERSECT_WORK_LIMIT, maxPairs = SELF_INTERSECT_MAX_PAIRS } = options;
+    base.workLimit = workLimit;
+    base.maxPairs = maxPairs;
+    if (!isCount(workLimit) || !isCount(maxPairs)) return invalid('options', {}, base);
+    read = readMesh(mesh);
+  } catch {
+    return invalid('read', {}, base);
   }
+  const { workLimit, maxPairs } = base;
+  if (read.N !== undefined) base.triangles = read.N;
+  if (read.code) {
+    const { code, N, ...detail } = read;
+    return invalid(code, detail, base);
+  }
+  const { V, N, faces, used, P } = read;
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < V; i++) {
     if (!used[i]) continue;
-    const p = v[i];
-    if (!Array.isArray(p) || p.length !== 3) return invalid('vertex', { vertex: i }, base);
     for (let k = 0; k < 3; k++) {
-      const x = p[k];
-      if (typeof x !== 'number' || !Number.isFinite(x)) return invalid('coordinate', { vertex: i }, base);
+      const x = P[3 * i + k];
       if (x < min[k]) min[k] = x;
       if (x > max[k]) max[k] = x;
     }
@@ -106,11 +168,10 @@ export function selfIntersections(mesh, { workLimit = SELF_INTERSECT_WORK_LIMIT,
   const ids = new Int32Array(N);
   let K = 0;
   for (let i = 0; i < N; i++) {
-    const [a, b, c] = f[i];
+    const a = 3 * faces[3 * i], b = 3 * faces[3 * i + 1], c = 3 * faces[3 * i + 2];
     if (a === b || b === c || c === a) continue;
-    const A = v[a], B = v[b], C = v[c];
-    const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2];
-    const wx = C[0] - A[0], wy = C[1] - A[1], wz = C[2] - A[2];
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2];
+    const wx = P[c] - P[a], wy = P[c + 1] - P[a + 1], wz = P[c + 2] - P[a + 2];
     if (Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx) < DEGENERATE_CROSS) continue;
     ids[K++] = i;
   }
@@ -126,13 +187,14 @@ export function selfIntersections(mesh, { workLimit = SELF_INTERSECT_WORK_LIMIT,
     base.scanned = K;
     return base;
   }
-  const X = new Float64Array(3 * V);
-  for (let i = 0; i < V; i++) if (used[i]) for (let k = 0; k < 3; k++) X[3 * i + k] = v[i][k] - mid[k];
+  // 座標は外接直方体の中心からの差（P を書き換えて X にする。使われていない頂点は 0 のまま）
+  const X = P;
+  for (let i = 0; i < V; i++) if (used[i]) for (let k = 0; k < 3; k++) X[3 * i + k] -= mid[k];
   // 3. 面の外接直方体の木。節ごとに、含む面（一覧の位置）の最大を持ち、自分より後ろの面を含まない枝は数えずに飛ばす
   const F = new Int32Array(3 * K);
   const box = new Float64Array(6 * K);
   for (let m = 0; m < K; m++) {
-    const t = f[ids[m]];
+    const t = faces.subarray(3 * ids[m], 3 * ids[m] + 3);
     for (let j = 0; j < 3; j++) F[3 * m + j] = t[j];
     for (let k = 0; k < 3; k++) {
       const p = X[3 * t[0] + k], q = X[3 * t[1] + k], s = X[3 * t[2] + k];

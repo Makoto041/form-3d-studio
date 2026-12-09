@@ -17,22 +17,21 @@
 //            2 で星形でない輪郭）は塞がずに残し、skippedShape に数える（メッシュは開いたままなので、検査で書き出し不可になる）。
 //            平らでない輪郭（曲面にあいた穴。平面からのずれが輪郭の大きさの FACE_FLATNESS を超えるもの）も、同じ確かめができれば塞ぎ、
 //            filledCurved に数える。
-//            3. 別々の蓋で塞ぐと壊れる輪郭の組は、どちらも塞がずに残し、skippedNested に数える。対象は、一方の平面へ射影すると内側どうしが
-//               重なる組（平面がどれだけ離れていても）のうち、次のどれでもないもの（compatible）:
-//               a. 一方が相手の蓋の材料側に隙間 STACKED_GAP 以上離れてあり、もう一方が相手の蓋の外側に離れていない（例: 上下の面が欠けた箱、
-//                  内周が外周の蓋より下の角筒 = 止まり穴、上端が開いた角柱の側面の穴）
-//               b. 互いに相手の蓋の外側に離れてあり、どちらの壁も縁で材料側へ折れている（例: 継ぎ目の面が欠けた、わずかに離れた 2 つの箱）
-//               例: 角筒の上端の環状の欠けの外周と内周（同じ平面。塞ぐと表裏の蓋が重なる）、内周が外周の蓋より上にある角筒（塞ぐと内側の壁が
-//               外周の蓋を貫く）。どちらも体積と辺のつながりは正しいので、塞ぐと検査をすり抜ける。穴のある多角形として 1 枚の蓋にする
-//               分け方は実装していない。安全側に倒すので、塞いでも壊れない組（空洞をはさんで同じ向きの面に穴が並ぶ棚のような形、
-//               ちょうど接する 2 つの箱の継ぎ目）も塞がないことがある。組を探す計算量には別の上限 PAIR_WORK_LIMIT を置き、
-//               使い切ったら調べ終えていない輪郭は塞がない（skippedShape）。
-//               面の向きは外向きにそろっている前提で判定する（orient を選ばず全体が裏返っている場合は、体積の符号で反転して判定する）。
+//            3. 1・2 で作った蓋の候補の三角形を、元のメッシュの面と、ほかの輪郭の蓋の候補の三角形に対して交差判定し（contact.js の分離軸）、
+//               交差・接触（距離が形の大きさの CONTACT_TOLERANCE 以内）・ほぼ同じ平面での面積をもつ重なり（互いの平面から
+//               FLAT_OVERLAP_TOLERANCE 以内。書き出しの float32 で表裏が重なる組）のある蓋は塞がずに残し、skippedNested に数える。
+//               共有する頂点・辺で接するだけの組は交差としない。蓋どうしの組は両方とも塞がない（結果は面・輪郭の並びの順序によらない。
+//               輪郭は番号の最も小さい頂点から始め、その番号の順に扱う）。面の向き（体積の符号・壁の向き）は使わない。
+//               例: 角筒の上端の環状の欠けの外周と内周（同じ平面。蓋どうしが重なる → 両方塞がない）、内周の壁が外周の蓋より上へ伸びる角筒
+//               （外周の蓋を壁が貫く → 外周だけ塞がない。内周の蓋がどこにも触れなければ内周は塞ぐ。外周が開いたままなので書き出せない）。
+//               穴のある多角形として 1 枚の蓋にする分け方は実装していない。同じ輪郭の蓋の三角形どうしは調べない（1・2 で射影の上で重ならない）。
+//               候補は外接直方体の木で絞る。計算量の上限 LID_CHECK_WORK_LIMIT を置き、使い切ったら調べ終えていない輪郭は塞がない（skippedShape）。
+//               調べていないもの: 元のメッシュ自身の自己交差（元の面どうし）、塞いだ面が元の形の中に丸ごと入るか（面どうしが触れない場合）。
 // 直せないもの（そのまま残り、検査で「問題」として出る）:
 //   3 面以上が共有する辺、一直線につぶれた面、縁が枝分かれした穴、自己交差、薄すぎる壁。
 // 注意:
 //   - debris は、空洞の内側の面（別の塊）も取り除く。中空の形は中実になる。
-//   - holes で塞いだ面は、射影の上では重ならないが、立体としては形のほかの部分と交差することがある（自己交差は未検証）。
+//   - holes で塞いだ面は、3 で元の面・ほかの蓋と交差しないと確かめたものだけ。元のメッシュ自身の自己交差は調べない。
 //     平らでない穴では、塞いだ面は輪郭の頂点（2 では重心も）を結んだ三角形で、元の曲面を再現するものではない。
 //     器の口のような「開いた形」を塞がないよう、縁の長さ（辺の数）に上限を置く。ただし低ポリの器の口や 1 枚の面（シート）は
 //     縁が短いので上限では止まらない。塞いだ面積が表面積の FILL_WARN_PERCENT % を超えたら、検査（asset.js）が注意を出し、
@@ -44,6 +43,7 @@ import { vec } from '../geometry/inspect.js';
 import { checkMesh, meshShells } from './check.js';
 import { FACE_FLATNESS } from './formats.js';
 import { triangulatePolygon } from './polygon.js';
+import { boxTree, triangleMeetsBox, trianglesConflict } from './contact.js';
 
 const { sub, cross, dot } = vec;
 
@@ -355,334 +355,191 @@ const triangleArea = (v, [a, b, c]) => {
 };
 
 /**
- * 2 つの輪郭の蓋が「重なる」とみなす、平面どうしの隙間（2 つの輪郭の大きさの大きいほうに対する比）。推定値:
- * 隙間がこれ未満の蓋は、表裏が重なる（同じ平面）か、厚みがほぼ無い層になる。外寸 30mm の輪郭で 0.03mm（ノズル径の 1/10 未満）。
+ * 蓋の接触の許容（形全体の大きさ = 使われている頂点の外接直方体の最大の辺に対する比）。蓋の候補の三角形が、元の面やほかの蓋と
+ * この距離以内に近づけば「接触」とみなして塞がない。倍精度の丸め（座標は外接直方体の中心からの差で扱うので、形の大きさの 1e-15 程度）
+ * より十分大きく、細かく分けた曲面の隣り合う角のずれ（半径 50mm の 5,000 角形で 3.9e-5mm = 大きさの 3.9e-7）より十分小さい。推定値。
+ * 原点から離れた入力（1e6 付近）でも、原点へ移した入力と同じ判定になる（座標を中心からの差で扱うため）。
  */
-export const STACKED_GAP = 1e-3;
+export const CONTACT_TOLERANCE = 1e-9;
 /**
- * 蓋が重なり得る輪郭の組を探すのに使ってよい計算の回数（耳切り法の FILL_WORK_LIMIT とは別の予算）。
- * 数える単位: 平面からの距離・射影 1 回、点と辺の偶奇の判定 1 回、辺と辺の交差の判定 1 組は 4 回（向きの判定を最大 4 回使う）。
- * 外接直方体の木の節を 1 つ調べるのは 4 回、輪郭の組の下調べ 1 回と、組の判定 1 回の準備はそれぞれ 16 回と数える
- * （1 回あたりの時間を、実測でほかの単位にそろえる）。
- * 開発機の実測で、使い切るまで約 1 秒（同じ位置に重ねた 4,000 個の三角形の穴・同じ平面で隣り合う 5,000 角形 2 つ）。
- * 縁 5,000 本の輪郭 2 つの重なりの判定（最大 1.5 億回）が収まる大きさ。
- * 使い切ったら、まだ組を調べ終えていない輪郭はすべて塞がない（skippedShape）。
+ * 「ほぼ同じ平面で面積をもって重なる」とみなす、平面どうしの隔たりの許容（形全体の大きさに対する比）。蓋の候補の三角形と、元の面・ほかの蓋の
+ * 三角形が、互いの平面からこの距離以内にあり、射影が面積をもって重なれば塞がない（例: 0.000001mm だけ下にある内周の蓋）。
+ * 理由: 書き出すファイル（STL・GLB）は float32 で、造形面に置いた座標（大きさは形全体の大きさ程度）の丸めは 2^-24 ≈ 6e-8 倍。
+ * 倍精度では離れていても、書き出すと同じ平面に重なる（表裏の重なり）蓋を通さないよう、その約 8 倍にする。意味のある隙間より十分小さい
+ * （外寸 30mm の形で 3e-5mm。1e-4mm 離れた継ぎ目は「離れている」）。推定値。
  */
-export const PAIR_WORK_LIMIT = 200_000_000;
+export const FLAT_OVERLAP_TOLERANCE = 1e-6;
+/**
+ * 蓋の候補の交差判定に使ってよい計算の回数（耳切り法の FILL_WORK_LIMIT とは別の予算）。数える単位: 木の節 1 つ（三角形と箱の判定）を 1 回、
+ * 三角形どうしの判定 1 組を LID_PAIR_WEIGHT 回。使い切ったら、調べ終えていない蓋はすべて塞がない（skippedShape。結果は回数で決まり、
+ * 決定論的）。開発機の実測で、使い切るまで約 1.3〜1.4 秒（同じ平面で外接直方体が互いに重なる細い三角形の穴 2,000 個）。
+ * 通常の重い入力は 3〜7 百万回（球のメッシュの穴 19,320 個で 6.7 百万、離れた四面体の穴 4 万個で 3.5 百万）。
+ */
+export const LID_CHECK_WORK_LIMIT = 20_000_000;
+/** 三角形どうしの判定 1 組の重み（三角形と箱の判定 1 回に対する時間の比。実測でそろえる）。 */
+const LID_PAIR_WEIGHT = 4;
 
 /**
- * 輪郭の平面（Newell 法の単位法線 u、重心 c）、その平面の座標軸 e1, e2、平面からの符号つきの距離の範囲 [lo, hi]、大きさ、外接直方体。
- * sense が -1 なら u を反転する（メッシュ全体が裏返っているとき、u を「塞ぐ蓋の外向き」にそろえる）。
- * walls は、縁の辺を持つ面の、縁に乗っていない頂点（壁の向きを見る）。convex は、壁がどれも蓋の材料側（u の負の側）へはっきり
- * 離れていること（箱の上端のように、縁で面が外へ折れている）。逆に壁が蓋の外側へ伸びる輪郭（角筒の内周のように、縁で面が
- * 内へ折れている）や、壁が蓋とほぼ同じ平面にある輪郭は convex でない。
+ * 蓋の候補（lids[r] は輪郭 r の { tris: 頂点の番号の組（-1 は扇の中心）, centre }。塞げない輪郭は null）が、
+ * (a) 元のメッシュの面、(b) ほかの輪郭の蓋の候補、と交差・接触・重なりをもつかを調べる（contact.js の trianglesConflict）。
+ * 同じ輪郭の蓋の三角形どうしは調べない（単純な輪郭を射影の上で重ならないように分けたもの。repair.js の 1・2）。
+ * 戻り値: blocked[r] = 1 なら、輪郭 r の蓋はどこかと交差する（塞がない）。unchecked[r] = 1 なら、計算量の上限で調べ終えていない（塞がない）。
+ * 交差する蓋の組は両方とも blocked にするので、結果は輪郭や面の並びの順序によらない（上限で打ち切った場合を除く）。
+ * 面の向き（体積の符号・壁の向き）は使わない。
  */
-function loopPlane(points, walls = [], sense = 1) {
-  const n = points.length;
-  const c = [0, 0, 0];
+function lidConflicts(v, faces, lids) {
+  const R = lids.length;
+  const V = v.length;
+  const blocked = new Uint8Array(R);
+  const unchecked = new Uint8Array(R);
+  let L = 0;
+  for (const lid of lids) if (lid) L += lid.tris.length;
+  if (L === 0) return { blocked, unchecked };
+  // 座標は、使われている頂点の外接直方体の中心からの差で扱う（原点から離れた入力でも、原点へ移した入力と同じ判定になる）。
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
-  for (const p of points) {
-    for (let k = 0; k < 3; k++) {
-      c[k] += p[k] / n;
-      if (p[k] < min[k]) min[k] = p[k];
-      if (p[k] > max[k]) max[k] = p[k];
-    }
-  }
-  const size = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
-  const normal = [0, 0, 0];
-  for (let i = 0; i < n; i++) {
-    const p = sub(points[i], c);
-    const q = sub(points[(i + 1) % n], c);
-    normal[0] += (p[1] - q[1]) * (p[2] + q[2]);
-    normal[1] += (p[2] - q[2]) * (p[0] + q[0]);
-    normal[2] += (p[0] - q[0]) * (p[1] + q[1]);
-  }
-  const length = Math.hypot(...normal);
-  if (!(length > 1e-10 * size * size)) return null; // 面積の無い輪郭（塞がないので、重なりも調べない）
-  const u = normal.map((x) => (sense * x) / length);
-  const a = Math.abs(u[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-  const e1raw = sub(a, u.map((x) => x * dot(a, u)));
-  const e1 = e1raw.map((x) => x / Math.hypot(...e1raw));
-  const e2 = cross(u, e1);
-  const xyz = new Float64Array(3 * n); // 角の座標（組の判定で、配列を作らずに計算する）
-  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) xyz[3 * i + k] = points[i][k];
-  const plane = { n, xyz, c, u, e1, e2, size, min, max };
-  [plane.lo, plane.hi] = spread(plane, xyz, u);
-  plane.r1 = spread(plane, xyz, e1);
-  plane.r2 = spread(plane, xyz, e2);
-  // 射影の重なりの下調べに使う点: 角が 8 個以下なら角そのもの、多ければ外接直方体の 8 隅（どちらも輪郭の内側を含む凸な形の頂点）
-  plane.hull = n <= 8 ? xyz : Float64Array.from({ length: 24 }, (_, i) => ((i / 3) >> (i % 3)) & 1 ? max[i % 3] : min[i % 3]);
-  let wallHi = -Infinity;
-  for (const p of walls) {
-    const d = dot(sub(p, c), u);
-    if (d > wallHi) wallHi = d;
-  }
-  plane.convex = walls.length > 0 && wallHi < plane.lo - STACKED_GAP * size;
-  let rho = 0; // 重心から角までの最大の距離（輪郭の内側はこの球に入る）
-  for (const p of points) rho = Math.max(rho, Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]));
-  plane.rho = rho;
-  return plane;
-}
-
-/** 点の並び xyz（x, y, z の繰り返し）の、平面 P の重心から測った向き e の成分の範囲 [最小, 最大]。 */
-function spread(P, xyz, e) {
-  spreadInto(P, xyz, e);
-  return [spreadLo, spreadHi];
-}
-let spreadLo = 0;
-let spreadHi = 0;
-/** spread と同じ値を spreadLo / spreadHi に書く（配列を作らない。組の判定で何度も使う）。 */
-function spreadInto(P, xyz, e) {
-  const cx = P.c[0];
-  const cy = P.c[1];
-  const cz = P.c[2];
-  const ex = e[0];
-  const ey = e[1];
-  const ez = e[2];
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (let i = 0; i < xyz.length; i += 3) {
-    const d = (xyz[i] - cx) * ex + (xyz[i + 1] - cy) * ey + (xyz[i + 2] - cz) * ez;
-    if (d < lo) lo = d;
-    if (d > hi) hi = d;
-  }
-  spreadLo = lo;
-  spreadHi = hi;
-}
-
-/**
- * B の内側が、A の内側を A の法線に沿って伸ばした柱と交わり得るか（A の平面の 2 つの軸 e1, e2 への射影の範囲が、どちらも重なるか）。
- * 必要条件だけを調べる（false なら、A の平面へ射影した B は A と重ならない）。
- */
-function inPrism(A, B, margin) {
-  spreadInto(A, B.hull, A.e1);
-  if (spreadLo > A.r1[1] + margin || spreadHi < A.r1[0] - margin) return false;
-  spreadInto(A, B.hull, A.e2);
-  return !(spreadLo > A.r2[1] + margin || spreadHi < A.r2[0] - margin);
-}
-
-let flatA = new Float64Array(0);
-let flatB = new Float64Array(0);
-/** 点の並び xyz を、平面 A の座標（e1, e2）へ射影して out に書く（out は足りなければ作り直して返す）。 */
-function flatten(A, xyz, out) {
-  const n = xyz.length / 3;
-  if (out.length < 2 * n) out = new Float64Array(2 * n);
-  const [cx, cy, cz] = A.c;
-  const [ax, ay, az] = A.e1;
-  const [bx, by, bz] = A.e2;
-  for (let i = 0; i < n; i++) {
-    const x = xyz[3 * i] - cx;
-    const y = xyz[3 * i + 1] - cy;
-    const z = xyz[3 * i + 2] - cz;
-    out[2 * i] = x * ax + y * ay + z * az;
-    out[2 * i + 1] = x * bx + y * by + z * bz;
-  }
-  return out;
-}
-/** 平面上の点 (x, y) が、n 角形 poly（x, y の繰り返し）の内側にあるか（偶奇の規則）。 */
-function insidePolygon(poly, n, x, y) {
-  let result = false;
-  for (let i = 0, j = n - 1; i < n; j = i++) {
-    const xi = poly[2 * i];
-    const yi = poly[2 * i + 1];
-    const xj = poly[2 * j];
-    const yj = poly[2 * j + 1];
-    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) result = !result;
-  }
-  return result;
-}
-
-/**
- * A の平面へ（A の法線に沿って）射影して、輪郭 A と B の内側どうしが重なるか（一方の角が他方の内側にある・辺が交わる）。
- * 戻り値: true / false。計算量の上限を使い切ったら null（調べきれなかった）。
- */
-function shadowsOverlap(A, B, work) {
-  const spend = (n) => (work.left -= n) >= 0;
-  const na = A.n;
-  const nb = B.n;
-  if (!spend(na + nb)) return null;
-  flatA = flatten(A, A.xyz, flatA);
-  flatB = flatten(A, B.xyz, flatB);
-  const a = flatA;
-  const b = flatB;
-  for (let j = 0; j < nb; j++) {
-    if (!spend(na)) return null;
-    if (insidePolygon(a, na, b[2 * j], b[2 * j + 1])) return true;
-  }
-  for (let i = 0; i < na; i++) {
-    if (!spend(nb)) return null;
-    if (insidePolygon(b, nb, a[2 * i], a[2 * i + 1])) return true;
-  }
-  const orient = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
-  for (let i = 0; i < na; i++) {
-    if (!spend(4 * nb)) return null;
-    const i2 = (i + 1) % na;
-    const [px, py, qx, qy] = [a[2 * i], a[2 * i + 1], a[2 * i2], a[2 * i2 + 1]];
-    for (let j = 0; j < nb; j++) {
-      const j2 = (j + 1) % nb;
-      const [rx, ry, sx, sy] = [b[2 * j], b[2 * j + 1], b[2 * j2], b[2 * j2 + 1]];
-      if (orient(px, py, qx, qy, rx, ry) * orient(px, py, qx, qy, sx, sy) < 0 && orient(rx, ry, sx, sy, px, py) * orient(rx, ry, sx, sy, qx, qy) < 0) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * 輪郭 A と B を、それぞれ別の蓋で塞いでよいか。蓋の外向き（u）は、塞いだ面の向き（周囲の面と合う向き）。
- *   1. 互いに相手の蓋の材料側（u の負の側）に、隙間の許容（STACKED_GAP）以上離れてある: 蓋どうしが向かい合い、間は材料。
- *      例: 上下の面が欠けた箱、内周が外周の蓋より下にある角筒（下から掘った止まり穴になる）。→ 塞ぐ
- *      一方だけがそう離れていて、もう一方は相手の平面に触れる・またぐ場合も塞ぐ（2 つの蓋は一方の平面で隔てられ、交わらない）。
- *      例: 上端が開いた角柱の側面の穴（上端の輪郭の角が、側面の穴の平面に乗る）。
- *   2. 互いに相手の蓋の外側（u の正の側）に、数値の誤差を超えて離れてあり、どちらの壁も縁で材料側へ折れている（convex）:
- *      蓋どうしが背中合わせで、間はすき間。例: 継ぎ目の面が欠けた、わずかに離れて重なる 2 つの箱。→ 塞ぐ（別々の立体になる）
- *   3. それ以外で、どちらかの平面へ射影すると内側どうしが重なる → 塞がない。例: 同じ平面で入れ子になった外周と内周（表裏の蓋が
- *      重なる）、内周が外周の蓋より外側（上）にある角筒（内側の壁が外周の蓋を貫く）。射影が重ならなければ塞ぐ。
- * 3 の「塞がない」側には、塞いでも壊れない組（棚のように、空洞をはさんで同じ向きの面に穴が並ぶ場合など）も含まれる（安全側）。
- * 戻り値: true = 塞いでよい、false = 塞がない、null = 計算量の上限で調べきれなかった。
- */
-function compatible(A, B, work) {
-  work.left -= 16 + A.n + B.n;
-  if (work.left < 0) return null;
-  const size = Math.max(A.size, B.size);
-  const gap = STACKED_GAP * size;
-  const noise = 1e-9 * size; // 同じ平面の輪郭を、丸めの誤差で「離れている」と取り違えない
-  const side = (P, Q) => {
-    spreadInto(P, Q.xyz, P.u); // Q の角の、P の平面からの符号つきの距離（P の外向きが正）
-    if (spreadHi < P.lo - gap) return -1;
-    if (spreadLo > P.hi + noise) return 1;
-    return 0;
-  };
-  const ab = side(A, B);
-  const ba = side(B, A);
-  if ((ab === -1 && ba !== 1) || (ba === -1 && ab !== 1)) return true;
-  if (ab === 1 && ba === 1 && A.convex && B.convex) return true;
-  const one = shadowsOverlap(A, B, work);
-  if (one !== false) return one === null ? null : false;
-  const two = shadowsOverlap(B, A, work);
-  return two === null ? null : !two;
-}
-
-/**
- * 直線 c + t·e（t は実数全体）が、外接直方体 [min − r, max + r] を通るか（各軸の範囲の交わり。e は単位ベクトル）。
- * r には丸めの余裕を含めて渡す。
- */
-function lineMeetsBox(c, e, min, max, r) {
-  let t0 = -Infinity;
-  let t1 = Infinity;
-  for (let k = 0; k < 3; k++) {
-    const lo = min[k] - r - c[k];
-    const hi = max[k] + r - c[k];
-    if (e[k] === 0) {
-      if (lo > 0 || hi < 0) return false;
-      continue;
-    }
-    let a = lo / e[k];
-    let b = hi / e[k];
-    if (a > b) [a, b] = [b, a];
-    if (a > t0) t0 = a;
-    if (b < t1) t1 = b;
-    if (t0 > t1) return false;
-  }
-  return true;
-}
-
-/**
- * 輪郭の外接直方体の木（境界の体積の階層）。葉は 4 個以下。重心の広がりが最大の軸の中央値で分ける（決定論的: 同じ値は番号順）。
- * 戻り値の nodes[k] = { min, max, left, right, items }（items は葉だけ）。
- */
-function boxTree(planes, index) {
-  const nodes = [];
-  const build = (items) => {
-    const min = [Infinity, Infinity, Infinity];
-    const max = [-Infinity, -Infinity, -Infinity];
-    const cmin = [Infinity, Infinity, Infinity];
-    const cmax = [-Infinity, -Infinity, -Infinity];
-    for (const i of items) {
-      const P = planes[i];
+  for (const t of faces) {
+    for (const i of t) {
+      const p = v[i];
       for (let k = 0; k < 3; k++) {
-        min[k] = Math.min(min[k], P.min[k]);
-        max[k] = Math.max(max[k], P.max[k]);
-        cmin[k] = Math.min(cmin[k], P.c[k]);
-        cmax[k] = Math.max(cmax[k], P.c[k]);
+        if (p[k] < min[k]) min[k] = p[k];
+        if (p[k] > max[k]) max[k] = p[k];
       }
-    }
-    const node = { min, max, left: -1, right: -1, items: null };
-    const at = nodes.push(node) - 1;
-    if (items.length <= 4) {
-      node.items = items;
-      return at;
-    }
-    let axis = 0;
-    for (let k = 1; k < 3; k++) if (cmax[k] - cmin[k] > cmax[axis] - cmin[axis]) axis = k;
-    const sorted = items.slice().sort((i, j) => planes[i].c[axis] - planes[j].c[axis] || i - j);
-    const half = sorted.length >> 1;
-    node.left = build(sorted.slice(0, half));
-    node.right = build(sorted.slice(half));
-    return at;
-  };
-  build(index);
-  return nodes;
-}
-
-/**
- * 別々の蓋で塞ぐと壊れる輪郭の組（compatible が false）を探し、その輪郭の番号の集合 stacked を返す。
- * 例: 角筒の上端の環状の欠け（外周と内周）。穴のある多角形として 1 つの蓋にする分け方は実装していないので、塞がずに残す（skippedNested）。
- * 調べるのは、射影が重なり得る組だけ: 輪郭 A の内側は、重心 c から半径 rho の球に入るので、A の平面へ射影して A と重なる輪郭 B は、
- * A の重心を通る法線の直線から rho 以内にある。その直線が「rho だけ広げた B の外接直方体」を通る組を、外接直方体の木で探し
- * （平面からの距離は問わない。離れた高さの蓋どうしでも、壁が相手の蓋を貫くことがある）、続けて A の平面の 2 軸への射影（inPrism）で絞る。
- * 組は、両方向（A の直線から B、B の直線から A）のどちらかで見つかれば、先に調べる側で 1 回だけ調べる。
- * 計算量の上限（PAIR_WORK_LIMIT）を使い切ったら、そこで打ち切り、stacked に入っていない輪郭をすべて unchecked に入れる
- * （どの組を調べ終えたかを、組を覚えずには言えないため。塞がない。skippedShape に数える）。
- */
-function stackedLoops(planes) {
-  const stacked = new Set();
-  const unchecked = new Set();
-  const work = { left: PAIR_WORK_LIMIT };
-  const index = planes.map((plane, i) => i).filter((i) => planes[i]);
-  if (index.length < 2) return { stacked, unchecked };
-  let extent = 0;
-  for (const i of index) extent = Math.max(extent, ...planes[i].c.map(Math.abs), planes[i].size);
-  const slack = 1e-9 * extent; // 丸めの余裕（直線と外接直方体の判定）
-  const nodes = boxTree(planes, index);
-  const reach = (P) => P.rho * (1 + 1e-9) + slack;
-  // A の法線の直線の近くにある輪郭 B で、A の平面への射影が A と重なり得るもの
-  const candidate = (A, B) => lineMeetsBox(A.c, A.u, B.min, B.max, reach(A)) && inPrism(A, B, STACKED_GAP * Math.max(A.size, B.size));
-  const position = new Int32Array(planes.length).fill(-1);
-  index.forEach((i, s) => { position[i] = s; });
-  const stack = [];
-  for (let s = 0; s < index.length; s++) {
-    const i = index[s];
-    const A = planes[i];
-    const r = reach(A);
-    stack.length = 0;
-    stack.push(0);
-    while (stack.length) {
-      const node = nodes[stack.pop()];
-      if ((work.left -= 4) < 0) break;
-      if (!lineMeetsBox(A.c, A.u, node.min, node.max, r)) continue;
-      if (!node.items) {
-        stack.push(node.right, node.left);
-        continue;
-      }
-      for (const j of node.items) {
-        if (j === i) continue;
-        const B = planes[j];
-        work.left -= 16 + (2 * (A.hull.length + B.hull.length)) / 3;
-        if (!candidate(A, B)) continue;
-        if (position[j] < s && candidate(B, A)) continue; // B の直線から見つけて、調べ済み
-        const ok = compatible(A, B, work);
-        if (ok === null) break;
-        if (!ok) stacked.add(i).add(j);
-      }
-      if (work.left < 0) break;
-    }
-    if (work.left < 0) {
-      for (const k of index) if (!stacked.has(k)) unchecked.add(k);
-      break;
     }
   }
-  return { stacked, unchecked };
+  const mid = min.map((x, k) => (x + max[k]) / 2);
+  const extent = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  const tol = CONTACT_TOLERANCE * extent;
+  const slab = FLAT_OVERLAP_TOLERANCE * extent; // 木の箱・全体の箱は slab だけ広げてたどる（slab ≥ tol）
+  const X = new Float64Array(3 * (V + R));
+  for (let i = 0; i < V; i++) for (let k = 0; k < 3; k++) X[3 * i + k] = v[i][k] - mid[k];
+  for (let r = 0; r < R; r++) if (lids[r]?.centre) for (let k = 0; k < 3; k++) X[3 * (V + r) + k] = lids[r].centre[k] - mid[k];
+  // 蓋の三角形（扇の中心は、輪郭ごとの仮の番号 V + r）
+  const LT = new Int32Array(3 * L);
+  const owner = new Int32Array(L);
+  const first = new Int32Array(R + 1);
+  const lidBox = new Float64Array(6 * L);
+  const union = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  let n = 0;
+  for (let r = 0; r < R; r++) {
+    first[r] = n;
+    if (!lids[r]) continue;
+    for (const t of lids[r].tris) {
+      for (let j = 0; j < 3; j++) LT[3 * n + j] = t[j] < 0 ? V + r : t[j];
+      owner[n] = r;
+      for (let k = 0; k < 3; k++) {
+        const a = X[3 * LT[3 * n] + k], b = X[3 * LT[3 * n + 1] + k], c = X[3 * LT[3 * n + 2] + k];
+        lidBox[6 * n + k] = Math.min(a, b, c);
+        lidBox[6 * n + 3 + k] = Math.max(a, b, c);
+        union[k] = Math.min(union[k], lidBox[6 * n + k]);
+        union[3 + k] = Math.max(union[3 + k], lidBox[6 * n + 3 + k]);
+      }
+      n += 1;
+    }
+  }
+  first[R] = n;
+  // 蓋の外接直方体の全体（slab 広げる）にかかる面だけを木に入れる
+  let nearCount = 0;
+  let near = new Int32Array(Math.max(16, Math.min(faces.length, 1024)));
+  let faceBox = new Float64Array(6 * near.length);
+  for (let i = 0; i < faces.length; i++) {
+    const t = faces[i];
+    const a = 3 * t[0], b = 3 * t[1], c = 3 * t[2];
+    let inside = true;
+    for (let k = 0; k < 3 && inside; k++) {
+      const p = X[a + k], q = X[b + k], s = X[c + k];
+      const lo = p < q ? (p < s ? p : s) : (q < s ? q : s);
+      const hi = p > q ? (p > s ? p : s) : (q > s ? q : s);
+      if (lo > union[3 + k] + slab || hi < union[k] - slab) inside = false;
+    }
+    if (!inside) continue;
+    if (nearCount === near.length) {
+      const grown = new Int32Array(2 * near.length);
+      grown.set(near);
+      near = grown;
+      const boxes = new Float64Array(12 * nearCount);
+      boxes.set(faceBox);
+      faceBox = boxes;
+    }
+    for (let k = 0; k < 3; k++) {
+      const p = X[a + k], q = X[b + k], s = X[c + k];
+      faceBox[6 * nearCount + k] = p < q ? (p < s ? p : s) : (q < s ? q : s);
+      faceBox[6 * nearCount + 3 + k] = p > q ? (p > s ? p : s) : (q > s ? q : s);
+    }
+    near[nearCount++] = i;
+  }
+  const faceTree = boxTree(nearCount, faceBox);
+  const lidTree = boxTree(L, lidBox, owner);
+  let work = LID_CHECK_WORK_LIMIT;
+  const T = new Float64Array(9);
+  const stack = new Int32Array(256);
+  const loadLid = (m) => {
+    for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) T[3 * j + k] = X[3 * LT[3 * m + j] + k];
+  };
+  // 1. 蓋と元の面: 交差した蓋は、残りの三角形を調べずに blocked にする
+  let exhausted = false;
+  for (let r = 0; r < R && !exhausted; r++) {
+    for (let m = first[r]; m < first[r + 1] && !blocked[r] && !exhausted; m++) {
+      loadLid(m);
+      let top = 0;
+      stack[top++] = 0;
+      while (top > 0) {
+        const id = stack[--top];
+        if ((work -= 1) < 0) { exhausted = true; break; }
+        if (!triangleMeetsBox(T, faceTree.box, 6 * id, slab)) continue;
+        if (faceTree.left[id] >= 0) {
+          stack[top++] = faceTree.right[id];
+          stack[top++] = faceTree.left[id];
+          continue;
+        }
+        for (let s = faceTree.start[id]; s < faceTree.end[id]; s++) {
+          const item = faceTree.order[s];
+          if ((work -= LID_PAIR_WEIGHT) < 0) { exhausted = true; break; }
+          if (!triangleMeetsBox(T, faceBox, 6 * item, slab)) continue;
+          const [b0, b1, b2] = faces[near[item]];
+          if (trianglesConflict(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], b0, b1, b2, tol, slab)) {
+            blocked[r] = 1;
+            break;
+          }
+        }
+        if (blocked[r] || exhausted) break;
+      }
+    }
+  }
+  // 2. 蓋どうし（輪郭の番号が r < s の組を、r の側から 1 回だけ調べる）。どちらも blocked の組は調べない
+  for (let r = 0; r < R && !exhausted; r++) {
+    for (let m = first[r]; m < first[r + 1] && !exhausted; m++) {
+      loadLid(m);
+      let top = 0;
+      stack[top++] = 0;
+      while (top > 0) {
+        const id = stack[--top];
+        const tag = lidTree.tag[id];
+        if (tag >= 0 && tag <= r) continue; // 自分か、番号の小さい輪郭の蓋だけの枝
+        if ((work -= 1) < 0) { exhausted = true; break; }
+        if (!triangleMeetsBox(T, lidTree.box, 6 * id, slab)) continue;
+        if (lidTree.left[id] >= 0) {
+          stack[top++] = lidTree.right[id];
+          stack[top++] = lidTree.left[id];
+          continue;
+        }
+        for (let s = lidTree.start[id]; s < lidTree.end[id]; s++) {
+          const item = lidTree.order[s];
+          const other = owner[item];
+          if (other <= r || (blocked[r] && blocked[other])) continue;
+          if ((work -= LID_PAIR_WEIGHT) < 0) { exhausted = true; break; }
+          if (!triangleMeetsBox(T, lidBox, 6 * item, slab)) continue;
+          if (trianglesConflict(X, LT[3 * m], LT[3 * m + 1], LT[3 * m + 2], LT[3 * item], LT[3 * item + 1], LT[3 * item + 2], tol, slab)) {
+            blocked[r] = 1;
+            blocked[other] = 1;
+          }
+        }
+        if (exhausted) break;
+      }
+    }
+  }
+  if (exhausted) for (let r = 0; r < R; r++) if (lids[r] && !blocked[r]) unchecked[r] = 1;
+  return { blocked, unchecked };
 }
 
 function holes(mesh, maxEdges) {
@@ -697,15 +554,13 @@ function holes(mesh, maxEdges) {
   }
   const out = new Map(); // 縁の辺（面がたどる向き）: 始点 → 終点の一覧
   const starts = [];
-  const third = new Map(); // 縁の辺（面がたどる向き）→ その面の残りの頂点（壁の向きを見る）
   for (const [a, b, c] of mesh.f) {
-    for (const [x, y, z] of [[a, b, c], [b, c, a], [c, a, b]]) {
+    for (const [x, y] of [[a, b], [b, c], [c, a]]) {
       if (x === y || count.get(x < y ? x * V + y : y * V + x) !== 1) continue;
       let list = out.get(x);
       if (!list) out.set(x, list = []);
       list.push(y);
       starts.push([x, y]);
-      third.set(x * V + y, z);
     }
   }
   const v = mesh.v.slice();
@@ -715,7 +570,6 @@ function holes(mesh, maxEdges) {
   const work = { left: FILL_WORK_LIMIT };
   const firstAdded = f.length;
   const rings = []; // 塞ぐ候補の輪郭（見つけた順）
-  const walls = []; // 輪郭ごとの、縁の辺を持つ面の残りの頂点
   for (const [start, first] of starts) {
     if (used.has(start * V + first)) continue;
     used.add(start * V + first);
@@ -733,41 +587,50 @@ function holes(mesh, maxEdges) {
     if (loop.length < 3) { result.skippedTangled += 1; continue; }
     if (loop.length > maxEdges) { result.skippedLong += 1; continue; }
     // 既存の面は縁を loop[i] → loop[i+1] の向きにたどる。塞ぐ面は逆向きにたどらせる（逆順の輪郭を、その並びの向きで分ける）。
-    rings.push(loop.slice().reverse());
-    walls.push(loop.map((x, k) => v[third.get(x * V + loop[(k + 1) % loop.length])]));
+    // 輪郭は番号の最も小さい頂点から始める（耳切り法の分け方が、面の並びの順序で変わらないように）。
+    const ring = loop.reverse();
+    let at = 0;
+    for (let k = 1; k < ring.length; k++) if (ring[k] < ring[at]) at = k;
+    rings.push([...ring.slice(at), ...ring.slice(0, at)]);
   }
-  // 別々の蓋で塞ぐと壊れる輪郭の組（同じ平面で入れ子になった外周と内周など）は、どちらも塞がない。
-  // 蓋の外向きは、面の向きが外向きにそろっている前提で決まる。全体が裏返っている（体積が負。orient を選ばなかった場合）なら、
-  // 反転して判定する（orient と同じ、外接直方体の中心を基準にした体積。閉じていないので目安）。
-  const sense = rings.length > 1 && signedVolume(v, mesh.f, centreOf(v, mesh.f)) < 0 ? -1 : 1;
-  const { stacked, unchecked } = stackedLoops(rings.map((ring, r) => loopPlane(ring.map((i) => v[i]), walls[r], sense)));
-  for (let r = 0; r < rings.length; r++) {
-    const ring = rings[r];
-    if (stacked.has(r)) { result.skippedNested += 1; continue; }
-    if (unchecked.has(r)) { result.skippedShape += 1; continue; } // 計算量の上限で、重なりを調べきれなかった
+  // 輪郭の順序も、面の並びによらないようにそろえる（計算量の上限で打ち切る位置・足す面の順序のため）
+  rings.sort((a, b) => a[0] - b[0]);
+  // 1・2. 輪郭ごとに蓋の候補を作る（耳切り法、だめなら星形と確かめて重心から扇形）。作れない輪郭は skippedShape。
+  const lids = rings.map((ring) => {
     const points = ring.map((i) => v[i]);
     const split = triangulatePolygon(points, { budget: work.left });
     work.left -= split.work;
-    if (split.error) { result.skippedShape += 1; continue; } // 射影すると単純でない・面積が無い・計算量の上限
+    if (split.error) { result.skippedShape += 1; return null; } // 射影すると単純でない・面積が無い・計算量の上限
+    const curved = split.deviation > FACE_FLATNESS;
     // すでにメッシュの辺である対角線を使う分け方は採らない（既存の面と裏表に重なる面ができ、3 面が共有する辺になる）
     const edgeOf = (p, q) => count.has(ring[p] < ring[q] ? ring[p] * V + ring[q] : ring[q] * V + ring[p]);
     if (newEdgesOnly(split.triangles, edgeOf) && coversOnce(points, split)) {
-      for (const [p, q, r] of split.triangles) f.push([ring[p], ring[q], ring[r]]);
-      result.addedFaces += split.triangles.length;
-    } else {
-      // 代わりに、輪郭の重心から扇形に塞ぐ。輪郭は単純だと確かめてあるので、扇のどの三角形も射影で正の向きなら
-      // 輪郭は重心から見て星形で、三角形は重ならない。確かめられなければ塞がない。
-      const centre = centreIfStar(points, split);
-      if (!centre) { result.skippedShape += 1; continue; }
-      const c = v.length;
-      v.push(centre);
-      for (let k = 0; k < ring.length; k++) f.push([ring[k], ring[(k + 1) % ring.length], c]);
-      result.addedFaces += ring.length;
+      return { tris: split.triangles.map((t) => t.map((k) => ring[k])), centre: null, curved };
+    }
+    // 代わりに、輪郭の重心から扇形に塞ぐ。輪郭は単純だと確かめてあるので、扇のどの三角形も射影で正の向きなら
+    // 輪郭は重心から見て星形で、三角形は重ならない。確かめられなければ塞がない。
+    const centre = centreIfStar(points, split);
+    if (!centre) { result.skippedShape += 1; return null; }
+    return { tris: ring.map((x, k) => [x, ring[(k + 1) % ring.length], -1]), centre, curved };
+  });
+  // 3. 蓋の候補が、元の面・ほかの蓋の候補と交差・接触・重なりをもつなら塞がない（skippedNested）。上限で調べ終えなければ skippedShape。
+  const { blocked, unchecked } = lidConflicts(v, mesh.f, lids);
+  for (let r = 0; r < rings.length; r++) {
+    const lid = lids[r];
+    if (!lid) continue;
+    if (blocked[r]) { result.skippedNested += 1; continue; }
+    if (unchecked[r]) { result.skippedShape += 1; continue; }
+    let c = -1;
+    if (lid.centre) {
+      c = v.length;
+      v.push(lid.centre);
       result.filledByCentre += 1;
     }
-    if (split.deviation > FACE_FLATNESS) result.filledCurved += 1;
+    for (const t of lid.tris) f.push(t.map((i) => (i < 0 ? c : i)));
+    result.addedFaces += lid.tris.length;
+    if (lid.curved) result.filledCurved += 1;
     result.filledHoles += 1;
-    result.largestFilled = Math.max(result.largestFilled, ring.length);
+    result.largestFilled = Math.max(result.largestFilled, rings[r].length);
   }
   // 塞いだ面積と、塞ぐ前の表面積に対する割合。面積は元のメッシュの単位（mm とは限らない）で、割合だけが単位によらない。
   let filledArea = 0;

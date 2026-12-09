@@ -100,6 +100,15 @@ export function openDb(file) {
 
 const versionRow = (r) => ({ id: r.id, seq: r.seq, spec: JSON.parse(r.spec_json), source: r.source, prompt: r.prompt, reply: r.reply, createdAt: r.created_at });
 
+// 一覧に出す種類の名前。読めない spec が 1 件あっても一覧全体を落とさない（名前が出せないときは null。web/js/local-backend.js と同じ）。
+function safeKind(spec) {
+  try {
+    return kindLabel(spec);
+  } catch {
+    return null;
+  }
+}
+
 export class WorkStore {
   constructor(db, now = () => new Date()) {
     this.db = db;
@@ -126,7 +135,7 @@ export class WorkStore {
        FROM works w ORDER BY w.updated_at DESC, w.rowid DESC`,
     ).all().map((r) => {
       const spec = JSON.parse(r.spec_json);
-      return { id: r.id, name: r.name, type: spec.type ?? null, kind: kindLabel(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
+      return { id: r.id, name: r.name, type: spec.type ?? null, kind: safeKind(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
     });
   }
 

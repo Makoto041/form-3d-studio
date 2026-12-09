@@ -336,3 +336,38 @@ test('プレビュー版（サーバーなし）: 設計モデル（v2）の生�
     await context.close();
   }
 });
+
+test('プレビュー版（サーバーなし）: 今の形式で読めない古い版があっても、作品を開け、履歴に読めない旨が出て、指示・再読み込みも止まらない', async () => {
+  const context = await browser.newContext({ ...iphone, acceptDownloads: true });
+  try {
+    const { page, problems } = await openApp(context, site.url);
+    await save(page, 1);
+    const data = await stored(page);
+    data.works[0].versions[0].seq = 2;
+    data.works[0].versions.push({ id: 'old', seq: 1, spec: { version: 2, parts: [{ id: 'body' }] }, source: 'manual', prompt: null, reply: null, createdAt: '2026-12-01T00:00:00.000Z' });
+    await page.evaluate(([key, value]) => localStorage.setItem(key, JSON.stringify(value)), [STORE_KEY, data]);
+    await page.locator('#open-collection').tap();
+    await page.waitForFunction(() => !document.querySelector('#work-list').textContent.includes('読み込み中'));
+    await page.locator('#work-list .work').first().locator('button.open').tap();
+    await page.waitForFunction(() => window.__form.state().versions === 2);
+    assert.doesNotMatch(await page.locator('.toast').allInnerTexts().then((t) => t.join('')), /Cannot read|undefined/);
+
+    await page.locator('#open-details').tap();
+    await page.locator('#tab-history').tap();
+    const old = page.locator('#history .version').filter({ hasText: 'v1' });
+    assert.match(await old.innerText(), /この版は今の形式では読めません/);
+    assert.equal(await old.getByRole('button', { name: 'この版に戻す' }).count(), 0);
+    assert.equal(await old.locator('a').count(), 0);
+    assert.ok(await page.locator('#history .version').filter({ hasText: 'v2' }).locator('a').count() >= 3);
+    await page.locator('#close-details').tap();
+
+    const reply = await say(page, '高さを 160mm に');
+    assert.ok(reply.length > 0);
+    assert.deepEqual(problems, []);
+    await page.reload();
+    await page.waitForFunction(() => window.__form?.state().online === true);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});

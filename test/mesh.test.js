@@ -329,3 +329,32 @@ test('アセットの検査: 大きさが未指定・造形範囲の外・壊れ
   assert.ok(broken.blocking.includes('open'));
   assert.equal(broken.metrics.volumeMm3, null, '閉じていないメッシュの体積は出さない');
 });
+
+test('検査: 閉じていても体積が無い形（全頂点が同一平面の四面体など）は「問題」になり、書き出せない', () => {
+  // 面のつながりは四面体のまま、4 頂点を 1 つの平面に置く。境界の辺・3 面以上の辺・向きの食い違い・面積ゼロの面は無い
+  const flat = { v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0]], f: [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] };
+  const check = checkMesh(flat);
+  assert.deepEqual([check.boundaryEdges, check.nonManifoldEdges, check.misorientedEdges, check.degenerate], [0, 0, 0, 0]);
+  assert.deepEqual([check.closed, check.oriented, check.flat, check.inverted, check.watertight], [true, true, true, false, false]);
+  assert.deepEqual(meshIssues(check).map((issue) => [issue.id, issue.level]), [['no_volume', 'error']]);
+  // ほぼ平ら（厚みが外寸の 1 億分の 1）でも同じ。向きを変えても、裏返っていても同じ
+  for (const mesh of [
+    { v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 1e-8]], f: flat.f },
+    { v: flat.v.map(([x, y, z]) => [z, x, y]), f: flat.f },
+    { v: flat.v.map(([x, y]) => [x, y * 0.6, y * 0.8]), f: flat.f }, // 斜めの平面（外寸の箱は薄くない）
+    { v: flat.v, f: flat.f.map(([a, b, c]) => [a, c, b]) },
+  ]) {
+    const issues = meshIssues(checkMesh(mesh));
+    assert.ok(issues.some((issue) => issue.id === 'no_volume' && issue.level === 'error'), JSON.stringify(mesh.v));
+  }
+  // 大きさを決めても書き出せない（軸に沿って平らな形は、引き伸ばしで外寸を作ってから確かめる）
+  const asset = validateAsset(assetDoc({ operations: [{ op: 'scale', axis: 'x', to: 100 }] })).asset;
+  const report = assetReport(asset, applyOperations(flat, asset.operations).mesh, printer);
+  assert.deepEqual([report.exportable, report.level, report.metrics.volumeMm3], [false, 'error', null]);
+  assert.ok(report.blocking.includes('no_volume'));
+  // 薄いが体積のある形は、これまでどおり立体
+  const thin = checkMesh({ v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 0.01]], f: flat.f });
+  assert.deepEqual([thin.flat, thin.watertight], [false, true]);
+  // 立体として成立していないのに個別の項目に当たらない場合も、必ず「問題」が 1 つ出る
+  assert.deepEqual(meshIssues({ ...checkMesh(flat), flat: false }).map((issue) => issue.id), ['not_solid']);
+});

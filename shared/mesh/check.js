@@ -85,17 +85,24 @@ export function checkMesh(mesh) {
   const parts = components(mesh.v.length, mesh.f);
   const closed = boundaryEdges === 0 && nonManifoldEdges === 0;
   const oriented = misorientedEdges === 0;
-  const watertight = closed && oriented && degenerate === 0 && volume > 0 && mesh.f.length > 0;
+  const dimensions = max.map((value, k) => (mesh.v.length ? value - min[k] : 0));
+  // 体積が「無い」とみなす下限。いちばん長い外寸の 3 乗に対する比で決める（単位が分からないので、絶対値では決められない。
+  // 外寸の箱の体積を基準にすると、斜めに置かれた平らな形や、箱ごと薄い形を見逃す）。
+  // 面がつながっていても、全頂点が 1 つの平面に載っている・折りたたまれている形は、ここで体積なしになる。
+  const volumeFloor = 1e-9 * Math.max(...dimensions) ** 3;
+  const solid = closed && oriented && Math.abs(volume) > volumeFloor;
+  const watertight = solid && degenerate === 0 && volume > 0 && mesh.f.length > 0;
   return {
     vertices: mesh.v.length,
     triangles: mesh.f.length,
     min,
     max,
-    dimensions: max.map((value, k) => (mesh.v.length ? value - min[k] : 0)),
+    dimensions,
     area,
     // 体積は、閉じていて向きがそろっているときだけ正しい。そうでなければ null（誤った数を見せない）。
     volume: closed && oriented ? volume : null,
-    inverted: closed && oriented && volume < 0, // 全体が裏返っている（面の向きを一括で反転すれば直る）
+    inverted: solid && volume < 0, // 全体が裏返っている（面の向きを一括で反転すれば直る）
+    flat: closed && oriented && !solid, // 閉じているが体積が無い（平面に載っている・折りたたまれている）
     boundaryEdges,
     nonManifoldEdges,
     misorientedEdges,
@@ -118,6 +125,9 @@ export function meshIssues(check) {
   if (check.misorientedEdges) add('orientation', 'error', `面の向きがそろっていません（${check.misorientedEdges.toLocaleString('en-US')} 本の辺で食い違い）。`);
   if (check.inverted) add('inverted', 'error', '面が全体として裏返っています。');
   if (check.degenerate) add('degenerate', 'error', `面積ゼロの面があります（${check.degenerate.toLocaleString('en-US')} 個）。`);
+  if (check.flat) add('no_volume', 'error', '面はつながっていますが、体積がありません（平らにつぶれた形です）。立体として扱えません。');
+  // 上のどれにも当たらないのに立体として成立していない場合も、必ず「問題」にする（検査の抜けで書き出せる状態にしない）。
+  if (!check.watertight && issues.length === 0) add('not_solid', 'error', '立体として成立していません。');
   if (check.components > 1) add('components', 'warn', `つながっていない塊が ${check.components} 個あります（浮いた破片は印刷で失敗することがあります）。`);
   return issues;
 }

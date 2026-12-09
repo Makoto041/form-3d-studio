@@ -364,6 +364,24 @@ test('合わせる部品（受け皿）への幅・奥行き・直径の指定�
   assert.deepEqual(planned.changes, []);
 });
 
+test('モック: 寸法の名前がついた百分率は、その寸法だけを変える（「仕切りの厚さを 20% 厚く」を全体の拡大にしない）', () => {
+  const organizer = structuredClone(getArchetype('organizer').model);
+  const o = organizer.parts[0];
+  const r = respond('仕切りの厚さを20%厚く', organizer);
+  const p = r.spec.parts[0];
+  assert.deepEqual([p.form.width, p.form.depth, p.form.height], [o.form.width, o.form.depth, o.form.height], '本体の外寸は変わらない');
+  // 1.6mm の 20% 増し（1.92mm）を、項目の刻みに合わせた値
+  assert.ok(p.features.dividers.thickness > o.features.dividers.thickness && p.features.dividers.thickness <= o.features.dividers.thickness * 1.3, `仕切りの厚さ ${p.features.dividers.thickness}`);
+  assert.doesNotMatch(r.reply, /全体を/);
+  // 肉厚・壁厚・面取りなど、ほかの寸法語でも同じ
+  for (const prompt of ['壁厚を20%厚く', '面取りを50%大きく']) {
+    const q = respond(prompt, organizer).spec.parts[0];
+    assert.deepEqual([q.form.width, q.form.height], [o.form.width, o.form.height], prompt);
+  }
+  // 寸法の名前のない百分率は、従来どおり全体の拡大
+  assert.equal(respond('サイズを20%大きく', organizer).spec.parts[0].form.width, o.form.width * 1.2);
+});
+
 test('モック: 寸法の名前がついた倍率は、その寸法だけを変える（全体の拡大にしない）', () => {
   const planter = structuredClone(getArchetype('planter').model);
   const { width, depth, height, wall } = planter.parts[0].form;

@@ -106,7 +106,12 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
 
   return {
     async health() {
-      read(); // 保存領域を読めないときは、起動の時点で分かるようにする
+      // 保存領域を読めなくても起動は止めない（生成・編集・書き出しは使える）。保存・一覧は失敗として伝え、起動時にも知らせる。
+      let storageWarning = null;
+      try { read(); } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== 'storage_unavailable') throw error;
+        storageWarning = `${error.message}作品の保存と一覧は使えません。`;
+      }
       return {
         ok: true,
         provider: { name: 'mock', model: MODEL, billable: false, reason: 'プレビュー版（サーバーなし）のため、モック応答で動作します。' },
@@ -115,6 +120,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
         limits: { promptMax: PROMPT_MAX, nameMax: NAME_MAX },
         storage: 'device',
         notice: NOTICE,
+        ...(storageWarning ? { storageWarning } : {}),
       };
     },
 

@@ -229,6 +229,35 @@ test('プレビュー版（サーバーなし）: 一度開けば通信なしで
   }
 });
 
+test('プレビュー版（サーバーなし）: localStorage の取得が例外になるブラウザ設定でも、画面は起動して生成・書き出しでき、保存はエラー表示になる', async () => {
+  const context = await browser.newContext({ ...iphone, acceptDownloads: true });
+  // Safari で保存が禁止されている状態: window.localStorage を読むだけで SecurityError になる
+  await context.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', { configurable: true, get() { throw new DOMException('The operation is insecure.', 'SecurityError'); } });
+  });
+  try {
+    const { page, problems } = await openApp(context, site.url);
+    assert.deepEqual(problems, []);
+    // 起動時に、保存できないことを知らせる（オフライン表示にはしない）
+    assert.equal(await page.locator('#ai-state').innerText(), '端末内モック');
+    assert.match(await page.locator('body').innerText(), /保存領域を読めません/);
+
+    await say(page, '200x90x22のペントレー テラコッタ');
+    assert.equal((await formState(page)).spec.params.width, 200);
+    assert.ok((await exportStl(page)).data.length > 84); // 書き出しは使える
+
+    // 保存は黙って成功せず、エラーとして伝わる。作品は作られない
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => /保存領域/.test(document.body.innerText) && !window.__form.state().busy);
+    assert.equal((await formState(page)).workId, null);
+    assert.equal((await formState(page)).versions, 0);
+    assert.deepEqual(problems.filter((p) => !/SecurityError|insecure/.test(p)), []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('プレビュー版（サーバーなし）: 幅 320px でも、状態の行で保存の状態（未保存の変更）まで切れずに読める', async () => {
   const size = { width: 320, height: 568 };
   const context = await browser.newContext({ ...iphone, viewport: size, screen: size });

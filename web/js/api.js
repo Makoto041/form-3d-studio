@@ -45,8 +45,19 @@ const server = {
   modelUrl: (id, versionId, ext) => `/api/works/${id}/model.${ext}?version=${versionId}`,
 };
 
+/** window.localStorage の取得そのものが例外になる環境（ブラウザの設定で保存が禁止されている Safari など）でも、読み込みを止めない。 */
+export function deviceStorage(win = window) {
+  try {
+    return win.localStorage;
+  } catch (cause) {
+    // 取得できないときは、読み書きのたびに同じ理由で失敗する保存領域を渡す。保存・一覧は理由つきで失敗し、画面は起動する。
+    const fail = () => { throw cause; };
+    return { getItem: fail, setItem: fail };
+  }
+}
+
 function createLocal() {
-  const local = createLocalBackend({ storage: window.localStorage });
+  const local = createLocalBackend({ storage: deviceStorage() });
   // 画面からの知らせは main.js が 'form-notice' を受けて通知に出す。
   const notify = (text, kind) => window.dispatchEvent(new CustomEvent('form-notice', { detail: { text, kind } }));
   installModelLinks(document, local, (file) => deliverFile(safeFileName(file.name, file.ext), file.data, file.type), notify);

@@ -601,6 +601,7 @@ async function checkHealth() {
     state.health = await api.health();
     state.online = true;
     viewer?.setPlate?.(state.health.printer.build);
+    if (state.health.storageWarning) toast(state.health.storageWarning, 'error'); // プレビュー版で保存領域が使えないとき
     state.quality = null; // 造形範囲が変わり得るので検証をやり直す
     scheduleQuality();
   } catch {

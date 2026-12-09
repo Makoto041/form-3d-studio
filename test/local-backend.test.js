@@ -1,10 +1,16 @@
 // プレビュー版（サーバーなし）の裏側。偽の保存領域で、サーバーと同じ契約（版の番号・並び・検証・エラーコード）を確かめる。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MODEL_LINK, STORE_KEY, createLocalBackend, installModelLinks, parseModelLink } from '../web/js/local-backend.js';
 import { ApiError } from '../web/js/api-error.js';
 import { startTestApp } from './helpers.js';
 import { defaultSpec } from '../shared/spec.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** localStorage と同じ getItem / setItem を持つ偽物。quota を超える書き込みは例外にする。 */
 function fakeStorage({ quota = Infinity } = {}) {
@@ -153,11 +159,46 @@ test('プレビュー版: 保存領域がいっぱいのときは理由を返し
   assert.equal((await backend.getWork(work.id)).work.versions.length, 1); // 失敗した版は見えない
 });
 
-test('プレビュー版: 保存領域を読めないときは、起動の確認（health）で分かる', async () => {
+test('プレビュー版: 保存領域を読めないときは、health は起動を止めず警告を返し、保存・一覧は失敗する', async () => {
   const storage = { getItem() { throw new Error('SecurityError'); }, setItem() { throw new Error('SecurityError'); } };
   const { backend } = setup({ storage });
-  await rejects(backend.health(), 'storage_unavailable');
+  const health = await backend.health();
+  assert.equal(health.ok, true);
+  assert.match(health.storageWarning, /保存領域を読めません/);
+  assert.match(health.storageWarning, /保存と一覧は使えません/);
   await rejects(backend.listWorks(), 'storage_unavailable');
+  await rejects(backend.createWork(version(defaultSpec('planter'))), 'storage_unavailable');
+  // 保存領域が使えても警告は付かない
+  assert.equal((await setup().backend.health()).storageWarning, undefined);
+  // 生成と書き出しは保存領域に触れない
+  assert.equal((await backend.generate('高さを20mm高くして', defaultSpec('planter'))).provider, 'mock');
+});
+
+test('プレビュー版: window.localStorage の取得そのものが例外でも、api.js の読み込みは失敗せず、保存は明示的に失敗する', async (t) => {
+  // build:static と同じく config.js の BACKEND だけを 'local' にした web/ の写しを作って読み込む（../../shared は元のものを指す）。
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'form-api-'));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  await fs.cp(path.join(root, 'web'), path.join(tmp, 'web'), { recursive: true });
+  await fs.symlink(path.join(root, 'shared'), path.join(tmp, 'shared'), 'dir');
+  const config = path.join(tmp, 'web/js/config.js');
+  await fs.writeFile(config, (await fs.readFile(config, 'utf8')).replace("BACKEND = 'server'", "BACKEND = 'local'"));
+  const saved = Object.fromEntries(['window', 'document', 'CustomEvent'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const events = [];
+  globalThis.window = { dispatchEvent: (event) => events.push(event) };
+  Object.defineProperty(globalThis.window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError'); } });
+  globalThis.document = { addEventListener() {} };
+  globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  t.after(() => { for (const [key, descriptor] of Object.entries(saved)) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; } });
+
+  const { api } = await import(pathToFileURL(path.join(tmp, 'web/js/api.js')).href); // 例外で読み込みが失敗しない
+  const health = await api.health();
+  assert.equal(health.ok, true);
+  assert.match(health.storageWarning, /保存領域/);
+  // 写しの api.js は別のモジュールなので、ApiError は class ではなく code で確かめる
+  const failsWith = (promise) => assert.rejects(promise, (error) => error instanceof Error && error.code === 'storage_unavailable' && /保存領域/.test(error.message));
+  await failsWith(api.listWorks());
+  await failsWith(api.createWork(version(defaultSpec('planter'))));
+  assert.equal((await api.generate('直径15cmの鉢が入る鉢カバー', null)).provider, 'mock'); // 生成は使える
 });
 
 test('プレビュー版: 壊れたデータは捨てずに退避し、読める作品はそのまま使える', async () => {

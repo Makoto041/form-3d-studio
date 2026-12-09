@@ -385,6 +385,11 @@ function renderHeader() {
       ? `AI: ${provider.model}（実 API）。今月の利用は $${budget.spentUsd.toFixed(2)} / $${budget.monthlyBudgetUsd} です。`
       : 'AI: モック応答。実際の AI は呼ばず、決まった規則で指示を解釈します。';
   }
+  // プレビュー版（サーバーなし）: 作品がこの端末だけに保存されることを、状態の行に出し続ける。
+  if (state.online && state.health?.storage === 'device') {
+    ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
+    detail.textContent = state.health.notice;
+  }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
 }
@@ -927,6 +932,7 @@ async function checkHealth() {
     state.health = await api.health();
     state.online = true;
     viewer?.setPlate?.(state.health.printer.build);
+    if (state.health.storageWarning) toast(state.health.storageWarning, 'error'); // プレビュー版で保存領域が使えないとき
     state.quality = null; // 造形範囲が変わり得るので検証をやり直す
     scheduleQuality();
   } catch {
@@ -1385,7 +1391,8 @@ function bind() {
   window.addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
   window.addEventListener('online', checkHealth);
-  window.addEventListener('offline', () => { state.online = false; renderHeader(); });
+  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); }); // プレビュー版は通信を使わない
+  window.addEventListener('form-notice', (event) => toast(event.detail.text, event.detail.kind));
 
   // ソフトウェアキーボードが出ている間は、見えている高さに画面を合わせる。
   // キャンバスを縮めて最新のメモと入力欄を残し、設計（state）には触れない。

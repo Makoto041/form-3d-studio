@@ -31,11 +31,14 @@ npm start            # http://127.0.0.1:8787 で起動（モック AI、デー�
 npm test             # ユニット・統合テスト（依存のインストール不要）
 npm run build        # 構文・import・配信物の検査と、サンプル STL/GLB の生成 (dist/samples)
 
+npm run build:static    # プレビュー版（サーバーなしの静的な配信物）を dist/site に作る。Vercel が実行するのもこれ
+npm run preview:static  # 上を作って http://127.0.0.1:8788 で配る（API なし。作品はブラウザの中に保存）
+
 npm ci && npm run e2e   # iPhone 相当の画面での通しテスト（要 Playwright の Chromium）
 npm run shots           # UI レビュー用のスクリーンショット (dist/screenshots)
 ```
 
-`npm start` と `npm test` と `npm run build` は依存パッケージなしで動く。`npm ci` が必要なのは、通しテスト（Playwright）と実 API（公式 SDK）を使うときだけ。
+`npm start` と `npm test` と `npm run build` と `npm run build:static` は依存パッケージなしで動く。`npm ci` が必要なのは、通しテスト（Playwright）と実 API（公式 SDK）を使うときだけ。
 
 初めて通しテストを動かす環境では `npx playwright install chromium` を一度実行する。
 
@@ -54,6 +57,9 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 
 設計の考え方は [docs/architecture.md](docs/architecture.md)、Docker・Tailscale Serve・実 API の有効化手順は [docs/deploy.md](docs/deploy.md)。
 いま何ができて何が未検証かは [PROJECT_STATUS.md](PROJECT_STATUS.md) にまとめている。
+
+動かす場所は 2 つ: **開発・プレビューは Vercel**（PR ごとの静的なプレビュー。モック応答のみ、作品は開いた端末のブラウザの中、Vercel のログインで本人に限定）、
+**本番は自宅 Debian + Docker Compose + Tailscale**（いまは未稼働）。Vercel への接続は本人の操作が必要で、手順と未検証の項目は [docs/deploy.md の 5 章](docs/deploy.md#5-vercel-プレビュー開発確認用)。
 
 画面の見た目と情報設計は [DESIGN.md](DESIGN.md)（v2）と参照画像 [docs/design-reference.html](docs/design-reference.html) が必須仕様。参照画像との比較と各状態の画面は [docs/ui-review/2026-12-07-v2](docs/ui-review/2026-12-07-v2/README.md)、造形の拡張で加えた画面とサンプル 6 作品は [docs/ui-review/2026-12-08-phase4](docs/ui-review/2026-12-08-phase4/README.md)、その前の見直しは [docs/ui-review/2026-12-07](docs/ui-review/2026-12-07/README.md) にある（いずれも Chromium による模擬で、実機の画像ではない）。
 
@@ -74,6 +80,7 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 - **見た目の承認**: UI は DESIGN.md（v2）の参照画像に合わせて組み直したが、最終的な見た目の確認は本人が行う。テストの合格はデザインの品質を示さない。
 - **実機印刷**: 未実施。寸法・嵌合（すき間）・水密性・張り出し部の仕上がりは未確認。3MF の Bambu Studio への読み込みも未確認。
   Bambu Lab X2D の造形範囲は 256 × 256 × 260 mm（メインノズル単独。公式ブログの記載による。仕様ページは取得できず、寸法精度の公式値は未確認）。`FORM_PRINTER_BUILD_MM` で変更可。
+- **Vercel プレビュー**: 設定とビルドは用意したが、Vercel への接続・デプロイ・iPhone での確認は未実施（本人のログインが必要）。確認は手元の静的サーバーと Chromium のみ。
 - **自宅サーバー / Tailscale Serve**: 手順は用意したが未実施。Docker イメージのビルドと起動は開発環境で確認済み。
 - **メッシュ検証の限界**: 自己交差の独立した検査、サポート要否、反り、水密性は検査していない。最小肉厚は表面の標本点からの実測で、全面の厳密な最小値ではない（旧形式は推定）。基本検証 OK は印刷の成功を保証しない。印刷前に Bambu Studio で確認すること。
 - **形状の範囲**: 設計モデルの語彙で表せる形のみ（上の「未対応」を参照）。フィレット・面取りの自由指定、STEP 出力、任意の自由形状は未対応（任意コード実行を伴う生成は、隔離実行の設計とレビュー後）。

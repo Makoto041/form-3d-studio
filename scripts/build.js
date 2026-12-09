@@ -4,6 +4,7 @@
 //  2. ブラウザ向けモジュールの import がすべて実在するファイルを指すこと
 //  3. HTML・マニフェストが参照するファイルが実在すること
 //  4. 各形状のサンプル STL / GLB / 検証レポートの生成
+//  5. サンプル 6 作品（設計モデル）の STL / GLB / 3MF / 検証レポートの生成（Git には入れず、毎回ここで再生成する）
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -12,6 +13,11 @@ import { SHAPE_TYPES } from '../shared/shapes/index.js';
 import { buildMesh, defaultSpec } from '../shared/spec.js';
 import { qualityReport } from '../shared/quality.js';
 import { toGlb, toStl } from '../shared/geometry/export.js';
+import { to3mf } from '../shared/geometry/threemf.js';
+import { buildDesign, reportDesign } from '../shared/design.js';
+import { loadKernel } from '../shared/kernel.js';
+import { SAMPLES } from '../shared/model/samples.js';
+import { DEFAULT_PRINTER } from '../shared/quality.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rel = (file) => path.relative(root, file);
@@ -74,6 +80,21 @@ for (const type of SHAPE_TYPES) {
   await fs.writeFile(path.join(out, `${type}.glb`), Buffer.from(toGlb(mesh, { color: spec.color, name: spec.name })));
   await fs.writeFile(path.join(out, `${type}.report.json`), JSON.stringify({ spec, report }, null, 2));
   console.log(`${type}: ${report.metrics.triangles} 面 / ${report.metrics.dimensions.join(' × ')} mm / 検証 ${report.level}`);
+}
+
+// 5. サンプル作品（設計モデル）
+await loadKernel();
+for (const { id, title, model } of SAMPLES) {
+  const started = performance.now();
+  const design = buildDesign(model, 'export', { measure: true });
+  const report = reportDesign(model, DEFAULT_PRINTER, design);
+  const ms = Math.round(performance.now() - started);
+  if (!report.exportable) problems.push(`${id}: サンプル作品が基本検証を通らない`);
+  await fs.writeFile(path.join(out, `${id}.stl`), Buffer.from(toStl(design.plate)));
+  await fs.writeFile(path.join(out, `${id}.glb`), Buffer.from(toGlb(design.display, { color: model.color, name: model.name })));
+  await fs.writeFile(path.join(out, `${id}.3mf`), Buffer.from(await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title })));
+  await fs.writeFile(path.join(out, `${id}.report.json`), JSON.stringify({ spec: model, report }, null, 2));
+  console.log(`${id}: ${report.metrics.triangles} 面 / ${report.metrics.dimensions.join(' × ')} mm / 最小肉厚 ${report.metrics.minWall}mm / 検証 ${report.level} / ${ms}ms`);
 }
 
 if (problems.length) {

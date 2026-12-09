@@ -29,6 +29,7 @@
   <section class="stage" aria-label="3D プレビュー">
     <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大、ダブルタップで視点を戻します。"></canvas>
     <p class="stage-fallback" id="webgl-fallback" hidden>この端末では 3D 表示（WebGL）が使えません。寸法の編集と書き出しは使えます。</p>
+    <p class="stage-fallback" id="stage-note" role="status" hidden></p>
     <!-- キャンバスに重ねる文字はすべて実データ（作品の番号・版・名前・形と素材・寸法）。 -->
     <div class="stage-head">
       <p class="kicker"><span id="object-mark"></span><span id="version-mark"></span></p>
@@ -55,6 +56,9 @@
     </div>
     <p class="note-text" id="note" role="status" aria-live="polite"></p>
     <form class="composer" id="composer">
+      <!-- 参考画像の添付。添付中は縮小画像を出し、もう一度押すと外す。 -->
+      <button class="attach" id="attach" type="button" aria-label="参考画像を添付"></button>
+      <input id="attach-input" type="file" accept="image/*" hidden>
       <textarea id="prompt" rows="1" maxlength="500" placeholder="形や雰囲気を伝える…" aria-label="AI への指示" enterkeyhint="send"></textarea>
       <button class="send" id="send" type="submit" aria-label="送信" data-icon="send" disabled></button>
     </form>
@@ -79,7 +83,7 @@
     </header>
     <div class="details-body">
       <section class="panel" id="panel-dims" role="tabpanel" aria-labelledby="tab-dims">
-        <div class="choice-row">
+        <div class="choice-row" id="type-row">
           <span class="choice-label" id="type-label">形</span>
           <div class="choices" id="type-switch" role="group" aria-labelledby="type-label"></div>
         </div>
@@ -89,6 +93,8 @@
         </div>
         <p class="notice" id="dims-error" role="alert" hidden></p>
         <div class="controls" id="controls"></div>
+        <!-- 新しい設計モデルの項目。よく使うものだけを出し、残りは折りたたむ。 -->
+        <div id="model-controls" hidden></div>
       </section>
 
       <section class="panel" id="panel-material" role="tabpanel" aria-labelledby="tab-material" hidden>
@@ -110,7 +116,7 @@
   </section>
 </div>
 
-<!-- 保存と書き出しは 1 つの入口にまとめる。STL / GLB はこの中の選択肢。 -->
+<!-- 保存と書き出しは 1 つの入口にまとめる。STL / 3MF / GLB はこの中の選択肢。 -->
 <dialog class="sheet" id="output" aria-label="保存・書き出し">
   <header class="sheet-head">
     <h2 id="output-title">Output</h2>
@@ -119,7 +125,8 @@
   <p class="sheet-status" id="output-status"></p>
   <button class="primary wide" id="save" type="button">保存</button>
   <div class="rows">
-    <button class="row-button" id="export-stl" type="button" data-icon-after="download"><span><b>STL を書き出す</b><small>印刷用。色は含みません</small></span></button>
+    <button class="row-button" id="export-stl" type="button" data-icon-after="download"><span><b>STL を書き出す</b><small id="export-stl-note">印刷用。色は含みません</small></span></button>
+    <button class="row-button" id="export-3mf" type="button" data-icon-after="download"><span><b>3MF を書き出す</b><small>印刷用。単位（mm）と部品の区別を保ちます</small></span></button>
     <button class="row-button" id="export-glb" type="button" data-icon-after="download"><span><b>GLB を書き出す</b><small>色つき。表示の確認用</small></span></button>
   </div>
   <p class="sheet-quality"><span id="output-quality"></span> <button class="link minor" id="output-quality-open" type="button">検証を見る</button></p>
@@ -162,6 +169,9 @@
   <h2 class="display" id="collection-title">Collection</h2>
   <p class="subtitle" id="collection-count"></p>
   <div class="work-list" id="work-list"></div>
+  <!-- サンプル作品: 設計データから毎回作る。開いて保存するまではコレクションに入らない。 -->
+  <p class="label" id="samples-label">Samples</p>
+  <div class="work-list samples" id="sample-list" aria-labelledby="samples-label"></div>
 </dialog>
 
 <dialog class="prompt" id="rename" aria-labelledby="rename-title">

@@ -36,7 +36,8 @@ async function request(method, path, body, timeoutMs = 20000) {
 export const api = {
   health: () => request('GET', '/api/health', undefined, 6000),
   // AI 呼び出しはサーバー側のタイムアウト × 再試行より長く待つ。
-  generate: (prompt, spec) => request('POST', '/api/generate', { prompt, spec }, 180000),
+  // image は省略可: { mediaType, data(base64) }。端末内で縮小した参考画像。
+  generate: (prompt, spec, image = null) => request('POST', '/api/generate', image ? { prompt, spec, image } : { prompt, spec }, 180000),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

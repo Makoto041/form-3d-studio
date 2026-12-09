@@ -15,6 +15,101 @@ const { defaultBrowserType, ...iphone } = devices['iPhone 14'];
 const VIEWPORTS = [[390, 844, 336], [430, 932, 346], [390, 664, 300], [320, 568, 253]];
 const outRoot = path.resolve(process.argv[2] || 'dist/screenshots');
 
+/**
+ * 新しい設計モデル（version 2）の画面: 自然言語からの生成、詳細シートの項目、実測つきの検証、3MF、サンプル 6 作品、参考画像。
+ * 別のサーバー・別のコンテキストで撮る（上の一連の画像と状態を共有しない）。
+ */
+async function modelShots(width, height, out) {
+  const server = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:' }, { log: () => {} });
+  const context = await browser.newContext({ ...iphone, viewport: { width, height }, screen: { width, height }, deviceScaleFactor: 2 });
+  const page = await context.newPage();
+  page.on('pageerror', (error) => console.error(`pageerror (${width}): ${error.message}`));
+  const shot = async (name) => {
+    await page.waitForTimeout(500);
+    await page.screenshot({ path: path.join(out, `${name}.png`) });
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+    if (wide) console.error(`ページが横に動きます: ${width}px ${name}`);
+  };
+  const say = async (text) => {
+    const count = await page.locator('.msg.assistant').count();
+    await page.fill('#prompt', text);
+    await page.click('#send');
+    await page.waitForFunction((n) => document.querySelectorAll('.msg.assistant').length > n && !window.__form.state().busy, count);
+  };
+  const measured = () => page.waitForFunction(() => window.__form.state().quality !== null, null, { timeout: 30000 });
+  const details = async (tab) => {
+    if ((await page.evaluate(() => window.__form.state().mode)) !== 'details') await page.locator('#open-details').tap();
+    await page.locator(`#tab-${tab}`).tap();
+  };
+  try {
+    await page.goto(server.url);
+    await page.waitForFunction(() => window.__form?.state().online === true && window.__form.state().kernel === 'ready');
+    await say('陶器のような高級感のある6号鉢カバーを作って。');
+    await shot('20-model-created');
+    await say('上部を少し絞って、下部を膨らませて。');
+    await say('縦のリブを滑らかな曲線にして。');
+    await shot('21-model-edited');
+    await page.locator('#open-notes').tap();
+    await shot('21b-model-notes');
+    await page.locator('#close-notes').tap();
+    await details('dims');
+    await shot('22-model-details');
+    await page.locator('#group-profile summary').tap();
+    await page.locator('#group-profile').scrollIntoViewIfNeeded();
+    await shot('23-model-profile');
+    await page.locator('#group-profile summary').tap();
+    await page.locator('#group-features summary').tap();
+    await page.locator('#feature-saucer').tap();
+    await page.waitForFunction(() => window.__form.state().spec.parts.length === 2);
+    await page.locator('#group-features').evaluate((el) => el.scrollIntoView({ block: 'end' }));
+    await shot('24-model-features');
+    await measured();
+    await details('quality');
+    await page.waitForSelector('#verdict');
+    await shot('25-model-quality');
+    await page.locator('#quality').evaluate((el) => el.lastElementChild.scrollIntoView({ block: 'end' }));
+    await shot('25b-model-quality-unverified');
+    await page.locator('#close-details').tap();
+    await shot('26-model-two-parts');
+    await page.locator('#open-output').tap();
+    await page.waitForFunction(() => !document.getElementById('export-3mf').disabled);
+    await shot('27-model-export');
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().workId && !window.__form.state().dirty);
+    await page.locator('#close-output').tap();
+
+    // 参考画像: いまのキャンバスを画像として添える（モックは解析しないので、その旨が出る）
+    const reference = await page.locator('#view').screenshot();
+    await page.setInputFiles('#attach-input', { name: 'reference.png', mimeType: 'image/png', buffer: reference });
+    await page.waitForFunction(() => window.__form.state().attached);
+    await shot('28-attach');
+    await say('この写真のような雰囲気で、高さを 150mm に');
+    await page.locator('#open-notes').tap();
+    await page.locator('#messages').evaluate((el) => el.lastElementChild?.scrollIntoView({ block: 'end' }));
+    await shot('28b-attach-notes');
+    await page.locator('#close-notes').tap();
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => !window.__form.state().dirty);
+    await page.locator('#close-output').tap();
+
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work');
+    await shot('29-samples');
+    await page.locator('#close-collection').tap();
+    for (const [index, id] of ['spiral', 'organic', 'ridge', 'pebble', 'modular', 'duo'].entries()) {
+      await page.locator('#open-collection').tap();
+      await page.locator(`[data-sample=${id}]`).tap();
+      await page.waitForFunction((name) => window.__form.state().spec.name.toLowerCase() === name, id);
+      await measured();
+      await shot(`3${index}-sample-${id}`);
+    }
+  } finally {
+    await context.close();
+    await server.close();
+  }
+}
+
 const browser = await chromium.launch();
 try {
   for (const [width, height, keyboard] of VIEWPORTS) {
@@ -138,6 +233,7 @@ try {
       await standalone.close();
     }
     await server.close();
+    await modelShots(width, height, out);
   }
 } finally {
   await browser.close();

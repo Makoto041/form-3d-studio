@@ -32,8 +32,8 @@ export function loadConfig(env = process.env) {
   const effort = env.FORM_AI_EFFORT || 'low';
   if (!EFFORTS.includes(effort)) throw new Error(`FORM_AI_EFFORT は ${EFFORTS.join(' / ')} のいずれかです。`);
 
-  const build = (env.FORM_PRINTER_BUILD_MM || '256,256,256').split(',').map(Number);
-  if (build.length !== 3 || build.some((n) => !Number.isFinite(n) || n <= 0)) throw new Error('FORM_PRINTER_BUILD_MM は "256,256,256" の形式です。');
+  const build = (env.FORM_PRINTER_BUILD_MM || '256,256,260').split(',').map(Number);
+  if (build.length !== 3 || build.some((n) => !Number.isFinite(n) || n <= 0)) throw new Error('FORM_PRINTER_BUILD_MM は "256,256,260" の形式です。');
 
   return {
     host: env.FORM_HOST || '127.0.0.1',
@@ -42,7 +42,7 @@ export function loadConfig(env = process.env) {
     // 追加で許可する Host ヘッダー（Tailscale Serve のホスト名など）。"*" で検査を無効化。
     allowedHosts: (env.FORM_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
     printer: {
-      name: env.FORM_PRINTER_NAME || 'Bambu Lab X2D（造形範囲は暫定値）',
+      name: env.FORM_PRINTER_NAME || 'Bambu Lab X2D',
       build,
       nozzle: number(env, 'FORM_PRINTER_NOZZLE_MM', 0.4, { min: 0.1, max: 2 }),
     },

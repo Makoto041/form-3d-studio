@@ -1031,9 +1031,13 @@ async function sendPrompt(text) {
 
 // ---------------------------------------------------------------- 保存・書き出し
 
+// 保存した直後の知らせ。検証の結果が後から届いてシートを描き直しても、同じ版を開いている間は消さない。
+let savedNotice = null; // { key: '作品 id:版', text }
+
 function renderOutput(message = null) {
   const dirty = !state.work.id || isDirty();
-  $('output-status').textContent = message
+  const notice = !dirty && savedNotice?.key === `${state.work.id}:${state.work.versions[0]?.seq}` ? savedNotice.text : null;
+  $('output-status').textContent = message || notice
     || (!state.work.id ? 'まだ保存していません。保存すると版の履歴が残ります。'
       : dirty ? `v${state.work.versions[0]?.seq ?? ''} の保存後に変更があります。`
         : `v${state.work.versions[0]?.seq ?? ''} として保存済みです。`);
@@ -1049,6 +1053,7 @@ function renderOutput(message = null) {
 }
 
 function openOutput() {
+  savedNotice = null; // 開き直したときは、いまの状態だけを示す
   renderOutput();
   $('output').showModal();
 }
@@ -1069,7 +1074,8 @@ async function save() {
     state.lastSource = 'manual';
     reachable();
     render();
-    renderOutput(`「${work.name}」を v${work.versions[0].seq} として保存しました。`);
+    savedNotice = { key: `${work.id}:${work.versions[0].seq}`, text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
+    renderOutput();
     $('close-output').focus({ preventScroll: true }); // 保存ボタンが消えるので、フォーカスをシート内に残す
   } catch (error) {
     if (error instanceof ApiError && error.code === 'not_found') {

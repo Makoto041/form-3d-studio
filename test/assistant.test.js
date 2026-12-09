@@ -342,6 +342,28 @@ test('モック: 受け皿を追加する指示と同時の寸法指定は、受
   assert.deepEqual(plan.changes, [{ op: 'part', role: 'saucer', enabled: true }, { op: 'set', path: 'saucer.form.height', value: 20 }]);
 });
 
+test('合わせる部品（受け皿）への幅・奥行き・直径の指定は、実形状に効かないので適用せず理由を返す', () => {
+  const duo = sample('duo');
+  const saucerOf = (spec) => spec.parts.find((part) => part.fit);
+  const before = saucerOf(duo).form;
+  for (const prompt of ['受け皿の直径を200mmに', '受け皿の幅を200mmに', '受け皿の奥行きを2倍に']) {
+    const r = respond(prompt, duo);
+    assert.deepEqual([saucerOf(r.spec).form.width, saucerOf(r.spec).form.depth], [before.width, before.depth], prompt);
+    assert.doesNotMatch(r.reply, /→ 200mm/, prompt);
+    assert.match(r.reply, /受け皿の幅・奥行きは本体の足元とすき間から決まるため/, prompt);
+  }
+  // 効く項目（高さ）と一緒に指定したときは、高さだけ適用して理由も伝える
+  const mixed = respond('受け皿の直径を200mmに、受け皿の高さを22mmに', duo);
+  assert.deepEqual([saucerOf(mixed.spec).form.width, saucerOf(mixed.spec).form.height], [before.width, 22]);
+  assert.match(mixed.reply, /決まるため/);
+  // AI のプラン（set）でも同じ: 値は変えず、注記に理由を出す
+  const planned = applyPlan(duo, { intent, start: 'current', changes: [{ op: 'set', path: `${saucerOf(duo).id}.form.width`, value: 200 }] });
+  assert.equal(planned.ok, true);
+  assert.equal(saucerOf(planned.spec).form.width, before.width);
+  assert.ok(planned.notes.some((note) => /決まるため/.test(note)));
+  assert.deepEqual(planned.changes, []);
+});
+
 test('モック: 寸法の名前がついた倍率は、その寸法だけを変える（全体の拡大にしない）', () => {
   const planter = structuredClone(getArchetype('planter').model);
   const { width, depth, height, wall } = planter.parts[0].form;

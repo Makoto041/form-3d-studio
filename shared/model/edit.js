@@ -61,6 +61,13 @@ function applyOne(model, change, notes) {
       let target = part;
       for (const key of keys.slice(1, -1)) target = target[key];
       const before = target[field.key];
+      // 合わせる部品（受け皿）の輪郭は相手から決まり、幅・奥行きは形に使われない。値だけ書き換えると
+      // 返答・設計データと実際の外寸が食い違うので、適用せずに理由を返す（scale と同じ扱い）。
+      if (part.fit && keys[1] === 'form' && (field.key === 'width' || field.key === 'depth')) {
+        const note = `${roleLabel(part)}の幅・奥行きは${roleLabel(partOf(model, part.fit.to))}の足元とすき間から決まるため、指定は適用していません。大きさを変えるには、${roleLabel(partOf(model, part.fit.to))}の寸法かすき間を変えてください。`;
+        if (!notes.includes(note)) notes.push(note);
+        return;
+      }
       setField(target, field, change.value, notes);
       // 模様を「なし」から選んだときだけ、その模様らしい初期値を入れる（すでに模様があるなら数や深さは保つ）。
       if (keys[1] === 'surface' && field.key === 'kind' && before === 'none' && change.value !== 'none') Object.assign(part.surface, SURFACE_PRESETS[change.value]);
@@ -130,6 +137,7 @@ export function applyChanges(model, changes) {
 }
 
 const show = (field, value) => (isChoice(field) ? field.options.find((option) => option.id === value)?.label ?? value : `${value}${field.unit}`);
+const roleLabel = (part) => ROLES.find((role) => role.id === part.role)?.label ?? part.id;
 const partLabel = (model, part) => (model.parts.length > 1 ? `${ROLES.find((role) => role.id === part.role)?.label ?? part.id}の` : '');
 
 /** 2 つのモデルの違いを、人が読める一覧にする（AI の申告ではなく実際の差分）。 */

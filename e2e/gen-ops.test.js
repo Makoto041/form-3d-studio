@@ -1055,5 +1055,24 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
     await page.keyboard.press('Escape');
     assert.doesNotMatch(await page.locator('#gen-dims-text').innerText(), /mm/, '古い寸法を出さない');
     assert.deepEqual(problems.filter((p) => !/50[034]|Failed to load resource/.test(p)), []);
+test('23. 適用が「開けません」で終わっても、「完了」をタップして閉じられる（PUT が 404 / 500）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await enterResult(page);
+    for (const [status, code] of [[404, 'not_found'], [500, 'asset_broken']]) {
+      await openPanel(page);
+      await page.route('**/api/gen/assets/*/operations', async (route) => { await new Promise((resolve) => setTimeout(resolve, 600)); await route.fulfill(json(status, { error: { code, message: 'x' } })); });
+      await page.locator('#ops-to').fill('80');
+      await page.locator('#ops-add-scale').tap();
+      await page.waitForSelector('#mesh-ops[data-state=applying]');
+      assert.equal(await page.locator('#close-ops').getAttribute('aria-disabled'), 'true', '適用中は閉じられない');
+      await page.waitForSelector('#mesh-ops[data-state=unavailable]');
+      assert.equal(await page.locator('#close-ops').getAttribute('aria-disabled'), null, `${code}: 「完了」は押せる状態に戻る`);
+      await page.unroute('**/api/gen/assets/*/operations');
+      await page.locator('#close-ops').tap();
+      await page.waitForSelector('#mesh-ops', { state: 'hidden' });
+      assert.equal(await page.locator('#gen-back').isVisible(), true, `${code}: 「設計に戻る」に届く`);
+    }
+    assert.deepEqual(problems.filter((p) => !/404|500/.test(p)), []);
   } finally { await context.close(); }
 });

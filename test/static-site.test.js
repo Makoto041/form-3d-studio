@@ -60,6 +60,17 @@ test('プレビュー版の配信物: サーバーと同じ URL 構成で、違�
     assert.doesNotMatch(text, /ANTHROPIC_API_KEY|sk-ant-/, `${file} に鍵に関する文字列がある`);
   }
 
+  // 配信物の中の import（相対・絶対パス）と HTML の参照が、すべて配信物の中のファイルに解決する（web/ と shared/ の新しいモジュールの入れ忘れを検出）
+  const present = new Set(files.map((file) => `/${file}`));
+  for (const file of files.filter((name) => /\.(js|html)$/.test(name))) {
+    const text = await fs.readFile(path.join(out, file), 'utf8');
+    const refs = file.endsWith('.html') ? [...text.matchAll(/(?:src|href)="(\/[^"]+)"/g)] : [...text.matchAll(/(?:from\s+|import\s*\(?\s*)['"]((?:\.{1,2})?\/[^'"]+)['"]/g)];
+    for (const [, ref] of refs) {
+      const target = ref.startsWith('/') ? ref : path.posix.normalize(path.posix.join(path.posix.dirname(`/${file}`), ref));
+      assert.ok(present.has(target), `${file} の参照 ${ref} が配信物に無い`);
+    }
+  }
+
   // Service Worker: サーバーと同じ一覧をキャッシュし、キャッシュ名だけプレビュー版用
   const worker = await fs.readFile(path.join(out, 'sw.js'), 'utf8');
   const expectedWorker = await buildServiceWorker();

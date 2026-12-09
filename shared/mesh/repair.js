@@ -3,18 +3,24 @@
 // 直せるもの（steps で選ぶ。適用の順序は固定）:
 //   clean  … 同じ頂点を 2 度使う面、重複した面（同じ向きなら 1 枚に、逆向きの対なら両方）を取り除く
 //   debris … つながっていない塊のうち、表面積が最大のもの以外を取り除く
-//   orient … 隣り合う面の向きをそろえ、全体が裏返っていれば反転する
-//   holes  … 単純な輪になった縁（穴）を、三角形で塞ぐ
+//   orient … 隣り合う面の向きをそろえ、塊（シェル）ごとに、入れ子の深さに合わない向きの塊だけを反転する
+//            （外側の塊は外向き、空洞は内向き。深さは検査と同じ meshShells で求める）。
+//            閉じていない間は深さを求められないので、全体の体積が負なら全体を反転するだけにし、holes で閉じたあとで
+//            塊ごとの判定をやり直す（orient と holes を両方選んだとき）。
+//   holes  … 単純な輪になった縁（穴）を、三角形で塞ぐ。塞いだ面積（表面積に対する割合）を返す
 // 直せないもの（そのまま残り、検査で「問題」として出る）:
 //   3 面以上が共有する辺、一直線につぶれた面、縁が枝分かれした穴、自己交差、薄すぎる壁。
 // 注意:
 //   - debris は、空洞の内側の面（別の塊）も取り除く。中空の形は中実になる。
 //   - holes は縁の頂点の重心へ向けて扇形に塞ぐ。平らでない大きな穴では、塞いだ面が形と交差することがある（未検証）。
-//     器の口のような「開いた形」を塞がないよう、縁の長さ（辺の数）に上限を置く。
+//     器の口のような「開いた形」を塞がないよう、縁の長さ（辺の数）に上限を置く。ただし低ポリの器の口や 1 枚の面（シート）は
+//     縁が短いので上限では止まらない。塞いだ面積が表面積の FILL_WARN_PERCENT % を超えたら、検査（asset.js）が注意を出し、
+//     提案（suggestRepair）では holes を「任意」に回す（「穴」ではなく「開いた形」の可能性がある）。
+//     厚みのない形を塞いだ結果は、検査の平均肉厚の目安（asset.js）で止める。
 // どの処理も元のメッシュを書き換えず、新しいメッシュと「何をどれだけ直したか」を返す。
 
 import { vec } from '../geometry/inspect.js';
-import { checkMesh } from './check.js';
+import { checkMesh, meshShells } from './check.js';
 
 const { sub, cross, dot } = vec;
 
@@ -22,6 +28,11 @@ const { sub, cross, dot } = vec;
 export const REPAIR_STEPS = Object.freeze(['clean', 'debris', 'orient', 'holes']);
 /** 塞ぐ穴の縁の長さ（辺の数）の範囲と既定値。 */
 export const HOLE_EDGES = Object.freeze({ min: 3, max: 5000, default: 200 });
+/**
+ * 塞いだ面積が、塞ぐ前の表面積のこの割合 (%) を超えたら「開いた形を塞いだ可能性」として扱う（目安）。
+ * 本物の穴（読み込みで欠けた数枚の面など）は表面積のごく一部で、器の口・シートを塞ぐと数十 % 以上になる。
+ */
+export const FILL_WARN_PERCENT = 5;
 
 const brief = (mesh) => {
   const c = checkMesh(mesh);
@@ -131,13 +142,16 @@ const centreOf = (v, faces) => {
   }
   return min.map((value, k) => (value + max[k]) / 2);
 };
+const flipFace = ([a, b, c]) => [a, c, b];
 
-function orient(mesh) {
+/** 無向の辺 → [面, 向き, 面, 向き, …]（向き: 小さい番号 → 大きい番号なら 1）。closed は「どの辺もちょうど 2 面が共有し、同じ頂点を 2 度使う面が無い」。 */
+function edgeTable(mesh) {
   const V = mesh.v.length;
-  const F = mesh.f.length;
-  const edges = new Map(); // 無向の辺 → [面, 向き, 面, 向き, …]（向き: 小さい番号 → 大きい番号なら 1）
-  for (let i = 0; i < F; i++) {
+  const edges = new Map();
+  let closed = true;
+  for (let i = 0; i < mesh.f.length; i++) {
     const [a, b, c] = mesh.f[i];
+    if (a === b || b === c || c === a) closed = false;
     for (const [x, y] of [[a, b], [b, c], [c, a]]) {
       if (x === y) continue;
       const key = x < y ? x * V + y : y * V + x;
@@ -146,6 +160,51 @@ function orient(mesh) {
       list.push(i, x < y ? 1 : 0);
     }
   }
+  if (closed) for (const list of edges.values()) if (list.length !== 4) { closed = false; break; }
+  return { edges, closed };
+}
+
+/** 閉じていて向きのそろったメッシュかどうか（塊ごとの深さを求められる状態か）。 */
+function closedAndOriented(mesh) {
+  const { edges, closed } = edgeTable(mesh);
+  if (!closed) return false;
+  for (const list of edges.values()) if (list[1] === list[3]) return false;
+  return true;
+}
+
+/**
+ * 塊（シェル）ごとに、入れ子の深さに合わない向きの塊だけを反転する。前提: 閉じていて、各塊の中で向きがそろっている。
+ * 深さを判定できない塊（接している・交わっている塊、体積の無い塊、計算の上限で打ち切った場合）は、そのまま残して数える。
+ */
+function orientShells(mesh) {
+  const { shells } = meshShells(mesh);
+  const flipped = new Uint8Array(mesh.f.length);
+  let flippedShells = 0;
+  let cavities = 0;
+  let undecided = 0;
+  for (const shell of shells) {
+    if (shell.depth === null) {
+      undecided += 1;
+      continue;
+    }
+    if (shell.inverted) {
+      flippedShells += 1;
+      for (const i of shell.faces) flipped[i] = 1;
+    }
+    if (shell.depth % 2 === 1) cavities += 1; // 直したあとで内向きの塊 = 空洞
+  }
+  const f = flippedShells ? mesh.f.map((t, i) => (flipped[i] ? flipFace(t) : t)) : mesh.f;
+  return { mesh: { v: mesh.v, f }, flipped, flippedShells, cavities, undecided };
+}
+
+/**
+ * 隣り合う面の向きをそろえ、塊ごとに入れ子の深さに合わせる。
+ * state は「入力の面のうち、向きを変えた面」の印（1 = 入力から反転）。
+ */
+function orient(mesh) {
+  const F = mesh.f.length;
+  const { edges, closed } = edgeTable(mesh);
+  const V = mesh.v.length;
   const visited = new Uint8Array(F);
   const flip = new Uint8Array(F);
   const group = new Int32Array(F);
@@ -180,21 +239,43 @@ function orient(mesh) {
     }
     groups += 1;
   }
-  let f = mesh.f.map(([a, b, c], i) => (flip[i] ? [a, c, b] : [a, b, c]));
-  // 全体が裏返っていれば、まとめて反転する（塊どうしの向きの関係 = 外側と空洞 は保つ）。
+  let f = mesh.f.map((t, i) => (flip[i] ? flipFace(t) : t));
+  const state = flip;
+  if (closed && conflicts === 0) {
+    // 閉じていて向きがそろった: 塊ごとに、入れ子の深さで向きを決める（検査と同じ判定）。
+    const shells = orientShells({ v: mesh.v, f });
+    for (let i = 0; i < F; i++) state[i] ^= shells.flipped[i];
+    return {
+      mesh: shells.mesh,
+      state,
+      detail: { orientedBy: 'shells', flippedShells: shells.flippedShells, inwardComponents: shells.cavities, undecidedShells: shells.undecided, orientationConflicts: conflicts },
+    };
+  }
+  // 閉じていない（または向きをそろえきれない）: 深さを求められないので、全体の体積が負なら全体を反転するだけ
+  // （塊どうしの向きの関係は保つ）。holes で閉じたら、repairMesh が塊ごとの判定をやり直す。
   const inverted = F > 0 && signedVolume(mesh.v, f, centreOf(mesh.v, f)) < 0;
-  if (inverted) f = f.map(([a, b, c]) => [a, c, b]);
-  let flipped = 0;
-  for (let i = 0; i < F; i++) if ((flip[i] === 1) !== inverted) flipped += 1;
-  // 反転後も内向きのままの塊（空洞か、裏返った破片。どちらかはここでは判定しない）。
+  if (inverted) {
+    f = f.map(flipFace);
+    for (let i = 0; i < F; i++) state[i] ^= 1;
+  }
+  // 反転後も内向きのままの塊（空洞か、裏返った破片。閉じていないので、どちらかはここでは判定しない）。
   let inward = 0;
   if (groups > 1 && groups <= 4096) {
     const byGroup = Array.from({ length: groups }, () => []);
     for (let i = 0; i < F; i++) byGroup[group[i]].push(f[i]);
     for (const faces of byGroup) if (signedVolume(mesh.v, faces, centreOf(mesh.v, faces)) < 0) inward += 1;
   }
-  return { mesh: { v: mesh.v, f }, flippedFaces: flipped, inwardComponents: inward, orientationConflicts: conflicts };
+  return {
+    mesh: { v: mesh.v, f },
+    state,
+    detail: { orientedBy: 'overall', flippedShells: inverted ? groups : 0, inwardComponents: inward, undecidedShells: null, orientationConflicts: conflicts },
+  };
 }
+
+const triangleArea = (v, [a, b, c]) => {
+  const n = cross(sub(v[b], v[a]), sub(v[c], v[a]));
+  return Math.hypot(n[0], n[1], n[2]) / 2;
+};
 
 function holes(mesh, maxEdges) {
   const V = mesh.v.length;
@@ -221,6 +302,7 @@ function holes(mesh, maxEdges) {
   const f = mesh.f.slice();
   const used = new Set();
   const result = { filledHoles: 0, addedFaces: 0, skippedLong: 0, skippedTangled: 0, largestFilled: 0 };
+  const firstAdded = f.length;
   for (const [start, first] of starts) {
     if (used.has(start * V + first)) continue;
     used.add(start * V + first);
@@ -252,7 +334,14 @@ function holes(mesh, maxEdges) {
     result.filledHoles += 1;
     result.largestFilled = Math.max(result.largestFilled, loop.length);
   }
-  return { mesh: { v, f }, ...result };
+  // 塞いだ面積と、塞ぐ前の表面積に対する割合。面積は元のメッシュの単位（mm とは限らない）で、割合だけが単位によらない。
+  let filledArea = 0;
+  for (let i = firstAdded; i < f.length; i++) filledArea += triangleArea(v, f[i]);
+  let surface = 0;
+  for (let i = 0; i < firstAdded; i++) surface += triangleArea(v, f[i]);
+  // 塞ぐ前の面がすべて面積ゼロという極端な場合は、割合を求められないので 100 % 扱い（大きい側に倒す）
+  const filledPercent = filledArea > 0 ? (surface > 0 ? (100 * filledArea) / surface : 100) : 0;
+  return { mesh: { v, f }, ...result, filledArea, filledPercent, filledLarge: filledPercent > FILL_WARN_PERCENT };
 }
 
 /**
@@ -276,15 +365,30 @@ export function repairMesh(mesh, { steps, holeEdges = HOLE_EDGES.default }) {
     detail.removedComponents = result.removedComponents;
     detail.removedDebrisFaces = result.removedFaces;
   }
+  let state = null; // orient: 入力の面のうち、向きを変えた面の印
   if (steps.includes('orient')) {
-    const { mesh: next, ...rest } = orient(current);
-    current = next;
-    Object.assign(detail, rest);
+    const result = orient(current);
+    current = result.mesh;
+    state = result.state;
+    Object.assign(detail, result.detail);
   }
   if (steps.includes('holes')) {
     const { mesh: next, ...rest } = holes(current, holeEdges);
     current = next;
     Object.assign(detail, rest);
+    // 閉じていなかったために全体でしか向きを決められなかった場合、閉じた今、塊ごとの判定をやり直す。
+    // holes は面を末尾に足すだけなので、入力の面の番号は変わらない。
+    if (state && detail.orientedBy === 'overall' && closedAndOriented(current)) {
+      const shells = orientShells(current);
+      current = shells.mesh;
+      for (let i = 0; i < state.length; i++) state[i] ^= shells.flipped[i];
+      Object.assign(detail, { orientedBy: 'shells', flippedShells: detail.flippedShells + shells.flippedShells, inwardComponents: shells.cavities, undecidedShells: shells.undecided });
+    }
+  }
+  if (state) {
+    let flipped = 0;
+    for (let i = 0; i < state.length; i++) flipped += state[i];
+    detail.flippedFaces = flipped; // 入力の面のうち、向きが変わった面の数（塞いだ面は数えない）
   }
   current = compact(current);
   if (current.f.length === 0) throw new Error('修復の結果、面が残りませんでした。');
@@ -294,12 +398,26 @@ export function repairMesh(mesh, { steps, holeEdges = HOLE_EDGES.default }) {
 /**
  * 検査結果から、効きそうな修復の手順を挙げる。
  * needed は「問題」を減らす手順。optional は、形を変える可能性があるので利用者が選ぶ手順
- * （debris は空洞の内側の面も取り除く）。
+ * （debris は空洞の内側の面も取り除く。holes は、塞ぐ面積が大きいときは「開いた形」を塞ぐ可能性がある）。
+ * mesh を渡すと、holes で塞ぐことになる面積（表面積に対する割合）を確かめ、FILL_WARN_PERCENT % を超えるなら
+ * holes を optional に回し、notes に理由を書く。渡さなければ、塞ぐ面積は確かめない。
+ * @returns {{needed: string[], optional: string[], notes: string[]}}
  */
-export function suggestRepair(check) {
+export function suggestRepair(check, mesh = null) {
   const needed = [];
+  const optional = [];
+  const notes = [];
   if (check.degenerate) needed.push('clean');
-  if (check.misorientedEdges || check.inverted) needed.push('orient');
-  if (check.boundaryEdges) needed.push('holes');
-  return { needed: REPAIR_STEPS.filter((step) => needed.includes(step)), optional: check.components > 1 ? ['debris'] : [] };
+  if (check.misorientedEdges || check.inverted || check.invertedShells) needed.push('orient');
+  if (check.boundaryEdges) {
+    const share = mesh ? holes(mesh, HOLE_EDGES.default).filledPercent : 0;
+    if (share > FILL_WARN_PERCENT) {
+      optional.push('holes');
+      notes.push(`縁を塞ぐと、表面積の約 ${Math.round(share)} % ぶんの面を足すことになります。小さな穴ではなく、器の口や 1 枚の面のような「開いた形」の可能性があります。塞ぐと別の形（厚みの無い板・蓋をした器）になることがあるため、提案から外しました。`);
+    } else {
+      needed.push('holes');
+    }
+  }
+  if (check.components > 1) optional.push('debris');
+  return { needed: REPAIR_STEPS.filter((step) => needed.includes(step)), optional: REPAIR_STEPS.filter((step) => optional.includes(step)), notes };
 }

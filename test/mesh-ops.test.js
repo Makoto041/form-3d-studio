@@ -3,9 +3,9 @@ import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadKernel } from '../shared/kernel.js';
 import { checkMesh } from '../shared/mesh/check.js';
-import { applyOperations, assetReport, validateOperations } from '../shared/mesh/asset.js';
-import { HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from '../shared/mesh/repair.js';
-import { acceptedAsSolid, contactArea } from '../shared/mesh/solid.js';
+import { HEAVY_OPERATIONS, MIN_MEAN_THICKNESS, applyOperations, assetReport, validateOperations } from '../shared/mesh/asset.js';
+import { FILL_WARN_PERCENT, HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from '../shared/mesh/repair.js';
+import { DRILL_MIN_DEPTH, acceptedAsSolid, contactArea, drillHole, flattenBase } from '../shared/mesh/solid.js';
 import { blobMesh } from '../server/gen/mock.js';
 import { startTestApp } from './helpers.js';
 
@@ -68,7 +68,7 @@ test('修復 holes: 単純な輪の穴を塞ぐ。長い縁（開いた形）と
   const open = { v: base.v, f: base.f.filter((_, i) => i !== 2 && i !== 3 && i !== 0) };
   const check = checkMesh(open);
   assert.ok(check.boundaryEdges > 0 && !check.watertight);
-  assert.deepEqual(suggestRepair(check), { needed: ['holes'], optional: [] });
+  assert.deepEqual(suggestRepair(check), { needed: ['holes'], optional: [], notes: [] });
   const { mesh, detail } = repairMesh(open, { steps: ['holes'] });
   assert.deepEqual([detail.filledHoles, detail.addedFaces, detail.largestFilled, detail.skippedLong, detail.after.watertight], [2, 5, 4, 0, true]);
   near(checkMesh(mesh).volume, 8, 1e-9, '平らな穴を塞いでも体積は変わらない');
@@ -90,7 +90,7 @@ test('修復 debris: 表面積が最大の塊だけを残す。適用の順序�
   const withDebris = join(blob, cube(0.05, [3, 3, 3]));
   const check = checkMesh(withDebris);
   assert.equal(check.components, 2);
-  assert.deepEqual(suggestRepair(check), { needed: [], optional: ['debris'] }, '破片の除去は形を変え得るので、提案は任意の側');
+  assert.deepEqual(suggestRepair(check), { needed: [], optional: ['debris'], notes: [] }, '破片の除去は形を変え得るので、提案は任意の側');
   const { mesh, detail } = repairMesh(withDebris, { steps: ['debris'] });
   assert.deepEqual([detail.removedComponents, detail.removedDebrisFaces, detail.after.components, detail.after.watertight], [1, 12, 1, true]);
   assert.equal(mesh.v.length, blob.v.length, '使われなくなった頂点も捨てる');
@@ -194,11 +194,11 @@ test('アセットの検査: 形状カーネルが立体として受け取れた
     return assetReport(assetOf(list), applyOperations(mesh, list).mesh, printer);
   };
   const good = report(original, [{ op: 'scale', axis: 'z', to: 100 }, { op: 'flatten', depth: 3 }, { op: 'drill', axis: 'z', at: [0, 0], diameter: 8 }]);
-  assert.deepEqual([good.exportable, good.solid, good.editable, good.repair], [true, true, 'operations-only', { needed: [], optional: [] }]);
+  assert.deepEqual([good.exportable, good.solid, good.editable, good.repair], [true, true, 'operations-only', { needed: [], optional: [], notes: [] }]);
   assert.deepEqual(good.unverified, ['自己交差', '肉厚', '内部に隠れた面', '印刷できるかどうか'], '加工しても、検査していない項目は変わらない');
   const open = { v: original.v, f: original.f.slice(0, -1) };
   const broken = report(open, [{ op: 'scale', axis: 'z', to: 100 }]);
-  assert.deepEqual([broken.exportable, broken.solid, broken.repair], [false, null, { needed: ['holes'], optional: [] }]);
+  assert.deepEqual([broken.exportable, broken.solid, broken.repair], [false, null, { needed: ['holes'], optional: [], notes: [] }]);
   const fixed = report(open, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'z', to: 100 }]);
   assert.deepEqual([fixed.exportable, fixed.solid], [true, true]);
   assert.equal(acceptedAsSolid(open), false);
@@ -234,4 +234,234 @@ test('API: 修復・平坦化・穴あけは操作の一覧を置き換えるだ
     assert.deepEqual([undone.data.asset.report.metrics.dimensions[2], undone.data.asset.steps.length], [80, 1]);
     assert.equal(app.jobs.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 1, '生成は 1 回だけ');
   } finally { await app.close(); }
+});
+
+// ---------------------------------------------------------------- 独立レビューの指摘（PR #8）の回帰テスト
+
+/** 11 × 11 の格子の 1 枚の面 z = curve · (x² + y²)（x, y は -5〜5）。開いた形（シート）。 */
+const sheetMesh = (curve) => {
+  const N = 10;
+  const v = [];
+  const f = [];
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) v.push([i - N / 2, j - N / 2, curve * ((i - N / 2) ** 2 + (j - N / 2) ** 2)]);
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      const a = j * (N + 1) + i;
+      f.push([a, a + N + 2, a + 1], [a, a + N + 1, a + N + 2]);
+    }
+  }
+  return { v, f };
+};
+/** 低ポリの半球の器（口が開いている。面は外向き）。 */
+const bowlMesh = (around = 24, rings = 8) => {
+  const v = [[0, 0, -1]];
+  for (let j = 1; j <= rings; j++) {
+    for (let i = 0; i < around; i++) {
+      const phi = (Math.PI / 2) * (j / rings);
+      const theta = (2 * Math.PI * i) / around;
+      v.push([Math.sin(phi) * Math.cos(theta), Math.sin(phi) * Math.sin(theta), -Math.cos(phi)]);
+    }
+  }
+  const ring = (j, i) => 1 + (j - 1) * around + (i % around);
+  const f = [];
+  for (let i = 0; i < around; i++) {
+    f.push([0, ring(1, i + 1), ring(1, i)]);
+    for (let j = 1; j < rings; j++) f.push([ring(j, i), ring(j + 1, i + 1), ring(j, i + 1)], [ring(j, i), ring(j + 1, i), ring(j + 1, i + 1)]);
+  }
+  return { v, f };
+};
+const fullReport = (mesh, operations) => {
+  const list = ops(operations);
+  const applied = applyOperations(mesh, list);
+  return assetReport(assetOf(list), applied.mesh, printer, applied.steps);
+};
+
+test('F1: 厚みの無い開いた面（シート）を holes で塞いだ形は、平均の厚みの目安で止まり、書き出せない', () => {
+  // 指摘の再現: z = 1e-5·(x²+y²) の 1 枚の面を塞いで 100mm に → 100 × 100 × 0.01mm が書き出し可だった
+  const sheet = sheetMesh(1e-5);
+  const report = fullReport(sheet, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'x', to: 100 }]);
+  assert.deepEqual(report.metrics.dimensions, [100, 100, 0.01]);
+  assert.equal(report.check.watertight, true, '面のつながりとしては閉じている（だから厚みの目安が要る）');
+  assert.deepEqual([report.exportable, report.level], [false, 'error']);
+  assert.ok(report.blocking.includes('thin'), JSON.stringify(report.blocking));
+  assert.ok(report.metrics.meanThicknessMm < MIN_MEAN_THICKNESS);
+  assert.match(report.issues.find((issue) => issue.id === 'thin').text, /平均の厚みの目安/);
+  // 塞いだ面積が表面積とほぼ同じ → 「開いた形を塞いだ可能性」の注意
+  const filled = report.issues.find((issue) => issue.id === 'filled_large');
+  assert.equal(filled?.level, 'warn');
+  assert.match(filled.text, /開いた形/);
+  // 提案: holes は needed ではなく optional。理由を文面で示す
+  const suggested = suggestRepair(checkMesh(sheet), sheet);
+  assert.deepEqual([suggested.needed, suggested.optional], [[], ['holes']]);
+  assert.match(suggested.notes[0], /開いた形/);
+  // 曲がったシート（厚みのあるレンズになる）は厚みでは止まらないが、注意は出る
+  const lens = fullReport(sheetMesh(0.02), [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'x', to: 100 }]);
+  assert.deepEqual([lens.exportable, lens.level], [true, 'warn']);
+  assert.ok(lens.issues.some((issue) => issue.id === 'filled_large'));
+  // 低ポリの器の口（縁 24 本で、縁の長さの上限には掛からない）も、塞ぐ面積の割合で optional に回る
+  const bowl = bowlMesh();
+  const bowlCheck = checkMesh(bowl);
+  assert.equal(bowlCheck.boundaryEdges, 24);
+  assert.deepEqual(suggestRepair(bowlCheck, bowl).optional, ['holes']);
+  const capped = repairMesh(bowl, { steps: ['holes'] });
+  assert.ok(capped.detail.filledPercent > 40 && capped.detail.filledLarge, `${capped.detail.filledPercent}`);
+  // 本物の小さな穴（面 1 枚の欠け）は、これまでどおり needed で、注意も出ない
+  const blob = blobMesh(7);
+  const chipped = { v: blob.v, f: blob.f.slice(0, -1) };
+  assert.deepEqual(suggestRepair(checkMesh(chipped), chipped), { needed: ['holes'], optional: [], notes: [] });
+  const fixed = fullReport(chipped, [{ op: 'repair', steps: ['holes'] }, { op: 'scale', axis: 'z', to: 100 }]);
+  assert.deepEqual([fixed.exportable, fixed.level], [true, 'ok']);
+  const share = applyOperations(chipped, ops([{ op: 'repair', steps: ['holes'] }])).steps[0].detail.filledPercent;
+  assert.ok(share < FILL_WARN_PERCENT, `${share}`);
+});
+
+test('F1: 平均の厚みの目安の上下限（板の厚み 0.5mm は通り、0.3mm は止まる。大きさが未定なら出さない）', () => {
+  const plate = (thickness) => ({ v: cube(1).v.map(([x, y, z]) => [x, y, z * thickness / 100]), f: cube(1).f });
+  const ok = fullReport(plate(0.5), [{ op: 'scale', axis: 'x', to: 100 }]);
+  assert.deepEqual(ok.metrics.dimensions, [100, 100, 0.5]);
+  assert.equal(ok.exportable, true);
+  near(ok.metrics.meanThicknessMm, (2 * 100 * 100 * 0.5) / (2 * 100 * 100 + 4 * 100 * 0.5), 0.01, '2V/A');
+  const thin = fullReport(plate(0.3), [{ op: 'scale', axis: 'x', to: 100 }]);
+  assert.deepEqual([thin.exportable, thin.blocking], [false, ['thin']]);
+  const unsized = fullReport(plate(0.3), []);
+  assert.equal(unsized.metrics.meanThicknessMm, null, '単位の無い数値で厚みを判定しない');
+  assert.ok(!unsized.blocking.includes('thin'));
+  // 普通の形（mock の塊を 100mm）は十分に厚い
+  const blob = fullReport(blobMesh(7), [{ op: 'scale', axis: 'z', to: 100 }]);
+  assert.ok(blob.metrics.meanThicknessMm > 10 && blob.exportable);
+});
+
+test('F3: 穴あけの「当たっていない」判定は同じ精度（カーネル上の体積）どうしで比べる。float32 で表せない大きさでも、外れた穴を断る', () => {
+  // 指摘の再現: 97.3mm に合わせた塊の、外寸の角の近く（形の外）への穴。float64 と float32 の体積の差 0.00026mm³ を
+  // 「取り除いた体積」と取り違えて、貫通していない穴あけが成功していた
+  const blob = blobMesh(1);
+  assert.throws(() => applyOperations(blob, ops([{ op: 'scale', axis: 'longest', to: 97.3 }, { op: 'drill', axis: 'z', at: [43.8, 43.8], diameter: 1 }])), /形に当たっていません/);
+  // かすめるだけの穴（取り除く体積が、断面積 × 0.1mm 未満）も断る。半分かかる穴はあけられる
+  const box = cube(40, [-20, -20, 0]);
+  const area = Math.PI * 5 ** 2;
+  assert.throws(() => drillHole(box, { axis: 'z', at: [24.99, 0], diameter: 10 }), /形に当たっていません/);
+  const half = drillHole(box, { axis: 'z', at: [20, 0], diameter: 10 });
+  assert.ok(half.detail.removedVolume > area * DRILL_MIN_DEPTH);
+  assert.equal(half.detail.throughHoles, 0, '縁にかかる溝は貫通ではない');
+});
+
+test('F4: 重い操作の件数に上限（修復 1・平坦化 1・穴あけ 8）。超えたら理由つきで断る', () => {
+  const size = { op: 'scale', axis: 'z', to: 100 };
+  const drill = (i) => ({ op: 'drill', axis: 'z', at: [i * 2 - 8, 0], diameter: 1 });
+  assert.deepEqual(HEAVY_OPERATIONS, { repair: 1, flatten: 1, drill: 8 });
+  assert.equal(validateOperations([size, ...Array.from({ length: 8 }, (_, i) => drill(i))]).ok, true);
+  const tooMany = validateOperations([size, ...Array.from({ length: 9 }, (_, i) => drill(i))]);
+  assert.equal(tooMany.ok, false);
+  assert.match(tooMany.message, /穴あけは 8 件まで/);
+  assert.match(tooMany.message, /数秒/);
+  assert.match(validateOperations([{ op: 'repair', steps: ['clean'] }, { op: 'repair', steps: ['holes'] }]).message, /修復は 1 件まで.*まとめて選べます/);
+  assert.match(validateOperations([size, { op: 'flatten', depth: 1 }, { op: 'flatten', depth: 1 }]).message, /平坦化は 1 件まで/);
+});
+
+test('F4: 組み立て結果は（元のメッシュ, 操作一覧）ごとに直近 2 件だけ持ち、表示のたびに適用し直さない', async () => {
+  const app = await startTestApp();
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '花瓶', providerId: 'mock-creative', idempotencyKey: 'mesh-ops-cache1' });
+    const id = created.data.job.assetId;
+    const first = app.jobs.build(id);
+    assert.equal(app.jobs.build(id).mesh, first.mesh, '同じ操作一覧なら、持っておいた結果をそのまま返す');
+    const put = (operations) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations });
+    const sized = await put([{ op: 'scale', axis: 'z', to: 80 }]);
+    assert.equal(sized.status, 200);
+    const built = app.jobs.build(id);
+    assert.equal(built.report.metrics.dimensions[2], 80);
+    assert.equal(app.jobs.build(id).mesh, built.mesh, '保存のときに適用した結果を、続く表示でも使う');
+    assert.deepEqual((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.report, JSON.parse(JSON.stringify(sized.data.asset.report)));
+    for (const to of [60, 70, 90]) assert.equal((await put([{ op: 'scale', axis: 'z', to }])).status, 200);
+    assert.ok(app.jobs.builds.size <= 2, `持っている件数 ${app.jobs.builds.size}`);
+    assert.equal(app.jobs.build(id).report.metrics.dimensions[2], 90, '操作を変えれば、別の結果');
+  } finally { await app.close(); }
+});
+
+test('F5: 加工の結果も検査し直し、立体として成立しない結果は適用しない', () => {
+  // 実測で見つけた例: 35,700 面の塊に 1mm の穴を 3 つ（3 つめの結果に、カーネルが面積ゼロの面を 2 枚出す）。
+  // 以前は保存でき、書き出せない状態になって、次の加工も「閉じた立体にしか使えません」で行き止まりになった
+  // （座標の丸めに依存するので、造形面に置いた形に drillHole を直接使って再現する）
+  const placed = applyOperations(blobMesh(7, { around: 150, stacks: 120 }), ops([{ op: 'scale', axis: 'z', to: 100 }])).mesh;
+  const first = drillHole(placed, { axis: 'z', at: [-8, 0], diameter: 1 });
+  const second = drillHole(first.mesh, { axis: 'z', at: [4, 0], diameter: 1 }, { check: first.check });
+  assert.equal(second.check.watertight, true, '2 つめまでは成立する');
+  assert.throws(() => drillHole(second.mesh, { axis: 'x', at: [0, 4], diameter: 1 }), /この穴あけの結果は立体として成立しないため、適用しませんでした.*面積ゼロ/);
+});
+
+test('F6: 形状カーネルが立体として受け取れない形（solid === false）は書き出せない', () => {
+  // 検査（float64）では閉じた立体だが、カーネル（float32）では、原点から離れた 2e-6 の立方体がつぶれて空になる
+  const speck = cube(2e-6, [100, 0, 0]);
+  assert.equal(checkMesh(speck).watertight, true);
+  const report = assetReport(assetOf(ops([{ op: 'scale', axis: 'x', to: 100 }])), speck, printer);
+  assert.equal(report.solid, false);
+  assert.equal(report.exportable, false);
+  assert.ok(report.blocking.includes('kernel_rejected'), JSON.stringify(report.blocking));
+});
+
+test('F7: 修復 orient は、入れ子の深さに合わない塊だけを反転する（離れた裏返った塊を直し、空洞は保つ）', () => {
+  // 指摘の再現: 外向きの立方体 + 離れた位置の裏返った立方体。以前は合計の体積が正なので何もせず、書き出せないままだった
+  const mixed = join(cube(10), inverted(cube(4, [20, 0, 0])));
+  assert.equal(checkMesh(mixed).invertedShells, 1);
+  assert.deepEqual(suggestRepair(checkMesh(mixed)).needed, ['orient']);
+  const fixed = repairMesh(mixed, { steps: ['orient'] });
+  const after = checkMesh(fixed.mesh);
+  assert.deepEqual([after.watertight, after.invertedShells], [true, 0]);
+  near(after.volume, 1000 + 64, 1e-9);
+  assert.deepEqual([fixed.detail.orientedBy, fixed.detail.flippedShells, fixed.detail.flippedFaces, fixed.detail.inwardComponents, fixed.detail.undecidedShells], ['shells', 1, 12, 0, 0]);
+  // 空洞（内側の逆向き）は保つ。内側が外向きのまま（二重の立体）なら、深さに合わせて空洞の向きにする
+  const hollow = join(cube(10), inverted(cube(4, [3, 3, 3])));
+  const kept = repairMesh(hollow, { steps: ['orient'] });
+  assert.deepEqual([kept.detail.flippedFaces, kept.detail.inwardComponents], [0, 1]);
+  near(checkMesh(kept.mesh).volume, 1000 - 64, 1e-9);
+  const doubled = repairMesh(join(cube(10), cube(4, [3, 3, 3])), { steps: ['orient'] });
+  assert.deepEqual([doubled.detail.after.watertight, doubled.detail.flippedShells, doubled.detail.inwardComponents], [true, 1, 1]);
+  // 穴のある裏返った塊: 閉じる前は全体でしか向きを決められないので、holes で閉じたあとで塊ごとにやり直す
+  const open = join(cube(10), inverted({ v: cube(4, [20, 0, 0]).v, f: cube(4, [20, 0, 0]).f.slice(0, -1) }));
+  const both = repairMesh(open, { steps: ['orient', 'holes'] });
+  assert.deepEqual([both.detail.after.watertight, both.detail.orientedBy, both.detail.after.boundaryEdges], [true, 'shells', 0]);
+  near(checkMesh(both.mesh).volume, 1000 + 64, 1e-9);
+  assert.equal(both.detail.flippedFaces, 11, '入力の面のうち向きが変わったのは、裏返った塊の 11 枚（塞いだ面は数えない）');
+  // アセットとして: 修復を足せば書き出せる
+  assert.equal(fullReport(mixed, [{ op: 'repair', steps: ['orient'] }, { op: 'scale', axis: 'longest', to: 50 }]).exportable, true);
+});
+
+test('F8: 穴あけの throughHoles は「増えた貫通の数」。塊が複数でも負にならず、切り離しただけなら 0', () => {
+  // 2 つの立方体（塊 2 つ）の大きいほうに貫通穴 → カーネルの genus は -1 → 0 で、以前の genusAfter（0）は貫通の数ではなかった
+  const pair = join(cube(40, [-20, -20, 0]), cube(10, [40, -5, 0]));
+  const through = drillHole(pair, { axis: 'z', at: [-15, 0], diameter: 10 }); // 外寸の中心は x = 15
+  assert.deepEqual([through.detail.genusBefore, through.detail.genusAfter, through.detail.throughHoles], [-1, 0, 1]);
+  // 角を切り離すだけの穴: 塊が増えて genus は -1 になるが、貫通は増えていない
+  const corner = drillHole(cube(40, [-20, -20, 0]), { axis: 'z', at: [-19.5, -19.5], diameter: 1 });
+  assert.deepEqual([corner.detail.genusAfter, corner.detail.throughHoles, checkMesh(corner.mesh).components], [-1, 0, 2]);
+  // 1 つの立方体に 2 つ → 1 つずつ増える
+  const size = { op: 'scale', axis: 'z', to: 40 };
+  const two = applyOperations(cube(2), ops([size, { op: 'drill', axis: 'z', at: [-10, 0], diameter: 6 }, { op: 'drill', axis: 'z', at: [10, 0], diameter: 6 }]));
+  assert.deepEqual(two.steps.slice(1).map((step) => step.detail.throughHoles), [1, 1]);
+});
+
+test('F9: 修復は大きさ（scale）より前に限る（修復で外寸が変わり、指定した大きさが守られないため）', () => {
+  const size = { op: 'scale', axis: 'longest', to: 100 };
+  const repair = { op: 'repair', steps: ['debris'] };
+  const late = validateOperations([size, repair]);
+  assert.equal(late.ok, false);
+  assert.match(late.message, /operations\[1\]: 修復は大きさ（scale）より前/);
+  assert.equal(validateOperations([size, { op: 'stretch', factors: [1, 1, 2] }, repair]).ok, false);
+  assert.equal(validateOperations([{ op: 'stretch', factors: [1, 1, 2] }, repair, size]).ok, true);
+  // 前に置けば、指定した大きさが守られる（破片を取り除いてから大きさを合わせる）
+  const withDebris = join(blobMesh(3), cube(0.05, [30, 0, 0]));
+  const result = applyOperations(withDebris, ops([repair, size]));
+  near(Math.max(...checkMesh(result.mesh).dimensions), 100, 1e-6);
+});
+
+test('F2 の残り: 平坦化で切り落とす体積がほぼ 0 なら断る（底の位置に形が無い）', () => {
+  // 面に使われない頂点が下にあると、外寸の底がずれて、切る高さに形が無い（読み取り時には捨てるが、直接渡された場合）
+  const box = cube(10);
+  const loose = { v: [...box.v, [5, 5, -50]], f: box.f };
+  assert.throws(() => flattenBase(loose, 2), /体積がほぼ 0/);
+  assert.throws(() => applyOperations(loose, ops([{ op: 'scale', axis: 'z', to: 60 }, { op: 'flatten', depth: 2 }])), /体積がほぼ 0/);
+  // 普通の平坦化はこれまでどおり
+  const cut = flattenBase(box, 2);
+  near(cut.detail.removedVolume, 200, 1e-3);
+  assert.equal(cut.check.watertight, true);
 });

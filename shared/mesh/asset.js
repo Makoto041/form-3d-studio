@@ -25,6 +25,18 @@ export const STRETCH_RANGE = Object.freeze({ min: 0.2, max: 5 });
 export const FLATTEN_RANGE = Object.freeze({ min: 0.2, max: 50 });
 export const DRILL_DIAMETER = Object.freeze({ min: 1, max: 100 });
 export const DRILL_OFFSET = Object.freeze({ min: -500, max: 500 });
+/**
+ * 重い操作の件数の上限。修復は面の数に比例する処理を何度も行い、平坦化・穴あけは 1 件ごとに形状カーネルの集合演算と
+ * 結果の検査をやり直す。40 万面の形では 1 件あたり数秒かかる（実測は docs/architecture.md の 20 章）。
+ * 修復は手順をまとめて 1 件で選べ、平坦化は 2 度に分ける意味が無いので、どちらも 1 件まで。
+ */
+export const HEAVY_OPERATIONS = Object.freeze({ repair: 1, flatten: 1, drill: 8 });
+/**
+ * 平均の厚みの目安 (2 × 体積 ÷ 表面積) の下限 (mm)。ノズル 1 本ぶん（0.4mm、一般的なノズル径）より薄い形は、
+ * 線 1 本の幅も出せないので書き出させない。十分に広い板なら厚みそのもの、球なら直径の 1/3 になる。
+ * これは平均の目安で、厳密な肉厚ではない（一部だけ薄い形は通る）。肉厚そのものは未検証のまま。
+ */
+export const MIN_MEAN_THICKNESS = 0.4;
 /** mm で指定する加工。大きさ（scale）が決まったあとでだけ使え、そのあとに大きさは変えられない。 */
 const MM_OPS = ['flatten', 'drill'];
 const OPS = ['orient', 'scale', 'stretch', 'repair', 'flatten', 'drill'];
@@ -112,6 +124,18 @@ export function validateOperations(input) {
     if (result.message) return { ok: false, message: result.message };
     operations.push(result.value);
   }
+  const LABELS = { repair: '修復', flatten: '底面の平坦化', drill: '穴あけ' };
+  for (const [op, limit] of Object.entries(HEAVY_OPERATIONS)) {
+    const count = operations.filter((operation) => operation.op === op).length;
+    if (count > limit) {
+      return { ok: false, message: `${LABELS[op]}は ${limit} 件までです（${count} 件あります）。操作を変えるたびに元のメッシュから適用し直すため、大きなメッシュでは 1 件ごとに数秒かかります。${op === 'repair' ? '修復の手順は 1 件の中でまとめて選べます。' : ''}` };
+    }
+  }
+  // 修復は大きさを決める前に。修復は破片を取り除いたり面を捨てたりして外寸を変えることがあるので、
+  // scale のあとに置くと、指定した大きさ（mm）が守られない。
+  const firstScale = operations.findIndex((operation) => operation.op === 'scale');
+  const lateRepair = operations.findIndex((operation, index) => operation.op === 'repair' && firstScale !== -1 && index > firstScale);
+  if (lateRepair !== -1) return { ok: false, message: `operations[${lateRepair}]: 修復は大きさ（scale）より前に置いてください（修復で破片を取り除くと外寸が変わり、指定した大きさが守られないため）。` };
   // mm で指定する加工は、大きさが決まってから。加工のあとで大きさを変えると、穴の直径などの数字が嘘になるので認めない。
   const firstMm = operations.findIndex((operation) => MM_OPS.includes(operation.op));
   if (firstMm !== -1) {
@@ -212,9 +236,12 @@ export function applyOperations(original, operations) {
   let v = original.v.map((p) => [p[0], p[1], p[2]]);
   let f = original.f.map((t) => [t[0], t[1], t[2]]);
   const steps = [];
+  let known = null; // 直前の加工の結果の検査（同じメッシュをもう一度検査しない）
   for (const operation of operations) {
     const before = bounds(v).size;
     let detail = null;
+    const check = known;
+    known = null;
     if (operation.op === 'orient') {
       v = v.map(ORIENT[operation.up]);
     } else if (operation.op === 'scale') {
@@ -227,10 +254,11 @@ export function applyOperations(original, operations) {
       v = v.map((p) => [p[0] * sx, p[1] * sy, p[2] * sz]);
     } else {
       const result = operation.op === 'repair' ? repairMesh({ v, f }, operation)
-        : operation.op === 'flatten' ? flattenBase({ v, f }, operation.depth)
-          : drillHole({ v, f }, operation);
+        : operation.op === 'flatten' ? flattenBase({ v, f }, operation.depth, { check })
+          : drillHole({ v, f }, operation, { check });
       ({ v, f } = result.mesh);
       detail = result.detail;
+      known = result.check ?? null;
     }
     steps.push({ op: operation.op, before: before.map(round), after: bounds(v).size.map(round), ...(detail ? { detail: roundDetail(detail) } : {}) });
   }
@@ -244,16 +272,32 @@ export function applyOperations(original, operations) {
 export const hasSizing = (operations) => operations.some((operation) => operation.op === 'scale');
 
 /**
- * 操作を適用したあとのメッシュの検査結果（実測）。設計データの品質レポートとは別物で、肉厚や自己交差は見ていない。
+ * 操作を適用したあとのメッシュの検査結果（実測）。設計データの品質レポートとは別物で、肉厚や自己交差は見ていない
+ * （平均の厚みの目安だけを見る）。
  * @param {{name: string, build: number[]}} printer
+ * @param {Array<{op: string, detail?: object}>} [steps] applyOperations の steps（修復で塞いだ面積の注意に使う）
  */
-export function assetReport(asset, mesh, printer) {
+export function assetReport(asset, mesh, printer, steps = []) {
   const check = checkMesh(mesh);
   const issues = meshIssues(check);
   const sized = hasSizing(asset.operations);
   if (!sized) issues.push({ id: 'unsized', level: 'error', text: '大きさ（mm）がまだ決まっていません。生成されたメッシュの数値には単位が無いため、目標の大きさを指定してください。' });
   const fits = sized && check.dimensions.every((value, k) => value <= printer.build[k] + 1e-6);
   if (sized && !fits) issues.push({ id: 'build', level: 'error', text: `造形範囲（${printer.build.join(' × ')} mm）に収まりません。` });
+  // 平均の厚みの目安: 2 × 体積 ÷ 表面積。閉じた立体で、大きさ（mm）が決まっているときだけ出す
+  const meanThickness = sized && check.watertight && check.area > 0 ? (2 * check.volume) / check.area : null;
+  if (meanThickness !== null && meanThickness < MIN_MEAN_THICKNESS) {
+    issues.push({ id: 'thin', level: 'error', text: `形全体の平均の厚みの目安（2 × 体積 ÷ 表面積）が ${meanThickness < 0.01 ? meanThickness.toPrecision(2) : meanThickness.toFixed(2)} mm で、ノズル 1 本ぶん（${MIN_MEAN_THICKNESS} mm）より薄い形です。厚みの無い面を閉じた形の可能性があります。` });
+  }
+  const filled = steps.map((step) => step.detail).filter((detail) => detail?.filledLarge);
+  if (filled.length) {
+    const percent = Math.max(...filled.map((detail) => detail.filledPercent));
+    issues.push({ id: 'filled_large', level: 'warn', text: `修復で塞いだ面が、塞ぐ前の表面積の約 ${Math.round(percent)} % あります。小さな穴ではなく、器の口や 1 枚の面のような「開いた形」を塞いだ可能性があります。形を確かめてください。` });
+  }
+  // 形状カーネルが立体として受け取れたか（true / false）。閉じていない・カーネル未初期化なら null（確かめていない）。
+  // 受け取れない（false）なら、検査で見つからない問題があるとみなして書き出させない。
+  const solid = check.watertight ? acceptedAsSolid(mesh) : null;
+  if (solid === false) issues.push({ id: 'kernel_rejected', level: 'error', text: '形状カーネルが、この形を立体として受け取れませんでした（ごく小さな部分が丸めでつぶれるなど、検査で見つからない問題がある可能性があります）。' });
   const blocking = issues.filter((issue) => issue.level === 'error').map((issue) => issue.id);
   return {
     kind: 'mesh-asset',
@@ -270,13 +314,14 @@ export function assetReport(asset, mesh, printer) {
       triangles: check.triangles,
       vertices: check.vertices,
       volumeMm3: sized && check.volume !== null && check.volume > 0 ? Math.round(check.volume) : null,
+      // 平均の厚みの目安 (mm)。厳密な肉厚ではない（未検証）。大きさが決まっていない・閉じていないときは null
+      meanThicknessMm: meanThickness === null ? null : round(meanThickness),
       components: check.components,
     },
     check,
-    // 形状カーネルが立体として受け取れたか（true / false）。閉じていない・カーネル未初期化なら null（確かめていない）。
-    solid: check.watertight ? acceptedAsSolid(mesh) : null,
+    solid,
     // いまの状態に効きそうな修復の手順（提案だけ。適用は利用者が操作として足す）。
-    repair: suggestRepair(check),
+    repair: suggestRepair(check, mesh),
     unverified: check.unverified,
   };
 }

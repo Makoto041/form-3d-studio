@@ -29,6 +29,7 @@ import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
+import { GEN_STATIC_NOTE, createGenSheet, genLinkOffered } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
 const PREFS_KEY = 'form-studio-prefs-v1';
@@ -404,6 +405,7 @@ function savePrefs() {
 
 let viewer = null;
 let qualityTimer = 0;
+let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
 
 function render() {
   renderHeader();
@@ -415,6 +417,9 @@ function render() {
   scheduleQuality();
   saveDraft();
 }
+
+/** サーバーの無い版（端末内モック）か。 */
+const isDeviceStorage = () => state.health?.storage === 'device';
 
 function saveStateText() {
   if (!state.work.id) return '未保存';
@@ -463,8 +468,9 @@ function renderHeader() {
   // プレビュー版（サーバーなし）: 作品がこの端末だけに保存されることを、状態の行に出し続ける。
   if (state.online && state.health?.storage === 'device') {
     ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
-    detail.textContent = state.health.notice;
+    detail.textContent = `${state.health.notice} ${GEN_STATIC_NOTE}`;
   }
+  $('menu-gen').hidden = !state.health || isDeviceStorage(); // 生成方式の提案はサーバー版だけ（灰色の押せないボタンは置かない）
   // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
   if (aiBlocked()) {
     ai.textContent += ' · AI 停止中';
@@ -1119,6 +1125,7 @@ function renderNote() {
     if (!drift.length) {
       const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
       if (latest.retry && latest === state.messages.at(-1)) action = ['もう一度試す', () => sendPrompt(latest.retry)];
+      else if (latest === state.messages.at(-1) && genLinkOffered({ message: latest, online: state.online === true, device: isDeviceStorage() })) action = ['方式を見る', () => gen?.open({ from: 'note', prompt: latest.prompt }), 'この指示に合う生成方式を見る'];
       else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
       else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
     }
@@ -1208,6 +1215,7 @@ async function checkHealth() {
     state.online = false;
   }
   renderHeader();
+  renderNote(); // 文脈リンク（方式を見る）は、接続の状態に合わせる
   return state.online;
 }
 
@@ -1385,7 +1393,7 @@ async function sendPrompt(text) {
   // 実際の AI が画像から読み取った特徴は、確度（分かる・推測・分からない）を付けて見せる。
   const seen = (result.image?.observations ?? []).map((o) => `・${o.feature}: ${o.value}（${CERTAINTY_LABEL[o.certainty] ?? o.certainty}）`);
   const reply = seen.length ? `${result.reply}\n画像から読み取った特徴:\n${seen.join('\n')}` : result.reply;
-  addMessage('assistant', reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec, isAutoNamed) } : { kind: 'unchanged' });
+  addMessage('assistant', reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec, isAutoNamed) } : { kind: 'unchanged', prompt });
   // 返答が届いたら、回転の手がかりは引っ込める（モデルの下端や検証の知らせに重ね続けない）。回すまでは、次の起動でまた出す。
   $('gesture-hint').hidden = true;
   renderHeader();
@@ -1905,6 +1913,7 @@ function bind() {
   fromMenu('redo', redo);
   fromMenu('menu-reset-view', () => viewer?.resetView());
   fromMenu('toggle-technical', () => { setTechnical(!state.technical); savePrefs(); });
+  fromMenu('menu-gen', () => gen?.open({ from: 'menu', input: $('prompt').value, hasAttachment: Boolean(state.attachment), lastUser: state.messages.findLast((m) => m.role === 'user')?.text ?? '' }));
   fromMenu('menu-rename', openRename);
   fromMenu('menu-new', newWork);
   $('reset-view').addEventListener('click', () => viewer?.resetView());
@@ -1977,7 +1986,7 @@ function bind() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
   window.addEventListener('resize', () => { fitTitle(); syncNoteMore(); });
   window.addEventListener('online', checkHealth);
-  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); }); // プレビュー版は通信を使わない
+  window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); renderNote(); }); // プレビュー版は通信を使わない
   window.addEventListener('form-notice', (event) => toast(event.detail.text, event.detail.kind));
 
   // 数値を入力している行（項目名・入力欄・範囲の説明・スライダー）を、詳細シートの見えている範囲へ送る。
@@ -2017,6 +2026,16 @@ async function start() {
     onView: (view) => $('app').toggleAttribute('data-zoomed', view.zoom > 1.15),
   });
   bind();
+  gen = createGenSheet({
+    api,
+    isDevice: isDeviceStorage,
+    // 指示は入力欄に入れるだけで、自動では送らない。入力欄に下書きがあるときは上書きしない。
+    toInput: (text) => {
+      const field = $('prompt');
+      if (text && !field.value.trim()) { field.value = text; field.dispatchEvent(new Event('input')); }
+      field.focus();
+    },
+  });
   loadPrefs();
   setTechnical(state.technical);
   const restored = loadDraft();

@@ -1055,6 +1055,9 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
     await page.keyboard.press('Escape');
     assert.doesNotMatch(await page.locator('#gen-dims-text').innerText(), /mm/, '古い寸法を出さない');
     assert.deepEqual(problems.filter((p) => !/50[034]|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
 test('23. 適用が「開けません」で終わっても、「完了」をタップして閉じられる（PUT が 404 / 500）', async () => {
   const { context, page, problems } = await openApp();
   try {

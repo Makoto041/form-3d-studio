@@ -4,11 +4,13 @@
 import { COLORS, MATERIAL_IDS } from '../spec.js';
 import { kindOf } from './describe.js';
 import { SURFACE_PRESETS } from './edit.js';
-import { FEATURES, PROFILE_MAX_POINTS } from './schema.js';
+import { FEATURES, PROFILE_MAX_POINTS, defaultPart } from './schema.js';
 import { profileCurve } from './shape.js';
 import { upgradeSpec } from './upgrade.js';
 
-const NUMBER = '(-?\\d+(?:\\.\\d+)?)\\s*(mm|cm|ミリ|センチ|度|°|本|個|つ|%|％|パーセント)?';
+const NUMBER = '(-?\\d+(?:\\.\\d+)?)\\s*(mm|cm|ミリ|センチ|度|°|本|個|つ|%|％|パーセント|倍)?';
+// 寸法の名前（倍率や百分率が「全体」ではなく、その寸法だけを指すことの判定に使う）。
+const DIMENSION_WORD = '(?:幅|奥行き?|高さ|直径|外径|径|肉厚|壁厚|底厚|厚さ|厚み|深さ|数|本数|ねじれ|ひねり|傾き|面取り|すき間|隙間|クリアランス|ゆとり)';
 // 文節の区切り。数字にはさまれた「.」「,」は小数点・桁区切りなので、そこでは切らない（12.5cm を 12 と 5cm に分けない）。
 const CLAUSE_BREAK = /[、。]|[,.](?!\d)|(?<!\d)[,.]/;
 const UP = '大きく|大きめ|広く|高く|長く|厚く|太く|深く|強く|増や|ふや|プラス|上げ|アップ';
@@ -45,6 +47,15 @@ const UNSUPPORTED = [
   [/輪の取っ手|リング状の取っ手|マグカップ|持ち手を輪/, '輪になった取っ手（縁の切り欠きのみ対応）'],
   [/写真|画像から|スキャン/, '画像からの形状の再現（参考画像は実 AI の接続後に対応）'],
 ];
+
+// 加工の名前がついた寸法の行き先。[加工, 呼び名, [[寸法の言葉, 項目, 表示名, 単位]]]
+const FEATURE_DIMENSIONS = [
+  ['drain', '排水穴|水抜き穴|水抜き|底穴|穴', [[/^(?:直径|径|大きさ)$/, 'diameter', '直径', 'mm'], [/^(?:数|本数)$/, 'count', '数', 'count']]],
+  ['grips', '持ち手|取っ手|取手|ハンドル|切り欠き', [[/^(?:幅|長さ|大きさ)$/, 'width', '幅', 'mm'], [/^深さ$/, 'depth', '深さ', 'mm']]],
+  ['dividers', '仕切り?|区切り', [[/^(?:厚さ|厚み|肉厚|壁厚)$/, 'thickness', '厚さ', 'mm'], [/^高さ$/, 'height', '高さ', 'ratio']]],
+];
+// 形として持っていない部位。寸法を指定されても、本体の寸法としては扱わない（「脚の高さを 5mm」で本体が 5mm になってはいけない）。
+const UNKNOWN_TARGETS = '脚|足元|足|蓋|ふた|フタ|縁|ふち|フチ|リム|台座|口元|首|取り付け穴|ネジ穴|ねじ穴';
 
 const clean = (text) => String(text).normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
 const toMm = (value, unit) => (unit === 'cm' || unit === 'センチ' ? value * 10 : value);
@@ -225,7 +236,7 @@ export function planFromPrompt(prompt, current, archetypes) {
       }
     }
     const gap = new RegExp(`(?:すき間|隙間|クリアランス|ゆとり)\\s*(?:を|は)?\\s*${NUMBER}`).exec(text);
-    if (gap && enabled) set('saucer.fit.clearance', toMm(Number(gap[1]), gap[2]));
+    if (gap && enabled) set('saucer.fit.clearance', gap[2] === '倍' ? round((saucer()?.fit.clearance ?? 1.5) * Number(gap[1])) : toMm(Number(gap[1]), gap[2]));
   }
 
   // 8. 大きさ（全体）
@@ -242,12 +253,14 @@ export function planFromPrompt(prompt, current, archetypes) {
     rest = rest.replace(scaleRe, ' ');
   } else if (/半分/.test(rest) && /サイズ|大きさ|全体/.test(rest)) { changes.push({ op: 'scale', factor: 0.5 }); summary.push('全体を半分に'); }
   else {
-    const times = /(\d+(?:\.\d+)?)\s*倍/.exec(rest);
+    // 「高さを 1.2 倍に」のように寸法の名前が前にある倍率は、その寸法だけの指定（下の 9 で扱う）。全体の拡大にはしない。
+    const times = new RegExp(`(?<!${DIMENSION_WORD}\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*)(?<![\\d.])(\\d+(?:\\.\\d+)?)\\s*倍`).exec(rest);
     if (times) { changes.push({ op: 'scale', factor: Number(times[1]) }); summary.push(`全体を ${times[1]} 倍に`); rest = rest.replace(times[0], ' '); }
     else if (/一回り/.test(rest)) { const down = /小さ/.test(rest); changes.push({ op: 'scale', factor: down ? 0.9 : 1.1 }); summary.push(`一回り${down ? '小さく' : '大きく'}`); rest = rest.replace(/一回り\s*(小さく|大きく)?/, ' '); }
   }
 
   // 9. 寸法（数値つき）。受け皿の話をしている節は受け皿へ。
+  rest = rest.replace(new RegExp(`(${DIMENSION_WORD}\\s*(?:を|は|が)?\\s*)半分`, 'g'), '$10.5倍'); // 「高さを半分に」
   const patterned = (pattern ?? main.surface.kind) !== 'none';
   const WORDS = [
     [/穴の?(?:直径|大きさ|径)/, () => (main.features.drain || drain ? [`${main.id}.features.drain.diameter`] : [])],
@@ -263,10 +276,55 @@ export function planFromPrompt(prompt, current, archetypes) {
     [/ねじれ|ひねり|ツイスト/, (p) => [patterned ? `${p}.surface.twist` : `${p}.form.twist`]],
     [/傾き|傾斜/, (p) => [`${p}.form.leanX`]],
   ];
-  const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], model.parts.find((part) => part.id === path.split('.')[0]));
+  // 受け皿は、この指示の中で追加・削除されることがある。寸法の対象と基準値は「この指示を反映した後」の部品から決める
+  // （追加前の一覧だけを見ると、「受け皿を追加、受け皿の高さを 20mm に」が本体の高さを変えてしまう）。
+  const partChange = changes.findLast((change) => change.op === 'part' && change.role === 'saucer');
+  const saucerAfter = partChange ? (partChange.enabled ? saucer() ?? defaultPart('saucer') : null) : saucer();
+  const partAt = (id) => (saucerAfter && id === saucerAfter.id ? saucerAfter : model.parts.find((part) => part.id === id));
+  const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], partAt(path.split('.')[0]));
   for (const clause of rest.split(CLAUSE_BREAK)) {
-    const target = /受け皿|ソーサー/.test(clause) && saucer() ? 'saucer' : main.id;
+    const aboutSaucer = /受け皿|ソーサー/.test(clause);
+    // 受け皿が無い（この指示で削除する）のに「受け皿の高さ」などと指定された節は、本体へ回さずに適用しない。
+    if (aboutSaucer && !saucerAfter && /(?:受け皿|ソーサー)の/.test(clause)) {
+      assumptions.push('受け皿が無いため、受け皿への寸法の指定は適用していません。');
+      continue;
+    }
+    const target = aboutSaucer && saucerAfter ? saucerAfter.id : main.id;
     let remaining = clause;
+    // 加工の名前がついた寸法（「持ち手の幅」「仕切りの厚さ」）は、その加工の項目へ。対応する項目が無ければ、
+    // 本体の寸法としては扱わずに、指定できる項目を伝える（「持ち手の幅を 40mm」で本体の幅が 40mm になってはいけない）。
+    const unknown = new RegExp(`(${UNKNOWN_TARGETS})の\\s*(${DIMENSION_WORD}|長さ|大きさ)\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*${NUMBER}\\s*(?:ほど|くらい|ぐらい|だけ)?\\s*(?:${UP}|${DOWN})?`);
+    for (let m = unknown.exec(remaining); m; m = unknown.exec(remaining)) {
+      remaining = remaining.replace(unknown, ' ');
+      assumptions.push(`「${m[1]}」は寸法を指定できる部位ではないため、${m[1]}の${m[2]}の指定は適用していません。本体の寸法は変えていません。`);
+    }
+    for (const [kind, names, fields] of FEATURE_DIMENSIONS) {
+      const re = new RegExp(`(?:${names})の?\\s*(${DIMENSION_WORD}|長さ|大きさ)\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*${NUMBER}\\s*(?:ほど|くらい|ぐらい|だけ)?\\s*(${UP}|${DOWN})?`);
+      for (let m = re.exec(remaining); m; m = re.exec(remaining)) {
+        remaining = remaining.replace(re, ' ');
+        const label = FEATURES[kind].label;
+        const state = changes.findLast((change) => change.op === 'feature' && change.kind === kind);
+        const present = state ? state.enabled : Boolean(main.features[kind]);
+        const field = fields.find(([words]) => words.test(m[1]));
+        const allowed = fields.map(([, , name]) => name).join('・');
+        if (!present) { assumptions.push(`${label}が無いため、${label}への寸法の指定は適用していません。`); continue; }
+        if (!field) { assumptions.push(`${label}の「${m[1]}」は指定できません（指定できるのは ${allowed}）。本体の寸法は変えていません。`); continue; }
+        const [, key, name, unit] = field;
+        const path = `${main.id}.features.${kind}.${key}`;
+        const before = main.features[kind]?.[key] ?? FEATURES[kind].defaults[key];
+        const amount = Number(m[2]);
+        const percent = /%|％|パーセント/.test(m[3] ?? '');
+        const direction = m[4] ? (new RegExp(UP).test(m[4]) ? 1 : -1) : 0;
+        if (unit === 'ratio') {
+          // 割合で持つ項目（仕切りの高さ = 内側の深さに対する割合）。mm では受けない（深さが変わると意味が変わるため）。
+          if (!percent && m[3] !== '倍') { assumptions.push(`${label}の${name}は、内側の深さに対する割合（30〜100%）で指定します。mm での指定は適用していません。`); continue; }
+          set(path, round(m[3] === '倍' ? before * amount : direction ? before * (1 + direction * amount / 100) : amount / 100));
+          continue;
+        }
+        const value = m[3] === '倍' ? before * amount : percent ? before * (1 + (direction || 1) * amount / 100) : direction ? before + direction * toMm(amount, m[3]) : toMm(amount, m[3]);
+        set(path, unit === 'count' ? Math.round(value) : round(value));
+      }
+    }
     for (const [word, resolve] of WORDS) {
       const re = new RegExp(`(?:${word.source})\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*${NUMBER}\\s*(?:ほど|くらい|ぐらい|だけ)?\\s*(${UP}|${DOWN})?`);
       const m = re.exec(remaining);
@@ -277,7 +335,8 @@ export function planFromPrompt(prompt, current, archetypes) {
       for (const path of resolve(target)) {
         const before = valueAt(path);
         if (typeof before !== 'number') continue;
-        const value = percent ? before * (1 + (direction || 1) * Number(m[1]) / 100) : direction ? before + direction * toMm(Number(m[1]), m[2]) : toMm(Number(m[1]), m[2]);
+        const value = m[2] === '倍' ? before * Number(m[1])
+          : percent ? before * (1 + (direction || 1) * Number(m[1]) / 100) : direction ? before + direction * toMm(Number(m[1]), m[2]) : toMm(Number(m[1]), m[2]);
         set(path, round(value));
       }
     }

@@ -52,6 +52,9 @@ const server = {
   // AI 呼び出しはサーバー側のタイムアウト × 再試行より長く待つ。
   // image は省略可: { mediaType, data(base64) }。端末内で縮小した参考画像。cancel は待機の中断用。
   generate: (prompt, spec, cancel, image = null) => request('POST', '/api/generate', image ? { prompt, spec, image } : { prompt, spec }, 180000, cancel),
+  // 生成方式の提案（読むだけ。費用なし・外部へ送らない）。生成の実行（/api/gen/jobs）はここには置かない。
+  genProviders: () => request('GET', '/api/gen/providers', undefined, 10000),
+  genPlan: ({ prompt, hasImage }, cancel) => request('POST', '/api/gen/plan', { prompt, hasImage: hasImage === true }, 10000, cancel),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

@@ -175,10 +175,43 @@
     <button class="row-button" id="toggle-technical" type="button" aria-pressed="false"><span><b>技術表示</b><small>造形範囲の方眼を表示</small></span><span class="row-state" id="technical-state">オフ</span></button>
   </div>
   <div class="rows">
+    <button class="row-button" id="menu-gen" type="button" aria-haspopup="dialog"><span><b>生成方式の提案</b><small>この指示に合う作り方を確かめます</small></span></button>
+  </div>
+  <div class="rows">
     <button class="row-button" id="menu-rename" type="button">名前を変更</button>
     <button class="row-button" id="menu-new" type="button">新しい作品</button>
   </div>
   <p class="fine" id="ai-detail"></p>
+</dialog>
+
+<!-- 生成方式の提案: この指示をどの方式で作るかを確かめるだけ（費用なし・外部へ送らない）。生成の実行は含まない。 -->
+<dialog class="sheet" id="gen" aria-labelledby="gen-title" data-state="empty">
+  <header class="sheet-head">
+    <div><p class="label">Method</p><h2 id="gen-title" tabindex="-1">生成方式</h2></div>
+    <button class="icon-button" id="close-gen" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
+  <p class="sheet-target" id="gen-target" hidden></p>
+  <div class="gen-decision" id="gen-decision">
+    <p class="gen-degraded" id="gen-degraded" hidden></p>
+    <p class="gen-method" id="gen-method" hidden><b id="gen-method-name"></b><span class="badge mock" id="gen-method-mock" hidden>模擬</span></p>
+    <p class="gen-desc" id="gen-desc"></p>
+  </div>
+  <section class="gen-section" id="gen-reasons-box" hidden>
+    <h3>理由</h3>
+    <ul id="gen-reasons"></ul>
+  </section>
+  <button class="quiet wide" id="gen-alt" type="button" hidden></button>
+  <p class="fine" id="gen-cost" hidden></p>
+  <section class="gen-section" id="gen-offers" hidden>
+    <h3>有料の方式</h3>
+    <ul class="gen-list" id="gen-offer-list"></ul>
+  </section>
+  <details class="gen-methods" id="gen-methods" hidden>
+    <summary>方式の一覧と利用可否</summary>
+    <ul class="gen-list" id="gen-method-list"></ul>
+  </details>
+  <p class="sheet-result" id="gen-status" role="status" hidden></p>
+  <p class="fine" id="gen-foot" hidden></p>
 </dialog>
 
 <!-- コレクションは独立した画面として開く（編集画面と並べない）。 -->

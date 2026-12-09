@@ -31,7 +31,7 @@ export const SHELL_LIMITS = Object.freeze({
   work: 40_000_000,
 });
 /** 面の外積の長さ（面積の 2 倍）がこれ未満の三角形を、面積ゼロの面とみなす。書き出す精度での検算（checkStoredPrecision）も同じ値。 */
-const DEGENERATE_CROSS = 1e-12;
+export const DEGENERATE_CROSS = 1e-12;
 const LEAF = 8; // 木の葉に入れる面の数
 const TREE_MIN_FACES = 256; // これより面の少ないシェルは、木を作らずに全部の面で計算する
 const TREE_MIN_QUERIES = 16; // 内外を問い合わせるシェルがこれより少なければ、木を作らない

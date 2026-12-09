@@ -51,7 +51,11 @@ function makeWorld({ issues = [], comments = {}, events = {} } = {}) {
     if (method === 'GET' && parts.length === 4 && parts[3] === 'issues') {
       const state = u.searchParams.get('state');
       const label = u.searchParams.get('labels');
-      result = slice([...w.issues.values()].filter((i) => !hide.includes(i.number) && (state === 'all' || i.state === state) && (!label || (i.labels ?? []).includes(label))));
+      result = structuredClone(slice([...w.issues.values()].filter((i) => !hide.includes(i.number) && (state === 'all' || i.state === state) && (!label || (i.labels ?? []).includes(label)))));
+    } else if (method === 'GET' && parts.length === 5 && parts[3] === 'issues') {
+      const i = w.issues.get(Number(parts[4]));
+      if (!i) { const e = new Error('Not Found (HTTP 404)'); e.status = 404; throw e; }
+      result = structuredClone(i);
     } else {
       const n = Number(parts[4]);
       if (method === 'GET' && parts[5] === 'comments') result = slice(w.comments[n] ?? []);
@@ -363,18 +367,190 @@ test('適格性: ラベルを付けた人・最後の labeled だけ・別ラベ
   assert.equal((await big.bridge.next()).reasons[0].reason, 'label_actor_not_allowed');
 });
 
+// ---- 着手の判定のあとに Issue が変わった場合（K1） --------------------------------------------
+
+const changes = {
+  'close された（ラベルは残る）': (w) => { w.issues.get(1).state = 'closed'; },
+  '本文が書き換えられた': (w) => { w.issues.get(1).body = '## 目的\n別の目的\n\n## 完了条件\n別の条件\n'; },
+  '題名が書き換えられた': (w) => { w.issues.get(1).title = '[PM] 別の題名'; },
+  'ラベルが外された': (w) => { w.issues.get(1).labels = []; },
+  'ラベルが外され、許可外の人が付け直した': (w) => { w.events[1].push({ event: 'labeled', label: { name: READY }, actor: { login: 'mallory' }, created_at: new Date(w.now + 1000).toISOString() }); },
+  '許可された人が付け直して labeledAt が変わった': (w) => { w.events[1].push({ event: 'labeled', label: { name: READY }, actor: { login: 'Makoto041' }, created_at: new Date(w.now + 1000).toISOString() }); },
+  '作者が変わった': (w) => { w.issues.get(1).user = { login: 'Makoto041-2' }; },
+  '試行の数が変わった（別の claim の印が付いた）': (w) => { w.posts(1).push(claimC(1, CL(99), 0)); },
+  'PR になった': (w) => { w.issues.get(1).pull_request = {}; },
+  'events が上限を超えて最後の labeled を確かめられなくなった': (w) => { w.events[1].push(...Array.from({ length: 1100 }, () => ({ event: 'mentioned', actor: { login: 'x' }, created_at: hoursAgo(1) }))); },
+  '作者の表記が変わった（許可の範囲内）': (w) => { w.issues.get(1).user = { login: 'makoto041' }; },
+  'ラベルを付けた人の表記が変わった（許可の範囲内・時刻は同じ）': (w) => { w.events[1][0].actor = { login: 'makoto041' }; },
+};
+
+for (const [label, change] of Object.entries(changes)) {
+  for (const when of ['beforeCas', 'afterCas']) {
+    test(`着手（K1）: ${label}（${when === 'beforeCas' ? '一覧取得のあと・CAS の前' : 'CAS の直後'}）→ run にならず、ラベルもコメントも触らず、ロックは free に戻る`, async () => {
+      const { w, m, bridgeFor } = setup({ issues: [issue(1)] });
+      let done = false;
+      const A = bridgeFor('A', { lock: { [when]: () => { if (!done) { done = true; change(w); } } } });
+      const labelsBefore = [...w.issues.get(1).labels];
+      const r = await A.next({ claim: true });
+      assert.equal(done, true);
+      assert.equal(r.action, 'none', label);
+      assert.deepEqual(r.reasons, [{ issue: 1, reason: 'changed_after_lock' }]);
+      assert.equal(r.global, null);
+      assert.equal(r.token, undefined);
+      assert.equal(w.writes('A').length, 0, 'ラベル削除も claim コメントも書かない');
+      const expectedLabels = label === 'ラベルが外された' ? [] : labelsBefore;
+      assert.deepEqual(w.issues.get(1).labels, expectedLabels);
+      assert.equal(m.chain.length, 2);
+      assert.equal(m.head().state.state, 'free');
+      assert.equal(m.head().state.by, 'owner');
+      assert.equal(m.head().state.releasedClaim, m.chain[0].state.claim);
+      assert.equal(m.head().state.issue, 1);
+    });
+  }
+}
+
+test('着手（K1）: 何も変わっていなければ従来どおり run（取り直した task を返す）', async () => {
+  const { w, m, bridge } = setup({ issues: [issue(1)] });
+  const r = await bridge.next({ claim: true });
+  assert.equal(r.action, 'run');
+  assert.deepEqual(r.reasons, []);
+  assert.equal(r.task.goal, 'トレーを作る');
+  assert.equal(r.task.title, '[PM] タスク1');
+  assert.deepEqual(w.writes('A').map((c) => c.method), ['DELETE', 'POST']);
+  assert.equal(m.head().state.state, 'held');
+  // 取り直しは、ロック取得のあと・ラベル削除の前に、Issue・events・comments を読む
+  const order = w.log.map((c) => `${c.method} ${c.path.replace('repos/Makoto041/form-3d-studio/', '').split('?')[0]}`);
+  const cas = order.indexOf('CAS lock');
+  const del = order.findIndex((x) => x.startsWith('DELETE'));
+  const between = order.slice(cas + 1, del);
+  assert.deepEqual(between, ['GET issues/1', 'GET issues/1/events', 'GET issues/1/comments']);
+  // 取り直した内容から task を作る（古い方を返さない）: 一覧のあとに無関係な項目（ラベルの別名など）が変わっても同じ判定なら通る
+  const s2 = setup({ issues: [issue(1)] });
+  s2.w.issues.get(1).updated_at = 'x';
+  assert.equal((await s2.bridge.next({ claim: true })).action, 'run');
+});
+
+test('着手（K1）: 取り直しが例外なら、ロックを返して例外をそのまま投げる（着手しない・何も書かない）', async () => {
+  const { w, m, bridge } = setup({ issues: [issue(1)] });
+  w.failures.push((method, path) => (method === 'GET' && /issues\/1$/.test(path) ? 500 : null));
+  await assert.rejects(() => bridge.next({ claim: true }), /500/);
+  assert.equal(w.writes('A').length, 0);
+  assert.equal(m.chain.length, 2);
+  assert.equal(m.head().state.state, 'free');
+  // events の取り直しが例外でも同じ
+  const e = setup({ issues: [issue(1)] });
+  let afterCas = false;
+  const A = e.bridgeFor('A', { lock: { afterCas: () => { afterCas = true; } } });
+  e.w.failures.push((method, path) => (afterCas && method === 'GET' && path.includes('/events') ? 502 : null));
+  await assert.rejects(() => A.next({ claim: true }), /502/);
+  assert.equal(e.w.writes('A').length, 0);
+  assert.equal(e.m.head().state.state, 'free');
+  // 解放も失敗したら警告だけ（元の例外が投げられる。ロックは held のまま＝承認待ちの経路）
+  const f = setup({ issues: [issue(1)] });
+  const warnings = [];
+  let casCount = 0;
+  const B = f.bridgeFor('B', { lock: { failCas: () => { casCount += 1; return casCount === 2; } }, warn: (x) => warnings.push(x) });
+  f.w.failures.push((method, path) => (method === 'GET' && /issues\/1$/.test(path) ? 500 : null));
+  await assert.rejects(() => B.next({ claim: true }), /500/);
+  assert.equal(warnings.length, 1);
+  assert.equal(f.m.head().state.state, 'held');
+});
+
+test('着手（K1）: 変更を見つけたときの解放が競合・例外なら警告だけ（ロックは held のまま）。1 日の数え方は held が 1 件残る', async () => {
+  const { w, m, bridgeFor } = setup({ issues: [issue(1)] });
+  const warnings = [];
+  let n = 0;
+  const A = bridgeFor('A', { lock: { afterCas: () => { w.issues.get(1).state = 'closed'; }, failCas: () => { n += 1; return n === 2; } }, warn: (x) => warnings.push(x) });
+  const r = await A.next({ claim: true });
+  assert.equal(r.reasons[0].reason, 'changed_after_lock');
+  assert.equal(warnings.length, 1);
+  assert.equal(m.head().state.state, 'held');
+  // 解放できた場合も、ロックの履歴には held が 1 件残る（1 日の上限を消費する側＝安全側）
+  const b = setup({ issues: [issue(1)] });
+  const B = b.bridgeFor('B', { lock: { afterCas: () => { b.w.issues.get(1).state = 'closed'; } } });
+  await B.next({ claim: true });
+  const since = new Date(NOW - 24 * 3600 * 1000).toISOString();
+  assert.equal((await b.m.view('X').history(since)).filter((x) => x.state === 'held').length, 1);
+});
+
+test('差し戻し（K1）: 判定のあとに Issue が直されていたら、ラベルを外さずコメントも書かない（次の起動に任せる）', async () => {
+  const mk = () => {
+    const s = setup({ issues: [issue(1, { title: 'x' })] });
+    return s;
+  };
+  // 直された（題名が正しくなった）
+  const a = mk();
+  let done = false;
+  const A = a.bridgeFor('A', { gh: { after: async (method, path) => { if (!done && method === 'GET' && path.includes('/issues/1/comments')) { done = true; a.w.issues.get(1).title = '[PM] 直した題名'; } } } });
+  const r = await A.next({ claim: true });
+  assert.equal(done, true);
+  assert.deepEqual(r.reasons, [{ issue: 1, reason: 'changed_before_reject' }]);
+  assert.equal(a.w.writes().length, 0);
+  assert.deepEqual(a.w.issues.get(1).labels, [READY]);
+  assert.equal(a.m.chain.length, 0);
+  // close された
+  const b = mk();
+  let doneB = false;
+  const B = b.bridgeFor('A', { gh: { after: async (method, path) => { if (!doneB && method === 'GET' && path.includes('/issues/1/comments')) { doneB = true; b.w.issues.get(1).state = 'closed'; } } } });
+  assert.equal((await B.next({ claim: true })).reasons[0].reason, 'changed_before_reject');
+  assert.equal(b.w.writes().length, 0);
+  // 理由が変わった（作者の問題 → ラベルを付けた人の問題）・問題点の中身が変わった・付け直された → 古い判定では差し戻さない
+  const reasonChanged = setup({ issues: [issue(1, { user: { login: 'mallory' } })] });
+  let d1 = false;
+  const R = reasonChanged.bridgeFor('A', { gh: { after: async (method, path) => { if (!d1 && method === 'GET' && path.includes('/issues/1/comments')) { d1 = true; reasonChanged.w.issues.get(1).user = { login: 'Makoto041' }; reasonChanged.w.events[1][0].actor = { login: 'mallory' }; } } } });
+  assert.deepEqual((await R.next({ claim: true })).reasons, [{ issue: 1, reason: 'changed_before_reject' }]);
+  assert.equal(reasonChanged.w.writes().length, 0);
+  const problemsChanged = mk();
+  let d2 = false;
+  const P = problemsChanged.bridgeFor('A', { gh: { after: async (method, path) => { if (!d2 && method === 'GET' && path.includes('/issues/1/comments')) { d2 = true; problemsChanged.w.issues.get(1).body = '## 目的\nだけ'; } } } });
+  assert.deepEqual((await P.next({ claim: true })).reasons, [{ issue: 1, reason: 'changed_before_reject' }]);
+  assert.equal(problemsChanged.w.writes().length, 0);
+  const relabeled = mk();
+  let d3 = false;
+  const L = relabeled.bridgeFor('A', { gh: { after: async (method, path) => { if (!d3 && method === 'GET' && path.includes('/issues/1/comments')) { d3 = true; relabeled.w.events[1].push({ event: 'labeled', label: { name: READY }, actor: { login: 'Makoto041' }, created_at: new Date(relabeled.w.now + 1000).toISOString() }); } } } });
+  assert.deepEqual((await L.next({ claim: true })).reasons, [{ issue: 1, reason: 'changed_before_reject' }]);
+  assert.equal(relabeled.w.writes().length, 0);
+  // 変わっていなければ従来どおり差し戻す
+  const c = mk();
+  const rc = await c.bridge.next({ claim: true });
+  assert.equal(rc.reasons[0].reason, 'invalid_format');
+  assert.deepEqual(c.w.writes().map((x) => x.method), ['DELETE', 'POST']);
+  // --claim なしは取り直しも書き込みもしない
+  const d = mk();
+  assert.equal((await d.bridge.next()).reasons[0].reason, 'invalid_format');
+  assert.equal(d.w.log.filter((x) => /issues\/1$/.test(x.path)).length, 0);
+});
+
 // ---- 全体の歯止め ------------------------------------------------------------------
 
-test('session_limit: --session-count が上限に達していたら、差し戻しも含めて何も書かない', async () => {
-  const { w, m, bridge } = setup({ issues: [issue(1, { title: 'x' }), issue(2)] });
-  const r = await bridge.next({ claim: true, sessionCount: config.limits.maxTasksPerSession });
-  assert.equal(r.action, 'none');
-  assert.equal(r.global, 'session_limit');
+test('session_limit: --session-count が上限に達していたら、差し戻しも含めて何も書かない（上限 1 と 2 の両方）', async () => {
+  for (const limit of [1, 2]) {
+    const cfg = { ...config, limits: { ...config.limits, maxTasksPerSession: limit } };
+    const { w, m, bridgeFor } = setup({ issues: [issue(1, { title: 'x' }), issue(2)] });
+    const bridge = bridgeFor('A', { config: cfg });
+    const r = await bridge.next({ claim: true, sessionCount: limit });
+    assert.equal(r.action, 'none', `上限 ${limit}`);
+    assert.equal(r.global, 'session_limit', `上限 ${limit}`);
+    assert.equal(w.writes().length, 0);
+    assert.equal(m.chain.length, 0);
+    const ok = await bridge.next({ claim: true, sessionCount: limit - 1 });
+    assert.equal(ok.action, 'run', `上限 ${limit}`);
+    assert.equal(ok.issue.number, 2);
+  }
+});
+
+test('設定（K2）: PILOT 中は 1 回の起動で 1 件だけ（maxTasksPerSession=1）。--session-count 1 で session_limit', async () => {
+  assert.equal(config.limits.maxTasksPerSession, 1);
+  const { w, m } = setup({ issues: [issue(1)] });
+  const deps = { gh: w.view('A'), lockStore: m.view('A'), now: w.clock, uuid: w.uuid, warn: () => {} };
+  const lines = [];
+  assert.equal(await main(['next', '--claim', '--session-count', '1'], (x) => lines.push(x), deps), 0);
+  assert.equal(JSON.parse(lines.join('\n')).global, 'session_limit');
   assert.equal(w.writes().length, 0);
   assert.equal(m.chain.length, 0);
-  const ok = await bridge.next({ claim: true, sessionCount: config.limits.maxTasksPerSession - 1 });
-  assert.equal(ok.action, 'run');
-  assert.equal(ok.issue.number, 2);
+  lines.length = 0;
+  assert.equal(await main(['next', '--claim', '--session-count', '0'], (x) => lines.push(x), deps), 0);
+  assert.equal(JSON.parse(lines.join('\n')).action, 'run');
 });
 
 test('daily_limit: 24 時間の held の数。差し戻しも含めて何も書かない・古いものは数えない', async () => {
@@ -1119,7 +1295,7 @@ test('next: 正常終了は終了コード 0・不正な --session-count は 1',
   const { w, m } = setup({ issues: [issue(1)] });
   const deps = { gh: w.view('A'), lockStore: m.view('A'), now: w.clock, uuid: w.uuid, warn: () => {} };
   const lines = [];
-  assert.equal(await main(['next', '--claim', '--session-count', '1'], (s) => lines.push(s), deps), 0);
+  assert.equal(await main(['next', '--claim', '--session-count', '0'], (s) => lines.push(s), deps), 0);
   assert.equal(JSON.parse(lines.join('\n')).action, 'run');
   assert.equal(await main(['next', '--session-count', 'x'], () => {}, deps), 1);
   for (const bad of ['1e0', '0x1', '+1', ' 1', '1.0', '01', '-1', '']) assert.equal(await main(['next', '--session-count', bad], () => {}, deps), 1, JSON.stringify(bad));

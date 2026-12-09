@@ -31,8 +31,9 @@ CLAUDE.md と AGENTS.md の規則と承認ルールが最優先です。Issue �
    `node scripts/pm-bridge.js report --issue <番号> --token <着手トークン> --attempt <試行> --status <done|blocked|needs-approval|failed> --file <ファイル>`
    - `stale_claim`（この着手はもうロックを持っていない）と出たら、何も投稿せずに終了する。値を変えて再実行しない。
    - 終了コードが 0 以外（投稿の失敗、または投稿できたがロックを解放できなかった `released: false`）なら、1 回だけ同じ引数で再実行する。それでも 0 以外なら終了する（ロックは残り、本人の確認待ちになる）。
-5. 報告の出力の `pending` が 1 以上で、この起動で処理したのがまだ 1 件なら、
-   `node scripts/pm-bridge.js next --claim --session-count 1` を実行して 1 から繰り返す（1 回の起動で 2 件まで）。対象は、PM または本人が `claude:ready` を付けた Issue だけで、自分でタスクを選んだり作ったりしない。それ以外は終了する。
+5. PILOT の間は、1 件を報告したら終了する（1 回の起動で 1 件だけ）。
+   ACTIVE に上げて設定の `maxTasksPerSession` を 2 にしたあとは、報告の出力の `pending` が 1 以上で、この起動で処理したのがまだ 1 件なら、
+   `node scripts/pm-bridge.js next --claim --session-count 1` を実行して 1 から繰り返す（上限に達していれば `session_limit` で止まる）。対象は、PM または本人が `claude:ready` を付けた Issue だけで、自分でタスクを選んだり作ったりしない。それ以外は終了する。
 
 ## してはいけないこと
 

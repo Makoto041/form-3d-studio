@@ -75,7 +75,11 @@ A が期待どおりに動かない場合（8 章の不明点）は B に切り�
 3. 題名が `[PM] ` で始まり、本文が 3 章の形式を満たす
 4. その Issue の試行が 2 回未満（`maxAttemptsPerIssue`）
 5. 共通ロックが空いている（Issue をまたいで同時に 1 件）
-6. 直近 24 時間の着手が 5 件未満（`maxClaimsPerDay`）。1 回の起動で処理するのは 2 件まで（`maxTasksPerSession`）
+6. 直近 24 時間の着手が 5 件未満（`maxClaimsPerDay`）。1 回の起動で処理するのは 1 件だけ（`maxTasksPerSession`。PILOT の間の値。ACTIVE に上げるときに 2 へ変えるのは別の変更）
+
+**判定はロックを取ったあとにもう一度行う。** 一覧を読んでからロックを取るまでの間に、Issue が閉じられた・題名や本文が変わった・ラベルが外された／付け直された場合は、実行せずにロックを戻して終わる（`changed_after_lock`。ラベルもコメントも触らない。次の起動が改めて判定する）。
+差し戻し（形式の不備など）も同じで、差し戻す前に読み直し、直されていたら何もしない（`changed_before_reject`）。
+承認と取り消しが効くのは、この読み直しまでである。読み直しのあと、ラベルを外して着手のコメントを書くまでの短い間の変更は拾えない（GitHub の API をまたぐ操作を 1 つにまとめる手段が無い）。着手のあとに止めたいときは、Scheduled Task の実行を止める。
 
 ### 共通ロック
 
@@ -177,8 +181,8 @@ GitHub のルールセットなどによるこのブランチの保護は使わ�
 
 作業中に別の Issue へ `claude:ready` が付くと、そのとき起動したセッションは「作業中」で何もせず終わる。取りこぼさないために:
 
-- 報告のあと、受付待ちが残っていれば、同じセッションが続けてもう 1 件だけ処理する。
-- それでも残ったものは、次の起動で古い順に処理される。次の起動は、どれかの Issue へのラベル付けか、定期の起動（7 章の手順 4 で同じタスクに Schedule のトリガーを足す。1 日 1〜2 回）。
+- PILOT の間は、1 回の起動で処理するのは 1 件だけ。残ったものは、次の起動で古い順に処理される。（ACTIVE に上げて `maxTasksPerSession` を 2 にすると、報告のあと同じセッションが続けてもう 1 件だけ処理する。）
+- 次の起動は、どれかの Issue へのラベル付けか、定期の起動（7 章の手順 4 で同じタスクに Schedule のトリガーを足す。1 日 1〜2 回）。
 - 作業中の Issue を閉じても、ロックは外れない（報告か、本人の管理コマンドで外れる）。
 
 ## 5. 完了報告の形式（Claude Code が書く）
@@ -249,7 +253,7 @@ ChatGPT は既存の GitHub 接続（本人のアカウントとして Issue の
 | 1 | GitHub | この仕組みを入れた PR を main にマージする | 起動したセッションは main を取得する。main に `scripts/pm-bridge.js` と `docs/pm-bridge/runbook.md` が無いと動かない |
 | 2 | claude.ai/settings/usage | usage credits（extra usage）が**無効**であることを確かめる | 無効なら、枠を使い切ったとき実行は拒否され、課金されない（公式の記述からの読み取り） |
 | 3 | github.com/apps/claude | Claude GitHub App がこのリポジトリに入っていることを確かめる | webhook の配信に必要 |
-| 4 | claude.ai/code/routines | New scheduled task → Set up manually。Repository: このリポジトリ。Trigger: **GitHub event** → Issue の **labeled** だけ（opened・unlabeled・edited などは選ばない）。プロンプトは `docs/pm-bridge/runbook.md` の「保存するプロンプト」をそのまま貼る | コネクタは全部外す（既定で全部付く）。環境は Default（Limited ネットワーク）のまま。絞り込みの項目が出る場合は、ラベル名 `claude:ready` を指定する。取りこぼしの回収用に、同じタスクへ **Schedule** のトリガー（1 日 1〜2 回）を足す。できれば Scheduled Task 専用のクラウド環境を作り、環境変数 `PM_BRIDGE_AUTOMATION=1` を設定する（ロックの解除をその環境で拒否するため。秘密情報ではない） |
+| 4 | claude.ai/code/routines | New scheduled task → Set up manually。Repository: このリポジトリ。Trigger: **GitHub event** → Issue の **labeled** だけ（opened・unlabeled・edited などは選ばない）。プロンプトは `docs/pm-bridge/runbook.md` の「保存するプロンプト」をそのまま貼る | コネクタは全部外す（既定で全部付く）。環境は Default（Limited ネットワーク）のまま。絞り込みの項目が出る場合は、ラベル名 `claude:ready` を指定する。取りこぼしの回収用の **Schedule** のトリガー（1 日 1〜2 回）は、PILOT では足さず、ACTIVE に上げるときに同じタスクへ足す。できれば Scheduled Task 専用のクラウド環境を作り、環境変数 `PM_BRIDGE_AUTOMATION=1` を設定する（ロックの解除をその環境で拒否するため。秘密情報ではない） |
 | 5 | ChatGPT | PM 用の指示（`docs/pm-bridge/chatgpt-pm.md`）をプロジェクトの指示に貼る | |
 
 ラベル `claude:ready` はリポジトリに作成済み。ロックのブランチ `claude/pm-bridge-lock` は、レビュー合格後に開発セッションが `pm-bridge-admin.js init --confirm --confirm-stopped` で作る（空きの状態）。
@@ -258,7 +262,10 @@ ChatGPT は既存の GitHub 接続（本人のアカウントとして Issue の
 
 ### 疎通確認（初回設定のあと）
 
-1. ChatGPT から、害のない小さな Issue を作る（例: 目的「連携の疎通確認」、範囲「docs/pm-bridge.md の 8 章の最初の項目に確認日を書く」、完了条件「npm test が通る。Draft PR が作られ、この Issue に報告が付く」）。
+PILOT の疎通確認は 1 件だけで行う。始める前に、`claude:ready` の付いた Issue が 0 件であることを確かめる。定期の起動（Schedule のトリガー）は PILOT では足さず、ACTIVE に上げるときに足す。
+連携の文書・スクリプト（`docs/pm-bridge*`、`scripts/pm-bridge*` など）は自動起動のセッションが変更できない範囲なので（runbook）、疎通確認のタスクの対象にしない。
+
+1. ChatGPT から、害のない小さな Issue を作る（例: 目的「連携の疎通確認」、範囲「新しいファイル docs/pilot-smoke.md を 1 つ作り、確認日と Issue 番号を 1 行書く。ほかのファイルは変えない」、完了条件「npm test が通る。Draft PR が作られ、この Issue に報告が付く」）。
 2. ChatGPT からラベル `claude:ready` を付ける。
 3. 数分以内に、Issue からラベルが外れ、着手のコメント（`kind=claim`）が付くことを見る。
 4. Draft PR と報告のコメント（`kind=result`）が付くことを見る。ChatGPT に報告を読ませる。

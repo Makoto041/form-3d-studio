@@ -8,7 +8,7 @@
     "maxAttemptsPerIssue": 2,
     "maxClaimsPerDay": 5,
     "maxRejectsPerDay": 10,
-    "maxTasksPerSession": 2,
+    "maxTasksPerSession": 1,
     "staleClaimHours": 6,
     "claimGraceMinutes": 10
   }

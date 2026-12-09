@@ -163,6 +163,7 @@ export function decide(issue, comments, labelEvents, config, { eventsTruncated =
     attempt: claims + 1,
     task: reason ? null : parsed.task,
     labeledAt: Date.parse(labeled?.created_at),
+    labeledBy: String(labeled?.actor?.login ?? ''),
   };
 }
 
@@ -398,24 +399,62 @@ export function createBridge({ gh = createGh(), now = () => Date.now(), config =
       const cs = await comments(issue.number);
       const d = decide(issue, cs, events.items, config, { eventsTruncated: events.truncated });
       if (d.reason) {
+        // 差し戻しは、判定のあとに Issue が直されていないことを取り直して確かめてから行う（変わっていたら次の起動に任せる）
+        if (claim) {
+          const fresh = await snapshot(issue.number);
+          const d2 = decideFresh(fresh);
+          if (!isOpenReady(fresh.issue) || d2.reason !== d.reason || JSON.stringify(d2.problems) !== JSON.stringify(d.problems) || !Object.is(d2.labeledAt, d.labeledAt)) {
+            reasons.push({ issue: issue.number, reason: 'changed_before_reject' });
+            continue;
+          }
+          reasons.push({ issue: issue.number, reason: d.reason, ...(d.problems.length ? { problems: d.problems } : {}) });
+          await reject(fresh.issue, d2, fresh.cs);
+          continue;
+        }
         reasons.push({ issue: issue.number, reason: d.reason, ...(d.problems.length ? { problems: d.problems } : {}) });
-        if (claim) await reject(issue, d, cs);
         continue;
       }
       const ref = { number: issue.number, title: issue.title, url: issue.html_url };
       if (!claim) return { action: 'would_run', claimed: false, issue: ref, attempt: d.attempt, task: d.task, reasons, global: null };
-      return acquire(ref, d, parent, reasons);
+      return acquire(issue, ref, d, parent, reasons);
     }
     return { action: 'none', reasons, global: null };
   }
 
-  // ④ ロックを取り、⑤ ラベルを外し、⑥ claim を書き、⑦ 数えられることを確かめる。
-  async function acquire(ref, d, parent, reasons) {
+  // Issue を個別に取り直し、events と comments も読み直す（着手・差し戻しの判定のあとに変更されていないかの確認用）。
+  const snapshot = async (n) => {
+    const issue = await gh('GET', `repos/${repo}/issues/${n}`);
+    const events = await getAll(`repos/${repo}/issues/${n}/events`);
+    const cs = await comments(n);
+    return { issue, events, cs };
+  };
+  const decideFresh = (f) => decide(f.issue, f.cs, f.events.items, config, { eventsTruncated: f.events.truncated });
+  const hasReadyLabel = (i) => (i?.labels ?? []).some((l) => (typeof l === 'string' ? l : l?.name) === ready);
+  const isOpenReady = (i) => i?.state === 'open' && !i.pull_request && hasReadyLabel(i);
+
+  // ④ ロックを取り、⑤ 取り直して確かめ、⑥ ラベルを外し、⑦ claim を書き、⑧ 数えられることを確かめる。
+  async function acquire(listed, ref, d, parent, reasons) {
     const token = uuid();
     const claimId = claimOf(token);
     const state = { v: 1, state: 'held', issue: ref.number, attempt: d.attempt, claim: claimId, at: iso() };
     const got = await store.cas(parent, state);
     if (!got.ok) return { action: 'lost_race', reasons, global: null };
+    // ロックを取ったあと、ラベルを外す前に、判定に使った内容が今も同じかを取り直して確かめる（一覧取得から CAS までの間の close・編集・ラベルの付け直しを拾う）。
+    // 境界: ラベル削除・claim 投稿までの間にも窓は残る（API をまたぐ原子性は無い）。承認・取消が効くのは、ロック取得後の読み直しまで。
+    let fresh;
+    try { fresh = await snapshot(ref.number); } catch (e) {
+      await releaseQuietly(got.sha, state); // 何も書いていない。ロックを返して、例外をそのまま投げる（着手しない）
+      throw e;
+    }
+    const d2 = decideFresh(fresh);
+    const same = isOpenReady(fresh.issue) && !d2.reason
+      && fresh.issue.title === listed.title && fresh.issue.body === listed.body
+      && d2.attempt === d.attempt && fresh.issue.user?.login === listed.user?.login
+      && d2.labeledBy === d.labeledBy && Object.is(d2.labeledAt, d.labeledAt);
+    if (!same) {
+      await releaseQuietly(got.sha, state); // ラベルは外さない・コメントも書かない（次の起動が通常の判定と差し戻しを行う）
+      return { action: 'none', reasons: [...reasons, { issue: ref.number, reason: 'changed_after_lock' }], global: null };
+    }
     try { await unlabel(ref.number); } catch (e) {
       if (e.status !== 404) throw e; // ロックは held のまま（承認待ちの経路で人が解く）
       const r = await store.cas(got.sha, free(state, 'owner'));
@@ -430,7 +469,15 @@ export function createBridge({ gh = createGh(), now = () => Date.now(), config =
     }
     const seen = readMarkers(await comments(ref.number), config).some((m) => m.kind === 'claim' && m.claim === claimId);
     if (!seen) return { action: 'claim_failed', issue: ref.number, attempt: d.attempt, claim: claimId, reason: 'marker_not_counted' };
-    return { action: 'run', issue: ref, attempt: d.attempt, claim: claimId, token, task: d.task, reasons, global: null };
+    return { action: 'run', issue: ref, attempt: d.attempt, claim: claimId, token, task: d2.task, reasons, global: null };
+  }
+
+  // 取り直しで着手しないと決めたときの、自分のロックの解放。競合・例外は警告だけ（ロックは held のまま＝承認待ちの経路）。
+  async function releaseQuietly(sha, held) {
+    try {
+      const r = await store.cas(sha, free(held, 'owner'));
+      if (!r.ok) warn('ロックの解放が競合しました。ロックは held のままです。');
+    } catch (e) { warn(`ロックを解放できませんでした。ロックは held のままの可能性があります: ${e.message}`); }
   }
 
   // 不適格な Issue のラベルを外し、付け直しごとに 1 回だけ理由を書く（1 日の上限あり）。

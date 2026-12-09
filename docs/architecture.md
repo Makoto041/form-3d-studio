@@ -532,6 +532,17 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   元のメッシュの読み直しは含まない）。件数の上限を入れる前は、操作 16 件で最大 約 60 秒（独立レビューの実測）で、表示のたびに適用し直していた。
   サーバーはこの間ほかの要求を処理しない。**実際の生成モデルの出力（壊れ方が違う）では未計測**。
 
+### 21. 重い処理を隔離するワーカー（土台のみ。まだ既存の処理には使っていない）
+
+メッシュの検査・修復・書き出しは、いまリクエストのスレッドで同期に動き、重い入力ではサーバー全体が止まる（「既知の弱点」参照）。
+その対策の土台として、`worker_threads` で隔離して時間切れで止められる部品を、**配線せずに**独立して置いた。`server/app.js` と `server/gen/*` からは呼ばず、起動時にプールも作らない（配線は後続の PR）。
+
+- `shared/tasks.js`: 実行してよい処理の固定の一覧（名前 → 純粋な関数）。名前は一覧との照合だけで解決し、任意のコードやモジュールのパスは渡せない。ブラウザでも読める（Node の API を使わない）。
+- `server/tasks/worker.js` / `serve.js`: ワーカー側。`{id, task, input}` を受けて `{id, ok, result}` か `{id, ok:false, error}` を返す。エラーの文言は固定で、入力の中身を含めない。
+- `server/tasks/pool.js`: `createTaskPool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue })` → `run / close / stats`。時間切れは `terminate()` して `task_timeout`、ヒープ超過は `task_out_of_memory`、異常終了は `task_crashed`、待ち行列の超過は `task_busy`、`close()` 後は `task_closed`。壊れたワーカーは捨て、次の割り当てで補充する。ワーカーは `unref()` され、プロセスの終了を妨げない。
+- 設定は `FORM_TASK_WORKERS` / `FORM_TASK_TIMEOUT_MS` / `FORM_TASK_HEAP_MB` / `FORM_TASK_MAX_QUEUE`（`server/config.js` の `tasks`）。
+- 試験用に、ワーカーの入口を `createTaskPool` の `workerFile` で差し替えられる。設定・HTTP の入力からは届かない（試験で確認）。
+
 ## 既知の弱点
 
 - version 1 の実効肉厚は一次近似（面の傾きからの推定）。version 2 は表面の標本点からの実測だが、全面の厳密な最小値ではない。自己交差の独立した検査は未実装。

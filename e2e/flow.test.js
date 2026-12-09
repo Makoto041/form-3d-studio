@@ -164,7 +164,8 @@ test('iPhone 相当: 指示 → 生成 → 回転 → 修正 → 保存 → STL/
     // 会話がまだ無いときは「制作メモ」の中で例を見せ、始まったら消える
     assert.match(await page.locator('#note').innerText(), /どんな形/);
     // 何を言えばよいかの例へは、メモの横から 1 回で行ける
-    assert.equal(await page.locator('#note-action').innerText(), '指示の例を見る');
+    assert.equal(await page.locator('#note-action').innerText(), '例を見る'); // 狭い画面で切れないよう、見える文字は短く。読み上げには全文を渡す
+    assert.equal(await page.locator('#note-action').getAttribute('aria-label'), '指示の例を見る');
     await page.locator('#note-action').tap();
     assert.equal(await page.locator('.empty .link:visible').count(), 3);
     await page.locator('#close-notes').tap();
@@ -1142,6 +1143,301 @@ test('寸法の数値入力: 値を押して正確な数値を入れられ、範
   }
 });
 
+test('数値入力の是正: 範囲は入力中に見え、通らない値のまま「完了」を押すと閉じずに理由を示し、負の値は ± で入れられる', async () => {
+  const context = await browser.newContext({ ...iphone, viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 } });
+  try {
+    const { page, problems } = await openApp(context);
+    await openDetails(page, 'dims');
+    const before = (await formState(page)).spec.params;
+    // 入力できる範囲と刻みは、失敗する前から入力欄の下に見えている。負の値を取らない項目に ± は出さない
+    await page.locator('#o-height').tap();
+    assert.match(await page.locator('.value-range').innerText(), /範囲 50〜240 mm、1 mm 刻み/);
+    assert.equal(await page.locator('.value-input').getAttribute('aria-describedby'), 'r-height');
+    assert.equal(await page.locator('.sign').count(), 0);
+    // 範囲外の値を入れたまま「完了」: シートは閉じず、理由がその場に出る（値は変わらない）
+    await page.locator('.value-input').fill('999');
+    await page.locator('#close-details').tap();
+    assert.equal((await formState(page)).mode, 'details');
+    assert.equal(await page.locator('#dims-error').isVisible(), true);
+    assert.match(await page.locator('#dims-error').innerText(), /注意[\s\S]*999 mm は範囲外[\s\S]*元の値に戻しました/);
+    assert.equal((await formState(page)).spec.params.height, before.height);
+    assert.equal(await page.locator('.value-range').count(), 0); // 入力が終われば範囲の行は消える
+    // 通る値なら、「完了」1 回で適用して閉じる
+    await page.locator('#o-height').tap();
+    await page.locator('.value-input').fill('152');
+    await page.locator('#close-details').tap();
+    await settle(page);
+    assert.equal((await formState(page)).mode, 'studio');
+    assert.equal((await formState(page)).spec.params.height, 152);
+    // 開き直したとき、前の理由は残っていない
+    await openDetails(page, 'dims');
+    assert.equal(await page.locator('#dims-error').isVisible(), false);
+    // Enter で拒否された理由も、閉じて開き直せば持ち越さない（2 回目の「完了」は閉じる）
+    await page.locator('#o-height').tap();
+    await page.locator('.value-input').fill('999');
+    await page.locator('.value-input').press('Enter');
+    assert.equal(await page.locator('#dims-error').isVisible(), true);
+    await closeDetails(page);
+    assert.equal((await formState(page)).mode, 'studio');
+    await openDetails(page, 'dims');
+    assert.equal(await page.locator('#dims-error').isVisible(), false);
+
+    // 負の値を取れる項目（ねじれ −60〜60°）: 数字キーボードにマイナスが無くても、± で符号を切り替えられる
+    await page.locator('#o-twist').scrollIntoViewIfNeeded();
+    await page.locator('#o-twist').tap();
+    assert.match(await page.locator('.value-range').innerText(), /範囲 -60〜60 °、1 ° 刻み（± で符号を切替）/);
+    const sign = await boxOf(page, '.sign');
+    assert.ok(sign.width >= 44 && sign.height >= 44, `± が小さい ${sign.width}x${sign.height}`);
+    assert.match(await page.locator('.sign').getAttribute('aria-label'), /符号を切り替える（いまはプラス）/);
+    await page.locator('.sign').tap();
+    assert.equal(await page.locator('.value-input').inputValue(), `-${before.twist}`);
+    assert.equal(await page.evaluate(() => document.activeElement?.className), 'value-input'); // 入力は続いている
+    assert.match(await page.locator('.sign').getAttribute('aria-label'), /いまはマイナス/);
+    await page.locator('.sign').tap();
+    assert.equal(await page.locator('.value-input').inputValue(), String(before.twist));
+    await page.locator('.sign').tap();
+    await page.locator('.value-input').press('Enter');
+    assert.equal((await formState(page)).spec.params.twist, -before.twist);
+    assert.equal(await page.locator('#o-twist').innerText(), `-${before.twist}°`);
+    assert.deepEqual(await overflowing(page), []);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('待機と中断: 返答を待つ間は経過秒数を出し、「止める」で取り消すと何も適用せず、あとから届いた返答も適用しない', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    let hold = true;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let calls = 0;
+    await page.route('**/api/generate', async (route) => {
+      calls += 1;
+      if (hold) await gate;
+      try { await route.fallback(); } catch { /* 取り消された要求は、返す相手がいない */ }
+    });
+    const before = (await formState(page)).spec;
+    await page.fill('#prompt', '高さを150mmに');
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().busy);
+    // 待っている間: 送信ボタンは「止める」になり、押せる。経過した秒数が出る
+    assert.match(await page.locator('#send').getAttribute('aria-label'), /止める/);
+    assert.equal(await page.locator('#send').isEnabled(), true);
+    assert.equal(await page.locator('#note').getAttribute('aria-busy'), 'true');
+    await page.waitForFunction(() => /考えています…（\d+ 秒）/.test(document.getElementById('note').textContent));
+    const stop = await boxOf(page, '#send');
+    assert.ok(stop.width >= 44 && stop.height >= 44);
+    // 止める: すぐ元の状態に戻り、何も適用されない
+    await page.locator('#send').tap();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    assert.deepEqual((await formState(page)).spec, before);
+    assert.match(await page.locator('#note').innerText(), /未適用[\s\S]*止めました。この指示は適用していません/);
+    assert.equal(await page.locator('#send').getAttribute('aria-label'), '送信');
+    assert.equal(await page.locator('#note').getAttribute('aria-busy'), null);
+    assert.equal(await page.locator('#prompt').isEditable(), true);
+    // 止めたあとでサーバーが返答しても、形は変わらない
+    release();
+    await page.waitForTimeout(400);
+    assert.deepEqual((await formState(page)).spec, before);
+    assert.equal(await page.locator('.msg.assistant').count(), 0);
+    assert.equal(await page.locator('.msg.pending').count(), 0);
+    // 同じ指示はもう一度送れ、今度は適用される（自分の発言は重複しない）
+    hold = false;
+    assert.equal(await page.locator('#note-action').innerText(), 'もう一度試す');
+    await page.locator('#note-action').tap();
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 150 && !window.__form.state().busy);
+    assert.equal(await page.locator('.msg.user').count(), 1);
+    assert.equal(calls, 2);
+    assert.deepEqual(problems.filter((text) => !/Failed to load resource|ERR_ABORTED|ERR_FAILED/.test(text)), []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('エラーと復旧の是正: 古い失敗の「もう一度試す」は残さず、上限で止まっている間は要求を出さずに案内し、解除されたら戻る', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page } = await openApp(context);
+    let failure = { status: 500, code: 'ai_error', message: 'AI の応答を取得できませんでした。' };
+    let calls = 0;
+    await page.route('**/api/generate', (route) => {
+      calls += 1;
+      return failure
+        ? route.fulfill({ status: failure.status, contentType: 'application/json', body: JSON.stringify({ error: { code: failure.code, message: failure.message } }) })
+        : route.fallback();
+    });
+    await page.fill('#prompt', '高さを20mm高くして');
+    await page.click('#send');
+    await page.waitForSelector('#note.error');
+    assert.equal(await page.locator('.msg.error .link').count(), 1);
+    // 別の指示が通ったら、古い失敗は文字だけにする（あとから押して、いまの形へ当時の指示を送らせない）
+    failure = null;
+    await say(page, '色をテラコッタに');
+    assert.equal(await page.locator('.msg.error').count(), 1);
+    assert.equal(await page.locator('.msg.error .link').count(), 0);
+    assert.equal(await page.locator('#note-action').innerText(), '元に戻す');
+
+    // 予算の上限で止まったあと: 入力欄の案内文が変わり、送っても要求は出ない（打った文は消さない）
+    failure = { status: 402, code: 'budget_exceeded', message: '今月の AI 予算の上限に達するため、AI 生成を停止しました。' };
+    await page.fill('#prompt', '高さを180mmに');
+    await page.click('#send');
+    await page.waitForSelector('#note.error');
+    assert.match(await page.locator('#prompt').getAttribute('placeholder'), /今月の AI は停止中。寸法は「編集」から/);
+    const sent = calls;
+    await page.fill('#prompt', '高さを170mmに');
+    assert.equal(await page.locator('#send').isDisabled(), true);
+    await page.locator('#prompt').press('Enter');
+    await page.waitForSelector('#toast:not([hidden])');
+    assert.match(await page.locator('#toast').innerText(), /予算の上限で止まっています[\s\S]*「編集」から/);
+    assert.equal(calls, sent);
+    assert.equal(await page.locator('#prompt').inputValue(), '高さを170mmに');
+    assert.equal((await formState(page)).busy, false);
+    // サーバーの予算が変わったことを確かめられたら（入力欄に触れたときに確認する）、元に戻る
+    failure = null;
+    await page.route('**/api/health', async (route) => {
+      const response = await route.fetch();
+      const health = await response.json();
+      health.budget.monthlyBudgetUsd += 10;
+      return route.fulfill({ response, json: health });
+    });
+    await page.locator('#open-menu').focus();
+    await page.locator('#prompt').focus();
+    await page.waitForFunction(() => document.getElementById('prompt').placeholder === '形や寸法を言葉で伝える…');
+    assert.equal(await page.locator('#send').isEnabled(), true);
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 170 && !window.__form.state().busy);
+  } finally {
+    await context.close();
+  }
+});
+
+test('表示の是正: 拡大しても検証の知らせと作品名が埋もれず、全画面を閉じると視点が戻り、書き出しの成功を「エラー」と呼ばない', async () => {
+  const context = await browser.newContext({ ...iphone, viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 }, acceptDownloads: true });
+  try {
+    const { page, problems } = await openApp(context);
+    await say(page, '直径20cmの鉢カバー、高さ5cm、色はチャコール');
+    await page.waitForFunction(() => window.__form.state().quality === 'warn');
+    // 返答が届いたら、回転の手がかりは引っ込める（モデルや検証の知らせに重ね続けない）
+    assert.equal(await page.locator('#gesture-hint').isVisible(), false);
+    // 検証の知らせは白い札の上（暗い色のモデルが下に来ても読める）。押せる範囲は 44px 以上
+    const pill = await page.locator('#quality-note .note-pill').evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(pill, 'rgb(255, 255, 255)');
+    const note = await boxOf(page, '#quality-note');
+    assert.ok(note.width >= 44 && note.height >= 44);
+    const backing = () => page.locator('#work-name').evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(await backing(), 'rgba(0, 0, 0, 0)'); // 既定の倍率では、作品名に地を敷かない
+    const home = (await probe(page)).view;
+    await page.locator('#view').focus();
+    for (let i = 0; i < 5; i++) await page.keyboard.press('+');
+    await page.waitForSelector('#app[data-zoomed]');
+    assert.equal(await backing(), 'rgba(255, 255, 255, 0.92)'); // 拡大中は、作品名・副題・寸法に白い地を敷く
+    assert.equal(await page.locator('#spec-line').evaluate((el) => getComputedStyle(el).backgroundColor), 'rgba(255, 255, 255, 0.92)');
+    await page.keyboard.press('0');
+    await page.waitForSelector('#app:not([data-zoomed])');
+
+    // 全画面で拡大・回転しても、閉じれば入る前の視点に戻る
+    await page.keyboard.press('ArrowRight');
+    const entered = (await probe(page)).view;
+    assert.notDeepEqual(entered, home);
+    await page.locator('#open-preview').tap();
+    await settle(page);
+    await page.locator('#view').focus();
+    for (let i = 0; i < 4; i++) await page.keyboard.press('+');
+    assert.ok((await probe(page)).view.zoom > 1.5);
+    await page.locator('#close-preview').tap();
+    await settle(page);
+    assert.deepEqual((await probe(page)).view, entered);
+    // 拡大したまま形の種類が変わったら、視点を既定に戻して新しい形の全体を見せる
+    await page.locator('#view').focus();
+    for (let i = 0; i < 4; i++) await page.keyboard.press('+');
+    await say(page, 'この鉢に合う受け皿を作って');
+    const saucer = await probe(page);
+    assert.deepEqual(saucer.view, home);
+    const canvas = await boxOf(page, '#view');
+    assert.ok(saucer.bounds.left > 0 && saucer.bounds.right < canvas.width && saucer.bounds.top > 0 && saucer.bounds.bottom < canvas.height, '新しい形がキャンバスからはみ出している');
+    // 名前を付けていない作品では、変更点に「名前 鉢カバー → 受け皿」を出さない（見出しの呼び名 Saucer と食い違うため）
+    await page.locator('#open-notes').tap();
+    const changes = await page.locator('.msg.assistant').last().locator('.changes').innerText();
+    assert.match(changes, /形[\s\S]*鉢カバー[\s\S]*受け皿/);
+    assert.doesNotMatch(changes, /名前/);
+    await page.locator('#close-notes').tap();
+
+    // 検証に問題が残る形の書き出し: 成功は「エラー」と呼ばず、「問題あり」の札と「…のまま書き出しました」で示す
+    await say(page, '鉢カバー 直径60mm 高さ50mm 肉厚5mm 模様の深さ8mm リブ48本 ねじれ60');
+    await page.waitForFunction(() => window.__form.state().quality === 'error');
+    await page.locator('#open-output').tap();
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
+    await download.path();
+    await page.waitForSelector('#output-result:not([hidden])');
+    const result = await page.locator('#output-result').innerText();
+    assert.match(result, /問題あり[\s\S]*-draft\.stl を、検証の問題 \d 件のまま書き出しました[\s\S]*保存していない形（下書き）/);
+    assert.doesNotMatch(result, /エラー/);
+    // 保存したら、保存前に書き出した結果（「保存していない形」）は残さない
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().versions === 1 && !window.__form.state().dirty);
+    assert.equal(await page.locator('#output-result').isVisible(), false);
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+    await page.locator('#close-output').tap();
+
+    // 保存済みの作品で形を切り替えると別の下書きになる。そのことを通常の画面のメモで言う。トレーの選択肢の見出しは「サイズ」
+    const saved = await page.locator('#work-name').innerText();
+    await openDetails(page, 'dims');
+    assert.equal(await page.locator('#preset-label').innerText(), '模様');
+    await page.locator('#type-switch [data-type="tray"]').tap();
+    assert.equal(await page.locator('#preset-label').innerText(), 'サイズ');
+    await closeDetails(page);
+    const title = saved.replace(/[.。]$/, '');
+    assert.ok((await page.locator('#note').innerText()).includes(`新しい作品として始めました（元の「${title}」は保存済みのまま）`), await page.locator('#note').innerText());
+    assert.equal((await formState(page)).workId, null);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('320×568 の是正: ドックの見出しを省略記号で切らず、作品一覧の長い名前と種類・版・日付は折り返して読める', async () => {
+  const context = await browser.newContext({ ...iphone, viewport: { width: 320, height: 568 }, screen: { width: 320, height: 568 } });
+  try {
+    const { page, problems } = await openApp(context);
+    const clipped = (selector) => page.locator(selector).evaluateAll((els) => els.filter((el) => el.offsetParent && el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent));
+    // 起動直後（メモの横は「例を見る」）と、失敗の直後（「もう一度試す」）のどちらでも、見出しは切れない
+    assert.equal(await page.locator('#note-action').innerText(), '例を見る');
+    assert.deepEqual(await clipped('.dock-head h2, .dock-head .label-text, #note-action, #open-notes'), []);
+    let fail = true;
+    await page.route('**/api/generate', (route) => (fail
+      ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'ai_error', message: 'AI の応答を取得できませんでした。' } }) })
+      : route.fallback()));
+    await page.fill('#prompt', '高さを150mmに');
+    await page.click('#send');
+    await page.waitForSelector('#note.error');
+    assert.equal(await page.locator('#note-action').innerText(), 'もう一度試す');
+    assert.deepEqual(await clipped('.dock-head h2, .dock-head .label-text, #note-action, #open-notes'), []);
+    fail = false;
+
+    // 長い名前の作品: 一覧では 3 行まで折り返し、種類・版・日付の行は切らない
+    const name = '玄関に置く大きな観葉植物の鉢カバー';
+    const spec = { ...(await formState(page)).spec, name };
+    const created = await page.request.post(`${server.url}/api/works`, { data: { spec, source: 'manual', prompt: null, reply: null } });
+    assert.equal(created.status(), 201);
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work .work-title');
+    const row = await page.locator('.work').first().evaluate((el) => {
+      const title = el.querySelector('.work-title');
+      const small = el.querySelector('.open small');
+      return { lines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)), titleClipped: title.scrollHeight > title.clientHeight + 1, smallClipped: small.scrollWidth > small.clientWidth + 1, text: title.textContent };
+    });
+    assert.ok(row.lines >= 2 && row.lines <= 3, `折り返しの行数 ${row.lines}`); // 320 幅では 3 行まで使って全文を見せる
+    assert.deepEqual({ ...row, lines: 0 }, { lines: 0, titleClipped: false, smallClipped: false, text: name });
+    assert.deepEqual(await overflowing(page), []);
+    assert.deepEqual(problems.filter((text) => !/Failed to load resource/.test(text)), []);
+  } finally {
+    await context.close();
+  }
+});
+
 test('操作の発見: 初回だけ回転・拡大の手がかりを出し、全画面プレビューは 1 回で入って確実に戻れる', async () => {
   const context = await browser.newContext({ ...iphone, viewport: { width: 390, height: 844 }, screen: { width: 390, height: 844 } });
   try {
@@ -1216,6 +1512,13 @@ test('結果の伝達: 変わらなかった指示は「変更なし」と示し
     assert.match(await page.locator('#note .badge').innerText(), /変更なし/);
     assert.deepEqual(await noteChanges(page), []);
     assert.equal(await page.locator('#note-action').isVisible(), false);
+    // すでにその値の指示は「結び付けられませんでした」ではなく、すでにその値だと答える。保存の頼みごとには場所を示す
+    const same = await say(page, `高さを${before.params.height}mmに`);
+    assert.match(same, /すでにその値です/);
+    assert.doesNotMatch(same, /結び付けられません/);
+    assert.deepEqual((await formState(page)).spec, before);
+    assert.match(await say(page, '保存して'), /保存と書き出しは「保存・書き出し」/);
+    assert.deepEqual((await formState(page)).spec, before);
 
     await say(page, '高さを150mmに');
     // 対象の行: 作品名 / 状態 / 寸法。保存前は v1 になることを言う

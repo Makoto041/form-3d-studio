@@ -85,10 +85,13 @@ export function interpret(prompt, current = null) {
   let materialChanged = false;
   let colorChanged = false;
 
-  const set = (key, value) => {
+  const asked = new Map(); // 数値で名指しされた値（刻みに合わせて丸めたことを伝えるため）
+  const same = []; // 指定されたが、すでにその値だった色・素材
+  const set = (key, value, explicit = false) => {
     if (!fieldOf(key) || !Number.isFinite(value)) return;
     p[key] = value;
     touched.add(key);
+    if (explicit) asked.set(key, value); else asked.delete(key);
   };
   const targets = (target) => (target === 'width+depth' ? ['width', 'depth'] : [target]);
 
@@ -128,7 +131,7 @@ export function interpret(prompt, current = null) {
       }
       for (const key of targets(target)) {
         if (direction) set(key, (touched.has(key) ? p[key] : before[key]) + direction * value);
-        else set(key, value);
+        else set(key, value, true);
       }
     }
     consume(re);
@@ -141,7 +144,7 @@ export function interpret(prompt, current = null) {
     const unit = dims[6] || dims[4] || dims[2];
     const values = [dims[1], dims[3], dims[5]].filter((x) => x !== undefined).map((x) => toMm(Number(x), unit));
     const keys = type === 'tray' ? ['width', 'depth', 'height'] : ['diameter', 'height'];
-    values.slice(0, keys.length).forEach((value, i) => { if (!touched.has(keys[i])) set(keys[i], value); });
+    values.slice(0, keys.length).forEach((value, i) => { if (!touched.has(keys[i])) set(keys[i], value, true); });
     consume(dimsRe);
   }
 
@@ -194,13 +197,19 @@ export function interpret(prompt, current = null) {
 
   // 7. 素材・色
   for (const id of MATERIAL_IDS) {
-    if (new RegExp(`(^|[^a-z])${id.toLowerCase()}([^a-z]|$)`).test(text) && spec.material !== id) { spec.material = id; materialChanged = true; }
+    if (!new RegExp(`(^|[^a-z])${id.toLowerCase()}([^a-z]|$)`).test(text)) continue;
+    if (spec.material === id) same.push(`素材 ${MATERIALS[id].label}`);
+    else { spec.material = id; materialChanged = true; }
   }
   if (!materialChanged && /屋外|ベランダ|庭|外に置/.test(text) && spec.material === 'PLA') {
     notes.push('屋外で使う場合は PETG か ASA が向いています（素材タブで変更できます）。');
   }
   for (const color of COLORS) {
-    if (color.words.some((w) => text.includes(w.toLowerCase())) && spec.color !== color.hex) { spec.color = color.hex; colorChanged = true; break; }
+    if (!color.words.some((w) => text.includes(w.toLowerCase()))) continue;
+    if (spec.color === color.hex) { same.push(`色 ${color.label}`); continue; }
+    spec.color = color.hex;
+    colorChanged = true;
+    break;
   }
 
   // 8. 範囲への丸めと整合性チェック
@@ -214,6 +223,14 @@ export function interpret(prompt, current = null) {
   }
   notes.unshift(...normalized.notes);
   const result = normalized.spec;
+  // 範囲内の値を刻みに合わせて丸めたときも、黙って変えずに伝える（範囲外の調整は normalizeSpec が伝える）。
+  for (const [key, value] of asked) {
+    const field = fieldOf(key);
+    const to = result.params[key];
+    if (value >= field.min && value <= field.max && Math.abs(to - value) > 1e-9) {
+      notes.push(`${field.label}は ${field.step}${field.unit} 刻みのため、${value}${field.unit} は ${to}${field.unit} として扱いました。`);
+    }
+  }
 
   // 9. 返答
   const changes = [];
@@ -234,7 +251,12 @@ export function interpret(prompt, current = null) {
     reply = `変更しました: ${changes.join('、')}。`;
   } else {
     changed = false;
-    reply = '指示を寸法や形に結び付けられませんでした。「高さを 150mm に」「もう少し太く」「受け皿を作って」「色をセージに」のように指示してください。';
+    // 読み取れたが、すでにその値だった指示。「結び付けられなかった」とは言わない。
+    const already = [...shape.fields.filter((field) => touched.has(field.key)).map((field) => `${field.label} ${result.params[field.key]}${field.unit}`), ...same];
+    if (already.length) reply = `すでにその値です（${already.join('、')}）。形は変えていません。`;
+    // 形の指示ではない頼みごと（保存・書き出し・取り消し・名前）には、その操作のある場所を示す。
+    else if (/保存|書き出|ダウンロード|stl|glb|取り消|元に戻|やり直|名前/.test(text)) reply = 'AI への指示で変えられるのは、形・寸法・色・素材です。保存と書き出しは「保存・書き出し」、取り消し・やり直しと名前の変更は右上のメニューから行えます。';
+    else reply = '指示を寸法や形に結び付けられませんでした。「高さを 150mm に」「もう少し太く」「受け皿を作って」「色をセージに」のように指示してください。';
   }
   if (notes.length) reply += '\n' + notes.join('\n');
   return { reply, spec: result, notes, changed };

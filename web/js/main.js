@@ -30,9 +30,10 @@ const SOURCE_LABEL = { ai: 'AI', manual: '手動', restore: '復元' };
 const LEVEL_MARK = { ok: '✓', warn: '!', error: '×' };
 const LEVEL_WORD = { ok: 'OK', warn: '注意', error: '問題' };
 const EMPTY_NOTE = '言葉で伝えると、形が変わります。\n次はどんな形にしましょうか。';
+const PROMPT_PLACEHOLDER = '形や寸法を言葉で伝える…'; // index.html の placeholder と同じ
 const GESTURE_HINT = 'ドラッグで回転 ・ ピンチで拡大';
 // 状態の札。色ではなく文言と形で重さを分ける: 塗り = エラー / 枠 = 注意・未適用。
-const BADGES = { error: ['エラー', 'badge solid'], caution: ['注意', 'badge'], unapplied: ['未適用', 'badge'], unchanged: ['変更なし', 'badge'] };
+const BADGES = { error: ['エラー', 'badge solid'], caution: ['注意', 'badge'], unapplied: ['未適用', 'badge'], unchanged: ['変更なし', 'badge'], issue: ['問題あり', 'badge solid'] };
 // 同じ指示をもう一度送れば通る見込みのある失敗だけ「もう一度試す」を出す。上限や設定が原因の停止では出さない。
 const RETRYABLE = new Set(['timeout', 'http_error', 'busy', 'ai_rate_limited', 'ai_timeout', 'ai_error', 'ai_invalid_output', 'generate_failed', 'internal', 'unknown']);
 const STILL_USABLE = '寸法・色・素材の編集、保存、書き出しはこのまま使えます。';
@@ -45,6 +46,11 @@ const NEXT_STEP = {
   ai_refused: '次にできること: 指示の言い方を変えて送り直してください。現在の形は変わっていません。',
   ai_truncated: '次にできること: 指示を短く分けて送り直してください。現在の形は変わっていません。',
   invalid_request: '次にできること: 指示の内容を直して送り直してください。現在の形は変わっていません。',
+};
+// 上限で AI が止まっている間は、入力欄の案内文で止まっていることを示し、要求を出さない（同じ失敗を繰り返させない）。
+const AI_STOP = {
+  budget_exceeded: ['今月の AI は停止中。寸法は「編集」から', '今月の AI への指示は、予算の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
+  daily_limit: ['今日の AI は停止中。寸法は「編集」から', '今日の AI への指示は、呼び出し回数の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
 };
 // 名前を付けていない作品の見出しに使う英字の呼び名（模様のプリセット → 形の種類の順に当てはめる）。
 const STYLE_TITLE = { spiral: 'Spiral', flute: 'Flute', plain: 'Plain' };
@@ -75,8 +81,9 @@ const wantsDot = (text) => /[A-Za-z0-9]$/.test(text);
  * startJson は、まだ保存していない作品を「始めた時点」の設計。これと同じ間だけ、失う内容が無いとみなす
  * （分からないときは null = 失う内容があるものとして扱う）。
  */
-function emptyWork(startSpec = null) {
-  return { id: null, versions: [], savedJson: null, startJson: startSpec ? JSON.stringify(startSpec) : null };
+function emptyWork(startSpec = null, forkedFrom = null) {
+  // forkedFrom: 保存済みの作品から形を切り替えて分かれた下書きのとき、元の作品の名前
+  return { id: null, versions: [], savedJson: null, startJson: startSpec ? JSON.stringify(startSpec) : null, forkedFrom };
 }
 
 const initialSpec = defaultSpec('planter');
@@ -98,6 +105,7 @@ const state = {
   hintSeen: false, // 回転・拡大の手がかりを、もう見せなくてよいか
   preview: false, // 全画面プレビュー
   busy: false,
+  aiStop: null, // 上限で AI が止まっている間の { code, budget }（budget は止まった時点のサーバーの集計）
   saving: false,
   exporting: null, // 書き出し中の形式（'stl' | 'glb'）。二重の書き出しを防ぐ
   online: null,
@@ -212,8 +220,9 @@ function applySpec(spec, { source = 'manual', prompt = null, reply = null, histo
   }
   if (history) pushUndo();
   if (result.spec.type !== state.spec.type && state.work.id) {
-    state.work = emptyWork();
-    addMessage('system', '形が変わったので、新しい作品として始めました（元の作品は保存済みのままです）。');
+    const original = displayTitle(state.spec);
+    state.work = emptyWork(null, original);
+    addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
   }
   state.spec = result.spec;
   state.lastSource = source;
@@ -419,9 +428,13 @@ function commitValue(field, value) {
   return null;
 }
 
+let viewerType = null;
 function renderViewer() {
   if (!viewer?.available) return;
   viewer.setMesh(buildMesh(state.spec, 'preview'), state.spec.color);
+  // 形の種類が変わったら視点を既定に戻す（拡大したままだと、新しい形の全体が見えない）。
+  if (viewerType !== null && viewerType !== state.spec.type) viewer.resetView();
+  viewerType = state.spec.type;
 }
 
 function renderControls() {
@@ -432,6 +445,7 @@ function renderControls() {
       type: 'button', 'data-type': type, onclick: () => switchType(type),
     }, SHAPES[type].label)));
     $('preset-row').hidden = !shape.presets.length;
+    $('preset-label').textContent = state.spec.type === 'planter' ? '模様' : 'サイズ';
     $('presets').replaceChildren(...shape.presets.map((preset) => h('button', {
       type: 'button', 'data-preset': preset.id,
       onclick: () => !presetActive(preset) && applySpec({ ...state.spec, params: { ...state.spec.params, ...preset.params } }),
@@ -598,7 +612,7 @@ function renderQuality() {
   // 既定の画面には、注意や問題があるときだけ寸法の横に出す（重大な結果を詳細の奥に埋もれさせない）。
   const note = $('quality-note');
   note.hidden = !issues.length;
-  note.textContent = text;
+  note.replaceChildren(h('span', { class: 'note-pill' }, text));
   note.dataset.level = report.level; // 問題（書き出せない）は塗り、注意は下線。形で重さを分ける
   note.setAttribute('aria-label', `検証: ${text}。内容を確認`);
   $('tab-quality').textContent = issues.length ? `検証（${issues.length}）` : '検証';
@@ -678,12 +692,14 @@ function renderMessages() {
       ...EXAMPLES.map((text) => h('button', { type: 'button', class: 'link', onclick: () => { $('notes').close(); sendPrompt(text); } }, text))));
     return;
   }
+  // 「もう一度試す」は最新のメモにだけ出す（古い失敗から、いまの形へ当時の指示を送らせない）。
+  const last = state.messages.at(-1);
   root.replaceChildren(...state.messages.map((message) => h('div', { class: `msg ${message.role}` },
     message.role === 'error' && badge('error'),
     message.kind && message.role !== 'error' && badge(message.kind),
     message.changes?.length && changeList(message.changes),
     message.text,
-    message.retry && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
+    message.retry && message === last && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
   if ($('notes').open) $('notes').scrollTop = $('notes').scrollHeight;
 }
 
@@ -713,7 +729,9 @@ function renderNote() {
     const text = {
       undo: '元に戻しました。', redo: 'やり直しました。',
       restore: `${restoredSeq ? `v${restoredSeq} の` : '保存した版の'}形に戻しました（保存すると新しい版になります）。`,
-    }[state.lastAction] ?? '手動で変更しました。';
+    }[state.lastAction] ?? (drift[0].label === '形' && state.work.forkedFrom && !state.work.id
+      ? `新しい作品として始めました（元の「${state.work.forkedFrom}」は保存済みのまま）。`
+      : '手動で変更しました。');
     shown = { role: 'system', text, changes: drift };
     if (state.lastAction === 'undo' && state.redo.length) action = ['やり直す', redo];
     else if (state.undo.length) action = ['元に戻す', undo];
@@ -721,7 +739,7 @@ function renderNote() {
   if (!shown) {
     note.className = 'note-text';
     note.replaceChildren(h('span', { class: 'note-body' }, EMPTY_NOTE));
-    action = ['指示の例を見る', openNotes]; // 何を言えばよいかの例は、制作メモの中にある
+    action = ['例を見る', openNotes, '指示の例を見る']; // 何を言えばよいかの例は、制作メモの中にある（狭い画面で切れないよう、見える文字は短く）
   } else {
     // 変更があれば 1 行目に「何がどう変わったか」（実際の差分）、2 行目に返答。
     // 高さを保つため、改行（補足の行）は空白でつなぐ。切れた分は「続きを読む」から制作メモで読める。
@@ -744,7 +762,7 @@ function renderNote() {
     }
     if (!drift.length) {
       const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
-      if (latest.retry) action = ['もう一度試す', () => sendPrompt(latest.retry)];
+      if (latest.retry && latest === state.messages.at(-1)) action = ['もう一度試す', () => sendPrompt(latest.retry)];
       else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
       else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
     }
@@ -753,6 +771,7 @@ function renderNote() {
   button.hidden = !action;
   button.textContent = action?.[0] ?? '';
   button.onclick = action?.[1] ?? null;
+  if (action?.[2]) button.setAttribute('aria-label', action[2]); else button.removeAttribute('aria-label');
   syncNoteMore(drift.length > 0);
 }
 
@@ -797,6 +816,7 @@ function openDetails(tab = state.tab) {
   $('details').hidden = false;
   $('studio').inert = true; // 覆われている会話側へフォーカスや読み上げが入らないようにする
   $('open-details').setAttribute('aria-expanded', 'true');
+  $('dims-error').hidden = true; // 前に開いたときの理由を持ち越さない
   setTab(tab);
   $('details-title').focus({ preventScroll: true });
 }
@@ -834,13 +854,48 @@ async function checkHealth() {
   return state.online;
 }
 
+/** 止まった時点から、サーバーの集計（月・予算・回数）が変わっていなければ、まだ止まっている。 */
+function aiStillStopped(budget) {
+  const stop = state.aiStop;
+  if (!stop) return false;
+  if (!budget) return true; // 確かめられない間は、止まっているものとして扱う
+  if (!stop.budget) return false;
+  if (stop.code === 'daily_limit') return budget.requestsToday >= budget.dailyRequestLimit;
+  return budget.month === stop.budget.month && budget.monthlyBudgetUsd === stop.budget.monthlyBudgetUsd && budget.spentUsd >= stop.budget.spentUsd;
+}
+
 function syncSend() {
-  $('send').disabled = state.busy || !$('prompt').value.trim();
+  const send = $('send');
+  const prompt = $('prompt');
+  // 返答を待つ間は、送信ボタンが「止める」になる（待つのをやめて、この指示を取り消す）。
+  const mode = state.busy ? 'stop' : 'send';
+  if (send.dataset.mode !== mode) {
+    send.dataset.mode = mode;
+    send.replaceChildren(icon(mode));
+    send.setAttribute('aria-label', state.busy ? '止める（この指示を取り消す）' : '送信');
+  }
+  send.disabled = !state.busy && (!prompt.value.trim() || Boolean(state.aiStop));
+  prompt.placeholder = state.aiStop ? AI_STOP[state.aiStop.code][0] : PROMPT_PLACEHOLDER;
+}
+
+let pendingRequest = null; // 返答待ちの指示を止めるための AbortController
+const stopPending = () => pendingRequest?.abort();
+
+/** 上限で止まっている場合に、解除されたかをサーバーに確かめる（入力欄に触れたとき・画面に戻ったとき）。 */
+async function recheckAiStop() {
+  if (!state.aiStop || !(await checkHealth())) return;
+  if (!aiStillStopped(state.health?.budget)) state.aiStop = null;
+  syncSend();
 }
 
 async function sendPrompt(text) {
   const prompt = text.trim();
   if (!prompt || state.busy) return;
+  if (state.aiStop) {
+    // 止まっている間は要求を出さず、止まっていることと、いまできることを返す。
+    toast(AI_STOP[state.aiStop.code][1]);
+    return;
+  }
   state.busy = true;
   syncSend();
   // 再試行では、失敗の知らせと、その前の同じ発言を片付けてから送り直す（同じ発言を並べない）。
@@ -852,16 +907,30 @@ async function sendPrompt(text) {
   addMessage('user', prompt);
   // 返答は「送信した時点の作品と設計」に対するもの。待つ間に作品を開き直したり設計を変えたりした場合は適用しない。
   const basis = { work: state.work, spec: state.spec };
-  state.messages.push({ role: 'pending', text: '考えています…' });
+  const pending = { role: 'pending', text: '考えています…' };
+  state.messages.push(pending);
   renderMessages();
+  // 待っている間は、経過した秒数を出す（止まって見えないように）。長引いたら、止められることも伝える。
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    pending.text = seconds >= 10 ? `まだ応答を待っています（${seconds} 秒）。送信ボタンの位置の「止める」で取り消せます。` : `考えています…（${seconds} 秒）`;
+    renderNote();
+    for (const el of document.querySelectorAll('#messages .msg.pending')) el.textContent = pending.text;
+  }, 1000);
+  $('note').setAttribute('aria-busy', 'true'); // 秒数の更新を読み上げ続けない
+  pendingRequest = new AbortController();
 
   let result = null;
   let failure = null;
+  let cancelled = false;
   try {
-    result = await api.generate(prompt, basis.spec);
+    result = await api.generate(prompt, basis.spec, pendingRequest.signal);
     reachable();
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'offline') {
+    if (error instanceof ApiError && error.code === 'cancelled') {
+      cancelled = true;
+    } else if (error instanceof ApiError && error.code === 'offline') {
       // サーバーに届かないときは、端末内の同じ決定論的ルールで処理して作業を止めない。
       state.online = false;
       const local = interpret(prompt, basis.spec);
@@ -870,11 +939,24 @@ async function sendPrompt(text) {
       failure = error instanceof ApiError ? { code: error.code, text: error.message } : { code: 'unknown', text: '生成に失敗しました。' };
     }
   }
+  clearInterval(timer);
+  pendingRequest = null;
+  $('note').removeAttribute('aria-busy');
   state.messages = state.messages.filter((m) => m.role !== 'pending');
   state.busy = false;
   syncSend();
 
+  if (cancelled) {
+    // 止めた指示は適用しない。実 API のときは、送信済みの処理がサーバー側で進むことがあるので、そのことも伝える。
+    const billed = state.health?.provider?.billable ? '\n送信済みの処理はサーバー側で最後まで進み、利用量に数えられる場合があります。' : '';
+    addMessage('system', `止めました。この指示は適用していません（形は変わっていません）。${billed}`, { retry: prompt, kind: 'unapplied' });
+    return;
+  }
   if (failure) {
+    if (AI_STOP[failure.code]) {
+      state.aiStop = { code: failure.code, budget: state.health?.budget ?? null };
+      syncSend();
+    }
     // 「もう一度試す」は、もう一度送れば通る見込みのあるときだけ。上限や設定による停止では、次にできることを示す。
     const next = NEXT_STEP[failure.code];
     addMessage('error', next ? `${failure.text}\n${next}` : failure.text, RETRYABLE.has(failure.code) ? { retry: prompt } : {});
@@ -891,6 +973,8 @@ async function sendPrompt(text) {
   // 変更点は AI の申告ではなく、適用前後の設計の差分から作る。
   // 形が変わらなかった返答（解釈できなかった・すでにその値）は、札で成功と見分けられるようにする。
   addMessage('assistant', result.reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec) } : { kind: 'unchanged' });
+  // 返答が届いたら、回転の手がかりは引っ込める（モデルの下端や検証の知らせに重ね続けない）。回すまでは、次の起動でまた出す。
+  $('gesture-hint').hidden = true;
   renderHeader();
 }
 
@@ -971,6 +1055,7 @@ async function save() {
     state.pendingAi = null;
     state.lastSource = 'manual';
     saveNote = { text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
+    exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
     reachable();
     render();
   } catch (error) {
@@ -1027,8 +1112,9 @@ async function exportModel(kind) {
     const origin = saved ? `v${seq} と同じ形` : '保存していない形（下書き）';
     const { text: issues } = issueSummary(report);
     exportNote = {
-      kind: { error: 'error', warn: 'caution' }[report.level] ?? null,
-      text: `${filename} を書き出しました。\n${sizeText(spec)} ・ ${report.metrics.triangles.toLocaleString('ja-JP')} 面 ・ ${origin}\n${issues ? `検証: ${issues}。` : ''}印刷前に Bambu Studio で確認してください。`,
+      // 書き出しは成功しているので「エラー」とは言わない。検証に問題が残っていることは、札と文で示す。
+      kind: { error: 'issue', warn: 'caution' }[report.level] ?? null,
+      text: `${filename} を${report.level === 'error' ? `、検証の${issues}のまま` : ''}書き出しました。\n${sizeText(spec)} ・ ${report.metrics.triangles.toLocaleString('ja-JP')} 面 ・ ${origin}\n${issues ? `検証: ${issues}。` : ''}印刷前に Bambu Studio で確認してください。`,
     };
   } catch (error) {
     console.error(error);
@@ -1241,11 +1327,16 @@ async function reconnectWork() {
 
 // 全画面プレビュー: ヘッダーとドックを畳み、キャンバスだけにする。設計にも視点にも触れず、閉じれば元の画面に戻る。
 let previewOpener = null;
+let previewView = null;
 function setPreview(on) {
   if (state.preview === on) return;
   if (on) {
     closeDetails();
     previewOpener = document.activeElement;
+    previewView = viewer?.getView?.() ?? null; // 全画面の中で拡大・回転しても、閉じたら入る前の視点に戻す
+  } else if (previewView) {
+    viewer?.setView?.(previewView);
+    previewView = null;
   }
   state.preview = on;
   $('app').toggleAttribute('data-preview', on);
@@ -1292,7 +1383,16 @@ function bind() {
 
   // 詳細シート
   $('open-details').addEventListener('click', () => openDetails());
-  $('close-details').addEventListener('click', closeDetails);
+  // 数値を入力したまま「完了」を押すと、その値が先に確定する。通らなかったときは閉じずに理由を見せる
+  // （閉じてしまうと、入れたはずの値が理由も無く消えたように見える）。もう一度押せば閉じる。
+  let entryAtPress = false;
+  $('close-details').addEventListener('pointerdown', () => { entryAtPress = Boolean(document.querySelector('.value-input')); });
+  $('close-details').addEventListener('click', () => {
+    const rejected = entryAtPress && !$('dims-error').hidden;
+    entryAtPress = false;
+    if (rejected) { $('dims-error').scrollIntoView({ block: 'nearest' }); return; }
+    closeDetails();
+  });
   $('quality-note').addEventListener('click', () => openDetails('quality'));
   $('details').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeDetails(); } });
   for (const button of document.querySelectorAll('.section-tabs [role=tab]')) {
@@ -1362,13 +1462,18 @@ function bind() {
   const submit = () => {
     const text = prompt.value;
     if (!text.trim() || state.busy) return;
+    // 上限で止まっている間は、打った文を消さずに、止まっていることを伝える（要求は出さない）。
+    if (state.aiStop) { toast(AI_STOP[state.aiStop.code][1]); return; }
     prompt.value = '';
     prompt.style.height = '';
     // 送信ボタンは無効になるので、キーボード操作のフォーカスは入力欄へ戻す（タッチではキーボードを出し直さない）。
     if (document.activeElement === $('send')) prompt.focus({ preventScroll: true });
     sendPrompt(text);
   };
-  $('composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  // 返答待ちの間、送信ボタンは「止める」。Enter では止めない（打ち間違いで取り消さないように）。
+  $('composer').addEventListener('submit', (e) => { e.preventDefault(); if (state.busy) stopPending(); else submit(); });
+  prompt.addEventListener('focus', recheckAiStop);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) recheckAiStop(); });
   prompt.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } // 変換確定の Enter では送らない
   });
@@ -1429,6 +1534,8 @@ function bind() {
 async function start() {
   viewer = createViewer($('view'), {
     onUnavailable: () => { $('webgl-fallback').hidden = false; $('view').hidden = true; },
+    // 拡大してモデルが重ねた文字の下に来る倍率では、文字に地を敷く（既定の倍率では敷かない）。
+    onView: (view) => $('app').toggleAttribute('data-zoomed', view.zoom > 1.15),
   });
   bind();
   loadPrefs();

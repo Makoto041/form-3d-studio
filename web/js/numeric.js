@@ -1,6 +1,8 @@
 // 寸法の「数値の直接入力」。スライダーの値の表示（数字 + 単位）を押すと、その場で入力欄に変わる。
 // 常設の入力欄は置かない（画面を管理画面のようにしない）。確定は Enter / 入力欄の外を押す、取り消しは Esc。
 // 範囲外・刻み外・数値でない入力は、理由を示して元の値に戻す（黙って丸めない）。
+// 入力中は、入力できる範囲と刻みを欄の下に出す（失敗するまで分からない、をなくす）。
+// 負の値を取れる項目には「±」を添える（iPhone の数字キーボードにはマイナスの鍵が無い見込みのため。実機では未確認）。
 
 const fromFullWidth = (text) => text.replace(/[０-９．，－]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[ー−]/g, '-');
 
@@ -51,12 +53,37 @@ export function numberEntry(button, { field, read, commit, report }) {
     unit.textContent = field.unit ?? '';
     const box = document.createElement('span');
     box.className = 'value-edit';
+    let sign = null;
+    if (field.min < 0) {
+      sign = document.createElement('button');
+      sign.type = 'button';
+      sign.className = 'sign';
+      sign.textContent = '±';
+      const negative = () => /^\s*[-−ー－]/.test(input.value);
+      const label = () => sign.setAttribute('aria-label', `符号を切り替える（いまは${negative() ? 'マイナス' : 'プラス'}）`);
+      label();
+      // 押しても入力欄のフォーカス（とキーボード）を保つ。保てなかった場合は blur 側で入力を続ける。
+      sign.addEventListener('mousedown', (event) => event.preventDefault());
+      sign.addEventListener('click', () => {
+        const text = input.value.trim();
+        input.value = negative() ? text.replace(/^[-−ー－]\s*/, '') : `-${text}`;
+        label();
+        input.focus();
+      });
+      input.addEventListener('input', label);
+      box.append(sign);
+    }
     box.append(input, unit);
+    const range = document.createElement('p');
+    range.className = 'value-range';
+    range.id = `r-${field.key}`;
+    range.textContent = `範囲 ${rangeText(field)}${sign ? '（± で符号を切替）' : ''}`;
+    input.setAttribute('aria-describedby', range.id);
     button.hidden = true;
-    button.after(box);
+    button.after(box, range);
     input.focus();
     input.select();
-    box.scrollIntoView({ block: 'nearest' });
+    (box.closest('.control') ?? box).scrollIntoView({ block: 'nearest' });
 
     let done = false;
     const finish = (apply) => {
@@ -68,6 +95,7 @@ export function numberEntry(button, { field, read, commit, report }) {
         message = parsed.ok ? commit(parsed.value) : parsed.reason;
       }
       box.remove();
+      range.remove();
       button.hidden = false;
       report(message);
       if (document.activeElement === document.body) button.focus({ preventScroll: true });
@@ -77,6 +105,11 @@ export function numberEntry(button, { field, read, commit, report }) {
       if (event.key === 'Enter') { event.preventDefault(); finish(true); button.focus({ preventScroll: true }); }
       else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false); button.focus({ preventScroll: true }); }
     });
-    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('blur', (event) => {
+      // 「±」へフォーカスが移っただけなら、入力は続いている
+      if (sign && event.relatedTarget === sign) return;
+      finish(true);
+    });
+    sign?.addEventListener('blur', (event) => { if (event.relatedTarget !== input) finish(true); });
   });
 }

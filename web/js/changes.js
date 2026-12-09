@@ -23,7 +23,10 @@ export function describeChanges(before, after) {
   }
   if (before.material !== after.material) push('素材', MATERIALS[before.material].label, MATERIALS[after.material].label);
   if (before.color !== after.color) push('色', colorLabel(before.color), colorLabel(after.color));
-  if (before.name !== after.name) push('名前', before.name, after.name);
+  // 名前を付けていない作品の名前は形の種類そのもの（鉢カバー → 受け皿）。上の「形」と同じことを 2 度言わず、
+  // 見出しに出している呼び名（Planter / Saucer）と食い違う行も出さない。
+  const unnamed = before.name === SHAPES[before.type].label && after.name === SHAPES[after.type].label;
+  if (before.name !== after.name && !unnamed) push('名前', before.name, after.name);
   return out;
 }
 

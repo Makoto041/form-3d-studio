@@ -176,7 +176,8 @@ function footprint(mesh, min, max) {
   return { half: [hx, hy], power, z: min[2] };
 }
 
-export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
+/** @param {(view: {yaw: number, pitch: number, zoom: number}) => void} [options.onView] 倍率が変わったときに呼ぶ */
+export function createViewer(canvas, { onUnavailable = () => {}, onView = () => {} } = {}) {
   const DEFAULT_VIEW = { yaw: 0.62, pitch: 0.4, zoom: 1 };
   const view = { ...DEFAULT_VIEW };
   let technical = false; // 造形範囲の方眼を出す「技術表示」。既定は切。
@@ -350,10 +351,15 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
     gl.drawArrays(gl.TRIANGLES, 0, current.data.count);
   }
 
+  let notifiedZoom = DEFAULT_VIEW.zoom;
   function requestDraw() {
     if (pending) return;
     pending = true;
-    requestAnimationFrame(() => { pending = false; draw(); });
+    requestAnimationFrame(() => {
+      pending = false;
+      draw();
+      if (view.zoom !== notifiedZoom) { notifiedZoom = view.zoom; onView({ ...view }); }
+    });
   }
 
   // --- 操作: 1 本指で回転、2 本指でピンチズーム、ホイールでズーム、ダブルタップで視点リセット ---
@@ -426,6 +432,13 @@ export function createViewer(canvas, { onUnavailable = () => {} } = {}) {
   return {
     available,
     resetView,
+    /** いまの視点（向きと倍率）。全画面に入る前の視点を覚えて、閉じるときに戻すために使う。 */
+    getView: () => ({ ...view }),
+    setView(next) {
+      Object.assign(view, next);
+      clampView();
+      requestDraw();
+    },
     /** 技術表示（造形範囲の方眼）の入切。 */
     setTechnical(on) {
       technical = Boolean(on);

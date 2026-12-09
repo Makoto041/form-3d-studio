@@ -26,12 +26,12 @@ after(async () => {
   await server?.close();
 });
 
-async function openApp(context, { kernel = 'ready' } = {}) {
+async function openApp(context, { kernel = 'ready', url = server.url } = {}) {
   const page = await context.newPage();
   const problems = [];
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
   page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()}`); });
-  await page.goto(server.url);
+  await page.goto(url);
   await page.waitForFunction((want) => window.__form?.state().online === true && window.__form.state().kernel === want, kernel);
   return { page, problems };
 }
@@ -467,4 +467,221 @@ test('検証はプリンター設定ごとにやり直す: 設定が届く前に
     await context.close();
     await small.close();
   }
+});
+
+// 回帰（2608130）: 3MF の圧縮を待つ間に別の作品を開いても、書き出す作品の版番号とメモを取り違えない。
+test('書き出しを待つ間に別の作品を開いても、書き出した作品の名前と版でファイルを渡し、別の作品の画面にメモを出さない', async () => {
+  // 作品一覧の中身を確定させるため、この試験だけ別のサーバー（空の DB）を使う。
+  const own = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:' }, { log: () => {} });
+  const context = await browser.newContext({ ...iphone, acceptDownloads: true });
+  try {
+    // 圧縮の結果を、試験が解放するまで返さない（解放前は __compression.waiting が増えるだけ）。
+    await context.addInitScript(() => {
+      const Real = window.CompressionStream;
+      const control = { armed: false, waiting: 0, release: null, gate: null };
+      window.__compression = control;
+      window.CompressionStream = class {
+        constructor(format) {
+          const real = new Real(format);
+          const hold = async () => { if (!control.armed) return; control.waiting += 1; await control.gate; };
+          this.writable = real.writable;
+          this.readable = real.readable.pipeThrough(new TransformStream({
+            async transform(chunk, out) { await hold(); out.enqueue(chunk); },
+          }));
+        }
+      };
+      control.arm = () => { control.armed = true; control.gate = new Promise((resolve) => { control.release = resolve; }); };
+    });
+    const { page, problems } = await openApp(context, { url: own.url });
+    const downloads = [];
+    page.on('download', (download) => downloads.push(download));
+
+    // 作品 A（v1 だけ）と作品 B（v2 まで）を保存する。最新の版番号が違うので、取り違えるとファイル名で分かる。
+    await say(page, '陶器のような高級感のある6号鉢カバーを作って。');
+    await page.locator('#work-name').tap();
+    await page.locator('#rename-input').fill('Alpha');
+    await page.locator('#rename-form button[type=submit]').tap();
+    assert.match(await saveFromSheet(page, 1), /Alpha」を v1 として保存しました/);
+    const idA = (await formState(page)).workId;
+    const heightA = body(await formState(page)).form.height;
+    await page.locator('#open-menu').tap();
+    await page.locator('#menu-new').tap();
+    await page.waitForFunction(() => window.__form.state().workId === null);
+    await say(page, '高さを120mmに');
+    await page.locator('#work-name').tap();
+    await page.locator('#rename-input').fill('Bravo');
+    await page.locator('#rename-form button[type=submit]').tap();
+    await saveFromSheet(page, 1);
+    await say(page, '高さを130mmに');
+    assert.match(await saveFromSheet(page, 2), /Bravo」を v2 として保存しました/);
+    const idB = (await formState(page)).workId;
+    assert.notEqual(idA, idB);
+
+    // A を開き、検証が終わってから 3MF の書き出しを始める（圧縮が止まる）。
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work.current');
+    await page.locator('.work:not(.current) .open').first().tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, idA);
+    await quality(page);
+    await page.evaluate(() => window.__compression.arm());
+    await page.locator('#open-output').tap();
+    await page.waitForFunction(() => !document.getElementById('export-3mf').disabled);
+    await page.locator('#export-3mf').tap();
+    await page.waitForFunction(() => window.__compression.waiting > 0); // 圧縮の途中で止まっている
+    assert.equal(await page.locator('#export-3mf').getAttribute('aria-busy'), 'true');
+    assert.equal(downloads.length, 0, '差し替えが効いている間は、ダウンロードは始まらない');
+
+    // 待つ間にシートを閉じて、別の作品 B を開ける（書き出し中でも作品の切り替えは止められない）。
+    await page.locator('#close-output').tap();
+    await page.waitForFunction(() => !document.getElementById('output').open);
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.work.current');
+    await page.locator('.work:not(.current) .open').first().tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, idB);
+    await page.locator('#open-output').tap();
+    assert.match(await page.locator('#output-target').innerText(), /Bravo[\s\S]*v2（保存済み）/);
+    assert.equal(downloads.length, 0);
+
+    // 解放する。渡るファイルは A の名前と A の版。B の画面には A の書き出し結果を出さない。
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.evaluate(() => window.__compression.release()),
+    ]);
+    assert.equal(download.suggestedFilename(), 'Alpha-v1.3mf');
+    const { objects } = read3mf(await fs.readFile(await download.path()));
+    const zs = objects.flatMap((object) => object.mesh.v.map((vertex) => vertex[2]));
+    const depth = Math.max(...zs) - Math.min(...zs);
+    assert.ok(Math.abs(depth - heightA) < 1e-3 && Math.abs(depth - 130) > 1, `A のメッシュ（高さ ${heightA}）が渡る: ${depth}`);
+    await page.waitForFunction(() => document.getElementById('export-3mf').getAttribute('aria-busy') === 'false' && !document.getElementById('export-3mf').disabled);
+    assert.equal(await page.locator('#output-result').isHidden(), true, `B の画面に A の結果が出ている: ${await page.locator('#output-result').innerText()}`);
+    assert.match(await page.locator('#output-target').innerText(), /Bravo[\s\S]*v2（保存済み）/);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+    await own.close();
+  }
+});
+
+// 回帰（2608130）: 画像つきの要求が予算で拒否されても、画像を外せば送信できる。生成 API の応答は page.route で差し替える（実 API は使わない）。
+test('AI 停止: 画像つきの予算停止は画像を外せば送れる。画像なしの予算停止と日次上限は、画像を外しても止まったまま', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    let failure = null;
+    const sent = [];
+    await page.route('**/api/generate', (route) => {
+      sent.push(route.request().postDataJSON());
+      return failure
+        ? route.fulfill({ status: failure.status, contentType: 'application/json', body: JSON.stringify({ error: { code: failure.code, message: failure.message } }) })
+        : route.fallback();
+    });
+    // 日次上限は、サーバーの集計が上限に達しているときだけ「止まったまま」と判定される（入力欄に触れたときの確認）。
+    let atDailyLimit = false;
+    await page.route('**/api/health', async (route) => {
+      const response = await route.fetch();
+      const health = await response.json();
+      if (atDailyLimit) health.budget.requestsToday = health.budget.dailyRequestLimit;
+      return route.fulfill({ response, json: health });
+    });
+    const BUDGET = { status: 402, code: 'budget_exceeded', message: '今月の AI 予算の上限に達するため、AI 生成を停止しました。' };
+    const DAILY = { status: 429, code: 'daily_limit', message: '本日の AI 呼び出し上限に達しました。' };
+    const stopped = async () => ({
+      send: await page.locator('#send').isDisabled(),
+      placeholder: await page.locator('#prompt').getAttribute('placeholder'),
+      header: /AI 停止中/.test(await page.locator('#ai-state').innerText()),
+    });
+    // 入力欄に触れると、サーバーに停止の解除を確かめにいく。その応答が処理されたあとの状態を見る。
+    const typeAfterRecheck = async (text) => {
+      await page.locator('#prompt').blur();
+      await Promise.all([page.waitForResponse('**/api/health'), page.fill('#prompt', text)]);
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
+    };
+    const attach = async () => {
+      await page.setInputFiles('#attach-input', { name: 'reference.png', mimeType: 'image/png', buffer: PNG });
+      await page.waitForFunction(() => window.__form.state().attached);
+    };
+    const detach = async () => {
+      await page.locator('#attach').tap();
+      assert.equal((await formState(page)).attached, false);
+    };
+    const submit = async (text, fail) => {
+      failure = fail;
+      const count = sent.length;
+      await page.fill('#prompt', text);
+      await page.click('#send');
+      await page.waitForFunction(() => !window.__form.state().busy);
+      assert.equal(sent.length, count + 1, '要求はサーバー（の代わりの route）まで出ている');
+    };
+    const NORMAL = '形や寸法を伝える…';
+
+    // ① 画像つきで送る → 予算で拒否 → 画像が付いている間は止まる
+    await attach();
+    await submit('高さを170mmに', BUDGET);
+    await page.waitForSelector('#note.error');
+    assert.ok(sent[0].image, '画像つきで送っている');
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今月の AI は停止中', header: true });
+    assert.equal((await formState(page)).attached, true, '拒否された画像は付いたまま（送信は 1 回かぎりで消えない）');
+    const heightBefore = (await formState(page)).spec.params?.height;
+
+    // ② 画像を外す → 文を打つと送れる状態に戻る（状態の行の「AI 停止中」も消える）
+    await detach();
+    await typeAfterRecheck('高さを170mmに');
+    assert.deepEqual(await stopped(), { send: false, placeholder: NORMAL, header: false });
+
+    // ③ 画像なしで送る（本来のモック応答）→ 形が更新され、停止は解除されたまま
+    failure = null;
+    const count = sent.length;
+    await page.click('#send');
+    await page.waitForFunction(() => window.__form.state().spec.params.height === 170 && !window.__form.state().busy);
+    assert.equal(sent.length, count + 1);
+    assert.equal(sent.at(-1).image, undefined, '画像なしで送っている');
+    assert.notEqual(heightBefore, 170);
+    await page.fill('#prompt', '高さを160mmに'); // 通ったので止まりの記録は消えている（確かめにいく必要もない）
+    assert.deepEqual(await stopped(), { send: false, placeholder: NORMAL, header: false });
+    await page.fill('#prompt', '');
+
+    // ④-a 画像なしで予算の拒否 → 止まる。画像を添えても外しても、止まったまま
+    await submit('高さを150mmに', BUDGET);
+    await page.waitForSelector('#note.error');
+    assert.equal(sent.at(-1).image, undefined);
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今月の AI は停止中', header: true });
+    await page.fill('#prompt', '高さを150mmに');
+    await attach();
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今月の AI は停止中', header: true });
+    await detach();
+    await typeAfterRecheck('高さを150mmに');
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今月の AI は停止中', header: true });
+    assert.equal((await formState(page)).spec.params.height, 170, '止まっている間は形を変えていない');
+
+    // サーバーの予算が増えたことが確かめられたら、止まりは解ける（既存の復旧経路は変わらない）
+    await page.route('**/api/health', async (route) => {
+      const response = await route.fetch();
+      const health = await response.json();
+      health.budget.monthlyBudgetUsd += 10;
+      return route.fulfill({ response, json: health });
+    });
+    await typeAfterRecheck('高さを150mmに');
+    assert.deepEqual(await stopped(), { send: false, placeholder: NORMAL, header: false });
+    await page.unroute('**/api/health');
+    await page.route('**/api/health', async (route) => {
+      const response = await route.fetch();
+      const health = await response.json();
+      if (atDailyLimit) health.budget.requestsToday = health.budget.dailyRequestLimit;
+      return route.fulfill({ response, json: health });
+    });
+
+    // ④-b 日次上限（429）で画像つきが拒否された場合は、画像を外しても止まったまま
+    atDailyLimit = true;
+    await page.fill('#prompt', '');
+    await attach();
+    await submit('高さを140mmに', DAILY);
+    await page.waitForSelector('#note.error');
+    assert.ok(sent.at(-1).image);
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今日の AI は停止中', header: true });
+    await detach();
+    await typeAfterRecheck('高さを140mmに');
+    assert.deepEqual(await stopped(), { send: true, placeholder: '今日の AI は停止中', header: true });
+    assert.equal((await formState(page)).spec.params.height, 170);
+    assert.deepEqual(problems.filter((line) => !/40[29]|429|Failed to load resource/.test(line)), []);
+  } finally { await context.close(); }
 });

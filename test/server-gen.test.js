@@ -303,3 +303,45 @@ test('既存の API は変わらない: 精密設計の生成（/api/generate）
     assert.ok(generated.data.spec);
   } finally { await app.close(); }
 });
+
+test('書き出し: float32 に丸めると頂点が重なり面が潰れるメッシュは、検査が ok でも STL / GLB とも 422（理由つき）。普通のメッシュは 200', async () => {
+  // 1 辺 2 の立方体の辺の上、端点から 2e-8 の所に頂点を足し、隣り合う 2 面を分けた正しい OBJ（float64 では閉じた立体）
+  const obj = [
+    'v 0 0 0', 'v 2 0 0', 'v 2 2 0', 'v 0 2 0', 'v 0 0 2', 'v 2 0 2', 'v 2 2 2', 'v 0 2 2', 'v 2e-8 0 0',
+    'f 1 3 9', 'f 9 3 2', 'f 1 4 3', 'f 5 6 7', 'f 5 7 8', 'f 1 9 6', 'f 9 2 6', 'f 1 6 5', 'f 2 3 7', 'f 2 7 6', 'f 3 4 8', 'f 3 8 7', 'f 4 1 5', 'f 4 5 8',
+  ].join('\n');
+  const paid = fakePaid({ generate: () => ({ bytes: new TextEncoder().encode(obj), model: 'fake-model-1', costUsd: 0.2, license: null }) });
+  const app = await startTestApp({ genProviders: [paid] });
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '箱', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 1 } });
+    assert.equal(created.status, 201);
+    const id = created.data.job.assetId;
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'x', to: 100 }] });
+    const report = sized.data.asset.report;
+    assert.deepEqual([report.level, report.exportable, report.blocking, report.check.watertight], ['error', false, ['precision'], true]);
+    for (const kind of ['stl', 'glb']) {
+      const response = await app.call('GET', `/api/gen/assets/${id}/model.${kind}`);
+      assert.deepEqual([response.status, response.data.error.code], [422, 'not_exportable'], kind);
+      // 理由（画面のレポートと同じ文）が、エラーのメッセージに入る
+      assert.match(response.data.error.message, /float32/);
+      assert.ok(response.data.error.message.includes(report.issues.find((issue) => issue.id === 'precision').text));
+    }
+    // 大きさを変えても重なるなら、やはり書き出さない（判定は大きさを変えるたびにやり直す）
+    const resized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'x', to: 50 }] });
+    assert.deepEqual(resized.data.asset.report.blocking, ['precision']);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422);
+  } finally { await app.close(); }
+  // 普通のメッシュは、従来どおり書き出せ、読み直しても閉じた立体
+  const normal = await startTestApp({ genProviders: [fakePaid()] });
+  try {
+    const created = await normal.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-paid', idempotencyKey: key(2), approval: { providerId: 'fake-paid', maxUsd: 1 } });
+    const id = created.data.job.assetId;
+    const sized = await normal.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 80 }] });
+    assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.precision.stl.sound, sized.data.asset.report.precision.glb.sound], [true, true, true]);
+    for (const kind of ['stl', 'glb']) {
+      const response = await normal.call('GET', `/api/gen/assets/${id}/model.${kind}`);
+      assert.equal(response.status, 200, kind);
+      assert.equal(checkMesh(parseMesh(new Uint8Array(response.data)).mesh).watertight, true, kind);
+    }
+  } finally { await normal.close(); }
+});

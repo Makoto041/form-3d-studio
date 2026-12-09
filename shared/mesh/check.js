@@ -30,6 +30,8 @@ export const SHELL_LIMITS = Object.freeze({
   /** 立体角を計算する三角形の数（木の扇の三角形を含む）の合計。 */
   work: 40_000_000,
 });
+/** 面の外積の長さ（面積の 2 倍）がこれ未満の三角形を、面積ゼロの面とみなす。書き出す精度での検算（checkStoredPrecision）も同じ値。 */
+const DEGENERATE_CROSS = 1e-12;
 const LEAF = 8; // 木の葉に入れる面の数
 const TREE_MIN_FACES = 256; // これより面の少ないシェルは、木を作らずに全部の面で計算する
 const TREE_MIN_QUERIES = 16; // 内外を問い合わせるシェルがこれより少なければ、木を作らない
@@ -580,7 +582,7 @@ export function checkMesh(mesh, { shellLimits = SHELL_LIMITS } = {}) {
     const C = mesh.v[c];
     const n = cross(sub(B, A), sub(C, A));
     const len = Math.hypot(n[0], n[1], n[2]);
-    if (a === b || b === c || c === a || len < 1e-12) degenerate += 1;
+    if (a === b || b === c || c === a || len < DEGENERATE_CROSS) degenerate += 1;
     else area += len / 2;
     volume += dot(A, cross(B, C)) / 6;
     for (const [x, y] of [[a, b], [b, c], [c, a]]) {
@@ -661,6 +663,125 @@ export function checkMesh(mesh, { shellLimits = SHELL_LIMITS } = {}) {
     watertight,
     unverified: ['自己交差', '肉厚', '内部に隠れた面', '印刷できるかどうか'],
   };
+}
+
+/**
+ * 書き出すファイルに実際に保存される座標（float32、ファイルの単位）でも、検査した立体がそのまま成り立つかを確かめる。
+ *
+ * STL と GLB は、面ごとに 3 頂点の座標を書く（頂点を番号で共有しない）。読み手は同じ座標の頂点を 1 つにまとめるので、
+ * float64 では別々だったごく近い頂点が float32 で同じ値になると、面が潰れ、辺を 3 面以上が共有する、検査したのとは別の形になる。
+ * 3MF の書き出し（shared/geometry/threemf.js の checkRounding）と同じ考え方で、潰れる面を消して整えることはせず、断る材料を返す。
+ * 3MF と違い頂点の番号が残らないので、潰れる面に加えて「別々の頂点が同じ値になること」（位相の変化）も数える。
+ *
+ * 1. 別々の頂点が同じ保存値になる（merged）、または保存値で面積ゼロになる面（collapsed）があれば、成立しない。
+ * 2. どちらも無ければ、読み手が組み立てる面のつながり（閉じているか・向き・塊の分け方）は検査したものと同じなので、
+ *    保存値の座標で、checkMesh の残りの判定（面積ゼロ・体積・塊ごとの体積と入れ子の向き）をやり直す。
+ * @param {{v: number[][], f: number[][]}} mesh checkMesh で watertight と判定されたメッシュ（mm）
+ * @param {Record<string, {store: (x: number) => number, toMm: number}>} formats 形式ごとの、mm の座標 → 保存される値と、
+ *   保存される値 → mm の倍率（float32 の値に掛けても丸めが起きない数: 1 や 1000）
+ * @returns {Record<string, {merged: number, collapsed: number, sound: boolean}>}
+ */
+export function checkStoredPrecision(mesh, formats, { shellLimits = SHELL_LIMITS } = {}) {
+  const n = mesh.v.length;
+  const m = mesh.f.length;
+  const { F } = packMesh({ v: [], f: mesh.f });
+  let topology = null; // 面のつながりと塊の分け方（形式によらないので 1 度だけ作る）
+  const result = {};
+  for (const [name, { store, toMm }] of Object.entries(formats)) {
+    // 保存される値を mm で持つ（-0 は 0 にそろえる。読み手は同じ値として扱う）
+    const X = new Float64Array(3 * n);
+    let changed = false;
+    for (let i = 0; i < n; i++) {
+      const p = mesh.v[i];
+      for (let k = 0; k < 3; k++) {
+        const value = (store(p[k]) + 0) * toMm;
+        X[3 * i + k] = value;
+        if (value !== p[k]) changed = true;
+      }
+    }
+    if (!changed) {
+      result[name] = { merged: 0, collapsed: 0, sound: true };
+      continue;
+    }
+    // 1. 同じ保存値になる頂点（開番地法のハッシュ。文字列を作らない）
+    const bits = new Uint32Array(X.buffer);
+    let size = 2;
+    while (size < 2 * n) size *= 2;
+    const table = new Int32Array(size).fill(-1);
+    const weld = new Int32Array(n);
+    let merged = 0;
+    for (let i = 0; i < n; i++) {
+      let h = 0x811c9dc5;
+      for (let w = 6 * i; w < 6 * i + 6; w++) h = Math.imul(h ^ bits[w], 0x01000193);
+      h ^= h >>> 15;
+      let slot = h & (size - 1);
+      weld[i] = i;
+      for (;;) {
+        const j = table[slot];
+        if (j < 0) {
+          table[slot] = i;
+          break;
+        }
+        if (X[3 * j] === X[3 * i] && X[3 * j + 1] === X[3 * i + 1] && X[3 * j + 2] === X[3 * i + 2]) {
+          weld[i] = j;
+          merged += 1;
+          break;
+        }
+        slot = (slot + 1) & (size - 1);
+      }
+    }
+    let collapsed = 0;
+    let volume = 0;
+    for (let i = 0; i < m; i++) {
+      const a = F[3 * i], b = F[3 * i + 1], c = F[3 * i + 2];
+      if (weld[a] === weld[b] || weld[b] === weld[c] || weld[c] === weld[a]) {
+        collapsed += 1;
+        continue;
+      }
+      const ax = X[3 * a], ay = X[3 * a + 1], az = X[3 * a + 2];
+      const bx = X[3 * b], by = X[3 * b + 1], bz = X[3 * b + 2];
+      const cx = X[3 * c], cy = X[3 * c + 1], cz = X[3 * c + 2];
+      const ux = bx - ax, uy = by - ay, uz = bz - az, wx = cx - ax, wy = cy - ay, wz = cz - az;
+      if (Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx) < DEGENERATE_CROSS) collapsed += 1;
+      volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    if (merged || collapsed) {
+      result[name] = { merged, collapsed, sound: false };
+      continue;
+    }
+    // 2. 位相は同じ。保存値の座標で、体積と塊ごとの判定をやり直す（checkMesh の watertight と同じ条件）
+    volume /= 6;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < 3; k++) {
+        const value = X[3 * i + k];
+        if (value < lo[k]) lo[k] = value;
+        if (value > hi[k]) hi[k] = value;
+      }
+    }
+    const volumeFloor = 1e-9 * Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) ** 3;
+    let sound = volume > 0 && volume > volumeFloor;
+    if (sound) {
+      if (!topology) {
+        const twin = halfEdgeTwins(F, n);
+        let count = 0;
+        for (let h = 0; h < twin.length; h++) if (twin[h] >= 0) count += 1;
+        const pairs = new Int32Array(2 * count);
+        for (let h = 0, o = 0; h < twin.length; h++) {
+          if (twin[h] >= 0) {
+            pairs[o++] = (h / 3) | 0;
+            pairs[o++] = twin[h];
+          }
+        }
+        topology = { twin, ...faceShells(m, pairs) };
+      }
+      const { shells } = analyzeShells(mesh, topology.shellOfFace, topology.count, shellLimits, { X, F, twin: topology.twin });
+      sound = shells.every((shell) => !shell.inverted && !shell.flat && !shell.unresolved);
+    }
+    result[name] = { merged: 0, collapsed: 0, sound };
+  }
+  return result;
 }
 
 /** 検査結果を、利用者向けの「問題 / 注意」の一覧にする。 */

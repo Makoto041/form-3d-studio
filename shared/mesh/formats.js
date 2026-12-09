@@ -3,6 +3,8 @@
 // ここを通るのは、生成モデルや外部サービスが返したファイルで、壊れている・巨大・悪意がある可能性がある。
 // - 読むのは三角形の位置だけ。テクスチャ・アニメーション・拡張・外部ファイルへの参照（uri）は読まず、参照があれば拒否する
 //   （ファイルやネットワークへ取りに行く経路を作らない）。
+// - GLB は「既定の形」（アニメーションを再生しない静止した形）を読む。基底の POSITION と違う形になる機能は、反映するか拒否する:
+//   モーフは既定の重みで反映し、スキン・GPU インスタンス化・必須の拡張（圧縮・量子化など）・疎なアクセサは拒否する。
 // - 大きさ・頂点数・面数・座標の範囲・入れ子の深さに上限を置き、超えたら全体を拒否する（一部だけ読んで続けない）。
 // - 数値はすべて有限であること。オフセットと長さは、読む前に必ずバッファの範囲と照合する。
 // - 出力はアプリ共通のメッシュ {v: [[x,y,z]], f: [[a,b,c]]}（同じ位置の頂点は 1 つにまとめる。Z が上）。
@@ -486,6 +488,33 @@ function parseGlb(bytes, limits) {
     return { count, read: (i, k) => bin[getter](viewOffset + offset + i * stride + k * size, true) };
   };
 
+  // モーフ（形の変形）。既定の形 = 基底の POSITION + Σ 重み × ターゲットの POSITION の差分（glTF 2.0 の定義）。
+  // 既定の重みは node.weights、無ければ mesh.weights、どちらも無ければすべて 0（基底の形のまま）。
+  // 重みがすべて 0 なら、ターゲットは読まない（読めない形式のターゲットがあっても、基底の形を読めばよい）。
+  // 0 でない重みがあるのに差分を読めない（疎なアクセサ・float 以外の量子化など）ときは、accessor() が全体を拒否する。
+  let morphed = 0;
+  const morphWeights = (node, mesh) => {
+    const weights = node.weights ?? mesh.weights;
+    if (weights === undefined) return null;
+    if (!Array.isArray(weights) || weights.some((w) => typeof w !== 'number' || !Number.isFinite(w))) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
+    return weights.some((w) => w !== 0) ? weights : null;
+  };
+  const morphDeltas = (primitive, weights, count) => {
+    const targets = primitive.targets === undefined ? [] : Array.isArray(primitive.targets) ? primitive.targets : bad('malformed', 'glTF のモーフターゲット（targets）が不正です。');
+    if (!weights) return [];
+    if (targets.length !== weights.length) bad('malformed', 'glTF のモーフの重みの数が、モーフターゲットの数と合いません。');
+    const deltas = [];
+    targets.forEach((target, k) => {
+      if (!isObject(target)) bad('malformed', 'glTF のモーフターゲットが不正です。');
+      if (weights[k] === 0 || target.POSITION === undefined) return;
+      const delta = accessor(target.POSITION, 'VEC3', [5126]);
+      if (delta.count !== count) bad('malformed', 'glTF のモーフターゲットの頂点数が、元の頂点数と合いません。');
+      deltas.push([weights[k], delta]);
+    });
+    if (deltas.length) morphed += 1;
+    return deltas;
+  };
+
   const out = builder(limits);
   let skipped = 0;
   let stitches = 0;
@@ -497,9 +526,16 @@ function parseGlb(bytes, limits) {
     if (visited.has(index)) bad('malformed', 'glTF のノードが循環しているか、重複して参照されています。');
     visited.add(index);
     const world = multiply(parent, localMatrix(node));
+    // 既定の形が、基底の POSITION とノードの変換だけでは決まらないもの（黙って別の形を読まないよう、拒否する）
+    // - スキン: 形は骨格（関節のノード）の姿勢で決まり、メッシュのノードの変換は使わない。
+    // - GPU インスタンス化（EXT_mesh_gpu_instancing）: 同じメッシュを、属性の数だけ別の位置に置く。必須でなくてもよい拡張なので、
+    //   extensionsRequired だけでは見つからない。読まずに進むと、1 つだけ置いた別の形になる。
+    if (node.skin !== undefined) bad('unsupported', 'スキン（骨格で変形するメッシュ）には対応していません（既定の姿勢の形を求められないため）。');
+    if (isObject(node.extensions) && node.extensions.EXT_mesh_gpu_instancing !== undefined) bad('unsupported', 'GPU インスタンス化（EXT_mesh_gpu_instancing）には対応していません。');
     if (node.mesh !== undefined) {
       const mesh = meshes[uint(node.mesh)];
       if (!isObject(mesh) || !Array.isArray(mesh.primitives)) bad('malformed', 'glTF のメッシュが不正です。');
+      const weights = morphWeights(node, mesh);
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
@@ -508,11 +544,17 @@ function parseGlb(bytes, limits) {
         if (mode > 6) bad('malformed', 'glTF のプリミティブの種類（mode）が不正です。');
         if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
+        const deltas = morphDeltas(primitive, weights, position.count);
         const ids = new Array(position.count);
         for (let i = 0; i < position.count; i++) {
-          const x = position.read(i, 0);
-          const y = position.read(i, 1);
-          const z = position.read(i, 2);
+          let x = position.read(i, 0);
+          let y = position.read(i, 1);
+          let z = position.read(i, 2);
+          for (const [w, delta] of deltas) {
+            x += w * delta.read(i, 0);
+            y += w * delta.read(i, 1);
+            z += w * delta.read(i, 2);
+          }
           const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
           const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
           const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
@@ -576,7 +618,7 @@ function parseGlb(bytes, limits) {
     roots = nodes.map((_, i) => i).filter((i) => !children.has(i));
   }
   for (const root of roots) walk(root, IDENTITY, 0);
-  return { ...out, skipped, stitches };
+  return { ...out, skipped, stitches, morphed };
 }
 
 // ---------------------------------------------------------------- 入口
@@ -638,6 +680,7 @@ export function parseMesh(bytes, { limits: overrides = {} } = {}) {
   if (!built.f.length) bad('empty', '三角形が 1 つも含まれていません。');
   const notes = [];
   if (built.skipped) notes.push(`面でない要素（点・線）${built.skipped} 個は読み込みませんでした。`);
+  if (built.morphed) notes.push(`モーフ（形の変形）を、ファイルに書かれた既定の重みで反映して読み込みました（${built.morphed} 個の面の集まり）。`);
   if (built.stitches) notes.push(`三角形の帯・扇の中の、同じ頂点を 2 回使う面積の無い三角形 ${built.stitches} 個（帯をつなぐためのもの）は読み込みませんでした。`);
   // どの面にも使われていない頂点は捨てる。残すと外寸に数えられ、大きさ・置き方・加工の位置が実際の形とずれる。
   const mesh = dropUnusedVertices(built.v, built.f);

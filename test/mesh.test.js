@@ -882,3 +882,165 @@ test('読み取り: 長い数字の列を含む ASCII STL でも、すぐに拒�
   assert.throws(() => parseMesh(new TextEncoder().encode(text)), (error) => error instanceof MeshInputError && error.code === 'malformed');
   assert.ok(performance.now() - started < 1000, '1 秒以内に拒否する');
 });
+
+// ---------------------------------------------------------------- 書き出す精度（float32）で形が変わらないこと
+
+/**
+ * 立方体（原点の角 o、1 辺 side）の辺 o → o + (side, 0, 0) の上に、端点から gap 離れた頂点を足し、その辺を持つ 2 面を分けたもの。
+ * float64 では正しい閉じた立体（面 14 枚）。
+ */
+function nearVertexCube({ side = 2, o = [0, 0, 0], gap = 2e-8 } = {}) {
+  const mesh = cube();
+  mesh.v = mesh.v.map((p) => p.map((n, k) => o[k] + (n / 2) * side));
+  mesh.v.push([o[0] + gap, o[1], o[2]]); // 8
+  const swap = (face, ...parts) => mesh.f.splice(mesh.f.findIndex((t) => t.join() === face), 1, ...parts);
+  swap('0,2,1', [0, 2, 8], [8, 2, 1]);
+  swap('0,1,5', [0, 8, 5], [8, 1, 5]);
+  return mesh;
+}
+const sizedAsset = (operations) => validateAsset(assetDoc({ operations })).asset;
+
+test('アセットの検査: 書き出す精度（float32）に丸めると頂点が重なり面が潰れるメッシュは、書き出し不可にして理由を出す', () => {
+  const near = nearVertexCube();
+  assert.equal(checkMesh(near).watertight, true, 'float64 では正しい立体');
+  const asset = sizedAsset([{ op: 'scale', axis: 'x', to: 100 }]);
+  const { mesh } = applyOperations(near, asset.operations);
+  // 実際の書き出しを読み直すと、面積ゼロの面 2 個・3 面が共有する辺 2 本（指摘の再現）
+  for (const data of [toStl(mesh), toGlb(mesh)]) {
+    const reread = checkMesh(parseMesh(bytesOf(data)).mesh);
+    assert.deepEqual([reread.watertight, reread.degenerate, reread.nonManifoldEdges, reread.vertices], [false, 2, 2, 8]);
+  }
+  const report = assetReport(asset, mesh, printer);
+  assert.deepEqual([report.level, report.exportable, report.blocking], ['error', false, ['precision']]);
+  assert.equal(report.check.watertight, true, 'float64 の検査そのものは合格のまま（判定を足しただけ）');
+  assert.deepEqual(report.precision, {
+    stl: { merged: 1, collapsed: 2, sound: false },
+    glb: { merged: 1, collapsed: 2, sound: false },
+  });
+  const issue = report.issues.find((item) => item.id === 'precision');
+  assert.equal(issue.level, 'error');
+  assert.match(issue.text, /float32/);
+  assert.match(issue.text, /STL（mm）/);
+  assert.match(issue.text, /GLB（m）/);
+  assert.match(issue.text, /頂点 1 個/);
+  assert.match(issue.text, /面 2 枚/);
+});
+
+test('アセットの検査: GLB（m）の丸めだけで頂点が重なる場合も書き出し不可（STL の mm とは別に確かめる）', () => {
+  // x = 63 と 63 + 2^-18 は mm の float32 では別の値だが、m（÷1000）の float32 では同じ値になる
+  const gap = 2 ** -18;
+  assert.notEqual(Math.fround(63), Math.fround(63 + gap));
+  assert.equal(Math.fround(63 / 1000), Math.fround((63 + gap) / 1000));
+  const mesh = nearVertexCube({ side: 10, o: [63, 0, 0], gap });
+  const report = assetReport(sizedAsset([{ op: 'scale', axis: 'x', to: 10 }]), mesh, printer);
+  assert.deepEqual(report.precision, {
+    stl: { merged: 0, collapsed: 0, sound: true },
+    glb: { merged: 1, collapsed: 2, sound: false },
+  });
+  assert.deepEqual([report.exportable, report.blocking], [false, ['precision']]);
+  const text = report.issues.find((item) => item.id === 'precision').text;
+  assert.match(text, /GLB（m）/);
+  assert.doesNotMatch(text, /STL/);
+  // 判定は実物と合う: STL は読み直しても立体、GLB は潰れる
+  assert.equal(checkMesh(parseMesh(bytesOf(toStl(mesh))).mesh).watertight, true);
+  const glbCheck = checkMesh(parseMesh(bytesOf(toGlb(mesh))).mesh);
+  assert.deepEqual([glbCheck.watertight, glbCheck.degenerate, glbCheck.nonManifoldEdges], [false, 2, 2]);
+});
+
+test('アセットの検査: float32 で表せる普通のメッシュは、大きさの上下限でも従来どおり書き出せ、読み直しても同じ立体', () => {
+  const cases = [
+    [nearVertexCube({ gap: 1e-3 }), [{ op: 'scale', axis: 'x', to: 100 }]], // 離れていれば問題にしない
+    [blobMesh(3), [{ op: 'scale', axis: 'z', to: 90 }]],
+    [blobMesh(5), [{ op: 'scale', axis: 'longest', to: 5 }]], // 大きさの下限
+    [blobMesh(5), [{ op: 'scale', axis: 'longest', to: 250 }]], // 造形範囲に収まる上限付近
+    [cube(), [{ op: 'scale', axis: 'x', to: 1000 }]], // 大きさの上限（造形範囲外だが、精度の判定は合格）
+  ];
+  for (const [original, operations] of cases) {
+    const asset = sizedAsset(operations);
+    const { mesh } = applyOperations(original, asset.operations);
+    const report = assetReport(asset, mesh, printer);
+    assert.equal(report.issues.some((item) => item.id === 'precision'), false, JSON.stringify(operations));
+    assert.deepEqual(Object.values(report.precision).map((item) => item.sound), [true, true]);
+    for (const data of [toStl(mesh), toGlb(mesh)]) {
+      const reread = checkMesh(parseMesh(bytesOf(data)).mesh);
+      assert.deepEqual([reread.watertight, reread.triangles, reread.vertices], [true, mesh.f.length, mesh.v.length]);
+    }
+  }
+  // 大きさが未指定・元が壊れているものは、そもそも書き出せないので精度は確かめない（null）
+  assert.equal(assetReport(sizedAsset([]), cube(), printer).precision, null);
+});
+
+// ---------------------------------------------------------------- GLB の「既定の形」（モーフ・スキン・インスタンス化の拡張）
+
+/**
+ * 1 辺 2 の立方体（アプリが書き出した GLB を元にする）に、POSITION のモーフターゲット 1 つ（差分 = glTF の X 座標）を足した GLB。
+ * 既定の重み w では、X 方向の外寸が 2(1 + w) になる。
+ */
+function morphGlb({ mesh = {}, node = {}, target = {}, targets = null, extra = {} } = {}) {
+  const base = bytesOf(toGlb({ v: cube().v.map((p) => p.map((n) => n * 1000)), f: cube().f }));
+  const view = new DataView(base.buffer);
+  const jsonLength = view.getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(base.subarray(20, 20 + jsonLength)));
+  const bin = base.subarray(28 + jsonLength);
+  const count = json.accessors[0].count;
+  const positions = new Float32Array(bin.buffer.slice(bin.byteOffset, bin.byteOffset + count * 12));
+  const delta = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) delta[3 * i] = positions[3 * i];
+  const all = new Uint8Array(bin.length + delta.byteLength);
+  all.set(bin);
+  all.set(new Uint8Array(delta.buffer), bin.length);
+  json.buffers = [{ byteLength: all.length }];
+  json.bufferViews.push({ buffer: 0, byteOffset: bin.length, byteLength: delta.byteLength });
+  json.accessors.push({ bufferView: 2, componentType: 5126, count, type: 'VEC3', ...target });
+  json.meshes[0].primitives[0].targets = targets ?? [{ POSITION: 2 }];
+  Object.assign(json.meshes[0], mesh);
+  Object.assign(json.nodes[0], node);
+  return glb({ ...json, ...extra }, all);
+}
+
+test('読み取り（GLB）: 既定のモーフの重みを反映する（node.weights が mesh.weights より優先。重み 0 なら元の形）', () => {
+  const read = (options) => {
+    const parsed = parseMesh(morphGlb(options));
+    const check = checkMesh(parsed.mesh);
+    return { size: check.dimensions.map((n) => Math.round(n * 1e6) / 1e6), watertight: check.watertight, notes: parsed.notes };
+  };
+  // 指摘の再現: 既定の重み 1 → 本来は 4 : 2 : 2（以前は基底の形 2 : 2 : 2 を黙って読んでいた）
+  const one = read({ mesh: { weights: [1] } });
+  assert.deepEqual([one.size, one.watertight], [[4, 2, 2], true]);
+  assert.ok(one.notes.some((note) => note.includes('モーフ')), '反映したことを知らせる');
+  assert.deepEqual(read({ mesh: { weights: [0.5] } }).size, [3, 2, 2]);
+  // 重みがすべて 0・重みの指定が無い → 基底の形のまま（知らせることもない）
+  for (const options of [{ mesh: { weights: [0] } }, {}]) {
+    const plain = read(options);
+    assert.deepEqual(plain.size, [2, 2, 2]);
+    assert.equal(plain.notes.some((note) => note.includes('モーフ')), false);
+  }
+  // node.weights が mesh.weights を上書きする（glTF 2.0 の定義）
+  assert.deepEqual(read({ mesh: { weights: [1] }, node: { weights: [0.5] } }).size, [3, 2, 2]);
+  assert.deepEqual(read({ mesh: { weights: [1] }, node: { weights: [0] } }).size, [2, 2, 2]);
+  assert.deepEqual(read({ mesh: { weights: [0] }, node: { weights: [1] } }).size, [4, 2, 2]);
+  // 重みが 0 なら、読めないターゲット（疎なアクセサ）があっても基底の形を読む
+  assert.deepEqual(read({ mesh: { weights: [0] }, target: { sparse: { count: 1 } } }).size, [2, 2, 2]);
+});
+
+test('読み取り（GLB）: 既定の形を正しく求められないもの（疎・量子化のモーフ、スキン、GPU インスタンス化、必須の圧縮・量子化拡張）は拒否する', () => {
+  const reject = (options, expected) => assert.equal(code(() => parseMesh(morphGlb(options))), expected, JSON.stringify(options));
+  // モーフ: 重みが 0 でないのに、差分を読めない・数が合わない
+  reject({ mesh: { weights: [1] }, target: { sparse: { count: 1 } } }, 'unsupported');
+  reject({ mesh: { weights: [1] }, target: { componentType: 5123, normalized: true } }, 'unsupported');
+  reject({ mesh: { weights: [1, 0] } }, 'malformed');
+  reject({ mesh: { weights: [1] }, targets: [{ POSITION: 2 }, { POSITION: 2 }] }, 'malformed');
+  reject({ mesh: { weights: [1] }, target: { count: 3 } }, 'malformed');
+  reject({ mesh: { weights: ['1'] } }, 'malformed');
+  reject({ node: { weights: [Infinity] } }, 'malformed');
+  reject({ mesh: { weights: [1] }, targets: {} }, 'malformed');
+  // スキン（骨格の姿勢で形が変わる）・GPU インスタンス化（同じメッシュを多数置く。読まないと 1 つだけの別の形になる）
+  reject({ node: { skin: 0 }, extra: { skins: [{ joints: [0] }] } }, 'unsupported');
+  reject({ node: { extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } } }, extra: { extensionsUsed: ['EXT_mesh_gpu_instancing'] } }, 'unsupported');
+  // 圧縮・量子化（必須の拡張）
+  for (const name of ['KHR_draco_mesh_compression', 'EXT_meshopt_compression', 'KHR_mesh_quantization', 'EXT_mesh_gpu_instancing']) {
+    reject({ extra: { extensionsUsed: [name], extensionsRequired: [name] } }, 'unsupported');
+  }
+  // 形に関係しない拡張（材質）は、必須でなければそのまま読む
+  assert.equal(parseMesh(morphGlb({ extra: { extensionsUsed: ['KHR_materials_emissive_strength'] } })).mesh.f.length, 12);
+});

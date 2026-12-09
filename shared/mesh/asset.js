@@ -9,8 +9,9 @@
 
 import { COLORS, MATERIALS, NAME_MAX, PROMPT_MAX } from '../spec.js';
 import { TIER_IDS } from '../gen/providers.js';
-import { checkMesh, meshIssues } from './check.js';
+import { checkMesh, checkStoredPrecision, meshIssues } from './check.js';
 import { MESH_FORMATS } from './formats.js';
+import { STORED_COORDINATES } from '../geometry/export.js';
 
 export const ASSET_FORMAT = 'form-mesh-asset';
 export const ASSET_VERSION = 1;
@@ -196,6 +197,11 @@ export function assetReport(asset, mesh, printer) {
   if (!sized) issues.push({ id: 'unsized', level: 'error', text: '大きさ（mm）がまだ決まっていません。生成されたメッシュの数値には単位が無いため、目標の大きさを指定してください。' });
   const fits = sized && check.dimensions.every((value, k) => value <= printer.build[k] + 1e-6);
   if (sized && !fits) issues.push({ id: 'build', level: 'error', text: `造形範囲（${printer.build.join(' × ')} mm）に収まりません。` });
+  // 書き出すファイルの精度（float32、STL は mm・GLB は m）でも同じ立体が成り立つか。検査に合格し、大きさが決まっているときだけ
+  // 意味がある（それ以外はもともと書き出せない）。画面の表示もサーバーの書き出しも、この結果を含む exportable だけを見る。
+  const precision = check.watertight && sized ? checkStoredPrecision(mesh, STORED_COORDINATES) : null;
+  const failed = precision ? Object.keys(precision).filter((format) => !precision[format].sound) : [];
+  if (failed.length) issues.push({ id: 'precision', level: 'error', text: precisionText(failed, precision) });
   const blocking = issues.filter((issue) => issue.level === 'error').map((issue) => issue.id);
   return {
     kind: 'mesh-asset',
@@ -214,8 +220,21 @@ export function assetReport(asset, mesh, printer) {
       components: check.components,
     },
     check,
+    // 形式ごとの、保存する精度での検算（merged = 同じ値になる頂点、collapsed = 潰れる面）。確かめなかったときは null。
+    precision,
     unverified: check.unverified,
   };
+}
+
+function precisionText(failed, precision) {
+  const parts = failed.map((format) => {
+    const { merged, collapsed } = precision[format];
+    const label = STORED_COORDINATES[format].label;
+    return merged || collapsed
+      ? `${label}では、別々の頂点 ${merged.toLocaleString('en-US')} 個が同じ位置に重なり、面 ${collapsed.toLocaleString('en-US')} 枚が潰れます`
+      : `${label}では、体積や塊の向きの判定が変わり、立体として成り立ちません`;
+  });
+  return `書き出すファイルの座標の精度（float32）に丸めると、形が変わります（${parts.join('。')}）。検査した形と違うファイルになるため、書き出しません。元のメッシュに、ごく近い位置の頂点（外寸の約 1000 万分の 1 以下の間隔）があると起きます。`;
 }
 
 /** 色の名前（画面表示用）。 */

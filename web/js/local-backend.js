@@ -207,14 +207,18 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
       };
     },
 
-    /** サーバーのモックと同じ規則で解釈する（server/app.js の generate とモックプロバイダーと同じ経路）。外部には何も送らない。 */
-    async generate(prompt, spec, imageInput = null) {
+    /** サーバーのモックと同じ規則で解釈する（server/app.js の generate とモックプロバイダーと同じ経路）。外部には何も送らない。
+     *  引数の並びはサーバー版（web/js/api.js）と同じ。cancel は待機の中断用の AbortSignal（中断されたら何も返さず code: 'cancelled'）。 */
+    async generate(prompt, spec, cancel = null, imageInput = null) {
+      const cancelled = () => new ApiError('cancelled', '取り消しました。');
+      if (cancel?.aborted) throw cancelled();
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > PROMPT_MAX) {
         throw new ApiError('invalid_request', `指示は 1〜${PROMPT_MAX} 文字で入力してください。`, 400);
       }
       const current = spec === undefined || spec === null ? null : requireSpec(spec);
       const image = readImage(imageInput);
       await ready();
+      if (cancel?.aborted) throw cancelled();
       const result = respond(prompt.trim(), current);
       const invalid = (detail) => new ApiError('ai_invalid_output', `AI の出力が仕様に合いませんでした。現在の形は変更していません。${detail ? `（${detail}）` : ''}`, 502);
       // モックプロバイダー（server/providers/mock.js）と同じ形に包む。respond() が適用まで済ませた設計を返す（plan は返さない）。

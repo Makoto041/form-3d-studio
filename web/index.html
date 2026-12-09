@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#faf9f6">
+<meta name="theme-color" content="#ffffff">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -16,18 +16,19 @@
 <title>FORM / 3D Studio</title>
 </head>
 <body>
-<!-- 画面の構成は DESIGN.md（v2）の参照画像に合わせている:
+<!-- 画面の構成は DESIGN.md（構成は v2 の参照画像、色と操作の是正は v3）:
      ヘッダー / キャンバス（実メッシュ。作品名・版・寸法を重ねる） / 下部ドック（最新のメモ・入力欄・保存と書き出し）。
-     形・寸法・素材・検証・履歴は「詳細」、会話の全文は「制作メモ」、保存と書き出しは 1 つのシートにまとめる。 -->
+     形・寸法・素材・検証・履歴は「編集」、会話の全文は「制作メモ」、保存と書き出しは 1 つのシートにまとめる。
+     機能の名前は日本語を主にし、英字（Studio note など）は添えるだけにする。 -->
 <div class="app" id="app" data-mode="studio">
   <header class="topbar">
     <span class="wordmark" role="img" aria-label="form">form<i>.</i></span>
-    <button class="icon-button" id="open-collection" type="button" aria-label="コレクション" data-icon="collection"></button>
+    <button class="link nav" id="open-collection" type="button" aria-haspopup="dialog">作品一覧</button>
     <button class="icon-button" id="open-menu" type="button" aria-label="メニュー" aria-haspopup="dialog" data-icon="more"></button>
   </header>
 
   <section class="stage" aria-label="3D プレビュー">
-    <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大、ダブルタップで視点を戻します。"></canvas>
+    <canvas id="view" tabindex="0" aria-label="3D モデルのプレビュー。ドラッグで回転、ピンチで拡大、ダブルタップで視点を戻します。キーボードでは矢印キーで回転、＋ と − で拡大・縮小、0 で視点を戻します。"></canvas>
     <p class="stage-fallback" id="webgl-fallback" hidden>この端末では 3D 表示（WebGL）が使えません。寸法の編集と書き出しは使えます。</p>
     <p class="stage-fallback" id="stage-note" role="status" hidden></p>
     <!-- キャンバスに重ねる文字はすべて実データ（作品の番号・版・名前・形と素材・寸法）。 -->
@@ -36,6 +37,9 @@
       <h1><button class="title" id="work-name" type="button"></button></h1>
       <p class="subtitle" id="subtitle"></p>
     </div>
+    <!-- 初めて使うときだけ出す操作の手がかり。一度回すか拡大すると消え、以後は出さない。 -->
+    <p class="hint" id="gesture-hint" aria-hidden="true" hidden></p>
+    <button class="icon-button stage-close" id="close-preview" type="button" aria-label="全画面表示を閉じる" data-icon="close" hidden></button>
     <div class="stage-foot">
       <div class="stage-info">
         <button class="note" id="quality-note" type="button" hidden></button>
@@ -43,7 +47,8 @@
       </div>
       <div class="stage-tools">
         <button class="icon-button" id="reset-view" type="button" aria-label="視点を戻す" data-icon="reset"></button>
-        <button class="icon-button" id="open-details" type="button" aria-label="形と寸法を編集" aria-haspopup="dialog" aria-controls="details" data-icon="adjust"></button>
+        <button class="icon-button" id="open-preview" type="button" aria-label="全画面で見る" data-icon="expand"></button>
+        <button class="tool" id="open-details" type="button" aria-label="形と寸法を編集" aria-haspopup="dialog" aria-controls="details" data-icon="adjust">編集</button>
       </div>
     </div>
   </section>
@@ -54,12 +59,15 @@
       <button class="link" id="note-action" type="button" hidden></button>
       <button class="link" id="open-notes" type="button" aria-haspopup="dialog">制作メモ</button>
     </div>
-    <p class="note-text" id="note" role="status" aria-live="polite"></p>
+    <div class="note-box">
+      <div class="note-text" id="note" role="status" aria-live="polite"></div>
+      <button class="link minor note-more" id="note-more" type="button" hidden>続きを読む</button>
+    </div>
     <form class="composer" id="composer">
       <!-- 参考画像の添付。添付中は縮小画像を出し、もう一度押すと外す。 -->
       <button class="attach" id="attach" type="button" aria-label="参考画像を添付"></button>
       <input id="attach-input" type="file" accept="image/*" hidden>
-      <textarea id="prompt" rows="1" maxlength="500" placeholder="形や雰囲気を伝える…" aria-label="AI への指示" enterkeyhint="send"></textarea>
+      <textarea id="prompt" rows="1" maxlength="500" placeholder="形や寸法を伝える…" aria-label="AI への指示" enterkeyhint="send"></textarea>
       <button class="send" id="send" type="submit" aria-label="送信" data-icon="send" disabled></button>
     </form>
     <div class="dock-foot">
@@ -68,12 +76,12 @@
     </div>
   </main>
 
-  <!-- 詳細: ステージを見たまま調整できるよう、会話の領域だけを覆う下部シート。 -->
+  <!-- 編集: ステージを見たまま調整できるよう、会話の領域だけを覆う下部シート。 -->
   <section class="details" id="details" role="dialog" aria-labelledby="details-title" hidden>
     <!-- 項目の切り替えが、そのまま見出しを兼ねる（操作までの余白を減らす）。 -->
     <header class="details-head">
-      <h2 id="details-title" tabindex="-1">詳細</h2>
-      <div class="section-tabs" role="tablist" aria-label="詳細の項目">
+      <h2 id="details-title" tabindex="-1">編集</h2>
+      <div class="section-tabs" role="tablist" aria-label="編集の項目">
         <button role="tab" id="tab-dims" data-tab="dims" aria-controls="panel-dims" type="button">寸法</button>
         <button role="tab" id="tab-material" data-tab="material" aria-controls="panel-material" type="button">色・素材</button>
         <button role="tab" id="tab-quality" data-tab="quality" aria-controls="panel-quality" type="button">検証</button>
@@ -116,40 +124,54 @@
   </section>
 </div>
 
-<!-- 保存と書き出しは 1 つの入口にまとめる。STL / 3MF / GLB はこの中の選択肢。 -->
-<dialog class="sheet" id="output" aria-label="保存・書き出し">
+<!-- 保存と書き出しは 1 つの入口にまとめるが、シートの中では別の操作として分ける:
+     保存 = 版として履歴に残す（サーバー） / 書き出し = いま表示している形をファイルにする（端末）。 -->
+<dialog class="sheet" id="output" aria-labelledby="output-title">
   <header class="sheet-head">
-    <h2 id="output-title">Output</h2>
+    <div><p class="label">Output</p><h2 id="output-title" tabindex="-1">保存・書き出し</h2></div>
     <button class="icon-button" id="close-output" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
-  <p class="sheet-status" id="output-status"></p>
-  <button class="primary wide" id="save" type="button">保存</button>
-  <div class="rows">
-    <button class="row-button" id="export-stl" type="button" data-icon-after="download"><span><b>STL を書き出す</b><small id="export-stl-note">印刷用。色は含みません</small></span></button>
-    <button class="row-button" id="export-3mf" type="button" data-icon-after="download"><span><b>3MF を書き出す</b><small>印刷用。単位（mm）と部品の区別を保ちます</small></span></button>
-    <button class="row-button" id="export-glb" type="button" data-icon-after="download"><span><b>GLB を書き出す</b><small>色つき。表示の確認用</small></span></button>
-  </div>
-  <p class="sheet-quality"><span id="output-quality"></span> <button class="link minor" id="output-quality-open" type="button">検証を見る</button></p>
-  <p class="fine">検証は印刷の成功を保証しません。印刷前に Bambu Studio で確認してください。</p>
+  <!-- 対象: 作品名・いまの状態（下書き / どの版から変わったか）・寸法（mm） -->
+  <p class="sheet-target" id="output-target"></p>
+  <section class="sheet-section" aria-labelledby="output-save-title">
+    <h3 id="output-save-title">保存<small>版として履歴に残します</small></h3>
+    <p class="sheet-status" id="output-status" role="status"></p>
+    <button class="primary wide" id="save" type="button">保存</button>
+  </section>
+  <section class="sheet-section" aria-labelledby="output-export-title">
+    <h3 id="output-export-title">書き出し<small>いま表示している形をファイルにします</small></h3>
+    <p class="sheet-quality"><span id="output-quality"></span> <button class="link minor" id="output-quality-open" type="button">検証を見る</button></p>
+    <div class="rows">
+      <button class="row-button" id="export-stl" type="button" data-icon-after="download"><span><b>STL を書き出す</b><small id="export-stl-note">印刷用。単位 mm。色は含みません</small></span></button>
+      <button class="row-button" id="export-3mf" type="button" data-icon-after="download"><span><b>3MF を書き出す</b><small>印刷用。単位（mm）と部品の区別を保ちます</small></span></button>
+      <button class="row-button" id="export-glb" type="button" data-icon-after="download"><span><b>GLB を書き出す</b><small>色つき。表示の確認用</small></span></button>
+    </div>
+    <p class="sheet-result" id="output-result" role="status" hidden></p>
+  </section>
+  <p class="fine">検証は基本的な検査で、印刷の成功を保証しません。印刷前に Bambu Studio で確認してください。</p>
 </dialog>
 
 <!-- 制作メモ: 会話の全文。既定の画面には最新の 1 件だけを出す。 -->
-<dialog class="sheet" id="notes" aria-label="制作メモ">
+<dialog class="sheet" id="notes" aria-labelledby="notes-title">
   <header class="sheet-head">
-    <h2 id="notes-title">Studio note</h2>
+    <div><p class="label">Studio note</p><h2 id="notes-title" tabindex="-1">制作メモ</h2></div>
     <button class="icon-button" id="close-notes" type="button" aria-label="閉じる" data-icon="close"></button>
   </header>
   <div class="conversation" id="messages" role="log" aria-label="会話"></div>
 </dialog>
 
-<dialog class="sheet" id="menu" aria-label="メニュー">
-  <p class="label sheet-label">Menu</p>
+<dialog class="sheet" id="menu" aria-labelledby="menu-title">
+  <header class="sheet-head">
+    <div><p class="label">Menu</p><h2 id="menu-title" tabindex="-1">メニュー</h2></div>
+    <button class="icon-button" id="close-menu" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
   <div class="rows">
     <button class="row-button" id="undo" type="button">元に戻す</button>
     <button class="row-button" id="redo" type="button">やり直す</button>
   </div>
   <div class="rows">
     <button class="row-button" id="menu-reset-view" type="button">視点を戻す</button>
+    <button class="row-button" id="menu-preview" type="button">全画面で見る</button>
     <button class="row-button" id="toggle-technical" type="button" aria-pressed="false"><span><b>技術表示</b><small>造形範囲の方眼を表示</small></span><span class="row-state" id="technical-state">オフ</span></button>
   </div>
   <div class="rows">
@@ -160,18 +182,30 @@
 </dialog>
 
 <!-- コレクションは独立した画面として開く（編集画面と並べない）。 -->
-<dialog class="view" id="collection" aria-label="コレクション">
+<dialog class="view" id="collection" aria-labelledby="collection-title">
   <header class="view-head">
     <button class="icon-button" id="close-collection" type="button" aria-label="閉じる" data-icon="close"></button>
     <button class="link" id="new-work" type="button">新しい作品</button>
   </header>
-  <p class="label">Objects</p>
-  <h2 class="display" id="collection-title">Collection</h2>
+  <p class="label">Collection</p>
+  <h2 class="display" id="collection-title" tabindex="-1">作品一覧</h2>
   <p class="subtitle" id="collection-count"></p>
   <div class="work-list" id="work-list"></div>
   <!-- サンプル作品: 設計データから毎回作る。開いて保存するまではコレクションに入らない。 -->
   <p class="label" id="samples-label">Samples</p>
   <div class="work-list samples" id="sample-list" aria-labelledby="samples-label"></div>
+</dialog>
+
+<!-- 一覧の 1 点に対する操作（削除は一覧の行に直接置かず、ここで確認を挟む）。 -->
+<dialog class="sheet" id="work-actions" aria-labelledby="work-actions-title">
+  <header class="sheet-head">
+    <div><p class="label" id="work-actions-meta"></p><h2 id="work-actions-title" tabindex="-1"></h2></div>
+    <button class="icon-button" id="close-work-actions" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
+  <div class="rows">
+    <button class="row-button" id="work-open" type="button">開く</button>
+    <button class="row-button" id="work-delete" type="button"><span><b>削除…</b><small>保存した版もすべて消えます。次の画面で確認します</small></span></button>
+  </div>
 </dialog>
 
 <dialog class="prompt" id="rename" aria-labelledby="rename-title">
@@ -189,7 +223,7 @@
   <p id="confirm-text"></p>
   <div class="prompt-actions">
     <button class="link" id="confirm-cancel" type="button">キャンセル</button>
-    <button class="primary" id="confirm-ok" type="button">OK</button>
+    <button class="primary" id="confirm-ok" type="button"></button>
   </div>
 </dialog>
 

@@ -445,11 +445,16 @@ test('プレビュー版: 参考画像は検査するが解析しない。サー
     const image = { mediaType: 'image/png', data: PNG_1X1 };
     const prompt = 'この写真のような花瓶を作って';
     const remote = (await app.call('POST', '/api/generate', { prompt, image })).data;
-    const local = await backend.generate(prompt, null, image);
+    const local = await backend.generate(prompt, null, null, image);
     assert.deepEqual(local.image, { received: true, analyzed: false, observations: [] });
     assert.ok(local.reply.includes(MOCK_IMAGE_NOTE));
     for (const key of ['reply', 'spec', 'image', 'changes']) assert.deepEqual(local[key], remote[key], key);
     assert.equal((await backend.generate(prompt, null)).image, null);
+    // 引数の並びはサーバー版の api.generate(prompt, spec, cancel, image) と同じ（画面は 3 番目に中断の信号、4 番目に画像を渡す）。中断済みなら何も返さない
+    assert.equal((await backend.generate(prompt, null, new AbortController().signal, image)).image.received, true);
+    const stop = new AbortController();
+    stop.abort();
+    await rejects(backend.generate(prompt, null, stop.signal, image), 'cancelled');
     assert.ok(!(await backend.generate(prompt, null)).reply.includes(MOCK_IMAGE_NOTE));
 
     // 拒否の規則はサーバーの readImage と同じ（コードも一致）
@@ -462,7 +467,7 @@ test('プレビュー版: 参考画像は検査するが解析しない。サー
       let expected;
       try { serverReadImage(input); } catch (error) { expected = error.code; }
       assert.ok(expected, JSON.stringify(input).slice(0, 60));
-      await rejects(backend.generate(prompt, null, input), expected);
+      await rejects(backend.generate(prompt, null, null, input), expected);
     }
     assert.equal(readImage(null), null);
     assert.deepEqual(IMAGE_LIMITS, (await import('../server/image.js')).IMAGE_LIMITS);

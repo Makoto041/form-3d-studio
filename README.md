@@ -61,7 +61,7 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 動かす場所は 2 つ: **開発・プレビューは Vercel**（PR ごとの静的なプレビュー。モック応答のみ、作品は開いた端末のブラウザの中、Vercel のログインで本人に限定）、
 **本番は自宅 Debian + Docker Compose + Tailscale**（いまは未稼働）。Vercel への接続は本人の操作が必要で、手順と未検証の項目は [docs/deploy.md の 5 章](docs/deploy.md#5-vercel-プレビュー開発確認用)。
 
-画面の見た目と情報設計は [DESIGN.md](DESIGN.md)（v2）と参照画像 [docs/design-reference.html](docs/design-reference.html) が必須仕様。参照画像との比較と各状態の画面は [docs/ui-review/2026-12-07-v2](docs/ui-review/2026-12-07-v2/README.md)、造形の拡張で加えた画面とサンプル 6 作品は [docs/ui-review/2026-12-08-phase4](docs/ui-review/2026-12-08-phase4/README.md)、その前の見直しは [docs/ui-review/2026-12-07](docs/ui-review/2026-12-07/README.md) にある（いずれも Chromium による模擬で、実機の画像ではない）。
+画面の見た目と情報設計は [DESIGN.md](DESIGN.md)（構成は v2 と参照画像 [docs/design-reference.html](docs/design-reference.html)、配色と操作の是正は v3）が必須仕様。画面の色は白・墨・無彩色のグレーだけで、色が付くのは作品の色と素材の見本（データ）だけ。モノクロへの統一と UI・UX の是正の記録（修正前後の画面、独立レビューの指摘と対応、残課題）は [docs/ui-review/2026-12-08-monochrome](docs/ui-review/2026-12-08-monochrome/README.md)、造形の拡張で加えた画面とサンプル 6 作品は [docs/ui-review/2026-12-08-phase4](docs/ui-review/2026-12-08-phase4/README.md)、それ以前の見直しは [2026-12-07-v2](docs/ui-review/2026-12-07-v2/README.md) と [2026-12-07](docs/ui-review/2026-12-07/README.md) にある（どれも Chromium による模擬で、実機の画像ではない。phase4 の画像は統合前の配色を含む）。
 
 ## AI と課金
 
@@ -77,7 +77,7 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 
 - **実 API**: Claude API アダプタは偽クライアントでのテストのみ。実際の応答・料金・付帯クレジットの適用範囲、構造化出力スキーマの受理、参考画像の解析は未確認。
 - **iPhone 実機**: 確認は Chromium での iPhone 相当画面のみ。形状カーネル（WebAssembly）と別スレッドでの検証が Safari で動くか、Safari / ホーム画面追加後の動作、共有シートでの STL 保存、キーボード表示時のレイアウト（模擬でのみ確認）、実機での文字組みと描画性能は未確認。
-- **見た目の承認**: UI は DESIGN.md（v2）の参照画像に合わせて組み直したが、最終的な見た目の確認は本人が行う。テストの合格はデザインの品質を示さない。
+- **見た目と操作感の承認**: UI は DESIGN.md（v2 の構成、v3 のモノクロと操作の是正）に合わせたが、最終的な確認は本人が実機で行う。テストの合格はデザインの品質を示さない。数値入力で出るキーボード・スライダーの触り心地・読み上げ（VoiceOver）は実機で未確認。
 - **実機印刷**: 未実施。寸法・嵌合（すき間）・水密性・張り出し部の仕上がりは未確認。3MF の Bambu Studio への読み込みも未確認。
   Bambu Lab X2D の造形範囲は 256 × 256 × 260 mm（メインノズル単独。公式ブログの記載による。仕様ページは取得できず、寸法精度の公式値は未確認）。`FORM_PRINTER_BUILD_MM` で変更可。
 - **Vercel プレビュー**: 設定とビルドは用意したが、Vercel への接続・デプロイ・iPhone での確認は未実施（本人のログインが必要）。確認は手元の静的サーバーと Chromium のみ。

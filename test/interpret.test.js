@@ -102,6 +102,33 @@ test('解釈できない指示は設計を変えず、指示例を返す', () =>
   assert.match(r.reply, /のように指示/);
 });
 
+test('変更の無い指示: すでにその値なら「すでにその値」と答え、刻みへの丸めと、形以外の頼みごとの行き先も伝える', () => {
+  const base = run('直径15cmの鉢が入る鉢カバー、色はセージ').spec;
+  // 読み取れたが、すでにその値（「結び付けられませんでした」とは言わない）
+  for (const [prompt, expected] of [['色をセージに', /すでにその値です（色 セージ）。形は変えていません。/], ['高さを190mmに', /すでにその値です（高さ 190mm）/], ['PLAにして', /すでにその値です（素材 PLA）/]]) {
+    const result = run(prompt, base);
+    assert.equal(result.changed, false, prompt);
+    assert.match(result.reply, expected);
+    assert.doesNotMatch(result.reply, /結び付けられません/);
+    assert.deepEqual(result.spec, base);
+  }
+  // すでにその値のものと、変わるものが混ざっていれば、変わった分だけを伝える
+  const mixed = run('色をセージに、高さを150mmに', base);
+  assert.equal(mixed.changed, true);
+  assert.match(mixed.reply, /^変更しました: 高さ 190mm → 150mm。$/);
+  // 範囲内の値を刻みに合わせたときは、黙って丸めない
+  const rounded = run('高さを152.5mmに', base);
+  assert.equal(rounded.spec.params.height, 153);
+  assert.match(rounded.reply, /高さは 1mm 刻みのため、152\.5mm は 153mm として扱いました。/);
+  assert.doesNotMatch(run('高さを152mmに', base).reply, /刻み/);
+  // 形の指示ではない頼みごとには、その操作のある場所を示す
+  const save = run('保存して', base);
+  assert.equal(save.changed, false);
+  assert.match(save.reply, /保存と書き出しは「保存・書き出し」/);
+  // 読み取れない指示は、これまで通り指示例を返す
+  assert.match(run('あいうえお', base).reply, /結び付けられませんでした/);
+});
+
 test('決定論的で、入力を破壊せず、常に検証を通る設計を返す', () => {
   const prompts = ['', '   ', '鉢カバー', '高さを-999mmに', '直径を0に', 'リブを1000本', '高さ9999999999999999999999', '×××', 'x'.repeat(500),
     '<script>alert(1)</script>', '{"type":"evil"}', '幅を1e9に', 'ねじれを強く', 'ねじれを逆に', '正方形のトレー', '丸いトレー 角ばった感じ', '深い受け皿 縁の開き40度',
@@ -119,4 +146,21 @@ test('決定論的で、入力を破壊せず、常に検証を通る設計を�
     }
   }
   assert.equal(run('ＰＥＴＧで　高さを　１５０ｍｍ', defaultSpec('planter')).spec.params.height, 150); // 全角も解釈する
+});
+
+test('範囲外の値を頼まれて、丸めた結果が現在値のままなら「すでにその値」と言わない', () => {
+  const top = defaultSpec('planter');
+  top.params.height = 240;
+  const r = run('高さを999mmに', top);
+  assert.equal(r.changed, false);
+  assert.ok(!r.reply.includes('すでにその値'));
+  assert.ok(!r.reply.includes('調整しました'));
+  assert.match(r.reply, /高さは上限の 240mm のままです（50〜240mm）。形は変えていません。/);
+  const thin = defaultSpec('planter');
+  thin.params.wall = 1.6;
+  const low = run('肉厚を0.5mmに', thin);
+  assert.ok(!low.reply.includes('すでにその値'));
+  assert.match(low.reply, /下限/);
+  // 現在値と違う値へ調整されるときは、従来どおり調整を伝える
+  assert.match(run('高さを999mmに', defaultSpec('planter')).reply, /240mm に調整しました/);
 });

@@ -1,21 +1,22 @@
 // 画面本体。状態 (state) を 1 か所に持ち、変更のたびに必要な部分を描き直す。
 // state.spec は常に検証済みの設計だけを保持する（不正な値は入口で弾く）。
 //
-// 画面の構成（DESIGN.md v2 と docs/design-reference.html）:
+// 画面の構成（DESIGN.md。構成は v2、色と操作の是正は v3）:
 //   既定の画面 … ヘッダー / キャンバス（実メッシュに作品名・版・寸法を重ねる） / 下部ドック（最新のメモ・入力欄）。
-//   詳細シート … 形・寸法・素材と色・検証・履歴。キャンバスを見たまま調整する。
+//   編集シート … 形・寸法（スライダーと数値入力）・素材と色・検証・履歴。キャンバスを見たまま調整する。
 //                 新しい設計モデル（version 2）の細かな項目は、ここで折りたたんで段階的に見せる。
-//   制作メモ … 会話の全文。既定の画面には最新の 1 件だけを出す。
-//   保存・書き出し … 保存と STL / GLB を 1 つのシートにまとめる。
-//   メニュー … 元に戻す・やり直す・視点・技術表示・名前の変更・新しい作品。
-//   コレクション … 保存した作品の一覧（独立した画面）。
+//   制作メモ … 会話の全文と、指示ごとの変更点（変更前 → 変更後）。既定の画面には最新の 1 件だけを出す。
+//   保存・書き出し … 入口は 1 つ。中では「版として保存」と「ファイルに書き出す」を分けて示す（STL / 3MF / GLB）。
+//   メニュー … 元に戻す・やり直す・視点・全画面・技術表示・名前の変更・新しい作品。
+//   作品一覧 … 保存した作品とサンプルの一覧（独立した画面）。実メッシュの縮小表示つき。
 import { api, ApiError } from './api.js';
 import { createViewer } from './viewer.js';
-import { deliverFile, safeFileName } from './deliver.js';
+import { deliverFile, exportVersion, safeFileName } from './deliver.js';
+import { aiStopBlocks, makeAiStop } from './ai-stop.js';
 import { hydrateIcons, icon } from './icons.js';
 import { readReferenceImage } from './attach.js';
 import { SHAPES, SHAPE_TYPES } from '/shared/shapes/index.js';
-import { COLORS, MATERIALS, NAME_MAX, defaultSpec, snap } from '/shared/spec.js';
+import { COLORS, MATERIALS, NAME_MAX, defaultSpec, snap, validateSpec } from '/shared/spec.js';
 import { DEFAULT_PRINTER } from '/shared/quality.js';
 import { toGlb, toStl } from '/shared/geometry/export.js';
 import { to3mf } from '/shared/geometry/threemf.js';
@@ -26,6 +27,8 @@ import { ModelError } from '/shared/model/build.js';
 import { applyChanges } from '/shared/model/edit.js';
 import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
+import { numberEntry } from './numeric.js';
+import { changeText, describeChanges } from './changes.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
 const PREFS_KEY = 'form-studio-prefs-v1';
@@ -37,6 +40,31 @@ const SOURCE_LABEL = { ai: 'AI', manual: '手動', restore: '復元' };
 const LEVEL_MARK = { ok: '✓', warn: '!', error: '×' };
 const LEVEL_WORD = { ok: 'OK', warn: '注意', error: '問題' };
 const EMPTY_NOTE = '言葉で伝えると、形が変わります。\n次はどんな形にしましょうか。';
+const PROMPT_PLACEHOLDER = '形や寸法を伝える…'; // index.html の placeholder と同じ
+const GESTURE_HINT = 'ドラッグで回転 ・ ピンチで拡大';
+// 状態の札。色ではなく文言と形で重さを分ける: 塗り = エラー / 枠 = 注意・未適用。
+const BADGES = { error: ['エラー', 'badge solid'], caution: ['注意', 'badge'], unapplied: ['未適用', 'badge'], unchanged: ['変更なし', 'badge'], issue: ['問題あり', 'badge solid'] };
+// 同じ指示をもう一度送れば通る見込みのある失敗だけ「もう一度試す」を出す。上限や設定が原因の停止では出さない。
+const RETRYABLE = new Set(['timeout', 'http_error', 'busy', 'ai_rate_limited', 'ai_timeout', 'ai_error', 'ai_invalid_output', 'generate_failed', 'internal', 'unknown']);
+const STILL_USABLE = '寸法・色・素材の編集、保存、書き出しはこのまま使えます。';
+// 再試行しても結果が変わらない停止には、次にできることを添える。
+const NEXT_STEP = {
+  budget_exceeded: `次にできること: ${STILL_USABLE}AI への指示は、月が替わるか、サーバーの予算設定を見直すまで使えません（もう一度送っても結果は変わりません）。`,
+  daily_limit: `次にできること: ${STILL_USABLE}AI への指示は、日付が変わると再び使えます（もう一度送っても結果は変わりません）。`,
+  ai_auth: `次にできること: ${STILL_USABLE}AI への指示は、サーバーの設定を直すまで使えません。`,
+  ai_bad_request: `次にできること: ${STILL_USABLE}AI への指示は、サーバーの設定を直すまで使えません。`,
+  ai_refused: '次にできること: 指示の言い方を変えて送り直してください。現在の形は変わっていません。',
+  ai_truncated: '次にできること: 指示を短く分けて送り直してください。現在の形は変わっていません。',
+  invalid_request: '次にできること: 指示の内容を直して送り直してください。現在の形は変わっていません。',
+};
+// 上限で AI が止まっている間は、入力欄の案内文で止まっていることを示し、要求を出さない（同じ失敗を繰り返させない）。
+const AI_STOP = {
+  budget_exceeded: ['今月の AI は停止中', '今月の AI への指示は、予算の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
+  daily_limit: ['今日の AI は停止中', '今日の AI への指示は、呼び出し回数の上限で止まっています。寸法・色・素材は「編集」から変えられます。'],
+};
+// 画像つきの要求が予算で止まったときは、画像を外した要求なら通る場合がある（判定はサーバー）。回復の道を案内に添える。
+const IMAGE_BUDGET_HINT = '参考画像を外すと、文章だけの指示は送れる場合があります。';
+const NEXT_STEP_IMAGE_BUDGET = `次にできること: ${STILL_USABLE}${IMAGE_BUDGET_HINT}（画像を付けたまま送っても結果は変わりません）`;
 // 名前を付けていない作品の見出しに使う英字の呼び名（模様のプリセット → 形の種類の順に当てはめる）。
 const STYLE_TITLE = { spiral: 'Spiral', flute: 'Flute', plain: 'Plain' };
 const KIND_TITLE = { planter: 'Planter', tray: 'Tray', saucer: 'Saucer', pot: 'Pot', vase: 'Vase', organizer: 'Organizer', 'pot-set': 'Pot set' };
@@ -56,17 +84,22 @@ function h(tag, props = {}, ...children) {
     else if (key === 'bg') el.style.background = value;
     else el.setAttribute(key, value === true ? '' : value);
   }
-  el.append(...children.filter((c) => c !== null && c !== undefined && c !== false));
+  el.append(...children.filter((c) => c !== null && c !== undefined && c !== false && c !== ''));
   return el;
 }
+
+const badge = (kind) => h('span', { class: BADGES[kind][1] }, BADGES[kind][0]);
+/** 末尾の点（form. と同じ約束ごと）は、英数字で終わる名前にだけ付ける。日本語の名前や句読点で終わる名前には付けない。 */
+const wantsDot = (text) => /[A-Za-z0-9]$/.test(text);
 
 /**
  * savedJson は最後に保存した設計（JSON 文字列）。現在の設計と違えば「未保存」。
  * startJson は、まだ保存していない作品を「始めた時点」の設計。これと同じ間だけ、失う内容が無いとみなす
  * （分からないときは null = 失う内容があるものとして扱う）。
  */
-function emptyWork(startSpec = null) {
-  return { id: null, versions: [], savedJson: null, startJson: startSpec ? JSON.stringify(startSpec) : null };
+function emptyWork(startSpec = null, forkedFrom = null) {
+  // forkedFrom: 保存済みの作品から形を切り替えて分かれた下書きのとき、元の作品の名前
+  return { id: null, versions: [], savedJson: null, startJson: startSpec ? JSON.stringify(startSpec) : null, forkedFrom };
 }
 
 const initialSpec = defaultSpec('planter');
@@ -77,6 +110,7 @@ const state = {
   work: emptyWork(initialSpec),
   pendingAi: null, // 最後の保存以降に AI が行った変更（保存時に版へ記録する）
   lastSource: 'manual',
+  lastAction: null, // 直前に形を変えた操作: 'ai' | 'manual' | 'restore' | 'undo' | 'redo'（最新のメモの言い方に使う）
   messages: [],
   undo: [],
   redo: [],
@@ -84,7 +118,12 @@ const state = {
   tab: 'dims',
   quality: null, // { json, report }: json の設計に対する検証結果
   technical: false,
+  hintSeen: false, // 回転・拡大の手がかりを、もう見せなくてよいか
+  preview: false, // 全画面プレビュー
   busy: false,
+  aiStop: null, // 上限で AI が止まっている間の { code, budget }（budget は止まった時点のサーバーの集計）
+  saving: false,
+  exporting: null, // 書き出し中の形式（'stl' | 'glb'）。二重の書き出しを防ぐ
   online: null,
   health: null,
   catalog: null, // 保存済み作品の [{ id, createdAt }]。作品の通し番号（OBJECT / 001）に使う。未取得なら null
@@ -95,6 +134,10 @@ const state = {
   kernel: 'loading', // 形状カーネル（WASM）の状態: 'loading' | 'ready' | 'failed'
 };
 
+/** いま要求を出すと止められるか（画像つきの予算停止は、画像を外した要求ならサーバーに任せる）。 */
+const aiBlocked = () => aiStopBlocks(state.aiStop, Boolean(state.attachment));
+/** 止まっている理由の文。画像つきの予算停止では、画像を外せば送れる場合があることを添える。 */
+const aiStopText = () => `${AI_STOP[state.aiStop.code][1]}${state.aiStop.code === 'budget_exceeded' && state.aiStop.image ? ` ${IMAGE_BUDGET_HINT}` : ''}`;
 const isDirty = () => JSON.stringify(state.spec) !== state.work.savedJson;
 /**
  * 破棄すると失われる内容があるか。保存済みの作品は最後の保存との差、未保存の作品は始めた時点の設計との差で決める。
@@ -159,6 +202,9 @@ function sizeText(spec) {
   return Math.abs(w - d) <= 1 ? `Ø ${w} × H ${height} mm` : `W ${w} × D ${d} × H ${height} mm`;
 }
 
+/** 検証が実測した外寸（幅 × 奥行き × 高さ）。軸の記号と単位を必ず付ける。 */
+const boundsText = (dimensions) => `W ${dimensions[0]} × D ${dimensions[1]} × H ${dimensions[2]} mm`;
+
 const presetActive = (preset, spec = state.spec) => Object.entries(preset.params).every(([key, value]) => spec.params[key] === value);
 
 // 自動で付く名前: 形の種類名・原型の名前・下の英字の呼び名。模様の呼び名（Spiral など）は旧形式だけで自動扱いにする
@@ -196,15 +242,16 @@ function toast(text, kind = 'info') {
   // モーダルは最前面レイヤーに描かれるため、開いているときはその中へ移して隠れないようにする。
   const open = [...document.querySelectorAll('dialog[open]')].pop();
   (open || document.body).append(el);
-  el.textContent = text;
-  el.className = kind === 'error' ? 'toast error' : 'toast';
+  el.replaceChildren(...(kind === 'info' ? [text] : [badge(kind), text]));
+  el.className = kind === 'info' ? 'toast' : `toast ${kind}`;
   el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, kind === 'error' ? 6000 : 3500);
+  toastTimer = setTimeout(() => { el.hidden = true; }, kind === 'info' ? 3500 : 7000);
 }
 
-function confirmDialog(text, okLabel = 'OK') {
+/** 確認。実行ボタンには、何が起きるかを書く（「OK」のような中身のない文言は使わない）。 */
+function confirmDialog(text, okLabel) {
   const dialog = $('confirm');
   $('confirm-text').textContent = text;
   $('confirm-ok').textContent = okLabel;
@@ -253,11 +300,13 @@ function applySpec(spec, { source = 'manual', prompt = null, reply = null, histo
   if (history) pushUndo();
   const typeChanged = !isModel(result.spec) && !isModel(state.spec) && result.spec.type !== state.spec.type;
   if ((fresh || typeChanged) && state.work.id) {
-    state.work = emptyWork();
-    addMessage('system', '形が変わったので、新しい作品として始めました（元の作品は保存済みのままです）。');
+    const original = displayTitle(state.spec);
+    state.work = emptyWork(null, original);
+    addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
   }
   state.spec = result.spec;
   state.lastSource = source;
+  state.lastAction = source;
   if (source === 'ai') state.pendingAi = { prompt, reply };
   render();
   return true;
@@ -269,12 +318,18 @@ function restoreSnapshot(from, to) {
   const { rev, ...rest } = previous;
   to.push({ ...snapshot(), rev });
   Object.assign(state, rest);
+  state.lastAction = from === state.undo ? 'undo' : 'redo';
   render();
 }
 const undo = () => restoreSnapshot(state.undo, state.redo);
 const redo = () => restoreSnapshot(state.redo, state.undo);
 
+// 最新のメモが書かれた時点の設計。これと今の設計が違えば、メモのあとに形が変わっている
+// （手動の編集・取り消し・版の復元）。そのときは最新のメモの代わりに「いまの形との違い」を出す。
+let noteBase = initialSpec;
+
 function addMessage(role, text, extra = {}) {
+  if (role !== 'user') noteBase = state.spec;
   state.messages.push({ role, text, ...extra });
   if (state.messages.length > 60) state.messages.splice(0, state.messages.length - 60);
   renderMessages();
@@ -291,7 +346,7 @@ function writeDraft() {
     localStorage.setItem(DRAFT_KEY, JSON.stringify({
       spec: state.spec, workId: state.work.id, savedJson: state.work.savedJson, startJson: state.work.startJson, pendingAi: state.pendingAi,
       lastSource: state.lastSource,
-      messages: state.messages.filter((m) => m.role !== 'pending').slice(-40).map((m) => ({ role: m.role, text: m.text })),
+      messages: state.messages.filter((m) => m.role !== 'pending').slice(-40).map((m) => ({ role: m.role, text: m.text, kind: m.kind, changes: m.changes })),
     }));
   } catch { /* 保存できない環境（プライベートブラウズ等）では下書きなしで動かす */ }
 }
@@ -314,19 +369,35 @@ function loadDraft() {
     state.pendingAi = draft.pendingAi && typeof draft.pendingAi === 'object' ? draft.pendingAi : null;
     state.lastSource = ['ai', 'manual', 'restore'].includes(draft.lastSource) ? draft.lastSource : 'manual';
     state.messages = Array.isArray(draft.messages)
-      ? draft.messages.filter((m) => m && typeof m.text === 'string' && ['user', 'assistant', 'system', 'error'].includes(m.role)).map((m) => ({ role: m.role, text: m.text }))
+      ? draft.messages.filter((m) => m && typeof m.text === 'string' && ['user', 'assistant', 'system', 'error'].includes(m.role)).map(cleanMessage)
       : [];
+    noteBase = state.spec;
     return true;
   } catch {
     return false;
   }
 }
 
+/** 下書きから読み戻した会話の 1 件。変更点（表示用の文字列だけ）は形を確かめてから使う。 */
+function cleanMessage(m) {
+  const out = { role: m.role, text: m.text };
+  if (Object.hasOwn(BADGES, m.kind)) out.kind = m.kind;
+  const text = (value) => typeof value === 'string' && value.length <= 80;
+  if (Array.isArray(m.changes) && m.changes.length <= 24 && m.changes.every((c) => c && text(c.label) && text(c.to) && (c.from === undefined || text(c.from)) && (c.unit === undefined || text(c.unit)))) {
+    out.changes = m.changes.map((c) => ({ label: c.label, from: c.from, to: c.to, unit: c.unit }));
+  }
+  return out;
+}
+
 function loadPrefs() {
-  try { state.technical = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}').technical === true; } catch { /* 既定のまま */ }
+  try {
+    const prefs = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+    state.technical = prefs.technical === true;
+    state.hintSeen = prefs.hintSeen === true;
+  } catch { /* 既定のまま */ }
 }
 function savePrefs() {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ technical: state.technical })); } catch { /* 保存できなくても動作は続ける */ }
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ technical: state.technical, hintSeen: state.hintSeen })); } catch { /* 保存できなくても動作は続ける */ }
 }
 
 // ---------------------------------------------------------------- 描画
@@ -359,10 +430,14 @@ function renderHeader() {
   const title = displayTitle(spec);
   const color = COLORS.find((candidate) => candidate.hex === spec.color);
   $('object-mark').textContent = number ? `Object / ${String(number).padStart(3, '0')}` : 'Object';
-  $('version-mark').textContent = seq ? `V.${String(seq).padStart(2, '0')}` : 'Draft';
-  $('version-mark').setAttribute('aria-label', seq ? `保存した版 ${seq}` : '未保存の下書き');
+  // 版の表示は状態込み: 下書き / 保存した版 / 保存した版から変更あり。
+  const changed = Boolean(seq) && isDirty();
+  $('version-mark').textContent = !seq ? 'Draft' : `V.${String(seq).padStart(2, '0')}${changed ? ' ・ 変更あり' : ''}`;
+  $('version-mark').setAttribute('aria-label', !seq ? '未保存の下書き' : changed ? `保存した版 ${seq} から変更あり（未保存）` : `保存した版 ${seq}`);
   $('work-name').textContent = title;
+  $('work-name').toggleAttribute('data-dot', wantsDot(title));
   $('work-name').setAttribute('aria-label', `${title}。作品名を変更`);
+  fitTitle();
   $('subtitle').textContent = `${kindLabel(spec)} • ${MATERIALS[spec.material].label}${color ? ` ${color.label}` : ''}`;
   $('spec-line').textContent = sizeText(spec);
   $('save-state').textContent = saveStateText();
@@ -390,16 +465,47 @@ function renderHeader() {
     ai.textContent = '端末内モック'; // 幅 320px でも後ろの保存状態（未保存の変更 など）が切れない長さにする
     detail.textContent = state.health.notice;
   }
+  // 上限で止まっている間は、文を打っても手で寸法を変えても、状態の行から停止が分かるようにする。
+  if (aiBlocked()) {
+    ai.textContent += ' · AI 停止中';
+    detail.textContent = `${aiStopText()} ${detail.textContent}`;
+  }
   ai.title = detail.textContent;
   $('ai-inline').textContent = ai.textContent;
 }
 
-// 寸法の値は数字を主役にし、単位は小さく添える（キャンバスの「Ø 208 × H 190 mm」と同じ書き方）。
-function showValue(id, field, value, show = null) {
-  const [text, unit] = show ? show(value) : [String(value), field.unit];
-  $(`o-${id}`).replaceChildren(text, unit ? h('small', {}, unit) : '');
+/** 長い作品名（とくに日本語）は、切り詰める前に文字を段階的に小さくする。それでも収まらなければ省略記号。 */
+function fitTitle() {
+  const el = $('work-name');
+  el.style.removeProperty('--title-scale');
+  const base = parseFloat(getComputedStyle(el).fontSize);
+  for (const scale of [0.86, 0.74, 0.64]) {
+    // 字間を詰めているぶん、内容の幅は箱より 1〜2px 広く測れる。その差では縮めない。18px より小さくもしない。
+    if (el.scrollWidth <= el.clientWidth + 3 || base * scale < 18) break;
+    el.style.setProperty('--title-scale', scale);
+  }
 }
 
+// 寸法の値は数字を主役にし、単位は小さく添える（キャンバスの「Ø 208 × H 190 mm」と同じ書き方）。
+// 値そのものがボタンで、押すと数値を直接入力できる。ui は表示上の項目（key = 部品の id）。
+function showValue(ui, value) {
+  const unit = ui.unit ?? '';
+  $(`o-${ui.key}`).replaceChildren(String(value), unit ? h('small', {}, unit) : '');
+  $(`o-${ui.key}`).setAttribute('aria-label', `${ui.label} ${value}${unit}。押して数値を入力`);
+  $(`p-${ui.key}`).setAttribute('aria-valuetext', `${value}${unit}`);
+}
+
+/** 寸法の入力が通らなかった理由を、その項目のすぐ下に出す（null で消す）。 */
+function reportDims(ui, message) {
+  const notice = $('dims-error');
+  if (!message) { notice.hidden = true; return; }
+  notice.replaceChildren(badge('caution'), message);
+  $(`p-${ui.key}`).after(notice);
+  notice.hidden = false;
+  notice.scrollIntoView({ block: 'nearest' });
+}
+
+let viewerType = null;
 function renderViewer() {
   const built = previewOf(state.spec);
   // 形状カーネルを待つ間・読み込めなかったときは、理由をキャンバスに出す（古い形を黙って見せ続けない）。
@@ -408,32 +514,76 @@ function renderViewer() {
   note.textContent = built.waiting ? '形を準備しています…' : built.problem ?? '';
   if (!viewer?.available) return;
   $('view').classList.toggle('stale', !built.design);
-  if (built.design) viewer.setMesh(built.design.display, state.spec.color);
+  if (!built.design) return;
+  viewer.setMesh(built.design.display, state.spec.color);
+  // 形の種類が変わったら視点を既定に戻す（拡大したままだと、新しい形の全体が見えない）。
+  const kind = isModel(state.spec) ? 'model' : state.spec.type;
+  if (viewerType !== null && viewerType !== kind) viewer.resetView();
+  viewerType = kind;
 }
 
 /**
- * スライダー 1 本。write は「いまの設計の、この値だけを差し替えた候補」を返す。
- * 成立しない値は適用せず、直前の有効な形を表示したまま理由を示す。
+ * スライダー 1 本（値の表示を押すと数値を直接入力できる）。read は「設計からこの値を読む」、
+ * write は「いまの設計の、この値だけを差し替えた候補」を返す。成立しない値は適用せず、直前の有効な形を表示したまま理由を示す。
  * coalesce: 形の生成が重い設計では、1 フレームに 1 回だけ作り直す（指の動きに描画が追いつくように）。
+ * view: 表示上の単位の換算（百分率など）。
  */
-function slider(id, field, label, write, { coalesce = false, show = null } = {}) {
+function slider(id, field, label, read, write, { coalesce = false, view = null } = {}) {
+  const scale = view?.scale ?? 1;
+  const toUi = (value) => Number((value * scale).toFixed(6));
+  const fromUi = (value) => Number((value / scale).toFixed(6));
+  const ui = { ...field, key: id, label, min: toUi(field.min), max: toUi(field.max), step: toUi(field.step), unit: view ? view.unit : field.unit };
   const input = h('input', { type: 'range', id: `p-${id}`, min: field.min, max: field.max, step: field.step });
   let editing = false;
   let frame = 0;
-  const commit = () => {
+  let rejected = null; // 適用されなかった値と理由（指を離したあとも理由を残すため）
+  // タッチでは、つまみを掴んだときだけ値を変える。軌道の上から始めた操作（一覧のスクロールなど）で値を飛ばさない。
+  let gesture = null; // { ignore, before }
+  const unitOf = (value) => `${toUi(value)}${ui.unit ?? ''}`;
+  input.addEventListener('pointerdown', (event) => {
+    if (event.pointerType !== 'touch') { gesture = null; return; }
+    const box = input.getBoundingClientRect();
+    const ratio = (read(state.spec) - field.min) / (field.max - field.min);
+    const thumb = box.left + 12 + ratio * (box.width - 24);
+    gesture = { ignore: Math.abs(event.clientX - thumb) > 28, before: null };
+  });
+  // スクロールに切り替わったら、その操作で変わった値を取り消す（履歴にも残さない）。
+  input.addEventListener('pointercancel', () => {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    if (gesture?.before) {
+      state.spec = gesture.before.spec;
+      state.lastSource = gesture.before.lastSource;
+      state.lastAction = gesture.before.lastAction;
+      state.undo.pop();
+      state.redo = gesture.before.redo; // pushUndo が空にした「やり直す」も、操作前に戻す
+      render();
+    }
+    gesture = null;
+    editing = false;
+    renderControls();
+  });
+  const apply = () => {
     frame = 0;
     const value = snap(Number(input.value), field);
     const candidate = admit(write(state.spec, value));
-    showValue(id, field, value, show);
+    // 数値の表示は、適用されている値だけを出す（キャンバス・設計と食い違わせない）。
+    showValue(ui, toUi(candidate.ok ? value : read(state.spec)));
     if (!candidate.ok) {
-      $('dims-error').textContent = `${candidate.message}（この値は適用していません）`;
-      $('dims-error').hidden = false;
+      // 成立しない組み合わせは適用しない。直前の有効な形を表示したまま理由を示す。
+      rejected = { value, reason: candidate.message };
+      reportDims(ui, `${rejected.reason}（この値は適用していません）`);
       return;
     }
-    $('dims-error').hidden = true;
-    if (!editing) { pushUndo(); editing = true; } // ドラッグ 1 回を 1 つの履歴にまとめる
+    rejected = null;
+    reportDims(ui, null);
+    if (!editing) { // ドラッグ 1 回を 1 つの履歴にまとめる
+      if (gesture) gesture.before = { spec: state.spec, lastSource: state.lastSource, lastAction: state.lastAction, redo: state.redo };
+      pushUndo();
+      editing = true;
+    }
     state.spec = candidate.spec;
     state.lastSource = 'manual';
+    state.lastAction = 'manual';
     renderHeader();
     renderViewer();
     renderPressed();
@@ -441,17 +591,42 @@ function slider(id, field, label, write, { coalesce = false, show = null } = {})
     saveDraft();
   };
   input.addEventListener('input', () => {
-    if (!coalesce) { commit(); return; }
-    showValue(id, field, snap(Number(input.value), field), show);
-    frame ||= requestAnimationFrame(commit);
+    if (gesture?.ignore) return; // 値は変えない。指を離したとき（change）につまみを元の位置へ戻す
+    if (!coalesce) { apply(); return; }
+    frame ||= requestAnimationFrame(apply);
   });
   input.addEventListener('change', () => {
-    if (frame) { cancelAnimationFrame(frame); commit(); }
+    if (frame) { cancelAnimationFrame(frame); apply(); }
     editing = false;
-    $('dims-error').hidden = true;
-    renderControls(); // 適用されなかった値はスライダーを有効な値へ戻す
+    gesture = null;
+    renderNote();
+    // 適用されなかった値はスライダーを有効な値へ戻す。戻した理由は、次に値を変えるまで残す。
+    if (rejected) reportDims(ui, `${rejected.reason}（${unitOf(rejected.value)} は適用せず、${unitOf(read(state.spec))} に戻しました）`);
+    rejected = null;
+    renderControls();
   });
-  return h('label', { class: 'control' }, label, h('output', { id: `o-${id}`, for: `p-${id}` }), input);
+  /** 数値入力で確定した値を適用する。形として成立しなければ理由を返し、設計は変えない。 */
+  const commitEntry = (entered) => {
+    const value = snap(fromUi(entered), field);
+    const candidate = admit(write(state.spec, value));
+    if (!candidate.ok) return `${candidate.message}（${entered}${ui.unit ?? ''} は適用せず、元の値に戻しました）`;
+    if (read(candidate.spec) === read(state.spec)) return null;
+    pushUndo(); // 入力 1 回が、元に戻せる 1 手
+    state.spec = candidate.spec;
+    state.lastSource = 'manual';
+    state.lastAction = 'manual';
+    render();
+    return null;
+  };
+  const value = h('button', { type: 'button', class: 'value', id: `o-${id}` });
+  numberEntry(value, { field: ui, read: () => toUi(read(state.spec)), commit: commitEntry, report: (message) => reportDims(ui, message) });
+  // 設計の値を、つまみと数字の表示へ反映する
+  sliderViews.push(() => {
+    const current = read(state.spec);
+    input.value = current;
+    showValue(ui, toUi(current));
+  });
+  return h('div', { class: 'control' }, h('label', { for: `p-${id}` }, label), value, input);
 }
 
 /** 選択肢の行（形・模様・内側など）。押された状態は renderPressed が設計から反映する。 */
@@ -472,8 +647,8 @@ function controlsSignature(spec) {
   return ['v2', part.id, spec.parts.map((p) => p.id).join('+'), part.profile.length, part.surface.kind === 'none', Object.keys(part.features).join('+')].join('|');
 }
 
-// 新しい設計モデルの操作部品: 値を戻すための対応表（スライダー）と、押された状態を反映する選択肢。
-let modelSliders = [];
+// 操作部品の反映: 設計の値をスライダーへ戻す関数の一覧と、押された状態を反映する選択肢（作り直すたびに空にする）。
+let sliderViews = [];
 let modelChoices = [];
 
 function renderControls() {
@@ -484,21 +659,13 @@ function renderControls() {
     $('type-row').hidden = model;
     $('controls').hidden = model;
     $('model-controls').hidden = !model;
+    $('controls').before($('dims-error')); // 項目の下へ移してある通知を、作り直しで失わない
+    $('dims-error').hidden = true;
+    sliderViews = [];
     if (model) buildModelControls(); else buildShapeControls();
   }
   renderPressed();
-  if (model) {
-    for (const { id, path, field, show } of modelSliders) {
-      const value = getAt(state.spec, path);
-      $(`p-${id}`).value = value;
-      showValue(id, field, value, show);
-    }
-  } else {
-    for (const field of SHAPES[state.spec.type].fields) {
-      $(`p-${field.key}`).value = state.spec.params[field.key];
-      showValue(field.key, field, state.spec.params[field.key]);
-    }
-  }
+  for (const view of sliderViews) view();
 }
 
 /** 旧形式（鉢カバー・トレー・受け皿）の操作: 形の切り替え、模様のプリセット、寸法のスライダー。 */
@@ -509,12 +676,13 @@ function buildShapeControls() {
     type: 'button', 'data-type': type, onclick: () => switchType(type),
   }, SHAPES[type].label)));
   $('preset-row').hidden = !shape.presets.length;
+  $('preset-label').textContent = state.spec.type === 'planter' ? '模様' : 'サイズ';
   $('presets').replaceChildren(...shape.presets.map((preset) => h('button', {
     type: 'button', 'data-preset': preset.id,
     onclick: () => !presetActive(preset) && applySpec({ ...state.spec, params: { ...state.spec.params, ...preset.params } }),
   }, preset.label)));
   $('controls').replaceChildren(...shape.fields.map((field) => slider(field.key, field, field.label,
-    (spec, value) => ({ ...spec, params: { ...spec.params, [field.key]: value } }))));
+    (spec) => spec.params[field.key], (spec, value) => ({ ...spec, params: { ...spec.params, [field.key]: value } }))));
 }
 
 /** 変更操作（shared/model/edit.js）を 1 回の編集として適用する。成立しなければ理由を出して何も変えない。 */
@@ -524,7 +692,7 @@ function editModel(changes) {
   applySpec(next);
 }
 
-const percent = (value) => [String(Math.round(value * 100)), '%'];
+const percent = { scale: 100, unit: '%' }; // 0〜1 の値を百分率で見せる
 
 /**
  * 新しい設計モデルの操作。よく触る項目（模様・幅・奥行き・高さ）だけを最初に出し、
@@ -534,16 +702,14 @@ function buildModelControls() {
   const spec = state.spec;
   const part = activePart(spec);
   const base = part.id;
-  modelSliders = [];
   modelChoices = [];
   $('preset-row').hidden = true;
   $('controls').replaceChildren();
 
-  const S = (path, label = null, show = null) => {
+  const S = (path, label = null, view = null) => {
     const field = fieldAt(spec, path);
     const id = path.replaceAll('.', '-');
-    modelSliders.push({ id, path, field, show });
-    return slider(id, field, label ?? field.label, (current, value) => setAt(current, path, value), { coalesce: true, show });
+    return slider(id, field, label ?? field.label, (current) => getAt(current, path), (current, value) => setAt(current, path, value), { coalesce: true, view });
   };
   const C = (path, label, options = fieldAt(spec, path).options) => {
     const id = `c-${path.replaceAll('.', '-')}`;
@@ -646,21 +812,44 @@ function renderPressed() {
   }
 }
 
+// 形ごとに最後の寸法を覚えておき、試しに切り替えて戻ったときに復元する（この作品を編集している間だけ）。
+const shapeMemory = new Map();
+
 function switchType(type) {
   if (type === state.spec.type) return;
-  applySpec({ ...defaultSpec(type), material: state.spec.material, color: state.spec.color });
+  shapeMemory.set(state.spec.type, state.spec.params);
+  const remembered = shapeMemory.get(type);
+  const base = { ...defaultSpec(type), material: state.spec.material, color: state.spec.color };
+  const candidate = remembered ? validateSpec({ ...base, params: remembered }) : null;
+  if (applySpec(candidate?.ok ? candidate.spec : base)) {
+    toast(`${SHAPES[type].label}に切り替えました（寸法は${candidate?.ok ? '前回の値' : '初期値'}）。\nメニューの「元に戻す」で戻せます。`);
+  }
+}
+
+/** 色・素材の選択肢（radiogroup）: Tab で止まるのは選択中の 1 つだけ。矢印キーで移動して選ぶ。 */
+function radioKeys(group, select) {
+  group.addEventListener('keydown', (event) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    const radios = [...group.querySelectorAll('[role=radio]')];
+    const at = radios.indexOf(document.activeElement);
+    if (at < 0) return;
+    event.preventDefault();
+    select((at + step + radios.length) % radios.length);
+    group.querySelector('[aria-checked=true]')?.focus(); // 描き直したあとの、選択中の 1 つへ
+  });
 }
 
 function renderMaterial() {
   $('materials').replaceChildren(...Object.entries(MATERIALS).map(([id, material]) => {
     const checked = state.spec.material === id;
     return h('button', {
-      type: 'button', role: 'radio', 'aria-checked': String(checked), 'aria-label': material.label,
+      type: 'button', role: 'radio', 'aria-checked': String(checked), 'aria-label': material.label, tabindex: checked ? 0 : -1,
       onclick: () => !checked && applySpec({ ...state.spec, material: id }),
     }, h('span', {}, h('b', {}, material.label), h('small', {}, material.note)), checked && icon('check'));
   }));
   $('swatches').replaceChildren(...COLORS.map((color) => h('button', {
-    type: 'button', class: 'swatch', role: 'radio', 'aria-checked': String(state.spec.color === color.hex), 'aria-label': color.label,
+    type: 'button', class: 'swatch', role: 'radio', 'aria-checked': String(state.spec.color === color.hex), 'aria-label': color.label, tabindex: state.spec.color === color.hex ? 0 : -1,
     onclick: () => state.spec.color !== color.hex && applySpec({ ...state.spec, color: color.hex }),
   }, h('i', { bg: color.hex }), color.label)));
 }
@@ -763,7 +952,8 @@ function renderQuality() {
   // 既定の画面には、注意や問題があるときだけ寸法の横に出す（重大な結果を詳細の奥に埋もれさせない）。
   const note = $('quality-note');
   note.hidden = !issues.length;
-  note.textContent = text;
+  note.replaceChildren(h('span', { class: 'note-pill' }, text));
+  note.dataset.level = report.level; // 問題（書き出せない）は塗り、注意は下線。形で重さを分ける
   note.setAttribute('aria-label', `検証: ${text}。内容を確認`);
   $('tab-quality').textContent = issues.length ? `検証（${issues.length}）` : '検証';
 
@@ -774,23 +964,28 @@ function renderQuality() {
   // 根拠の種類: 実測 = 書き出すメッシュそのものを測った値 / 推定 = 仮定を置いて計算した値。
   const basis = (check) => check.basis && h('small', { class: 'basis' }, check.basis === 'measured' ? '実測' : '推定');
   const estimated = Boolean(report.estimates?.length);
+  const checkList = (checks) => h('ul', { class: 'checks' }, ...checks.map((c) => h('li', { 'data-level': c.level, 'data-check': c.id },
+    mark(c.level),
+    h('div', {}, h('b', {}, c.label, basis(c)), h('span', {}, c.detail)))));
+  const passed = report.checks.filter((c) => c.level === 'ok');
   $('quality').replaceChildren(
     h('div', { class: 'verdict', id: 'verdict', 'data-level': report.level },
       mark(report.level),
       h('div', {}, h('b', {}, title), h('p', { class: 'fine' }, report.disclaimer))),
-    m && h('dl', { class: 'metrics' },
-      metric(estimated ? '外寸（実測）' : '外寸', `${m.dimensions.join(' × ')} mm`),
+    // 確認が必要な項目（問題・注意）を判定のすぐ下に置く。問題のなかった項目は、その下にまとめる。
+    issues.length ? h('h3', {}, `確認が必要な項目（${issues.length} 件）`) : '',
+    issues.length ? checkList([...issues].sort((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1))) : '',
+    m ? h('dl', { class: 'metrics' },
+      metric(estimated ? '外寸（実測）' : '外寸', boundsText(m.dimensions)),
       m.minWall != null && metric('最小肉厚（実測・標本）', `${m.minWall} mm`),
       metric(estimated ? '重さの上限（推定）' : `重さの目安（${MATERIALS[state.spec.material].label}・壁を 100% 充填）`, `約 ${m.weightG} g`),
       metric(estimated ? '材料体積（実測）' : '材料体積', `${m.volumeCm3} cm³`),
-      metric('三角形数（書き出し時）', m.triangles.toLocaleString('ja-JP'))),
+      metric('三角形数（書き出し時）', m.triangles.toLocaleString('ja-JP'))) : '',
     ...(report.estimates ?? []).map((line) => h('p', { class: 'fine estimate' }, line)),
-    h('h3', {}, '検査した項目'),
-    h('ul', { class: 'checks' }, ...report.checks.map((c) => h('li', { 'data-level': c.level, 'data-check': c.id },
-      mark(c.level),
-      h('div', {}, h('b', {}, c.label, basis(c)), h('span', {}, c.detail))))),
-    report.unverified.length ? h('h3', {}, '検査していない項目') : null,
-    report.unverified.length ? h('ul', { class: 'unverified' }, ...report.unverified.map((item) => h('li', {}, item))) : null,
+    h('h3', {}, `問題のなかった項目（${passed.length} 件）`),
+    checkList(passed),
+    report.unverified.length ? h('h3', {}, '検査していない項目') : '',
+    report.unverified.length ? h('ul', { class: 'unverified' }, ...report.unverified.map((item) => h('li', {}, item))) : '',
   );
   if ($('output').open) renderOutput();
 }
@@ -830,10 +1025,13 @@ function renderHistory() {
   );
 }
 
+let restoredSeq = null; // 直前に戻した版（最新のメモの言い方に使う）
+
 function restoreVersion(version) {
   // 名前は現在のものを保ち、形と素材・色だけを戻す。
   if (applySpec({ ...version.spec, name: state.spec.name }, { source: 'restore' })) {
     toast(`v${version.seq} の形に戻しました。保存すると新しい版として残ります。`);
+    restoredSeq = version.seq;
   }
 }
 
@@ -849,13 +1047,27 @@ function renderMessages() {
       ...EXAMPLES.map((text) => h('button', { type: 'button', class: 'link', onclick: () => { $('notes').close(); sendPrompt(text); } }, text))));
     return;
   }
+  // 「もう一度試す」は最新のメモにだけ出す（古い失敗から、いまの形へ当時の指示を送らせない）。
+  const last = state.messages.at(-1);
   root.replaceChildren(...state.messages.map((message) => h('div', { class: `msg ${message.role}` },
-    message.role === 'error' && h('span', { class: 'msg-label' }, 'エラー'),
+    message.role === 'error' && badge('error'),
+    message.kind && message.role !== 'error' && badge(message.kind),
     message.thumb && h('img', { class: 'msg-thumb', src: message.thumb, alt: '添付した参考画像' }),
+    message.changes?.length > 0 && changeList(message.changes),
     message.text,
-    message.retry && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
+    message.retry && message === last && h('button', { type: 'button', class: 'link', onclick: () => sendPrompt(message.retry) }, 'もう一度試す'))));
   if ($('notes').open) $('notes').scrollTop = $('notes').scrollHeight;
 }
+
+/** 変更点の 1 件。「項目  変更前 → 変更後 単位」。読み上げには 1 文で渡す。 */
+function changeItem(change, tag = 'li') {
+  return h(tag, { class: 'change', 'aria-label': changeText(change).replace(' → ', ' から ') },
+    h('span', { class: 'change-label', 'aria-hidden': 'true' }, change.label),
+    h('span', { class: 'change-value', 'aria-hidden': 'true' },
+      change.from !== undefined && h('span', { class: 'change-from' }, `${change.from} → `),
+      h('b', {}, change.to), change.unit && h('small', {}, change.unit)));
+}
+const changeList = (changes) => h('ul', { class: 'changes', 'aria-label': '変更点' }, ...changes.map((change) => changeItem(change)));
 
 /**
  * ドックに出す最新のメモ（自分の発言を除いた最後の 1 件）と、それに対する操作 1 つ。
@@ -865,22 +1077,69 @@ function renderNote() {
   const note = $('note');
   const latest = state.messages.findLast((message) => message.role !== 'user');
   let action = null;
-  if (!latest) {
+  let shown = latest;
+  // メモのあとに形が変わっていたら（手動の編集・取り消し・やり直し・版の復元）、古い「変更しました」を出し続けず、
+  // いまの形との違いを出す。違いは設計の差分から作る。
+  const drift = state.spec !== noteBase && latest?.role !== 'pending' ? describeChanges(noteBase, state.spec, isAutoNamed) : [];
+  if (drift.length) {
+    const text = {
+      undo: '元に戻しました。', redo: 'やり直しました。',
+      restore: `${restoredSeq ? `v${restoredSeq} の` : '保存した版の'}形に戻しました（保存すると新しい版になります）。`,
+    }[state.lastAction] ?? (drift[0].label === '形' && state.work.forkedFrom && !state.work.id
+      ? `新しい作品として始めました（元の「${state.work.forkedFrom}」は保存済みのまま）。`
+      : '手動で変更しました。');
+    shown = { role: 'system', text, changes: drift };
+    if (state.lastAction === 'undo' && state.redo.length) action = ['やり直す', redo];
+    else if (state.undo.length) action = ['元に戻す', undo];
+  }
+  if (!shown) {
     note.className = 'note-text';
-    note.textContent = EMPTY_NOTE;
+    note.replaceChildren(h('span', { class: 'note-body' }, EMPTY_NOTE));
+    action = ['例を見る', openNotes, '指示の例を見る']; // 何を言えばよいかの例は、制作メモの中にある（狭い画面で切れないよう、見える文字は短く）
   } else {
-    note.className = `note-text ${latest.role}`;
-    // 2 行に収めるため、改行（補足の行）は空白でつなぐ。行ごとの全文は「制作メモ」で読める。
-    note.replaceChildren(...[latest.role === 'error' && h('b', {}, 'エラー'), latest.text.replace(/\s*\n+\s*/g, ' ')].filter(Boolean));
-    const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
-    if (latest.retry) action = ['もう一度試す', () => sendPrompt(latest.retry)];
-    else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
-    else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
+    // 変更があれば 1 行目に「何がどう変わったか」（実際の差分）、2 行目に返答。
+    // 高さを保つため、改行（補足の行）は空白でつなぐ。切れた分は「続きを読む」から制作メモで読める。
+    const changes = shown.changes ?? [];
+    // 返答の 1 行目は変更の要約で、上の変更点と重なる。補足の行（範囲に合わせた調整・端末内で処理した旨）があれば、そちらを先に見せる。
+    const lines = shown.text.split(/\s*\n+\s*/).filter(Boolean);
+    const text = (changes.length && lines.length > 1 ? lines.slice(1) : lines).join(' ');
+    note.className = `note-text ${shown.role}${changes.length ? ' has-changes' : ''}`;
+    const body = h('span', { class: 'note-body' },
+      shown.role === 'error' && badge('error'),
+      shown.kind && shown.role !== 'error' && badge(shown.kind),
+      text);
+    // 変更点は幅に収まる件数だけ出し（値を途中で切らない）、残りは「ほか n 件」として全文へ送る。
+    for (let count = Math.min(changes.length, 2); ; count--) {
+      const list = changes.length ? h('span', { class: 'note-changes', 'data-more': changes.length > count || null },
+        ...changes.slice(0, count).map((change) => changeItem(change, 'span')),
+        changes.length > count && h('span', { class: 'change-rest' }, `ほか ${changes.length - count} 件`)) : '';
+      note.replaceChildren(list, body);
+      if (!list || count <= 1 || list.scrollWidth <= list.clientWidth + 1) break;
+    }
+    if (!drift.length) {
+      const marked = latest === state.messages.at(-1) && latest.rev !== undefined;
+      if (latest.retry && latest === state.messages.at(-1)) action = ['もう一度試す', () => sendPrompt(latest.retry)];
+      else if (marked && topRev(state.undo) === latest.rev) action = ['元に戻す', undo];
+      else if (marked && topRev(state.redo) === latest.rev) action = ['やり直す', redo];
+    }
   }
   const button = $('note-action');
   button.hidden = !action;
   button.textContent = action?.[0] ?? '';
   button.onclick = action?.[1] ?? null;
+  if (action?.[2]) button.setAttribute('aria-label', action[2]); else button.removeAttribute('aria-label');
+  syncNoteMore(drift.length > 0);
+}
+
+/** 最新のメモが画面で切れているときだけ、全文への入口（続きを読む）を出す。 */
+function syncNoteMore(derived = $('note-more').dataset.derived === 'true') {
+  const more = $('note-more');
+  more.dataset.derived = String(derived);
+  const body = $('note').querySelector('.note-body');
+  const list = $('note').querySelector('.note-changes');
+  const clipped = body.scrollHeight > body.clientHeight + 1 || Boolean(list && (list.dataset.more !== undefined || list.scrollWidth > list.clientWidth + 1));
+  // メモのあとの変更（会話に無い内容）は、切れていても送り先が無いので出さない。
+  more.hidden = derived || !clipped || !state.messages.length;
 }
 
 function openNotes() {
@@ -913,6 +1172,7 @@ function openDetails(tab = state.tab) {
   $('details').hidden = false;
   $('studio').inert = true; // 覆われている会話側へフォーカスや読み上げが入らないようにする
   $('open-details').setAttribute('aria-expanded', 'true');
+  $('dims-error').hidden = true; // 前に開いたときの理由を持ち越さない
   setTab(tab);
   $('details-title').focus({ preventScroll: true });
 }
@@ -951,8 +1211,47 @@ async function checkHealth() {
   return state.online;
 }
 
+/** 止まった時点から、サーバーの集計（月・予算・回数）が変わっていなければ、まだ止まっている。 */
+function aiStillStopped(budget) {
+  const stop = state.aiStop;
+  if (!stop) return false;
+  if (!budget) return true; // 確かめられない間は、止まっているものとして扱う
+  if (!stop.budget) return false;
+  if (stop.code === 'daily_limit') return budget.requestsToday >= budget.dailyRequestLimit;
+  return budget.month === stop.budget.month && budget.monthlyBudgetUsd === stop.budget.monthlyBudgetUsd && budget.spentUsd >= stop.budget.spentUsd;
+}
+
 function syncSend() {
-  $('send').disabled = state.busy || !$('prompt').value.trim();
+  const send = $('send');
+  const prompt = $('prompt');
+  // 返答を待つ間は、送信ボタンが「止める」になる（待つのをやめて、この指示を取り消す）。
+  // 送信の直後（STOP_GRACE_MS の間）は、二度押しで送ったばかりの指示を取り消さないよう、止める操作を受け付けない。
+  const armed = state.busy && Date.now() >= stopArmedAt;
+  const mode = !state.busy ? 'send' : armed ? 'stop' : 'sending';
+  if (send.dataset.mode !== mode) {
+    send.dataset.mode = mode;
+    send.replaceChildren(icon(mode === 'send' ? 'send' : 'stop'));
+    send.setAttribute('aria-label', mode === 'send' ? '送信' : mode === 'stop' ? '止める（この指示を取り消す）' : '送信しました（まもなく止められます）');
+    if (mode === 'sending') setTimeout(syncSend, STOP_GRACE_MS + 20);
+  }
+  if (mode === 'sending') send.setAttribute('aria-disabled', 'true'); else send.removeAttribute('aria-disabled');
+  const stopShown = aiBlocked();
+  if (stopShown !== stopRendered) { stopRendered = stopShown; renderHeader(); }
+  send.disabled = !state.busy && (!prompt.value.trim() || stopShown);
+  prompt.placeholder = stopShown ? AI_STOP[state.aiStop.code][0] : PROMPT_PLACEHOLDER;
+}
+
+const STOP_GRACE_MS = 1000;
+let stopArmedAt = 0;
+let stopRendered = false; // 状態の行に「停止中」を出しているか
+let pendingRequest = null; // 返答待ちの指示を止めるための AbortController
+const stopPending = () => pendingRequest?.abort();
+
+/** 上限で止まっている場合に、解除されたかをサーバーに確かめる（入力欄に触れたとき・画面に戻ったとき）。 */
+async function recheckAiStop() {
+  if (!state.aiStop || !(await checkHealth())) return;
+  if (!aiStillStopped(state.health?.budget)) state.aiStop = null;
+  syncSend();
 }
 
 /** 参考画像の添付状態を、入力欄のボタンに反映する（添付中は縮小画像を見せ、もう一度押すと外す）。 */
@@ -969,6 +1268,7 @@ function clearAttachment({ keepUrl = false } = {}) {
   state.attachment = null;
   $('attach-input').value = '';
   renderAttachment();
+  syncSend();
 }
 
 async function attachFile(file) {
@@ -978,6 +1278,7 @@ async function attachFile(file) {
     clearAttachment();
     state.attachment = image;
     renderAttachment();
+    syncSend();
     const vision = state.health?.provider.vision === true;
     toast(vision ? '参考画像を添えました。指示と一緒に送ります。' : '参考画像を添えました。\nいまはモック応答のため、画像は解析されません（文章の指示だけを反映します）。');
   } catch (error) {
@@ -988,23 +1289,49 @@ async function attachFile(file) {
 async function sendPrompt(text) {
   const prompt = text.trim();
   if (!prompt || state.busy) return;
+  if (aiBlocked()) {
+    // 止まっている間は要求を出さず、止まっていることと、いまできることを返す。
+    toast(aiStopText());
+    return;
+  }
+  $('gesture-hint').hidden = true; // 返答の種類（成功・失敗・中断）を問わず、送った時点で手がかりを引っ込める
   state.busy = true;
+  stopArmedAt = Date.now() + STOP_GRACE_MS;
   syncSend();
-  state.messages = state.messages.filter((m) => m.retry !== prompt);
+  // 再試行では、失敗の知らせと、その前の同じ発言を片付けてから送り直す（同じ発言を並べない）。
+  const failed = state.messages.findIndex((m) => m.retry === prompt);
+  if (failed >= 0) {
+    const repeated = state.messages[failed - 1]?.role === 'user' && state.messages[failed - 1].text === prompt;
+    state.messages.splice(repeated ? failed - 1 : failed, repeated ? 2 : 1);
+  }
   const attachment = state.attachment;
   addMessage('user', prompt, attachment ? { thumb: attachment.url } : {});
   // 返答は「送信した時点の作品と設計」に対するもの。待つ間に作品を開き直したり設計を変えたりした場合は適用しない。
   const basis = { work: state.work, spec: state.spec };
-  state.messages.push({ role: 'pending', text: '考えています…' });
+  const pending = { role: 'pending', text: '考えています…' };
+  state.messages.push(pending);
   renderMessages();
+  // 待っている間は、経過した秒数を出す（止まって見えないように）。長引いたら、止められることも伝える。
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    pending.text = seconds >= 10 ? `まだ応答を待っています（${seconds} 秒）。送信ボタンの位置の「止める」で取り消せます。` : `考えています…（${seconds} 秒）`;
+    renderNote();
+    for (const el of document.querySelectorAll('#messages .msg.pending')) el.textContent = pending.text;
+  }, 1000);
+  $('note').setAttribute('aria-busy', 'true'); // 秒数の更新を読み上げ続けない
+  pendingRequest = new AbortController();
 
   let result = null;
   let failure = null;
+  let cancelled = false;
   try {
-    result = await api.generate(prompt, basis.spec, attachment ? { mediaType: attachment.mediaType, data: attachment.data } : null);
+    result = await api.generate(prompt, basis.spec, pendingRequest.signal, attachment ? { mediaType: attachment.mediaType, data: attachment.data } : null);
     reachable();
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'offline') {
+    if (error instanceof ApiError && error.code === 'cancelled') {
+      cancelled = true;
+    } else if (error instanceof ApiError && error.code === 'offline') {
       // サーバーに届かないときは、端末内の同じ決定論的ルールで処理して作業を止めない。
       state.online = false;
       try {
@@ -1012,71 +1339,127 @@ async function sendPrompt(text) {
         const notes = ['（サーバーに接続できないため、端末内の簡易解釈で処理しました）', attachment && '参考画像は送信していません。'].filter(Boolean);
         result = { ...local, created: local.changed && local.plan ? local.plan.start !== 'current' : false, reply: `${local.reply}\n${notes.join('')}` };
       } catch {
-        failure = state.kernel === 'ready' ? '端末内での解釈に失敗しました。' : 'サーバーに接続できず、端末内の処理に必要な部品もまだ読み込めていません。接続を確認して、もう一度試してください。';
+        failure = { code: 'local', text: state.kernel === 'ready' ? '端末内での解釈に失敗しました。' : 'サーバーに接続できず、端末内の処理に必要な部品もまだ読み込めていません。接続を確認して、もう一度試してください。' };
       }
     } else {
-      failure = error instanceof ApiError ? error.message : '生成に失敗しました。';
+      failure = error instanceof ApiError ? { code: error.code, text: error.message } : { code: 'unknown', text: '生成に失敗しました。' };
     }
   }
+  clearInterval(timer);
+  pendingRequest = null;
+  $('note').removeAttribute('aria-busy');
   state.messages = state.messages.filter((m) => m.role !== 'pending');
   state.busy = false;
   syncSend();
 
-  if (failure) {
-    addMessage('error', failure, { retry: prompt }); // 添付は残す（もう一度試すときに一緒に送る）
+  if (cancelled) {
+    // 止めた指示は適用しない。実 API のときは、送信済みの処理がサーバー側で進むことがあるので、そのことも伝える。
+    const billed = state.health?.provider?.billable ? '\n送信済みの処理はサーバー側で最後まで進み、利用量に数えられる場合があります。' : '';
+    addMessage('system', `止めました。この指示は適用していません（形は変わっていません）。${billed}`, { retry: prompt, kind: 'unapplied' });
     return;
   }
+  if (failure) {
+    if (AI_STOP[failure.code]) {
+      state.aiStop = makeAiStop(failure.code, state.health?.budget, attachment);
+      syncSend();
+    }
+    // 「もう一度試す」は、もう一度送れば通る見込みのあるときだけ。上限や設定による停止では、次にできることを示す。
+    const next = failure.code === 'budget_exceeded' && attachment ? NEXT_STEP_IMAGE_BUDGET : NEXT_STEP[failure.code];
+    addMessage('error', next ? `${failure.text}\n${next}` : failure.text, RETRYABLE.has(failure.code) ? { retry: prompt } : {});
+    return;
+  }
+  state.aiStop = null; // 通ったので、止まっていた理由（画像つきの予算停止）は解けている
   // 送った画像は 1 回かぎり。会話の縮小画像は残すので、URL は解放しない。
   if (attachment && state.attachment === attachment) clearAttachment({ keepUrl: true });
   if (result.budget && state.health) state.health.budget = result.budget;
   if (state.work !== basis.work || state.spec !== basis.spec) {
     // 別の作品や、編集後の設計へ古い返答を重ねない（別の作品の版として保存されるのを防ぐ）。
-    addMessage('system', '返答を待つ間に作品または設計が変わったため、この返答は適用していません。', { retry: prompt });
+    addMessage('system', '返答を待つ間に作品または設計が変わったため、この返答は適用していません。', { retry: prompt, kind: 'unapplied' });
     renderHeader();
     return;
   }
+  const applied = result.changed && applySpec(result.spec, { source: 'ai', prompt, reply: result.reply.slice(0, 2000), fresh: result.created === true });
+  if (applied && result.created) state.partId = 'body';
+  // 変更点は AI の申告ではなく、適用前後の設計の差分から作る。
+  // 形が変わらなかった返答（解釈できなかった・すでにその値）は、札で成功と見分けられるようにする。
   // 実際の AI が画像から読み取った特徴は、確度（分かる・推測・分からない）を付けて見せる。
   const seen = (result.image?.observations ?? []).map((o) => `・${o.feature}: ${o.value}（${CERTAINTY_LABEL[o.certainty] ?? o.certainty}）`);
   const reply = seen.length ? `${result.reply}\n画像から読み取った特徴:\n${seen.join('\n')}` : result.reply;
-  const applied = result.changed && applySpec(result.spec, { source: 'ai', prompt, reply: result.reply.slice(0, 2000), fresh: result.created === true });
-  if (applied && result.created) state.partId = 'body';
-  addMessage('assistant', reply, applied ? { rev: revision } : {});
+  addMessage('assistant', reply, applied ? { rev: revision, changes: describeChanges(basis.spec, state.spec, isAutoNamed) } : { kind: 'unchanged' });
+  // 返答が届いたら、回転の手がかりは引っ込める（モデルの下端や検証の知らせに重ね続けない）。回すまでは、次の起動でまた出す。
+  $('gesture-hint').hidden = true;
   renderHeader();
 }
 
 // ---------------------------------------------------------------- 保存・書き出し
 
-// 保存した直後の知らせ。検証の結果が後から届いてシートを描き直しても、同じ版を開いている間は消さない。
-let savedNotice = null; // { key: '作品 id:版', text }
+// シートに出す操作の結果。保存と書き出しで別々に持ち、シートを開き直すまで残す（トーストのように消えない）。
+let saveNote = null; // { kind?: 'error' | 'caution', text }
+let exportNote = null;
 
-function renderOutput(message = null) {
+const latestSeq = () => state.work.versions[0]?.seq ?? null;
+/** いま表示している形が、どの版に当たるか（保存・書き出しの対象の説明に使う）。 */
+function versionText() {
+  const seq = latestSeq();
+  if (!state.work.id) return '下書き（未保存）';
+  if (isDirty()) return seq ? `v${seq} から変更あり（未保存）` : '未保存の変更あり';
+  return seq ? `v${seq}（保存済み）` : '保存済み';
+}
+const noteNodes = (note) => (note.kind ? [badge(note.kind), note.text] : [note.text]);
+
+function renderOutput() {
   const dirty = !state.work.id || isDirty();
-  const notice = !dirty && savedNotice?.key === `${state.work.id}:${state.work.versions[0]?.seq}` ? savedNotice.text : null;
-  $('output-status').textContent = message || notice
-    || (!state.work.id ? 'まだ保存していません。保存すると版の履歴が残ります。'
-      : dirty ? `v${state.work.versions[0]?.seq ?? ''} の保存後に変更があります。`
-        : `v${state.work.versions[0]?.seq ?? ''} として保存済みです。`);
+  const seq = latestSeq();
+  const busy = state.saving || Boolean(state.exporting);
+  // 対象: 作品名 / いまの状態 / 寸法。保存も書き出しも、ここに出ている形に対して行う。
+  $('output-target').replaceChildren(h('b', {}, `「${displayTitle(state.spec)}」`), h('span', {}, versionText()), h('span', {}, sizeText(state.spec)));
+
+  const status = $('output-status');
+  status.replaceChildren(...(saveNote ? noteNodes(saveNote)
+    : [!state.work.id ? 'まだ保存していません。保存すると、この形が最初の版（v1）として履歴に残ります。'
+      : !dirty ? `いまの形は${seq ? ` v${seq} として` : ''}保存済みです。`
+        : seq ? `保存すると、いまの形が v${seq + 1} として履歴に残ります（v${seq} も残ります）。` : '保存すると、いまの形が新しい版として履歴に残ります。']));
+  status.setAttribute('role', saveNote?.kind === 'error' ? 'alert' : 'status');
   // 塗りのボタンは「いま必要な操作」のときだけ出す。保存済みなら書き出しの 2 行だけが残る。
-  $('save').hidden = !dirty;
+  const save = $('save');
+  save.hidden = !dirty;
+  save.disabled = busy;
+  save.textContent = state.saving ? '保存中…' : !state.work.id ? '最初の版（v1）として保存' : seq ? `v${seq + 1} として保存` : '新しい版として保存';
+
   const report = currentReport();
+  const { text } = report ? issueSummary(report) : { text: '' };
   // 検証の結果が出るまでは書き出せない（検証していない形を出さない）。結果が届くと renderQuality から描き直される。
-  for (const kind of Object.keys(EXPORT_TYPES)) $(`export-${kind}`).disabled = !report?.exportable;
-  $('export-stl-note').textContent = isModel(state.spec) && state.spec.parts.length > 1 ? '印刷用。部品を並べた 1 ファイル（色なし）' : '印刷用。色は含みません';
-  $('output-quality').textContent = !report ? (state.kernel === 'failed' ? KERNEL_FAILED : '検証しています…')
-    : !report.exportable ? '問題が見つかったため、書き出せません。'
-      : report.level === 'ok' ? '基本検証 OK。' : `基本検証 OK（${issueSummary(report).text}）。`;
+  for (const [kind, name] of [['stl', 'STL'], ['3mf', '3MF'], ['glb', 'GLB']]) {
+    const button = $(`export-${kind}`);
+    const running = state.exporting === kind;
+    button.disabled = busy || !report?.exportable;
+    button.setAttribute('aria-busy', String(running));
+    button.querySelector('b').textContent = running ? `${name} を書き出し中…` : `${name} を書き出す`;
+  }
+  $('export-stl-note').textContent = isModel(state.spec) && state.spec.parts.length > 1 ? '印刷用。部品を並べた 1 ファイル、単位 mm（色なし）' : '印刷用。単位 mm。色は含みません';
+  // 判定の言葉は検証タブ・キャンバスと同じ 3 段階。「OK」と言うのは問題が無いときだけ。
+  $('output-quality').replaceChildren(...(!report ? [state.kernel === 'failed' ? KERNEL_FAILED : '検証しています…']
+    : !report.exportable ? [badge('error'), '問題が見つかったため、書き出せません。']
+      : report.level === 'error' ? [badge('error'), `${text}。書き出せますが、このままでは印刷に失敗する可能性があります。`]
+        : report.level === 'warn' ? [badge('caution'), `基本検証 OK（${text}）。`] : ['基本検証 OK。']));
+  const result = $('output-result');
+  result.hidden = !exportNote;
+  result.replaceChildren(...(exportNote ? noteNodes(exportNote) : []));
+  result.setAttribute('role', exportNote?.kind === 'error' ? 'alert' : 'status');
 }
 
 function openOutput() {
-  savedNotice = null; // 開き直したときは、いまの状態だけを示す
+  saveNote = exportNote = null;
   renderOutput();
   $('output').showModal();
 }
 
 async function save() {
+  if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
   if (state.work.id && !isDirty()) { renderOutput(); return; }
-  const button = $('save');
-  button.disabled = true;
+  state.saving = true;
+  saveNote = null;
+  renderOutput();
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
     const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
@@ -1087,37 +1470,46 @@ async function save() {
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
     state.pendingAi = null;
     state.lastSource = 'manual';
+    saveNote = { text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
+    exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
     reachable();
     render();
-    savedNotice = { key: `${work.id}:${work.versions[0].seq}`, text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
-    renderOutput();
-    $('close-output').focus({ preventScroll: true }); // 保存ボタンが消えるので、フォーカスをシート内に残す
   } catch (error) {
     if (error instanceof ApiError && error.code === 'not_found') {
       // サーバー側で作品が消えている場合は、新規作品として保存し直せるようにする。
       Object.assign(state.work, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
+      saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
       render();
-      renderOutput();
-      toast('保存先の作品が見つかりません。もう一度「保存」を押すと新しい作品として保存します。', 'error');
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
+      saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
       renderHeader();
-      toast('サーバーに接続できないため保存できません。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。', 'error');
     } else {
-      toast(error.message || '保存に失敗しました。', 'error');
+      saveNote = { kind: 'error', text: `${error.message || '保存に失敗しました。'}\n編集内容はこの端末に下書きとして残っています。` };
     }
   } finally {
-    button.disabled = false;
+    state.saving = false;
+    renderOutput();
+    // 保存ボタンが消えたときは、フォーカスをシート内に残す。
+    if ($('output').open && $('save').hidden) $('close-output').focus({ preventScroll: true });
   }
 }
 
 async function exportModel(kind) {
-  const button = $(`export-${kind}`);
-  button.disabled = true;
+  if (state.saving || state.exporting) return; // 二重の書き出しを防ぐ
+  state.exporting = kind;
+  exportNote = null;
+  renderOutput();
+  // 書き出すのは、押した時点で表示している設計（state.spec）そのもの。
+  // 版の番号・保存済みかどうか・作品も同じ瞬間に確定し、待ちのあとは state.work を読み直さない
+  // （待つ間にシートを閉じて別の作品を開いても、別の作品の版番号やメモを付けない）。
+  const spec = state.spec;
+  const work = state.work;
+  const version = exportVersion({ id: work.id, dirty: isDirty(), seq: latestSeq() });
+  // 別の作品の画面には結果を出さない。同じ作品を開き直した場合（作品の入れ物は新しくなる）は、同じ作品なので出す。
+  const setNote = (note) => { if (state.work === work || (work.id && state.work.id === work.id)) exportNote = note; };
   try {
-    await new Promise((resolve) => setTimeout(resolve, 0)); // ボタンの無効化を先に描画させる
-    // 書き出すのは、押した時点で表示している検証済みの設計（state.spec）そのもの。
-    const spec = state.spec;
+    await new Promise((resolve) => setTimeout(resolve, 30)); // 「書き出し中」を先に描画させる
     let design;
     let report;
     try {
@@ -1132,6 +1524,7 @@ async function exportModel(kind) {
     }
     state.quality = { json: JSON.stringify(spec), report };
     if (!report.exportable) {
+      state.exporting = null;
       $('output').close();
       openDetails('quality');
       toast('問題が見つかったため、書き出しを中止しました。検証の内容を確認してください。', 'error');
@@ -1142,17 +1535,31 @@ async function exportModel(kind) {
     const data = kind === 'stl' ? toStl(design.plate)
       : kind === 'glb' ? toGlb(design.display, { color: spec.color, name: title })
         : await to3mf(design.parts.map((part) => ({ name: part.label, mesh: part.mesh })), { title });
-    const filename = safeFileName(title, kind);
+    // ファイル名に、どの版の形か（保存していない形なら draft）を入れる。あとからファイルだけ見ても分かるように。
+    const { saved, seq, suffix } = version;
+    const filename = safeFileName(title, kind, suffix);
     const outcome = await deliverFile(filename, data, EXPORT_TYPES[kind]);
-    if (outcome === 'cancelled') return;
-    $('output').close();
-    const caution = report.level === 'warn' ? '検証に注意項目があります。' : '';
-    toast(`${filename} を書き出しました（${report.metrics.triangles.toLocaleString('ja-JP')} 面）。${caution}\n印刷前に Bambu Studio で確認してください。`);
+    if (outcome === 'cancelled') {
+      setNote({ text: '書き出しをキャンセルしました。ファイルは渡していません。' });
+      return;
+    }
+    // 何を書き出したかを、ファイル名・寸法・面の数・どの版の形かで示す（印刷できるとは言わない）。
+    const origin = saved ? `v${seq} と同じ形` : '保存していない形（下書き）';
+    const { text: issues } = issueSummary(report);
+    setNote({
+      // 書き出しは成功しているので「エラー」とは言わない。検証に問題が残っていることは、札と文で示す。
+      kind: { error: 'issue', warn: 'caution' }[report.level] ?? null,
+      text: `${filename} を${report.level === 'error' ? `、検証の${issues}のまま` : ''}書き出しました。\n${sizeText(spec)} ・ ${report.metrics.triangles.toLocaleString('ja-JP')} 面 ・ ${origin}\n${issues ? `検証: ${issues}。` : ''}印刷前に Bambu Studio で確認してください。`,
+    });
   } catch (error) {
     console.error(error);
-    toast('書き出しに失敗しました。', 'error');
+    setNote({ kind: 'error', text: '書き出しに失敗しました。ファイルは作られていません。もう一度試せます。' });
   } finally {
-    if ($('output').open) renderOutput(); else button.disabled = false;
+    state.exporting = null;
+    if ($('output').open) {
+      renderOutput();
+      $('output-result').scrollIntoView({ block: 'nearest' });
+    }
   }
 }
 
@@ -1160,25 +1567,93 @@ async function exportModel(kind) {
 
 async function confirmDiscard() {
   if (!hasUnsavedWork()) return true;
-  return confirmDialog('保存していない変更があります。破棄して続けますか？', '破棄する');
+  return confirmDialog('保存していない変更があります。\n破棄すると、いまの形は元に戻せません。', '変更を破棄する');
+}
+
+// 作品一覧の縮小表示。保存してある最新の版の設計から実メッシュを作り、画面と同じビューアで描く（絵や写真は使わない）。
+// 見える位置に来た行だけ読み込み、作品の更新時刻ごとに覚えておく。
+const thumbs = new Map(); // `${id}:${updatedAt}` → data URL | null（描けなかった）
+let thumbViewer;
+let thumbQueue = Promise.resolve();
+
+/** 設計から縮小表示を 1 枚描く（作品も、サンプルも同じ部品）。key が同じなら描き直さない。 */
+function drawThumb(key, getSpec) {
+  if (thumbs.has(key)) return Promise.resolve(thumbs.get(key));
+  const job = thumbQueue.then(async () => {
+    if (thumbs.has(key)) return thumbs.get(key);
+    let url = null;
+    try {
+      if (thumbViewer === undefined) {
+        const canvas = h('canvas', { class: 'thumb-canvas', 'aria-hidden': 'true' });
+        document.body.append(canvas);
+        thumbViewer = createViewer(canvas);
+        if (!thumbViewer.available) { canvas.remove(); thumbViewer = null; }
+      }
+      if (thumbViewer) {
+        const result = validateDesign(await getSpec());
+        if (result.ok) {
+          if (designNeedsKernel(result.spec)) await loadKernel();
+          thumbViewer.setMesh(buildDesign(result.spec, 'preview').display, result.spec.color);
+          url = thumbViewer.snapshot();
+        }
+      }
+    } catch { /* 縮小表示が出せなくても、一覧は名前と情報で使える */ }
+    thumbs.set(key, url);
+    return url;
+  });
+  thumbQueue = job.catch(() => {});
+  return job;
+}
+
+let thumbObserver = null;
+function watchThumb(frame, key, getSpec) {
+  thumbObserver ??= new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      thumbObserver.unobserve(entry.target);
+      entry.target.load();
+    }
+  }, { root: $('collection'), rootMargin: '120px' });
+  frame.load = async () => {
+    const url = await drawThumb(key, getSpec);
+    if (url && frame.isConnected) frame.replaceChildren(h('img', { src: url, alt: '', width: 64, height: 64, decoding: 'async' }));
+  };
+  thumbObserver.observe(frame);
+}
+
+const workKind = (work) => work.kind ?? SHAPES[work.type]?.label ?? work.type;
+let actionWork = null; // 「この作品の操作」シートが指している作品
+
+function openWorkActions(work, number) {
+  actionWork = work;
+  $('work-actions-meta').textContent = `No. ${number} ・ ${workKind(work)} ・ ${work.versionCount} 版`;
+  $('work-actions-title').textContent = work.name;
+  $('work-actions').showModal();
 }
 
 /** サンプル作品の一覧。設計データから毎回作るので、通信がなくても開ける（保存するまではコレクションに入らない）。 */
+function sampleThumb(sample) {
+  const frame = h('span', { class: 'thumb', 'aria-hidden': 'true' });
+  watchThumb(frame, `sample:${sample.id}`, () => sample.model);
+  return frame;
+}
+
 function renderSamples() {
   $('sample-list').replaceChildren(...SAMPLES.map((sample) => h('div', { class: 'sample' },
     h('button', { type: 'button', class: 'open', 'data-sample': sample.id, onclick: () => openSample(sample) },
-      h('span', { class: 'label' }, ''),
-      h('span', {}, h('b', { class: 'work-title' }, sample.title), h('small', {}, sample.summary)),
-      h('i', { bg: sample.model.color })))));
+      sampleThumb(sample),
+      h('span', { class: 'work-text' }, h('b', { class: 'work-title' }, sample.title), h('small', {}, sample.summary))))));
 }
 
 async function openSample(sample) {
   if (!(await confirmDiscard())) return;
   const spec = structuredClone(sample.model);
   Object.assign(state, {
-    spec, work: emptyWork(spec), pendingAi: null, lastSource: 'manual', undo: [], redo: [], partId: 'body',
+    spec, work: emptyWork(spec), pendingAi: null, lastSource: 'manual', lastAction: null, undo: [], redo: [], partId: 'body',
     messages: [{ role: 'system', text: `サンプル「${sample.title}」を開きました。${sample.summary}` }],
   });
+  noteBase = state.spec;
+  shapeMemory.clear();
   $('collection').close();
   closeDetails();
   render();
@@ -1197,19 +1672,42 @@ async function openCollection() {
     // 通し番号は保存した順（メイン画面の OBJECT / 001 と同じ番号）。並びはサーバーが返す更新順のまま。
     const order = [...works].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1)).map((work) => work.id);
     $('collection-count').textContent = works.length ? `${works.length} 点` : '';
-    $('work-list').replaceChildren(...(works.length ? works.map((work) => h('div', { class: work.id === state.work.id ? 'work current' : 'work' },
-      h('button', { type: 'button', class: 'open', onclick: () => openWork(work.id) },
-        h('span', { class: 'label' }, String(order.indexOf(work.id) + 1).padStart(3, '0')),
-        h('span', {},
-          h('b', { class: 'work-title' }, work.name),
-          h('small', {}, [work.kind ?? SHAPES[work.type]?.label ?? work.type, `${work.versionCount} 版`, formatDate(work.updatedAt), work.id === state.work.id && '編集中'].filter(Boolean).join(' · '))),
-        h('i', { bg: work.color })),
-      h('button', { type: 'button', class: 'icon-button delete', 'aria-label': `${work.name} を削除`, onclick: () => deleteWork(work) }, icon('trash')),
-    )) : [h('p', {}, '保存した作品はまだありません。')]));
+    $('new-work').hidden = !works.length; // 空のときは、下の「作品をつくる」1 つだけを見せる
+    // まだ保存していない編集中の形は、一覧の前に 1 行で示す（一覧に無い理由が分かるように）。
+    const draft = !state.work.id && hasUnsavedWork()
+      ? h('button', { type: 'button', class: 'draft-row', onclick: () => dialog.close() },
+        h('span', { class: 'label' }, '編集中 ・ 未保存の下書き'),
+        h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`))
+      : '';
+    if (!works.length) {
+      $('work-list').replaceChildren(draft, h('div', { class: 'empty-state' },
+        h('p', {}, '保存した作品はまだありません。'),
+        h('p', { class: 'fine' }, '形をつくって「保存・書き出し」から保存すると、ここに並びます。'),
+        h('button', { type: 'button', class: 'primary', id: 'empty-create', onclick: () => { dialog.close(); $('prompt').focus(); } }, '作品をつくる')));
+    } else {
+      $('work-list').replaceChildren(draft, ...works.map((work) => {
+        const number = String(order.indexOf(work.id) + 1).padStart(3, '0');
+        const current = work.id === state.work.id;
+        const frame = h('span', { class: 'thumb', 'aria-hidden': 'true' });
+        watchThumb(frame, `${work.id}:${work.updatedAt}`, async () => (await api.getWork(work.id)).work.versions[0].spec);
+        return h('div', { class: current ? 'work current' : 'work' },
+          h('button', { type: 'button', class: 'open', onclick: () => openWork(work.id) },
+            frame,
+            h('span', { class: 'work-text' },
+              h('span', { class: 'label' }, `No. ${number}${current ? ' ・ 編集中' : ''}`),
+              h('b', { class: 'work-title', 'data-dot': wantsDot(work.name) || null }, work.name),
+              h('small', {}, [workKind(work), `最新 v${work.versionCount}`, formatDate(work.updatedAt)].join(' ・ ')))),
+          // 削除は行に直接置かず、この作品の操作の中に入れる（誤って押さない・確認を挟む）。
+          h('button', { type: 'button', class: 'icon-button more', 'aria-label': `${work.name} の操作`, 'aria-haspopup': 'dialog', onclick: () => openWorkActions(work, number) }, icon('more')));
+      }));
+    }
   } catch (error) {
     const offline = error instanceof ApiError && error.code === 'offline';
     if (offline) state.online = false;
-    $('work-list').replaceChildren(h('p', { role: 'alert' }, offline ? 'サーバーに接続できないため、コレクションを表示できません。' : error.message));
+    $('work-list').replaceChildren(h('div', { class: 'empty-state', role: 'alert' },
+      h('p', {}, badge('error'), offline ? 'サーバーに接続できないため、作品一覧を表示できません。' : error.message),
+      h('p', { class: 'fine' }, 'いま編集中の形は、この端末に下書きとして残っています。'),
+      h('button', { type: 'button', class: 'link', onclick: openCollection }, 'もう一度読み込む')));
   }
   renderHeader();
 }
@@ -1225,7 +1723,10 @@ async function openWork(id) {
       spec: result.spec, work: { id: work.id, versions: work.versions, savedJson: JSON.stringify(result.spec) },
       pendingAi: null, lastSource: 'manual', undo: [], redo: [], partId: 'body',
       messages: [{ role: 'system', text: `「${work.name}」(v${latest.seq}) を開きました。` }],
+      lastAction: null,
     });
+    noteBase = state.spec;
+    shapeMemory.clear();
     $('collection').close();
     closeDetails();
     render();
@@ -1235,7 +1736,7 @@ async function openWork(id) {
 }
 
 async function deleteWork(work) {
-  if (!(await confirmDialog(`「${work.name}」を削除しますか？\n保存した版（${work.versionCount} 件）もすべて消えます。この操作は取り消せません。`, '削除する'))) return;
+  if (!(await confirmDialog(`「${work.name}」を削除しますか？\n保存した版（${work.versionCount} 件）もすべて消えます。この操作は取り消せません。`, 'この作品を削除する'))) return;
   try {
     await api.deleteWork(work.id);
     if (work.id === state.work.id) {
@@ -1252,9 +1753,11 @@ async function newWork() {
   if (!(await confirmDiscard())) return;
   const spec = { ...defaultSpec(isModel(state.spec) ? 'planter' : state.spec.type), material: state.spec.material, color: state.spec.color };
   Object.assign(state, {
-    spec, work: emptyWork(spec), pendingAi: null, lastSource: 'manual', undo: [], redo: [], partId: 'body',
+    spec, work: emptyWork(spec), pendingAi: null, lastSource: 'manual', lastAction: null, undo: [], redo: [], partId: 'body',
     messages: [],
   });
+  noteBase = state.spec;
+  shapeMemory.clear();
   if ($('collection').open) $('collection').close();
   closeDetails();
   render();
@@ -1287,6 +1790,45 @@ async function reconnectWork() {
 
 // ---------------------------------------------------------------- 起動
 
+// 全画面プレビュー: ヘッダーとドックを畳み、キャンバスだけにする。設計にも視点にも触れず、閉じれば元の画面に戻る。
+let previewOpener = null;
+let previewView = null;
+function setPreview(on) {
+  if (state.preview === on) return;
+  if (on) {
+    closeDetails();
+    previewOpener = document.activeElement;
+    previewView = viewer?.getView?.() ?? null; // 全画面の中で拡大・回転しても、閉じたら入る前の視点に戻す
+  } else if (previewView) {
+    viewer?.setView?.(previewView);
+    previewView = null;
+  }
+  state.preview = on;
+  $('app').toggleAttribute('data-preview', on);
+  $('close-preview').hidden = !on;
+  $('studio').inert = on;
+  if (on) $('close-preview').focus({ preventScroll: true });
+  else (previewOpener?.isConnected && previewOpener.offsetParent ? previewOpener : $('open-preview')).focus({ preventScroll: true });
+}
+
+/** 初めてのときだけ、回転と拡大の手がかりを出す。一度でも動かせば消し、以後は出さない。 */
+function offerGestureHint() {
+  if (state.hintSeen || !viewer?.available) return;
+  const hint = $('gesture-hint');
+  hint.textContent = GESTURE_HINT;
+  hint.hidden = false;
+  const done = () => {
+    hint.hidden = true;
+    state.hintSeen = true;
+    savePrefs();
+    for (const type of ['pointermove', 'wheel', 'keydown']) $('view').removeEventListener(type, moved);
+  };
+  const moved = (event) => {
+    if (event.type === 'keydown' ? event.key.startsWith('Arrow') : event.type === 'wheel' || event.buttons || event.pointerType === 'touch') done();
+  };
+  for (const type of ['pointermove', 'wheel', 'keydown']) $('view').addEventListener(type, moved, { passive: true });
+}
+
 function openRename() {
   $('rename-input').value = displayTitle(state.spec);
   $('rename').showModal();
@@ -1306,8 +1848,21 @@ function bind() {
 
   // 詳細シート
   $('open-details').addEventListener('click', () => openDetails());
-  $('close-details').addEventListener('click', closeDetails);
-  $('quality-note').addEventListener('click', () => openDetails('quality'));
+  // 数値を入力したまま「完了」を押すと、その値が先に確定する。通らなかったときは閉じずに理由を見せる
+  // （閉じてしまうと、入れたはずの値が理由も無く消えたように見える）。もう一度押せば閉じる。
+  let entryAtPress = false;
+  $('close-details').addEventListener('pointerdown', () => { entryAtPress = Boolean(document.querySelector('.value-input')); });
+  $('close-details').addEventListener('click', () => {
+    const rejected = entryAtPress && !$('dims-error').hidden;
+    entryAtPress = false;
+    if (rejected) { $('dims-error').scrollIntoView({ block: 'nearest' }); return; }
+    closeDetails();
+  });
+  $('quality-note').addEventListener('click', () => {
+    // 全画面の間は編集シートが隠れるので、全画面を抜けてから開く（視点は入る前の状態へ戻る）。
+    if (state.preview) setPreview(false);
+    openDetails('quality');
+  });
   $('details').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); closeDetails(); } });
   for (const button of document.querySelectorAll('.section-tabs [role=tab]')) {
     button.addEventListener('click', () => setTab(button.dataset.tab));
@@ -1331,11 +1886,21 @@ function bind() {
   $('export-glb').addEventListener('click', () => exportModel('glb'));
   $('export-3mf').addEventListener('click', () => exportModel('3mf'));
   $('output-quality-open').addEventListener('click', () => { $('output').close(); openDetails('quality'); });
+  $('note-more').addEventListener('click', openNotes);
+  radioKeys($('swatches'), (index) => applySpec({ ...state.spec, color: COLORS[index].hex }));
+  radioKeys($('materials'), (index) => applySpec({ ...state.spec, material: Object.keys(MATERIALS)[index] }));
 
   // メニュー: 選んだら閉じてから実行する
   const menu = $('menu');
   const fromMenu = (id, action) => $(id).addEventListener('click', () => { menu.close(); action(); });
   $('open-menu').addEventListener('click', () => menu.showModal());
+  $('close-menu').addEventListener('click', () => menu.close());
+  fromMenu('menu-preview', () => setPreview(true));
+  $('open-preview').addEventListener('click', () => setPreview(true));
+  $('close-preview').addEventListener('click', () => setPreview(false));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.preview && !document.querySelector('dialog[open]')) { e.preventDefault(); setPreview(false); }
+  });
   fromMenu('undo', undo);
   fromMenu('redo', redo);
   fromMenu('menu-reset-view', () => viewer?.resetView());
@@ -1357,17 +1922,28 @@ function bind() {
   $('open-collection').addEventListener('click', openCollection);
   $('close-collection').addEventListener('click', () => $('collection').close());
   $('new-work').addEventListener('click', newWork);
+  const actions = $('work-actions');
+  $('close-work-actions').addEventListener('click', () => actions.close());
+  $('work-open').addEventListener('click', () => { actions.close(); openWork(actionWork.id); });
+  $('work-delete').addEventListener('click', () => { actions.close(); deleteWork(actionWork); });
 
   // 入力欄
   const prompt = $('prompt');
   const submit = () => {
     const text = prompt.value;
     if (!text.trim() || state.busy) return;
+    // 上限で止まっている間は、打った文を消さずに、止まっていることを伝える（要求は出さない）。
+    if (aiBlocked()) { toast(aiStopText()); return; }
     prompt.value = '';
     prompt.style.height = '';
+    // 送信ボタンは無効になるので、キーボード操作のフォーカスは入力欄へ戻す（タッチではキーボードを出し直さない）。
+    if (document.activeElement === $('send')) prompt.focus({ preventScroll: true });
     sendPrompt(text);
   };
-  $('composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  // 返答待ちの間、送信ボタンは「止める」。Enter では止めない（打ち間違いで取り消さないように）。
+  $('composer').addEventListener('submit', (e) => { e.preventDefault(); if (state.busy) { if (Date.now() >= stopArmedAt) stopPending(); } else submit(); });
+  prompt.addEventListener('focus', recheckAiStop);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) recheckAiStop(); });
   prompt.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } // 変換確定の Enter では送らない
   });
@@ -1399,9 +1975,19 @@ function bind() {
   const flush = () => { if (draftTimer) writeDraft(); };
   window.addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+  window.addEventListener('resize', () => { fitTitle(); syncNoteMore(); });
   window.addEventListener('online', checkHealth);
   window.addEventListener('offline', () => { if (state.health?.storage === 'device') return; state.online = false; renderHeader(); }); // プレビュー版は通信を使わない
   window.addEventListener('form-notice', (event) => toast(event.detail.text, event.detail.kind));
+
+  // 数値を入力している行（項目名・入力欄・範囲の説明・スライダー）を、詳細シートの見えている範囲へ送る。
+  // キーボードが出て見える高さが変わったあとに呼ぶ（出る前の位置合わせだけでは、行がキーボードの下に残る）。
+  const keepEntryVisible = () => requestAnimationFrame(() => {
+    const input = document.activeElement;
+    if (!input?.classList?.contains('value-input')) return;
+    (input.closest('.control') ?? input).scrollIntoView({ block: 'nearest' });
+    window.scrollTo(0, 0);
+  });
 
   // ソフトウェアキーボードが出ている間は、見えている高さに画面を合わせる。
   // キャンバスを縮めて最新のメモと入力欄を残し、設計（state）には触れない。
@@ -1417,6 +2003,7 @@ function bind() {
       } else {
         app.style.removeProperty('--app-h');
       }
+      keepEntryVisible();
     };
     visualViewport.addEventListener('resize', fit);
     visualViewport.addEventListener('scroll', () => { if ($('app').classList.contains('keyboard')) window.scrollTo(0, 0); });
@@ -1426,6 +2013,8 @@ function bind() {
 async function start() {
   viewer = createViewer($('view'), {
     onUnavailable: () => { $('webgl-fallback').hidden = false; $('view').hidden = true; },
+    // 拡大してモデルが重ねた文字の下に来る倍率では、文字に地を敷く（既定の倍率では敷かない）。
+    onView: (view) => $('app').toggleAttribute('data-zoomed', view.zoom > 1.15),
   });
   bind();
   loadPrefs();
@@ -1444,12 +2033,13 @@ async function start() {
     if (designNeedsKernel(state.spec)) toast(KERNEL_FAILED, 'error');
   });
   if (restored && hasUnsavedWork()) toast('前回の下書きを復元しました。');
+  offerGestureHint();
 
   // テスト・診断用の読み取り専用フック。
   window.__form = {
     state: () => ({
       spec: structuredClone(state.spec), workId: state.work.id, dirty: isDirty(), versions: state.work.versions.length,
-      online: state.online, busy: state.busy, mode: state.mode, tab: state.tab, technical: state.technical,
+      online: state.online, busy: state.busy, mode: state.mode, tab: state.tab, technical: state.technical, preview: state.preview,
       kernel: state.kernel, partId: state.partId, attached: Boolean(state.attachment),
       quality: state.quality?.json === JSON.stringify(state.spec) ? state.quality.report.level : null,
     }),

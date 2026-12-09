@@ -108,7 +108,7 @@ CI と Codex レビューの結果は PR を参照（この文書には転記し
 
 | 項目 | 状態 |
 |---|---|
-| 受付・重複防止・上限・報告のスクリプト（`scripts/pm-bridge.js`） | 実装済み・単体テスト済み（`test/pm-bridge.test.js`）。実際の GitHub への書き込み経路は未検証 |
+| 受付・共通ロック・上限・報告（`scripts/pm-bridge.js`）と、ロックの解除（`scripts/pm-bridge-admin.js`、本人だけ） | 実装済み・単体テスト済み（`test/pm-bridge.test.js`。同時起動・通信失敗・異常終了・古いセッション。ロックは手元の bare リポジトリで確認）。実際の GitHub への書き込みと push は未検証 |
 | Issue の形式・状態遷移・報告の形式・初回設定の手順（`docs/pm-bridge.md`） | 記載済み |
 | Scheduled Task（Issue の labeled で起動）の設定 | 環境待ち（本人が claude.ai で設定する） |
 | ChatGPT からの疎通確認 | 未検証（一度も起動していない） |

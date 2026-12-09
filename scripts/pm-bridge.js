@@ -15,6 +15,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_PAGES = 10;
@@ -200,6 +203,10 @@ function lockError(code, message) {
 const LOCK_REF = 'refs/pm-bridge/lock';
 const IDENT = ['-c', 'user.name=pm-bridge', '-c', 'user.email=pm-bridge@users.noreply.github.com', '-c', 'commit.gpgsign=false'];
 
+// ロックのブランチに置く唯一のファイル。Vercel がこのブランチの push でデプロイを作らないようにする
+// （main の vercel.json の git.deploymentEnabled にも同じブランチ名を書いている。どちらが読まれるかは未確認なので両方に置く）。
+export const LOCK_VERCEL_JSON = `${JSON.stringify({ git: { deploymentEnabled: false } })}\n`;
+
 export function defaultGit(args, { cwd, env } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile('git', args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env }, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -222,6 +229,20 @@ export function createGitLockStore({ cwd, remote = 'origin', branch, git = defau
     const sha = (await git(['rev-parse', '--verify', LOCK_REF], { cwd })).trim();
     return { sha, text: await git(['log', '-1', '--format=%B', sha], { cwd }) };
   }
+  // ロックのコミットの中身: vercel.json 1 つだけ（このブランチをデプロイしない設定。LOCK_VERCEL_JSON）。内容は固定で、状態はメッセージにだけ持つ。
+  async function lockTree() {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pm-bridge-'));
+    try {
+      const file = path.join(dir, 'vercel.json');
+      await writeFile(file, LOCK_VERCEL_JSON);
+      const blob = (await git(['hash-object', '-w', file], { cwd })).trim();
+      const index = { GIT_INDEX_FILE: path.join(dir, 'index') };
+      await git(['update-index', '--add', '--cacheinfo', `100644,${blob},vercel.json`], { cwd, env: index });
+      return (await git(['write-tree'], { cwd, env: index })).trim();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
   async function read() {
     const { sha, text } = await sync();
     return { sha, state: sha === null ? null : parseLockState(text) };
@@ -230,7 +251,7 @@ export function createGitLockStore({ cwd, remote = 'origin', branch, git = defau
     const canon = validateLockState(state);
     if (!canon) throw new Error('ロック状態が不正です。');
     const date = `${Math.floor(Date.parse(canon.at) / 1000)} +0000`;
-    const tree = (await git(['hash-object', '-w', '-t', 'tree', '/dev/null'], { cwd })).trim();
+    const tree = await lockTree();
     const sha = (await git([...IDENT, 'commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', JSON.stringify(canon)], { cwd, env: { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
     let pushError = null;
     try { await git(['push', remote, `${sha}:refs/heads/${branch}`], { cwd }); } catch (e) { pushError = e; }

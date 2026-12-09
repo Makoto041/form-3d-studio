@@ -1035,7 +1035,6 @@ test('gh: 失敗時は HTTP ステータスを error.status に載せる', async
 
 // ---- 本物の createGitLockStore（一時ディレクトリの bare リポジトリ。ネットワークなし） -------------
 
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 // git の利用者設定が無い環境を作り、終わったら環境変数を戻す。
 async function withCleanGit(fn) {
@@ -1074,7 +1073,10 @@ test('git ロック: 初回作成・read・history・空のツリー・メッセ
     assert.equal(head.sha, third.sha);
     assert.deepEqual(head.state, gFree('2026-12-10T12:30:00.000Z', { releasedClaim: UUID(7), by: 'owner' }));
     assert.equal(sh(['--git-dir', remote, 'rev-parse', `refs/heads/${BRANCH}`]), third.sha);
-    assert.equal(sh(['--git-dir', remote, 'rev-parse', `${third.sha}^{tree}`]), EMPTY_TREE);
+    // 中身は vercel.json 1 つだけ（このブランチをデプロイしない設定）。状態はメッセージにだけ持つ
+    assert.equal(sh(['--git-dir', remote, 'ls-tree', '--name-only', third.sha]), 'vercel.json');
+    assert.deepEqual(JSON.parse(sh(['--git-dir', remote, 'show', `${third.sha}:vercel.json`])), { git: { deploymentEnabled: false } });
+    assert.equal(sh(['--git-dir', remote, 'rev-parse', `${first.sha}^{tree}`]), sh(['--git-dir', remote, 'rev-parse', `${third.sha}^{tree}`]));
     assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%B', second.sha]), JSON.stringify(gHeld(7, UUID(7), '2026-12-10T12:05:00.000Z')));
     assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%an <%ae>', second.sha]), 'pm-bridge <pm-bridge@users.noreply.github.com>');
     assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%aI', second.sha]), '2026-12-10T12:05:00+00:00');

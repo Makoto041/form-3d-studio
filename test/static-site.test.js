@@ -93,7 +93,13 @@ test('vercel.json: 静的な配信だけ（関数・鍵・デプロイ先の秘�
   assert.equal(config.outputDirectory, 'dist/site');
   // main へのマージでは自動でデプロイしない（本番の更新を止め、使うのは PR のプレビューだけ）。
   // 最初のデプロイは Vercel の規則で必ず本番になるので、公開を防ぐのは ignoreCommand（FORM_PREVIEW_PROTECTED=1 までスキップ）と Deployment Protection（docs/deploy.md 5 章）
-  assert.deepEqual(config.git, { deploymentEnabled: { main: false } });
+  // PM 連携のロック専用ブランチ（中身が空のコミットだけ）もデプロイしない。名前は scripts/pm-bridge.config.json と同じであること。
+  const bridge = JSON.parse(await fs.readFile(path.join(root, 'scripts/pm-bridge.config.json'), 'utf8'));
+  assert.equal(bridge.lock.branch, 'claude/pm-bridge-lock');
+  assert.deepEqual(config.git, { deploymentEnabled: { main: false, [bridge.lock.branch]: false } });
+  // CI も、ロックのブランチへの push では動かない（push は main だけ。ロックのブランチは PR を作らない）
+  const ci = await fs.readFile(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, /on:\n  push:\n    branches: \[main\]\n  pull_request:/);
   // 関数・定期実行・書き換え・環境変数など、静的な配信以外の設定は置かない
   assert.deepEqual(Object.keys(config).sort(), ['$schema', 'buildCommand', 'cleanUrls', 'framework', 'git', 'headers', 'ignoreCommand', 'installCommand', 'outputDirectory', 'trailingSlash']);
   assert.doesNotMatch(JSON.stringify(config), /token|secret|api[_-]?key|ANTHROPIC/i);

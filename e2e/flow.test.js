@@ -95,6 +95,9 @@ async function saveFromSheet(page, versions) {
   await page.locator('#open-output').tap();
   await page.locator('#save').tap();
   await page.waitForFunction((n) => window.__form.state().versions === n && !window.__form.state().dirty, versions);
+  // 保存の約 0.35 秒後に、検証の表示の更新でシートが描き直される。保存の知らせは、それでも残っていること
+  // （以前はここで「保存済みです」に置き換わり、遅い環境でだけ失敗していた）。
+  await page.waitForTimeout(500);
   const status = await page.locator('#output-status').innerText();
   await page.locator('#close-output').tap();
   return status;

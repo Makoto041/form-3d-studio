@@ -48,7 +48,7 @@ export function respond(prompt, current = null) {
   if (!applied.ok) return failure(`その指示は適用できませんでした。${applied.message}`);
   if (!applied.created && !applied.changes.length) {
     // 適用しなかった理由が分かっているとき（「持ち手の厚みは指定できません」など）は、決まり文句ではなくその理由を返す。
-    const reasons = plan.intent.assumptions;
+    const reasons = [...plan.intent.assumptions, ...applied.notes];
     return failure(unsupported.length
       ? `未対応のため反映していません: ${unsupported.join('、')}。形は変えていません。`
       : reasons.length ? `形は変えていません。${reasons.join(' ')}`

@@ -1058,7 +1058,7 @@ const T0 = '2026-12-10T12:00:00.000Z';
 const gHeld = (n, claim = UUID(n), at = T0) => ({ v: 1, state: 'held', issue: n, attempt: 1, claim, at });
 const gFree = (at = T0, extra = {}) => ({ v: 1, state: 'free', at, ...extra });
 
-test('git ロック: 初回作成・read・history・空のツリー・メッセージは状態の JSON 1 行', async () => {
+test('git ロック: 初回作成・read・history・中身は vercel.json だけ・メッセージは状態の JSON 1 行', async () => {
   await withCleanGit(async ({ sh, remote, a }) => {
     const store = createGitLockStore({ cwd: a, branch: BRANCH });
     assert.deepEqual(await store.read(), { sha: null, state: null });
@@ -1079,7 +1079,8 @@ test('git ロック: 初回作成・read・history・空のツリー・メッセ
     assert.equal(sh(['--git-dir', remote, 'rev-parse', `${first.sha}^{tree}`]), sh(['--git-dir', remote, 'rev-parse', `${third.sha}^{tree}`]));
     assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%B', second.sha]), JSON.stringify(gHeld(7, UUID(7), '2026-12-10T12:05:00.000Z')));
     assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%an <%ae>', second.sha]), 'pm-bridge <pm-bridge@users.noreply.github.com>');
-    assert.equal(sh(['--git-dir', remote, 'log', '-1', '--format=%aI', second.sha]), '2026-12-10T12:05:00+00:00');
+    // 日時の表記（Z か +00:00 か）は git の版で違うので、時刻として比べる
+    assert.equal(new Date(sh(['--git-dir', remote, 'log', '-1', '--format=%aI', second.sha])).toISOString(), '2026-12-10T12:05:00.000Z');
     // history は新しい順。since より古い状態は含めない
     const all = await store.history('2026-12-10T00:00:00Z');
     assert.deepEqual(all.map((s) => s.state), ['free', 'held', 'free']);

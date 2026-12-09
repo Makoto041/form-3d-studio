@@ -102,11 +102,15 @@ export class GenJobs {
     if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey)) throw new AppError(400, 'invalid_request', 'idempotencyKey は 8〜64 文字の英数字・ハイフン・下線です。');
     const text = prompt.trim();
     const hasImage = image !== null;
+    // 依頼の識別情報に入れる参考画像の内容のハッシュ（画像なしは null）。画像そのものは保存しない。
+    const imageSha256 = hasImage ? createHash('sha256').update(Buffer.from(image.data, 'base64')).digest('hex') : null;
 
     // 同じキーの依頼は、最初のジョブをそのまま返す（プロバイダーをもう一度は呼ばない）。
     const existing = this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ?').get(idempotencyKey);
     if (existing) {
-      if (existing.provider !== providerId || existing.prompt !== text) throw new AppError(409, 'idempotency_conflict', '同じ冪等キーが、別の内容の依頼で使われています。');
+      // 画像は有無と内容のハッシュの両方を比べる。ハッシュ列が無かった時代の行（NULL）は、画像ありでも内容を比べられないので、有無だけで判定する。
+      const sameImage = (existing.has_image === 1) === hasImage && (existing.image_sha256 === null || existing.image_sha256 === imageSha256);
+      if (existing.provider !== providerId || existing.prompt !== text || !sameImage) throw new AppError(409, 'idempotency_conflict', '同じ冪等キーが、別の内容の依頼で使われています。');
       return { job: this.#job(existing), replayed: true };
     }
 
@@ -136,8 +140,8 @@ export class GenJobs {
         : null;
       const id = randomUUID();
       const createdAt = this.now().toISOString();
-      this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, estimated_usd, cost_usd, cost_estimated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, estimate, estimate, descriptor.paid ? 1 : 0, createdAt);
+      this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt);
       const finish = (fields) => {
         const row = { model: null, cost_usd: 0, cost_estimated: 0, asset_id: null, note: null, error_code: null, error_message: null, ...fields };
         this.db.prepare('UPDATE gen_jobs SET status = ?, model = ?, cost_usd = ?, cost_estimated = ?, asset_id = ?, note = ?, error_code = ?, error_message = ?, finished_at = ? WHERE id = ?')

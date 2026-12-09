@@ -71,6 +71,9 @@ const MIGRATIONS = [
      created_at TEXT NOT NULL,
      finished_at TEXT
    );`,
+  // 冪等キーの内容照合に、参考画像の内容（SHA-256）を加える。画像そのものは保存しない。
+  // 既存の行（この列が無かった行）は NULL になる。照合では、画像の有無（has_image）だけを比べる。
+  'ALTER TABLE gen_jobs ADD COLUMN image_sha256 TEXT;',
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;

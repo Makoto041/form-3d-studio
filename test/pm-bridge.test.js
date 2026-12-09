@@ -566,6 +566,88 @@ test('daily_limit: 24 時間の held の数。差し戻しも含めて何も書�
   assert.equal((await b.bridge.next()).action, 'would_run');
 });
 
+test('設定（Issue #22）: 1 日の着手は 15 件。同時 1 件（ロック）・1 起動 1 件・試行 2 回は変えない', () => {
+  assert.equal(config.limits.maxClaimsPerDay, 15);
+  assert.equal(config.limits.maxTasksPerSession, 1);
+  assert.equal(config.limits.maxAttemptsPerIssue, 2);
+  assert.equal(config.limits.maxRejectsPerDay, 10);
+});
+
+// 直近 24 時間に n 件の着手（held → free の組）があった履歴。minutes は各着手が何分前か。
+const claimsAgo = (minutes) => minutes.map((min, k) => [heldAt(10 + k, CL(50 + k), min), freeAt(min - 1, { releasedClaim: CL(50 + k), by: 'owner' })]).flat();
+const spread = (n) => Array.from({ length: n }, (_, k) => 60 + k * 30); // 1 時間前から 30 分おき（15 件で 8 時間前まで）
+
+test('daily_limit の境界（Issue #22）: 14 件なら着手できる。15 件・16 件は止まり、何も書かない', async () => {
+  const under = setup({ issues: [issue(1)] });
+  claimsAgo(spread(14)).forEach((s) => under.m.seed(s));
+  const ok = await under.bridge.next({ claim: true });
+  assert.equal(ok.action, 'run');
+  assert.equal(under.m.head().state.state, 'held', '15 件目としてロックを取る');
+  for (const n of [15, 16]) {
+    const at = setup({ issues: [issue(1, { title: 'x' }), issue(2)] }); // 差し戻し対象があっても書かない
+    claimsAgo(spread(n)).forEach((s) => at.m.seed(s));
+    const r = await at.bridge.next({ claim: true });
+    assert.equal(r.global, 'daily_limit', `${n} 件`);
+    assert.notEqual(r.action, 'run');
+    assert.equal(at.w.writes().length, 0, `${n} 件: GitHub へ書かない`);
+    assert.equal(at.m.chain.length, n * 2, `${n} 件: ロックへ書かない`);
+    assert.equal((await at.bridge.next()).global, 'daily_limit', `${n} 件: 予行でも同じ`);
+  }
+});
+
+test('daily_limit の境界（Issue #22）: 15 件目を取った直後の次の起動は止まる（数え直しは履歴から）', async () => {
+  const { w, m, bridge } = setup({ issues: [issue(1), issue(2)] });
+  claimsAgo(spread(14)).forEach((s) => m.seed(s));
+  const first = await bridge.next({ claim: true });
+  assert.equal(first.action, 'run');
+  m.seed(freeAt(0, { releasedClaim: m.head().state.claim, by: 'owner' })); // 15 件目が終わってロックが空いた
+  const before = { writes: w.writes().length, chain: m.chain.length };
+  const second = await bridge.next({ claim: true });
+  assert.equal(second.global, 'daily_limit');
+  assert.deepEqual({ writes: w.writes().length, chain: m.chain.length }, before);
+});
+
+test('daily_limit の境界（Issue #22）: 数えるのは直近 24 時間だけ。ちょうど 24 時間前は数え、それより古いものは数えない', async () => {
+  const inside = setup({ issues: [issue(1)] });
+  claimsAgo([...spread(14), 24 * 60]).forEach((s) => inside.m.seed(s)); // 15 件目がちょうど 24 時間前
+  assert.equal((await inside.bridge.next({ claim: true })).global, 'daily_limit');
+  assert.equal(inside.w.writes().length, 0);
+  const outside = setup({ issues: [issue(1)] });
+  claimsAgo([...spread(14), 24 * 60 + 1, 30 * 60, 47 * 60]).forEach((s) => outside.m.seed(s)); // 窓の外に 3 件
+  assert.equal((await outside.bridge.next({ claim: true })).action, 'run');
+});
+
+test('daily_limit より前に止まるもの（Issue #22）: 上限に余裕があっても、作業中・古いロック・読めないロックでは着手しない', async () => {
+  const seedsUnder = claimsAgo(spread(3));
+  const busy = setup({ issues: [issue(1)] });
+  seedsUnder.forEach((s) => busy.m.seed(s));
+  busy.m.seed(heldAt(9, CL(9), 5));
+  const rb = await busy.bridge.next({ claim: true });
+  assert.equal(rb.global, 'busy');
+  assert.equal(busy.w.writes().length, 0);
+  const stale = setup({ issues: [issue(1)] });
+  seedsUnder.forEach((s) => stale.m.seed(s));
+  stale.m.seed(heldAt(9, CL(9), config.limits.staleClaimHours * 60 + 1));
+  const chain = stale.m.chain.length;
+  assert.equal((await stale.bridge.next()).global, 'lock_needs_approval');
+  assert.equal(stale.m.chain.length, chain, '古いロックを時間だけで外さない');
+  const broken = setup({ issues: [issue(1)] });
+  seedsUnder.forEach((s) => broken.m.seed(s));
+  broken.m.seed(null);
+  assert.equal((await broken.bridge.next({ claim: true })).global, 'lock_unreadable');
+  assert.equal(broken.w.writes().length, 0);
+});
+
+test('daily_limit（Issue #22）: 上限に達していても、同時に起動した 2 つのどちらも着手しない', async () => {
+  const { w, m } = setup({ issues: [issue(1)] });
+  claimsAgo(spread(15)).forEach((s) => m.seed(s));
+  const mk = (name) => createBridge({ config, gh: w.view(name), lockStore: m.view(name), now: w.clock, uuid: w.uuid, warn: () => {} });
+  const rs = await Promise.all([mk('A').next({ claim: true }), mk('B').next({ claim: true })]);
+  assert.deepEqual(rs.map((r) => r.global), ['daily_limit', 'daily_limit']);
+  assert.equal(w.writes().length, 0);
+  assert.equal(m.chain.length, 30);
+});
+
 // ---- ロックの解釈 ------------------------------------------------------------------
 
 test('ロック: 読めない状態・未知の v は不明として何も書かず、取得しない', async () => {
@@ -1982,6 +2064,29 @@ test('git ロック: --force・--force-with-lease・+ つきの push の refspec
     }
     assert.ok(calls.some((x) => x[0] === 'fetch' && x.some((y) => y.startsWith('+refs/'))), 'fetch の + は可');
     assert.equal(calls.filter((x) => x[0] === 'push').length, 4, '競合しても自動でやり直さない');
+  });
+});
+
+test('git ロック（Issue #22）: 既定の取得の深さで、1 日 15 件ぶんの履歴（held と free の組）を欠かさず数えられる', async () => {
+  await withCleanGit(async ({ a, b }) => {
+    const writer = createGitLockStore({ cwd: a, branch: BRANCH });
+    let sha = (await writer.cas(null, gFree('2026-12-10T00:00:00.000Z'))).sha;
+    const n = config.limits.maxClaimsPerDay + 5; // 上限より多く積んでも欠けない
+    for (let k = 0; k < n; k++) {
+      const at = (min) => new Date(Date.parse('2026-12-10T01:00:00.000Z') + (k * 30 + min) * 60000).toISOString();
+      sha = (await writer.cas(sha, gHeld(k + 1, CL(k + 1), at(0)))).sha;
+      sha = (await writer.cas(sha, gFree(at(20), { releasedClaim: CL(k + 1), by: 'owner' }))).sha;
+    }
+    // 別の clone（その都度の起動に相当）から、既定の深さで読む
+    const reader = createGitLockStore({ cwd: b, branch: BRANCH });
+    const all = await reader.history('2026-12-10T00:00:00.000Z');
+    assert.equal(all.filter((s) => s.state === 'held').length, n);
+    assert.equal(all.length, n * 2 + 1);
+    assert.equal(new Set(all.filter((s) => s.state === 'held').map((s) => s.claim)).size, n);
+    // 窓の端: ちょうど since の時刻の held は数える。1 ミリ秒でも古ければ数えない（本物の history の比較）
+    const heldSince = async (iso) => (await reader.history(iso)).filter((s) => s.state === 'held').length;
+    assert.equal(await heldSince('2026-12-10T01:00:00.000Z'), n);
+    assert.equal(await heldSince('2026-12-10T01:00:00.001Z'), n - 1);
   });
 });
 

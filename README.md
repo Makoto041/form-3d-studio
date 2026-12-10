@@ -91,7 +91,8 @@ docs/     設計 (architecture.md)、デプロイと実 API (deploy.md)、UI 見
 
 - Copyright (c) 2026 Makoto041. All rights reserved.
 - このリポジトリは、内容を読めるように公開している個人用のプロジェクトで、オープンソースのライセンスは付けていない。閲覧と、GitHub の利用規約が認める範囲のフォーク以外の利用（複製・改変・再配布・商用利用）は許諾していない。
-- 第三者のソフトウェア: `shared/vendor/manifold/` は [Manifold](https://github.com/elalish/manifold)（Apache License 2.0）の配布物で、同じフォルダの `LICENSE` と `README.md`（版とハッシュ）に従う。上の条件は、この部分には及ばない。
+- 第三者のソフトウェア: `shared/vendor/manifold/` は [Manifold](https://github.com/elalish/manifold)（Apache License 2.0）の配布物で、同じフォルダの `LICENSE` に従う（出どころ・版・ハッシュの記録は同じフォルダの `README.md`）。上の条件は、この部分には及ばない。
+- 外部からの PR は受け付けていない。
 - 無保証。メッシュの検証は印刷の成功や安全を保証しない。
 
 ## セキュリティ

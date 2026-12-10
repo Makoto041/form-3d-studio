@@ -1829,7 +1829,6 @@ function enterGenResult(shown) {
   paintGenText();
   $('gen-dock').hidden = false;
   $('app').dataset.gen = 'result';
-  $('stage').setAttribute('aria-label', '3D プレビュー（模擬の形。保存・書き出しはできません）');
   $('view').setAttribute('aria-label', `模擬の形です。${genShown.labels.view}`);
   const note = $('stage-note');
   if (viewer?.available) {
@@ -1855,8 +1854,8 @@ function paintGenText() {
   $('stage').setAttribute('aria-label', stageLabel(sizing, { stale }));
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
   const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
-  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「保存はできません。STL / GLB を書き出せます」）は、文の切れ目では折り返してよい
-  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=。)/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
+  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「保存はできません。STL / GLB を書き出せます」）は、文の切れ目（。と、）では折り返してよい
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
 }
 
 /** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */

@@ -271,9 +271,12 @@ export function sizeLine(preview) {
   return preview.sized ? '大きさ指定済み（mm）' : '大きさ未指定（単位なし）';
 }
 
+/** 大きさ（mm）が決まっていない形の、保存・書き出しの文（次の操作つき。大きさを決めても書き出せない形はあるので「場合があります」）。パネルとドックで共通。 */
+export const UNSIZED_TEXT = '保存はできません。大きさ（mm）を決めると、書き出せる場合があります';
+
 /** ドックの状態の行。保存・書き出しできないことを文字で伝える（押せない灰色のボタンは置かない）。 */
 export function dockStatusParts(preview) {
-  return ['この形は保存・書き出しできません', preview.sized ? null : '大きさ未指定'].filter(Boolean);
+  return [preview.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT];
 }
 export function dockStatus(preview) {
   return dockStatusParts(preview).join(' · ');
@@ -304,13 +307,17 @@ export function blockingText(codes) {
 }
 
 /** 詳細（#gen の result の状態）に出す行。 */
-export function resultDetail({ method, note, preview, job }) {
-  const blocked = preview.report.blocking.length ? `（${blockingText(preview.report.blocking)}）` : '';
+export function resultDetail({ method, note, preview, job, sizing = null, stale = false }) {
+  // 大きさ・書き出せるかは、サーバーの最新の状態（sizing）を優先する。表示が古い（stale）ときは、書き出せるとは言わない
+  const sized = sizing ? sizing.sized : preview.sized;
+  const exportable = sizing ? sizing.exportable : preview.exportable;
+  const codes = sizing ? sizing.blocking : preview.report.blocking;
+  const blocked = codes.length ? `（${blockingText(codes)}）` : '';
   return [
     `方式: ${method}`,
     note ? `メモ: ${note}` : null,
-    `大きさ: ${preview.sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
-    `書き出し: ${preview.exportable ? (preview.sized ? '「大きさ・加工」から STL / GLB を書き出せます（保存はできません）' : 'この画面からは行いません') : `できません${blocked}`}`,
+    `大きさ: ${sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
+    `書き出し: ${stale ? 'できません（形の表示を更新できていません）' : exportable ? (sized ? '「大きさ・加工」から STL / GLB を書き出せます（保存はできません）' : 'この画面からは行いません') : `できません${blocked}`}`,
     preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
     `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
     '検査は基本的なもので、印刷できることを保証しません。',
@@ -558,7 +565,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (!shown) return;
       target = { prompt: shown.prompt, source: shown.source, hasImage: false };
       fromNote = false;
-      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job }), action: { kind: 'back', label: '設計に戻る' } });
+      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true }), action: { kind: 'back', label: '設計に戻る' } });
       if (!root.open) root.showModal();
       $('gen-title').focus({ preventScroll: true });
       return;

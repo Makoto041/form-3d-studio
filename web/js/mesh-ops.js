@@ -11,7 +11,7 @@
 //    サーバー由来の文字列は、すべて textContent で入れる（innerHTML を使わない）。
 import { ApiError } from './api-error.js';
 import { deliverFile, safeFileName } from './deliver.js';
-import { blockingText, latestOnly, validatePreview } from './gen.js';
+import { UNSIZED_TEXT, blockingText, latestOnly, validatePreview } from './gen.js';
 
 const trim = (n, digits) => String(Number(n.toFixed(digits)));
 
@@ -191,8 +191,10 @@ export const exportOffered = (sizing) => Boolean(sizing?.sized && sizing.exporta
  * 保存・書き出しについての文（ドックの状態の行とパネルの状態で共通）。保存は常にできない。書き出せるのは exportOffered のときだけ。
  * 書き出せない理由（造形範囲の超過など）は、ここではなく「問題・注意」と書き出しの欄に出す。
  */
-export function blockedText(sizing) {
+export function blockedText(sizing, { stale = false } = {}) {
   if (!sizing) return null;
+  if (stale) return SAVE_TEXT; // 形の表示を取り直せていないときは、書き出せるとは言わない（ドック・ステージ・詳細と同じ）
+  if (!sizing.sized) return UNSIZED_TEXT;
   return exportOffered(sizing) ? EXPORT_NOTE : SAVE_TEXT;
 }
 
@@ -265,8 +267,17 @@ export const LEVEL_BADGE = Object.freeze({ error: '問題', warn: '注意' });
 export const EXPORT_NO_FILE = 'ファイルは渡していません。';
 export const EXPORT_GUARANTEE = '模擬の形です。検査は印刷できることを保証しません。';
 export const EXPORT_BAD_FILE = '受け取ったファイルの形が想定と違うため、渡していません。';
+export const EXPORT_BAD_ASSET = 'サーバーの応答の形が想定と違うため、書き出しませんでした。ファイルは渡していません。もう一度試せます。';
 export const EXPORT_STALE_TEXT = '形の表示を更新できていないため、書き出せません。';
+export const EXPORT_STALE_NEXT = '「もう一度確かめる」で、表示を取り直せます。';
+export const EXPORT_AGAIN = 'もう一度押すと、最新の形を書き出せます。';
+export const EXPORT_ABORTED = '書き出しを中止しました（ファイルは渡していません）。';
 export const exportBlockedText = (blocking) => `書き出せません（${blockingText(blocking)}）。`;
+/** 書き出せない理由に応じた、実際にできる次の操作（造形範囲の数値は、サーバーの検査の値をこの画面が持たないので書かない）。 */
+export const exportBlockedNext = (blocking) => (blocking.includes('build') ? '大きさを小さく合わせ直すか、操作を取り消してください。' : '操作を取り消すと、書き出せる形に戻ることがあります。');
+/** 大きさを合わせた直後の結果の文に添える、書き出せるかどうか。 */
+export const exportAfterScale = (sizing) => (exportOffered(sizing) ? '下の「書き出し」から STL / GLB を書き出せます。' : sizing.sized ? exportBlockedText(sizing.blocking) : '');
+export const RELOAD_NOTE = '再読み込みすると、この形と加工の内容は開けなくなります。';
 
 /** 書き出すファイル名: 「<名前>-mock.<拡張子>」（模擬と分かる名前）。使えない文字・長さは既存の safeFileName が整える。 */
 export const exportFileName = (name, ext) => safeFileName(name, ext, '-mock');
@@ -288,6 +299,7 @@ export function checkModelFile(bytes, ext) {
 export function exportFailure(error) {
   const code = error instanceof ApiError ? error.code : 'unknown';
   if (code === 'not_exportable') return { kind: 'blocked' };
+  if (code === 'invalid_asset') return { kind: 'failed', text: EXPORT_BAD_ASSET };
   if (code === 'invalid_response' || code === 'invalid_file') return { kind: 'failed', text: `${EXPORT_BAD_FILE}` };
   const next = failureState(error);
   if (code === 'not_found') return { kind: 'gone', text: next.text };
@@ -538,6 +550,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let open = false;
   let opener = null;
   let exporting = null; // 書き出し中の要求の番号（二重に押せない・適用と同時にできない）
+  let delivering = false; // ファイルを渡している最中（共有シートなど）。このあとで閉じても「渡していません」とは言えない
 
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
@@ -581,7 +594,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-result-near').hidden = !(near && nearResult.length);
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
-    $('ops-save').textContent = showSave ? blockedText(sizing) : '';
+    $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true }) : '';
     const keepForm = !$('ops-result-near').hidden;
     if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
     $('ops-retry').hidden = pending || !((state === 'checking' || state === 'unavailable') && failure?.retry);
@@ -591,6 +604,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-export-box').hidden = !(showBody && view.sized); // 大きさ（mm）が決まるまでは出さない（理由は状態の行と「問題・注意」に出る）
     if (showBody) renderBody(view);
     if (showBody && view.sized) renderExport(view);
+    // 書き出しの欄を出している間は、欄の中に「保証しない」旨と「保存されない」旨があるので、末尾は再読み込みの注意だけ（重複させない）
+    $('ops-foot').textContent = showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`;
     if (keepForm) $('ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
@@ -626,14 +641,21 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-unverified-box').hidden = view.unverified.length === 0;
   }
 
-  /** 書き出しの欄。入口（STL / GLB）はサーバーが書き出せると言い、表示が最新のときだけ。出さないときは理由を出す。模擬の札と保証しない旨は、いつも同じ欄の中に見える。 */
+  /**
+   * 書き出しの欄。入口（STL / GLB）はサーバーが書き出せると言い、表示が最新のときだけ。出さないときは理由と次の操作を出す。
+   * 模擬の札と保証しない旨は、いつも同じ欄の中に見える。結果が「書き出せない」の文のときは、説明文は出さず結果の文 1 つにする。
+   */
   function renderExport(view) {
     const stale = shownOf()?.previewStale === true;
     const offered = exportOffered(sizingOf(view)) && !stale;
-    $('ops-export-text').textContent = offered ? 'いま表示している形をファイルにします。作品には保存されません。' : view.exportable ? EXPORT_STALE_TEXT : exportBlockedText(view.blocking);
-    $('ops-export-actions').hidden = !offered;
-    for (const id of ['ops-export-stl', 'ops-export-glb']) setBusy($(id), busy());
     const mine = note?.scope === 'export' && state === 'ready' ? note : null;
+    $('ops-export-text').textContent = offered ? 'いま表示している形をファイルにします。作品には保存されません。'
+      : stale ? `${EXPORT_STALE_TEXT}${EXPORT_STALE_NEXT}`
+        : `${exportBlockedText(view.blocking)}${exportBlockedNext(view.blocking)}`;
+    $('ops-export-text').hidden = Boolean(mine?.replaces) && !offered;
+    $('ops-export-actions').hidden = !offered;
+    $('ops-export-recheck').hidden = !stale;
+    for (const id of ['ops-export-stl', 'ops-export-glb', 'ops-export-retry']) setBusy($(id), busy());
     // 見るための複写（読み上げは、上の #ops-result 1 か所だけ）
     const lines = exporting !== null ? [el('span', {}, '書き出しています…')] : mine ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
     $('ops-export-result').replaceChildren(...lines);
@@ -778,7 +800,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       state = 'ready';
       pending = false;
       failure = null;
-      note = { text: done, kind: 'info' };
+      // 大きさを合わせた直後は、書き出せるようになったか（できないなら理由）も、同じ結果の文に添える
+      note = { text: adding === 'scale' && confirmed ? `${done}${exportAfterScale(sizingOf(confirmed))}` : done, kind: 'info' };
       render();
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
@@ -813,7 +836,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /**
-   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を取って deliverFile で渡す。
+   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を取る。
+   * 受け取った後、渡す前にもう一度 asset を GET し、updatedAt と操作の一覧が最初と同じときだけ deliverFile で渡す（取っている間の別の画面の変更で、画面と違う形を渡さない）。
    * 書き出し中にパネルを閉じる・設計に戻る・別の結果に替わったら、あとから届いた応答ではファイルを渡さない（live）。
    */
   async function exportModel(ext) {
@@ -824,36 +848,56 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const id = begin();
     const signal = abort.signal;
     exporting = id;
+    if (state === 'rejected') state = 'ready'; // 断られた適用の札（「適用できません」）を、書き出しの結果と混ぜない
     note = null;
     render();
     const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
-    const say = (text, kind) => { note = { text, kind, scope: 'export' }; };
-    try {
+    const say = (text, kind, replaces = false) => { note = { text, kind, scope: 'export', replaces }; };
+    const readAsset = async () => {
       const view = readAssetView(await api.genAsset(assetId, signal), assetId);
+      if (live() && !view) throw new ApiError('invalid_asset', '応答の形が想定と違います。');
+      return view;
+    };
+    /** 別の画面で変更されていた: 渡さず、最新を取り込んで知らせる。自分の変更（sent）は別の画面の変更と取り違えない。false: 衝突ではない（そのまま進める） */
+    const refreshOrConflict = async (latest) => {
+      const own = sent.get(captured) === JSON.stringify(latest.operations);
+      let refreshed = true;
+      let result = { conflict: !own };
+      try { result = await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) }); } catch (error) { if (!(error instanceof ApiError)) console.error(error); refreshed = false; }
+      if (!live() || result.stale) return 'gone';
+      if (!result.conflict) return false;
+      const again = refreshed && exportOffered(sizingOf(latest)) && !shownOf().previewStale;
+      say(`${CONFLICT_TEXT}${refreshed ? '' : PREVIEW_FAILED}${EXPORT_NO_FILE}${again ? EXPORT_AGAIN : ''}`, 'warn'); // 読み上げは #ops-result の 1 か所だけ（トーストは出さない）
+      return true;
+    };
+    try {
+      const view = await readAsset();
       if (!live()) return;
-      if (!view) throw new ApiError('invalid_response', '応答の形が想定と違います。');
       if (view.updatedAt === baselineOf(captured)) {
         confirmed = view;
       } else {
-        // 別の画面で変更されている: 書き出さず、最新を表示する（自分の変更の取りこぼしは adopt が見分ける）
-        let refreshed = true;
-        let result = { conflict: true };
-        try { result = await adopt(view, { captured, signal, isLatest: () => requests.isLatest(id) }); } catch (error) { if (!(error instanceof ApiError)) console.error(error); refreshed = false; }
-        if (!live() || result.stale) return;
-        if (result.conflict) {
-          say(`${CONFLICT_TEXT}${refreshed ? '' : PREVIEW_FAILED}${EXPORT_NO_FILE}`, 'warn');
-          notify(CONFLICT_TEXT);
-          return;
-        }
+        const out = await refreshOrConflict(view);
+        if (out) return;
       }
-      if (!exportOffered(sizingOf(view)) || shownOf().previewStale) { say(`${view.exportable ? EXPORT_STALE_TEXT : exportBlockedText(view.blocking)}${EXPORT_NO_FILE}`, 'error'); return; }
+      if (!exportOffered(sizingOf(view)) || shownOf().previewStale) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
       const file = await api.genModel(assetId, ext, signal);
       if (!live()) return;
       if (!file || !checkModelFile(file.bytes, ext)) throw new ApiError('invalid_file', 'ファイルの形が想定と違います。');
-      const filename = exportFileName(view.name, ext);
-      const outcome = await deliver(filename, file.bytes, EXPORT_TYPES[ext]);
+      // 受け取る間に別の画面が変更していないか、渡す前に確かめる
+      const after = await readAsset();
       if (!live()) return;
-      say(outcome === 'cancelled' ? `書き出しをキャンセルしました。${EXPORT_NO_FILE}` : `${filename} を書き出しました（模擬の形）。検査は印刷できることを保証しません。`, 'info');
+      if (after.updatedAt !== view.updatedAt || JSON.stringify(after.operations) !== JSON.stringify(view.operations)) {
+        if (await refreshOrConflict(after)) return;
+        if (!live()) return;
+        say(`${CONFLICT_TEXT}${EXPORT_NO_FILE}`, 'warn');
+        return;
+      }
+      const filename = exportFileName(view.name, ext);
+      delivering = true;
+      const outcome = await deliver(filename, file.bytes, EXPORT_TYPES[ext]);
+      delivering = false;
+      if (!live()) return;
+      say(outcome === 'cancelled' ? `書き出しをキャンセルしました。${EXPORT_NO_FILE}` : `${filename} を書き出しました（模擬の形。${sizedDimensions(view.dimensions)}）。${GUARANTEE_TEXT}`, 'info');
     } catch (error) {
       if (!live() || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
@@ -874,11 +918,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           if (!live() || (e instanceof ApiError && e.code === 'cancelled')) return;
           if (!(e instanceof ApiError)) console.error(e);
         }
-        say(reason ? `${exportBlockedText(reason)}${EXPORT_NO_FILE}` : `書き出せませんでした。${EXPORT_NO_FILE}`, 'error');
+        if (reason) say(`${exportBlockedText(reason)}${EXPORT_NO_FILE}${exportBlockedNext(reason)}`, 'error', true);
+        else say(`書き出せませんでした。${EXPORT_NO_FILE}`, 'error');
         return;
       }
       say(failed.text, 'error');
     } finally {
+      delivering = false;
       if (exporting === id) {
         exporting = null;
         if (open) render();
@@ -1014,6 +1060,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
+    if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
     if (force) { exporting = null; requests.invalidate(); abort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
@@ -1068,6 +1115,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   $('ops-export-stl').addEventListener('click', () => { if ($('ops-export-stl').getAttribute('aria-disabled') !== 'true') exportModel('stl'); });
   $('ops-export-glb').addEventListener('click', () => { if ($('ops-export-glb').getAttribute('aria-disabled') !== 'true') exportModel('glb'); });
   $('ops-retry').addEventListener('click', () => load());
+  $('ops-export-retry').addEventListener('click', () => { if ($('ops-export-retry').getAttribute('aria-disabled') !== 'true') load(); });
   $('ops-to').addEventListener('input', () => showError(null));
   $('ops-up').addEventListener('change', () => showError(null, 'orient'));
   $('ops-to').addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); addScale(); } });

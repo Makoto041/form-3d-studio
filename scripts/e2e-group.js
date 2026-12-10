@@ -2,12 +2,16 @@
 // 組は、ファイルの数ではなく所要時間が近くなるように分けてある（main の CI の実測: flow 168 秒 / gen-ops 98 / gen 97 / model 64 / compare 37 / static 34）。
 // e2e/ にテストのファイルを足したら、ここのどちらかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。
 import { spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
   a: Object.freeze(['e2e/flow.test.js', 'e2e/compare.test.js', 'e2e/static.test.js']),
   b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen.test.js', 'e2e/model.test.js']),
 });
+
+// npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる
+export const NODE_ARGS = Object.freeze(['--disable-warning=ExperimentalWarning', '--test', '--test-reporter=spec']);
 
 function main(argv) {
   const name = argv[0];
@@ -17,10 +21,12 @@ function main(argv) {
     return 1;
   }
   const root = fileURLToPath(new URL('..', import.meta.url));
-  // npm run e2e と同じ指定。違いは対象のファイルだけ
-  const run = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--test', '--test-reporter=spec', ...files], { cwd: root, stdio: 'inherit' });
+  // 違いは対象のファイルだけ
+  const run = spawnSync(process.execPath, [...NODE_ARGS, ...files], { cwd: root, stdio: 'inherit' });
   // 子が信号で終わった・起動できなかったときも、成功にしない
   return run.status === 0 ? 0 : (run.status ?? 1);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = main(process.argv.slice(2));
+// 直接起動されたときだけ走らせる（テストからの import では走らせない）。リンク経由の起動でも見分けられるよう、実体のパスで比べる
+const invoked = (() => { try { return realpathSync(process.argv[1]); } catch { return null; } })();
+if (invoked === realpathSync(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { GROUPS } from '../scripts/e2e-group.js';
+import { GROUPS, NODE_ARGS } from '../scripts/e2e-group.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -20,7 +20,22 @@ test('通しテストの組分け: CI は定義されたすべての組を、組
   const m = ci.match(/^\s*group:\s*\[([^\]]*)\]\s*$/m);
   assert.ok(m, 'ci.yml に group の一覧がある');
   assert.deepEqual(m[1].split(',').map((s) => s.trim()).sort(), Object.keys(GROUPS).sort());
-  assert.match(ci, /run: node scripts\/e2e-group\.js \$\{\{ matrix\.group \}\}/);
+  // e2e のジョブの区間だけを見る（コメント行や別のジョブの同じ形の行で通らないように）
+  const start = ci.search(/^  e2e:\s*$/m);
+  assert.ok(start >= 0, 'ci.yml に e2e のジョブがある');
+  const rest = ci.slice(start + 1);
+  const end = rest.search(/^  \S/m);
+  const job = (end < 0 ? rest : rest.slice(0, end)).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.match(job, /^\s+group:\s*\[/m, 'group の一覧は e2e のジョブの中にある');
+  assert.equal(job.match(/^\s+- run: node scripts\/e2e-group\.js \$\{\{ matrix\.group \}\}\s*$/gm)?.length, 1, '組を走らせる行がちょうど 1 つ（余分な指定なし）');
+  // 組を飛ばす・失敗を成功に見せる指定がない
+  for (const key of ['continue-on-error', 'exclude', 'include', 'if']) assert.doesNotMatch(job, new RegExp(`^\\s*(- )?${key}:`, 'm'), key);
+  assert.match(job, /^\s+fail-fast: false\s*$/m);
+});
+
+test('通しテストの組分け: 走らせ方の指定は npm run e2e と同じ（違いは対象のファイルだけ）', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.scripts.e2e, `node ${NODE_ARGS.join(' ')} "e2e/*.test.js"`);
 });
 
 test('通しテストの組分け: 知らない組・引数なし・余分な引数は、何も走らせずに失敗で終わる', () => {

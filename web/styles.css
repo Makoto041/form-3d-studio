@@ -767,6 +767,12 @@ dialog.sheet {
 .ops-foot { margin-top: 18px; }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
+/* 背の低い画面（320×568）: 大きさ未指定の文が 2 行になっても、最初の画面に「大きさを合わせる」が入るよう、上の余白を詰める */
+@media (max-height: 620px) {
+  .ops-body { padding-top: 6px; }
+  .ops-status .ops-save { line-height: 1.5; }
+  #ops-add-box { margin-top: 4px; }
+}
 /* キーボードで数値を入れている間は、ステージを縮めて、パネルを見えている高さに収める（詳細シートと同じ） */
 @media (max-width: 899px) {
   .app.keyboard[data-ops] { grid-template-rows: auto minmax(0, 120px) minmax(0, 1fr); }

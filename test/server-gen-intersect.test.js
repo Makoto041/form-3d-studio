@@ -1,5 +1,6 @@
 // 自由造形の資産の自己交差の検査（server/gen/jobs.js の組み立て → レポート → 書き出しの関門）。
 // 偽の生成（有料の方式を模した偽物。実際の通信はしない）で貫通する 2 つの立方体を返し、書き出しが 422 になることを確かめる。
+// 検査できなかった形（invalid: 面数超え・検査器の例外）も 422、計算量の上限での打ち切り（limited）は書き出せる（2026-12-10 の決定）。
 // 小さな上限は GenJobs の selfIntersect に注入する（製品の既定値は変えない）。鍵・外部通信なし。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +13,7 @@ import { checkMesh } from '../shared/mesh/check.js';
 import { SELF_INTERSECT_MAX_TRIANGLES, selfIntersections } from '../shared/mesh/intersect.js';
 import { createGenApi } from '../server/gen/api.js';
 import { SELF_INTERSECT_CACHE_ENTRIES } from '../server/gen/jobs.js';
+import { blockingText } from '../web/js/gen.js';
 
 const key = (n) => `test-key-${String(n).padStart(4, '0')}`;
 const ALL_UNVERIFIED = ['自己交差', '肉厚', '内部に隠れた面', '印刷できるかどうか'];
@@ -151,35 +153,146 @@ test('小さな上限（workLimit を注入）: 打ち切りは書き出しを�
   } finally { await tight.app.close(); }
 });
 
-test('40 万面を超える形（上限を超える大きさを注入）: invalid は未検証で通す（warn。書き出しは止めない）', async () => {
-  // 実物の 40 万面超えは、読み取りの上限（同じ 40 万面）のため加工で面が増えたときだけ起きる。ここでは検査器へ渡す面の数だけを
-  // 上限＋1 にして（配列は疎。大きさの判定は配列を読む前）、本物の検査器の invalid（size）を経路に通す
-  const oversize = (mesh) => selfIntersections({ v: mesh.v, f: Object.assign([], { length: SELF_INTERSECT_MAX_TRIANGLES + 1 }) });
-  const { app, id } = await appWith(cubesObj([[0, 0, 0], 2]), { selfIntersect: oversize });
+// 実物の 40 万面超えは、読み取りの上限（同じ 40 万面）のため加工で面が増えたときだけ起きる。ここでは検査器へ渡す面の数だけを
+// 上限＋1 にして（配列は疎。大きさの判定は配列を読む前）、本物の検査器の invalid（size）を経路に通す（製品の上限は変えない）
+const oversize = (mesh) => selfIntersections({ v: mesh.v, f: Object.assign([], { length: SELF_INTERSECT_MAX_TRIANGLES + 1 }) });
+const throwing = () => { throw new RangeError('boom /home/secret'); };
+const OPEN_CUBE = new TextEncoder().encode(new TextDecoder().decode(cubesObj([[0, 0, 0], 2])).split('\n').filter((line) => line !== 'f 5 6 7' && line !== 'f 5 7 8').join('\n'));
+const selfIds = (report) => report.issues.filter((issue) => issue.id.startsWith('self_intersection')).map((issue) => [issue.id, issue.level]);
+
+/**
+ * 1 つのアセットについて、生成直後の応答・PUT（大きさを決める）・GET・preview・model.stl・model.glb の結果を並べる（実測）。
+ * PUT の後の GET・preview・書き出しは、保存のときの組み立て結果のキャッシュを使う。
+ */
+async function observe(app, id, created) {
+  const pick = (report) => ({ blocking: report.blocking, exportable: report.exportable, level: report.level, unverified: report.unverified, self: selfIds(report), status: report.selfIntersection?.status ?? null });
+  const row = { created: pick(created.data.asset.report) };
+  const put = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
+  row.put = { http: put.status, ...pick(put.data.asset.report) };
+  const got = await app.call('GET', `/api/gen/assets/${id}`);
+  row.get = { http: got.status, ...pick(got.data.asset.report) };
+  const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
+  row.preview = { http: preview.status, exportable: preview.data.exportable, keys: Object.keys(preview.data.report).sort(), blocking: preview.data.report.blocking, level: preview.data.report.level, unverified: preview.data.report.unverified, faces: preview.data.mesh.f.length > 0 };
+  for (const kind of ['stl', 'glb']) {
+    const response = await app.call('GET', `/api/gen/assets/${id}/model.${kind}`);
+    row[kind] = { http: response.status, code: response.data?.error?.code ?? null };
+    if (response.status === 422) {
+      const error = await thrown(app, `/api/gen/assets/${id}/model.${kind}`);
+      row[kind].blocking = error.extra.blocking;
+      row[kind].message = response.data.error.message;
+    } else {
+      row[kind].watertight = checkMesh(parseMesh(new Uint8Array(response.data)).mesh).watertight;
+    }
+  }
+  return row;
+}
+
+test('状態ごとの経路（生成直後・PUT・GET・preview・STL・GLB）: found / invalid は書き出さない、limited / clear は書き出せる、閉じていない形は既存の問題で止まる', async () => {
+  const UNCHECKED = [['self_intersection_unchecked', 'error']];
+  const cases = [
+    { name: 'found', bytes: cubesObj([[0, 0, 0], 2], [[1, 1, 1], 2]), options: {}, blocking: ['self_intersection'], unverified: ALL_UNVERIFIED.slice(1), self: [['self_intersection', 'error']], level: 'error' },
+    { name: 'clear', bytes: cubesObj([[0, 0, 0], 2]), options: {}, blocking: [], unverified: ALL_UNVERIFIED.slice(1), self: [], level: 'ok' },
+    { name: 'limited', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: (mesh) => selfIntersections(mesh, { workLimit: 0 }) }, blocking: [], unverified: ALL_UNVERIFIED, self: [['self_intersection_unverified', 'warn']], level: 'warn' },
+    { name: 'invalid', reason: 'size', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: oversize }, blocking: ['self_intersection_unchecked'], unverified: ALL_UNVERIFIED, self: UNCHECKED, level: 'error' },
+    { name: 'invalid', reason: 'error', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: throwing }, blocking: ['self_intersection_unchecked'], unverified: ALL_UNVERIFIED, self: UNCHECKED, level: 'error' },
+  ];
+  for (const c of cases) {
+    const label = `${c.name}${c.reason ? `(${c.reason})` : ''}`;
+    const { app, id, created } = await appWith(c.bytes, c.options);
+    try {
+      const row = await observe(app, id, created);
+      const exportable = c.blocking.length === 0;
+      // 生成直後（大きさ未指定）: 大きさ未指定に、その状態の問題が加わる
+      assert.deepEqual(row.created, { blocking: ['unsized', ...c.blocking], exportable: false, level: 'error', unverified: c.unverified, self: c.self, status: c.name }, label);
+      for (const path of ['put', 'get']) {
+        assert.deepEqual(row[path], { http: 200, blocking: c.blocking, exportable, level: c.level, unverified: c.unverified, self: c.self, status: c.name }, `${label} ${path}`);
+      }
+      // preview は表示だけ: 書き出せない形でも 200 で形を返す。report は従来の 3 項目
+      assert.deepEqual(row.preview, { http: 200, exportable, keys: ['blocking', 'level', 'unverified'], blocking: c.blocking, level: c.level, unverified: c.unverified, faces: true }, `${label} preview`);
+      for (const kind of ['stl', 'glb']) {
+        if (exportable) {
+          assert.deepEqual(row[kind], { http: 200, code: null, watertight: true }, `${label} ${kind}`);
+        } else {
+          assert.deepEqual([row[kind].http, row[kind].code, row[kind].blocking], [422, 'not_exportable', c.blocking], `${label} ${kind}`);
+        }
+      }
+      if (c.name === 'invalid') {
+        const text = (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.report.issues.find((issue) => issue.id === 'self_intersection_unchecked').text;
+        assert.match(text, /^自己交差を検査できなかったため、書き出しません（/, label);
+        assert.match(text, c.reason === 'size' ? /検査の上限（面 400,000 枚・頂点 1,200,000 個）を超えています/ : /検査を最後まで行えませんでした/, label);
+        assert.ok(row.stl.message.includes(text), `${label}: 422 の文に issue の文が入る`);
+        for (const body of [JSON.stringify(row), text]) assert.ok(!/boom|RangeError|\/home\/secret/.test(body), `${label}: 例外の文を出さない`);
+        assert.equal(blockingText(row.preview.blocking), '自己交差を検査できませんでした', '画面の言い方');
+      }
+    } finally { await app.close(); }
+  }
+
+  // 閉じていない形: 検査しない（selfIntersection なし、「自己交差」は未検証に残る）。既存の問題（open）で止まる
+  let calls = 0;
+  const { app, id, created } = await appWith(OPEN_CUBE, { selfIntersect: (mesh) => { calls += 1; return selfIntersections(mesh); } });
   try {
-    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
-    const report = sized.data.asset.report;
-    assert.deepEqual([report.level, report.exportable, report.blocking, report.selfIntersection.status, report.selfIntersection.reason], ['warn', true, [], 'invalid', { code: 'size' }]);
-    assert.match(report.issues.find((entry) => entry.id === 'self_intersection_unverified').text, /400,000/);
-    assert.deepEqual(report.unverified, ALL_UNVERIFIED);
-    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 200);
+    const row = await observe(app, id, created);
+    assert.equal(calls, 0, '閉じていない形は検査器を呼ばない');
+    for (const path of ['created', 'put', 'get']) {
+      assert.deepEqual([row[path].exportable, row[path].level, row[path].blocking.includes('open'), row[path].self, row[path].status, row[path].unverified], [false, 'error', true, [], null, ALL_UNVERIFIED], path);
+      assert.ok(!row[path].blocking.some((code) => code.startsWith('self_intersection')), path);
+    }
+    assert.deepEqual([row.preview.http, row.preview.exportable, row.preview.blocking], [200, false, row.get.blocking]);
+    for (const kind of ['stl', 'glb']) assert.deepEqual([row[kind].http, row[kind].code, row[kind].blocking], [422, 'not_exportable', row.get.blocking], kind);
   } finally { await app.close(); }
 });
 
-test('検査器が想定外の例外を投げても、要求は失敗させず invalid（未検証）で通す。例外の結果は持っておかない', async () => {
+test('失敗経路: 検査器の例外は持っておかない。直ったら次の GET で調べ直して書き出せる（操作の適用はやり直さない）', async () => {
+  let broken = true;
   let calls = 0;
-  const { app, id } = await appWith(cubesObj([[0, 0, 0], 2]), { selfIntersect: () => { calls += 1; throw new RangeError('boom /home/secret'); } });
+  const flaky = (mesh) => { calls += 1; if (broken) throw new RangeError('boom /home/secret'); return selfIntersections(mesh); };
+  const { app, id } = await appWith(cubesObj([[0, 0, 0], 2]), { selfIntersect: flaky });
   try {
     const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
     assert.equal(sized.status, 200);
-    const report = sized.data.asset.report;
-    assert.deepEqual([report.exportable, report.selfIntersection.status, report.selfIntersection.reason], [true, 'invalid', { code: 'error' }]);
+    assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.blocking, sized.data.asset.report.selfIntersection.reason], [false, ['self_intersection_unchecked'], { code: 'error' }]);
     assert.ok(!JSON.stringify(sized.data).includes('boom'), '例外の文を返さない');
-    assert.equal(app.jobs.intersections.size, 0);
+    assert.equal(app.jobs.intersections.size, 0, '例外の結果は検査の結果として持っておかない');
+    // 壊れている間は、使うたびに調べ直し、毎回止める
+    let before = calls;
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422);
+    assert.equal(calls, before + 1, '書き出しの前に調べ直す');
+    before = calls;
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.glb`)).status, 422);
+    assert.equal(calls, before + 1);
+    // 直った: 次の GET で調べ直して clear。書き出せる。以後は持っておいた結果を使う
+    broken = false;
+    before = calls;
+    const got = await app.call('GET', `/api/gen/assets/${id}`);
+    assert.equal(calls, before + 1, '次の GET で調べ直す');
+    assert.deepEqual([got.data.asset.report.exportable, got.data.asset.report.blocking, got.data.asset.report.selfIntersection.status, got.data.asset.report.unverified], [true, [], 'clear', ALL_UNVERIFIED.slice(1)]);
+    assert.equal(app.jobs.intersections.size, 1);
+    for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 200, kind);
+    assert.equal(calls, before + 1, '直った後は調べ直さない');
+  } finally { await app.close(); }
+});
+
+test('失敗経路: PUT で invalid になる操作の一覧も保存される（found と同じ契約。応答 200）が、書き出せない。面数超えの invalid は持っておいてよい', async () => {
+  let calls = 0;
+  const counting = (mesh) => { calls += 1; return oversize(mesh); };
+  const { app, id } = await appWith(cubesObj([[0, 0, 0], 2]), { selfIntersect: counting });
+  try {
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
+    assert.deepEqual([sized.status, sized.data.asset.report.exportable, sized.data.asset.report.blocking], [200, false, ['self_intersection_unchecked']]);
+    const saved = JSON.parse(app.db.prepare('SELECT doc_json FROM mesh_assets WHERE id = ?').get(id).doc_json);
+    assert.deepEqual(saved.operations, SIZE, '操作の一覧は保存される');
+    assert.ok(!/self_intersection|selfIntersection/.test(JSON.stringify(saved)), 'レポートは保存しない');
+    // 面数超えの invalid は形で決まる（決定論的）ので持っておく。組み立て結果から落ちても調べ直さず、同じ判定
+    const cached = [...app.jobs.intersections.values()];
+    assert.deepEqual(cached.map((summary) => [summary.status, summary.reason]), [['invalid', { code: 'size' }], ['invalid', { code: 'size' }]], '生成直後（操作なし）と大きさを決めた形の 2 件');
     const before = calls;
     app.jobs.builds.clear();
-    await app.call('GET', `/api/gen/assets/${id}`);
-    assert.equal(calls, before + 1, '組み立て直せば調べ直す');
+    const got = await app.call('GET', `/api/gen/assets/${id}`);
+    assert.deepEqual([got.data.asset.report.exportable, got.data.asset.report.blocking, calls], [false, ['self_intersection_unchecked'], before]);
+    for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 422, kind);
+    // 操作を空に戻しても保存はでき、大きさ未指定と検査できなかったことの両方で止まる
+    const reset = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [] });
+    assert.deepEqual([reset.status, reset.data.asset.report.blocking], [200, ['unsized', 'self_intersection_unchecked']]);
   } finally { await app.close(); }
 });
 

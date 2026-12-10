@@ -278,7 +278,10 @@ export function dockStatus(preview) {
 }
 
 // 書き出せない理由（report.blocking のコード）の、この画面での言い方。サーバーの文はそのまま出さない（この画面でできない操作の指示が混ざるため）。
-const BLOCKING_TEXT = { unsized: '大きさ（mm）が決まっていません' };
+const BLOCKING_TEXT = {
+  unsized: '大きさ（mm）が決まっていません',
+  self_intersection_unchecked: '自己交差を検査できませんでした',
+};
 const BLOCKING_OTHER = '書き出せない理由があります';
 export function blockingText(codes) {
   return [...new Set(codes.map((code) => (Object.hasOwn(BLOCKING_TEXT, code) ? BLOCKING_TEXT[code] : BLOCKING_OTHER)))].join('・');

@@ -268,12 +268,14 @@ export class GenJobs {
 
   /**
    * 組み立てたメッシュの自己交差を調べ、レポートへ合流させる。閉じた形（watertight）のときだけ調べる（閉じていない形は、既存の
-   * 問題で書き出しが止まるので調べず、「自己交差」は未検証に残る）。結果は同じキーでは同じ（決定論的）なので持っておく。
+   * 問題で書き出しが止まるので調べず、「自己交差」は未検証に残る）。結果は同じキーでは同じ（決定論的）なので持っておく
+   * （大きさの上限超えなど、検査器が返した invalid も同じ形なら同じなので持っておく）。
    * 同じプロセスで同期に走らせる（上限の 40 万面で数秒。別のプロセスへ移すのは別の変更）。検査器が想定外の例外を投げたら
-   * invalid（未検証で通す。決定 2 と同じ扱い）。
+   * invalid（reason 'error'。検査できなかったので書き出しを止める）。例外の文は応答に出さない。
+   * @returns {{report: object, retry: boolean}} retry: 例外で調べられなかった（結果を持っておかず、次に使うときに調べ直す）
    */
   #withSelfIntersection(key, mesh, report) {
-    if (report.check?.watertight !== true) return report;
+    if (report.check?.watertight !== true) return { report, retry: false };
     let summary = this.intersections.get(key);
     if (summary) {
       this.intersections.delete(key);
@@ -281,13 +283,22 @@ export class GenJobs {
       try {
         summary = summarizeSelfIntersection(this.selfIntersect(mesh));
       } catch {
-        // 想定外の例外（メモリ不足など、一時的かもしれない）は持っておかない。次に組み立てるときに調べ直す
-        return mergeSelfIntersection(report, { status: 'invalid', reason: { code: 'error' } });
+        // 想定外の例外（メモリ不足など、一時的かもしれない）は持っておかない。次に使うときに調べ直す
+        return { report: mergeSelfIntersection(report, { status: 'invalid', reason: { code: 'error' } }), retry: true };
       }
     }
     this.intersections.set(key, summary);
     while (this.intersections.size > SELF_INTERSECT_CACHE_ENTRIES) this.intersections.delete(this.intersections.keys().next().value);
-    return mergeSelfIntersection(report, summary);
+    return { report: mergeSelfIntersection(report, summary), retry: false };
+  }
+
+  /**
+   * 組み立て結果として持っておく形。検査器の例外で調べられなかったときは、自己交差を合流させる前のレポート（base）も持ち、
+   * 次に使うときに検査だけやり直す（操作の適用・ほかの検査はやり直さない）。
+   */
+  #entry(key, mesh, steps, base) {
+    const { report, retry } = this.#withSelfIntersection(key, mesh, base);
+    return { mesh, steps, report, base: retry ? base : null };
   }
 
   /**
@@ -298,13 +309,14 @@ export class GenJobs {
     const { row, asset } = this.#assetRow(id);
     const key = GenJobs.#buildKey(asset);
     let entry = this.builds.get(key);
-    if (entry) {
-      this.#keepBuild(key, entry); // 最近使ったものとして残す
-    } else {
+    if (entry && entry.base) {
+      // 前回は検査器の例外で調べられなかった: 自己交差の検査だけやり直す
+      entry = this.#entry(key, entry.mesh, entry.steps, entry.base);
+    } else if (!entry) {
       const { mesh, steps } = applyOperations(this.#original(asset.original.sha256), asset.operations);
-      entry = { mesh, steps, report: this.#withSelfIntersection(key, mesh, assetReport(asset, mesh, this.printer, steps)) };
-      this.#keepBuild(key, entry);
+      entry = this.#entry(key, mesh, steps, assetReport(asset, mesh, this.printer, steps));
     }
+    this.#keepBuild(key, entry); // 最近使ったものとして残す
     return { id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at };
   }
 
@@ -331,11 +343,12 @@ export class GenJobs {
     const key = GenJobs.#buildKey(next);
     // 自己交差の検査まで終えたレポートを作ってから保存する（この応答・続く preview・書き出しが同じ判定になる）。
     // レポートは DB に保存しない（表示・書き出しのたびに、組み立て結果のキャッシュか、作り直したものを使う）。
-    const report = this.#withSelfIntersection(key, applied.mesh, assetReport(next, applied.mesh, this.printer, applied.steps));
+    // 検査できなかった（invalid）一覧も保存する（found と同じく、保存はできて書き出しだけが止まる。応答の report で伝える）。
+    const entry = this.#entry(key, applied.mesh, applied.steps, assetReport(next, applied.mesh, this.printer, applied.steps));
     const updatedAt = this.now().toISOString();
     this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
     // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。
-    this.#keepBuild(key, { mesh: applied.mesh, steps: applied.steps, report });
-    return { id, asset: next, steps: applied.steps, report, updatedAt };
+    this.#keepBuild(key, entry);
+    return { id, asset: next, steps: applied.steps, report: entry.report, updatedAt };
   }
 }

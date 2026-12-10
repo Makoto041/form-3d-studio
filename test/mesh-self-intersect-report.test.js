@@ -1,6 +1,6 @@
 // 自己交差の検査結果を、外部メッシュ（自由造形の資産）のレポートへ合流させる（shared/mesh/asset.js の mergeSelfIntersection）。
-// 実際の検査器（selfIntersections）の結果を使う。found は書き出しを止め、limited / invalid は書き出しを止めずに未検証と warn を出し、
-// clear は未検証の一覧から「自己交差」を外す。引数なしは何も変えない。外部通信なし（カーネルは同梱の WASM）。
+// 実際の検査器（selfIntersections）の結果を使う。found と invalid（検査できなかった）は書き出しを止め、limited は書き出しを止めずに
+// 未検証と warn を出し、clear は未検証の一覧から「自己交差」を外す。引数なしは何も変えない。外部通信なし（カーネルは同梱の WASM）。
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -144,28 +144,63 @@ test('mergeSelfIntersection: 見つけたあとで打ち切った found は書�
   assert.equal(merged.unverified.includes('自己交差'), false);
 });
 
-test('mergeSelfIntersection: 40 万面を超える形は invalid（size）。書き出しを止めず、未検証と warn（上限の数を添える）', () => {
+// 内部の語（検査器の status・reason の code・例外の名前）を利用者向けの文に出さない
+const INTERNAL_WORDS = /invalid|limited|reason|size|error|Error|shape|index|coordinate|unknown|weird/;
+
+test('mergeSelfIntersection: 40 万面を超える形は invalid（size）。検査できなかったので書き出しを止める（error。上限の数を添える）。未検証に残す', () => {
   // 実際に 400,001 面の配列を作って検査器に渡す（大きさの判定は配列の確保より前なので速い）
   const tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]];
   const big = { v: tri, f: Array.from({ length: SELF_INTERSECT_MAX_TRIANGLES + 1 }, () => [0, 1, 2]) };
   const result = selfIntersections(big);
   assert.deepEqual([result.status, result.reason.code], ['invalid', 'size']);
   const { report } = built(cube(), SCALE);
+  assert.equal(report.exportable, true, '前提: ほかの検査では書き出せる形');
   const merged = mergeSelfIntersection(report, result);
-  assert.deepEqual([merged.level, merged.exportable, merged.blocking], ['warn', true, []]);
+  assert.deepEqual([merged.level, merged.exportable, merged.blocking], ['error', false, ['self_intersection_unchecked']]);
   const [issue] = selfIssues(merged);
-  assert.deepEqual([issue.id, issue.level], ['self_intersection_unverified', 'warn']);
-  assert.match(issue.text, /400,000/);
+  assert.deepEqual([issue.id, issue.level], ['self_intersection_unchecked', 'error']);
+  assert.match(issue.text, /^自己交差を検査できなかったため、書き出しません（形の面・頂点の数が、検査の上限（面 400,000 枚・頂点 1,200,000 個）を超えています）。/);
+  assert.doesNotMatch(issue.text, INTERNAL_WORDS);
   assert.deepEqual(merged.unverified, ALL_UNVERIFIED);
   assert.deepEqual([merged.selfIntersection.status, merged.selfIntersection.reason], ['invalid', { code: 'size' }]);
   onlyThreeKeys(merged, 'invalid');
-  // ほかの invalid・知らない status・例外の代わりの結果も、同じく未検証で通す（検査したとは言わない）
-  for (const odd of [selfIntersections(null), { status: 'weird' }, { status: 'invalid', reason: { code: 'error' } }, {}]) {
+  // ほかの invalid（不正な入力）・知らない status・例外の代わりの結果も、同じく書き出しを止める（検査したとは言わない）
+  const cases = [
+    [selfIntersections(null), /（形のデータを検査できませんでした）/],
+    [{ status: 'weird' }, /（形のデータを検査できませんでした）/],
+    [{}, /（形のデータを検査できませんでした）/],
+    [{ status: 'invalid', reason: { code: 'error', message: 'boom /home/secret' } }, /（検査を最後まで行えませんでした。開き直すと、もう一度検査します）/],
+  ];
+  for (const [odd, why] of cases) {
     const m = mergeSelfIntersection(report, odd);
-    assert.deepEqual([m.exportable, m.level, m.selfIntersection.status], [true, 'warn', 'invalid'], JSON.stringify(odd));
-    assert.match(selfIssues(m)[0].text, /^自己交差を検査できませんでした/);
+    assert.deepEqual([m.exportable, m.level, m.blocking, m.selfIntersection.status], [false, 'error', ['self_intersection_unchecked'], 'invalid'], JSON.stringify(odd));
+    const [only] = selfIssues(m);
+    assert.deepEqual([selfIssues(m).length, only.id, only.level], [1, 'self_intersection_unchecked', 'error']);
+    assert.match(only.text, /^自己交差を検査できなかったため、書き出しません（/);
+    assert.match(only.text, why);
+    assert.doesNotMatch(only.text, INTERNAL_WORDS);
+    assert.ok(!JSON.stringify(m).includes('boom'), '例外の文を持ち込まない');
     assert.deepEqual(m.unverified, ALL_UNVERIFIED);
+    onlyThreeKeys(m, JSON.stringify(odd));
   }
+  // 既存の error（大きさ未指定）と一緒なら両方。順は既存の問題が先
+  const unsized = built(cube(), []);
+  assert.deepEqual(mergeSelfIntersection(unsized.report, result).blocking, ['unsized', 'self_intersection_unchecked']);
+});
+
+test('mergeSelfIntersection: limited と invalid は同一視しない（limited は warn・書き出せる、invalid は error・書き出せない）。置き換えで issue は 1 つ', () => {
+  const { mesh, report } = built(cube(), SCALE);
+  const limitedResult = selfIntersections(mesh, { workLimit: 0 });
+  assert.equal(limitedResult.status, 'limited');
+  const unchecked = mergeSelfIntersection(report, { status: 'invalid', reason: { code: 'size' } });
+  const limited = mergeSelfIntersection(unchecked, limitedResult);
+  assert.deepEqual([limited.level, limited.exportable, limited.blocking, selfIssues(limited).map((issue) => [issue.id, issue.level])], ['warn', true, [], [['self_intersection_unverified', 'warn']]]);
+  assert.doesNotMatch(selfIssues(limited)[0].text, /書き出しません/);
+  const back = mergeSelfIntersection(limited, { status: 'invalid', reason: { code: 'size' } });
+  assert.deepEqual([back.level, back.exportable, back.blocking, selfIssues(back).length], ['error', false, ['self_intersection_unchecked'], 1]);
+  const clear = mergeSelfIntersection(back, selfIntersections(mesh));
+  assert.deepEqual([clear.level, clear.exportable, clear.blocking, clear.issues], ['ok', true, [], report.issues]);
+  assert.deepEqual(clear.unverified, ALL_UNVERIFIED.slice(1));
 });
 
 test('mergeSelfIntersection: 2 度合流させても issue は 1 つ（後の結果で置き換える）。found → clear で書き出せる状態へ戻る', () => {

@@ -287,20 +287,125 @@ test('同じキーの同時要求: 子の実行は 1 回で、全員が同じ結
   } finally { await app.close(); await pool.close(); }
 });
 
-test('同じ資産への操作の置き換えは直列: 同時に 2 件送っても、最後に保存されたものと応答が食い違わない', { timeout: 120_000 }, async () => {
-  const pool = createTaskPool();
-  const app = await startTestApp({ tasks: pool });
+test('同じ資産への操作の置き換えは直列: 先の件が重くても、最後に保存されるのは後の件（直列化を外すと落ちる）', { timeout: 120_000 }, async () => {
+  const pool = createTaskPool({ size: 2 }); // 2 件が同時に走れる
+  // 先の件（to: 60）の組み立てだけ遅らせる包み。直列でなければ、軽い後の件が先に保存を終え、重い先の件が最後に上書きする。
+  const slowFirst = {
+    run: async (task, input) => {
+      if (task === 'asset.build' && input.asset.operations.some((o) => o.to === 60)) await new Promise((resolve) => setTimeout(resolve, 1500));
+      return pool.run(task, input);
+    },
+    close: () => pool.close(),
+  };
+  const app = await startTestApp({ tasks: slowFirst });
   try {
     const created = await create(app);
     const id = created.data.job.assetId;
     const put = (to) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to }] });
-    const [a, b] = await Promise.all([put(60), put(70)]);
+    const first = put(60);
+    await new Promise((resolve) => setTimeout(resolve, 50)); // 先の件が先に始まっている
+    const [a, b] = await Promise.all([first, put(70)]);
     assert.deepEqual([a.status, b.status], [200, 200]);
     assert.ok(Date.parse(a.data.asset.updatedAt) <= Date.parse(b.data.asset.updatedAt));
     const saved = await app.call('GET', `/api/gen/assets/${id}`);
     assert.deepEqual(saved.data.asset.asset.operations, b.data.asset.asset.operations, '後の件が最後に保存される');
+    assert.equal(saved.data.asset.asset.operations[0].to, 70);
     assert.equal(saved.data.asset.report.metrics.dimensions[2], 70);
   } finally { await app.close(); await pool.close(); }
+});
+
+test('書き出しの重複まとめ: 元ファイルと操作が同じで名前の違う 2 つの資産を同時に GLB 書き出ししても、それぞれ自分の名前が入る（プールなしとバイト列が一致）', { timeout: 120_000 }, async () => {
+  const bytes = glb(3);
+  const pool = createTaskPool();
+  const local = await startTestApp({ genProviders: [fakeFree(bytes)] });
+  const piped = await startTestApp({ tasks: pool, genProviders: [fakeFree(bytes)] });
+  const nodeName = (buf) => JSON.parse(buf.subarray(20, 20 + buf.readUInt32LE(12)).toString('utf8')).nodes[0].name;
+  try {
+    const names = ['りんごの置物', 'みかんの置物'];
+    const out = {};
+    for (const [label, app] of [['local', local], ['piped', piped]]) {
+      const ids = [];
+      for (const [i, prompt] of names.entries()) {
+        const made = await create(app, { provider: 'fake-free', n: i + 1, prompt });
+        assert.equal(made.status, 201);
+        ids.push(made.data.job.assetId);
+        assert.equal((await app.call('PUT', `/api/gen/assets/${ids[i]}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }] })).status, 200);
+      }
+      app.jobs.builds.clear();
+      const rs = await Promise.all(ids.map((id) => app.call('GET', `/api/gen/assets/${id}/model.glb`)));
+      assert.deepEqual(rs.map((r) => r.status), [200, 200], label);
+      assert.deepEqual(rs.map((r) => nodeName(r.data)), names, `${label}: 中身の名前がそれぞれ自分のもの`);
+      out[label] = rs.map((r) => r.data);
+    }
+    assert.ok(out.local.every((buf, i) => Buffer.compare(buf, out.piped[i]) === 0), 'プールなしとバイト列が一致');
+  } finally { await local.close(); await piped.close(); await pool.close(); }
+});
+
+/** 取り込み（asset.ingest）だけ、先頭の count 回を code で失敗させる偽のプール（残りは本物へ渡す）。呼び出しを数える。 */
+function flakyIngest(pool, { code, count }) {
+  const state = { ingests: 0 };
+  return {
+    state,
+    run: async (task, input) => {
+      if (task === 'asset.ingest' && ++state.ingests <= count) throw new AppError(503, code, '内部の文言');
+      return pool.run(task, input);
+    },
+    close: () => pool.close(),
+  };
+}
+function countingFree(bytes) {
+  const provider = fakeFree(bytes);
+  const state = { calls: 0 };
+  return { state, provider: { descriptor: provider.descriptor, async generate(...args) { state.calls++; return provider.generate(...args); } } };
+}
+
+test('取り込みの再試行: task_busy・task_crashed は 1 回だけ再試行し、プロバイダーは 1 回・費用の記録は 1 回のまま succeeded', { timeout: 120_000 }, async () => {
+  const pool = createTaskPool();
+  try {
+    for (const code of ['task_busy', 'task_crashed']) {
+      const flaky = flakyIngest(pool, { code, count: 1 });
+      const counted = countingFree(glb(3));
+      const app = await startTestApp({ tasks: flaky, genProviders: [counted.provider] });
+      try {
+        const r = await create(app, { provider: 'fake-free' });
+        assert.deepEqual([r.status, r.data.job.status, r.data.job.error], [201, 'succeeded', null], code);
+        assert.deepEqual([flaky.state.ingests, counted.state.calls, app.db.prepare('SELECT COUNT(*) AS n FROM usage').get().n], [2, 1, 1], code);
+      } finally { await app.close(); }
+    }
+  } finally { await pool.close(); }
+});
+
+test('取り込みの再試行: 2 回とも失敗なら failed（task_*）で ingest は 2 回まで。task_timeout・task_out_of_memory・task_unlimited・task_closed は再試行しない', { timeout: 120_000 }, async () => {
+  const pool = createTaskPool();
+  try {
+    for (const [code, ingests] of [['task_busy', 2], ['task_crashed', 2], ['task_timeout', 1], ['task_out_of_memory', 1], ['task_unlimited', 1], ['task_closed', 1]]) {
+      const flaky = flakyIngest(pool, { code, count: 99 });
+      const counted = countingFree(glb(3));
+      const app = await startTestApp({ tasks: flaky, genProviders: [counted.provider] });
+      try {
+        const r = await create(app, { provider: 'fake-free', prompt: SECRET_PROMPT });
+        assert.deepEqual([r.status, r.data.job.status, r.data.job.error.code, r.data.job.assetId], [201, 'failed', code, null], code);
+        assert.deepEqual([flaky.state.ingests, counted.state.calls, app.db.prepare('SELECT COUNT(*) AS n FROM usage').get().n], [ingests, 1, 1], code);
+        assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 0);
+      } finally { await app.close(); }
+    }
+  } finally { await pool.close(); }
+});
+
+test('子の取り込み結果が不正でも、ジョブは running のまま残らない: 500 のあと、同じキーの再送は failed（internal）を返す。費用は二重に記録しない', { timeout: 60_000 }, async () => {
+  const bad = { run: async (task) => { if (task === 'asset.ingest') return { ok: 'yes' }; throw new Error('unexpected'); } };
+  const app = await startTestApp({ tasks: bad });
+  try {
+    const first = await create(app);
+    assert.equal(first.status, 500);
+    const again = await create(app);
+    assert.deepEqual([again.status, again.data.replayed, again.data.job.status, again.data.job.error.code], [200, true, 'failed', 'internal']);
+    assert.equal(again.data.job.assetId, null);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM usage').get().n, 1);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 0);
+    // 次の依頼（別のキー）も受け付ける（実行中の印が残らない）
+    assert.notEqual((await create(app, { n: 2 })).status, 429);
+  } finally { await app.close(); }
 });
 
 test('プールが使えないとき（task_unlimited）は、同じプロセスへ黙って切り替えず 503 を返す。生成ジョブは task_* で failed になる', { timeout: 60_000 }, async () => {

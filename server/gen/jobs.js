@@ -27,6 +27,9 @@ const KEY = /^[A-Za-z0-9_-]{8,64}$/;
  * 2 件で 約 100MB。元のメッシュの読み取り結果（meshes、3 件まで）とは別に持つ。
  */
 export const BUILD_CACHE_ENTRIES = 2;
+/** 取り込みを 1 回だけやり直す、中身と関係のない一時的な失敗。待ちは短い固定値。 */
+const INGEST_RETRY_CODES = new Set(['task_busy', 'task_crashed']);
+const INGEST_RETRY_WAIT_MS = 200;
 
 export class GenJobs {
   /**
@@ -186,44 +189,53 @@ export class GenJobs {
       settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
       if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
 
-      // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
-      let parsed;
+      // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
+      // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。
       try {
-        parsed = await this.#ingest(result?.bytes);
+        // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
+        let parsed;
+        try {
+          parsed = await this.#ingest(result?.bytes);
+        } catch (error) {
+          // タスク（子プロセス）の失敗。費用は発生済みなので、ジョブは task_* で失敗として終える（保存しない）。
+          if (!(error instanceof AppError)) throw error;
+          return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: error.code, error_message: error.message });
+        }
+        if (!parsed.ok) {
+          return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${parsed.message}）` });
+        }
+        const sha256 = createHash('sha256').update(result.bytes).digest('hex');
+        const license = typeof result.license === 'string' ? result.license.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) : null;
+        const validated = validateAsset({
+          format: ASSET_FORMAT,
+          version: ASSET_VERSION,
+          name: (text.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, NAME_MAX).toWellFormed().trim()) || '自由造形',
+          material: 'PLA',
+          color: COLORS[0].hex,
+          source: { tier: descriptor.tier, provider: descriptor.id, model, mock: descriptor.mock, prompt: text, image: hasImage, jobId: id, createdAt, costUsd: actual, license },
+          original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: parsed.vertices, triangles: parsed.triangles, size: parsed.size },
+          operations: [],
+        });
+        if (!validated.ok) throw new Error(`アセットを作れませんでした: ${validated.message}`);
+        const assetId = randomUUID();
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          this.db.prepare('INSERT OR IGNORE INTO mesh_originals (sha256, format, data, created_at) VALUES (?, ?, ?, ?)').run(sha256, parsed.format, result.bytes, createdAt);
+          this.db.prepare('INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(assetId, sha256, JSON.stringify(validated.asset), createdAt, createdAt);
+          this.db.exec('COMMIT');
+        } catch (error) {
+          this.db.exec('ROLLBACK');
+          throw error;
+        }
+        if (parsed.mesh) this.#remember(sha256, parsed.mesh);
+        const note = [typeof result.note === 'string' ? result.note.slice(0, 300) : null, ...parsed.notes].filter(Boolean).join('\n') || null;
+        return finish({ status: 'succeeded', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, asset_id: assetId, note });
       } catch (error) {
-        // タスク（子プロセス）の失敗。費用は発生済みなので、ジョブは task_* で失敗として終える（保存しない）。
-        if (!(error instanceof AppError)) throw error;
-        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: error.code, error_message: error.message });
-      }
-      if (!parsed.ok) {
-        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${parsed.message}）` });
-      }
-      const sha256 = createHash('sha256').update(result.bytes).digest('hex');
-      const license = typeof result.license === 'string' ? result.license.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) : null;
-      const validated = validateAsset({
-        format: ASSET_FORMAT,
-        version: ASSET_VERSION,
-        name: (text.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, NAME_MAX).toWellFormed().trim()) || '自由造形',
-        material: 'PLA',
-        color: COLORS[0].hex,
-        source: { tier: descriptor.tier, provider: descriptor.id, model, mock: descriptor.mock, prompt: text, image: hasImage, jobId: id, createdAt, costUsd: actual, license },
-        original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: parsed.vertices, triangles: parsed.triangles, size: parsed.size },
-        operations: [],
-      });
-      if (!validated.ok) throw new Error(`アセットを作れませんでした: ${validated.message}`);
-      const assetId = randomUUID();
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        this.db.prepare('INSERT OR IGNORE INTO mesh_originals (sha256, format, data, created_at) VALUES (?, ?, ?, ?)').run(sha256, parsed.format, result.bytes, createdAt);
-        this.db.prepare('INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(assetId, sha256, JSON.stringify(validated.asset), createdAt, createdAt);
-        this.db.exec('COMMIT');
-      } catch (error) {
-        this.db.exec('ROLLBACK');
+        try {
+          finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'internal', error_message: '生成結果の保存中に内部エラーが起きました。' });
+        } catch { /* 閉じられなければ、起動時に「中断」として閉じられる */ }
         throw error;
       }
-      if (parsed.mesh) this.#remember(sha256, parsed.mesh);
-      const note = [typeof result.note === 'string' ? result.note.slice(0, 300) : null, ...parsed.notes].filter(Boolean).join('\n') || null;
-      return finish({ status: 'succeeded', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, asset_id: assetId, note });
     } finally {
       this.running = false;
     }
@@ -272,7 +284,16 @@ export class GenJobs {
     // 子へ送る前の検査（同じ文言）。Uint8Array でない・大きすぎるものは送らない。
     if (!(bytes instanceof Uint8Array)) return ingestMesh(bytes);
     if (bytes.byteLength > MESH_LIMITS.maxBytes) return { ok: false, message: `データが大きすぎます（上限 ${Math.round(MESH_LIMITS.maxBytes / 1024 / 1024)}MB）。` };
-    const out = await runTask(this.tasks, 'asset.ingest', { bytes });
+    // 一時的な理由（混雑・子の異常終了）で失敗したときだけ、1 回だけ再試行する（プロバイダーは呼び直さない）。
+    // 時間切れ・メモリ超過は中身に関係するので再試行しない。再試行しても失敗したら、そのエラーを投げる。
+    let out;
+    try {
+      out = await runTask(this.tasks, 'asset.ingest', { bytes });
+    } catch (error) {
+      if (!(error instanceof AppError) || !INGEST_RETRY_CODES.has(error.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, INGEST_RETRY_WAIT_MS));
+      out = await runTask(this.tasks, 'asset.ingest', { bytes });
+    }
     if (out?.ok === false && typeof out.message === 'string') return { ok: false, message: out.message };
     if (!out?.ok || typeof out.format !== 'string' || !Array.isArray(out.notes) || !out.notes.every((n) => typeof n === 'string') || !Array.isArray(out.size)) throw new Error('取り込みの結果が不正です。');
     return out;
@@ -370,7 +391,8 @@ export class GenJobs {
       return { asset: built.asset, data: new Uint8Array(encodeAssetMesh(built.asset, built.mesh, format)) };
     }
     const { asset } = this.#assetRow(id);
-    return this.#once(`export\n${format}\n${GenJobs.#buildKey(asset)}`, async () => {
+    // キーは書き出しの結果を決めるものすべて（名前・色などの検証済みの資産全体、形式、プリンター）。組み立てのキーより広い。
+    return this.#once(`export\n${format}\n${JSON.stringify(this.printer)}\n${JSON.stringify(asset)}`, async () => {
       const bytes = this.#originalBytes(asset.original.sha256);
       return runTask(this.tasks, 'asset.export', { bytes, asset, printer: this.printer, format });
     }).then((out) => {

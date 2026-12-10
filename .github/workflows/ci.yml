@@ -15,8 +15,7 @@ jobs:
   test:
     # 依存のインストールなしで動く（鍵・外部 API 不要）。
     runs-on: ubuntu-latest
-    # 単体テストとビルドは 2026-12-10 時点で約 4 分半かかる（5 分の制限に近い）。
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,8 +30,7 @@ jobs:
     # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。
     # サーバー版（e2e/flow.test.js）と、プレビュー版の静的な配信物（e2e/static.test.js）の両方を通す。
     runs-on: ubuntu-latest
-    # 通しテストは 2026-12-10 時点で約 10 分かかる（10 分の制限で打ち切られた）。止まったまま回り続けないための上限。
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

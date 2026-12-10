@@ -108,6 +108,7 @@ const TASKS = Object.freeze({
     const N = mesh.f.length / 3;
     // 検査器と同じ判定（size）を、巨大な配列を作らずに得る（長さだけの疎な配列は、要素を読む前に size で止まる）
     if (N > SELF_INTERSECT_MAX_TRIANGLES || V > SELF_INTERSECT_MAX_VERTICES) return selfIntersections({ v: new Array(V), f: new Array(N) }, options);
+    // 注意: unpack は全頂点の NaN を拒否するが、検査器は使われている頂点しか見ない。「検査器と同じ結果」は正しい（NaN を含まない）入力に限る。
     let unpacked;
     try { unpacked = unpackMesh(mesh); } catch { bad(); }
     return selfIntersections(unpacked, options);

@@ -282,6 +282,27 @@ test('子は ready の前に件を受け取らない（ready を遅らせる入�
   } finally { await pool.close(); }
 });
 
+test('子は ready の前に届いた件を実行しない（FAILED を返す）。ready のあとの件は普通に動く', async () => {
+  const { fork } = await import('node:child_process');
+  const child = fork(new URL('./task-slowprepare.fixture.js', import.meta.url), { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  const messages = [];
+  const waitFor = (predicate) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('子の応答が来ない')), 10000);
+    const check = () => { const hit = messages.find(predicate); if (hit) { clearTimeout(timer); resolve(hit); } };
+    child.on('message', (m) => { messages.push(m); check(); });
+    check();
+  });
+  try {
+    child.send({ id: 1, task: 'echo', input: 'early' }); // 準備（約 500ms）が終わる前に送る
+    const early = await waitFor((m) => m.id === 1);
+    assert.deepEqual(early, { id: 1, ok: false, error: { code: 'task_failed', message: 'タスクの実行に失敗しました。' } });
+    assert.equal(messages.some((m) => m.ready), false, '失敗の応答は ready より前');
+    await waitFor((m) => m.ready === true);
+    child.send({ id: 2, task: 'echo', input: 'late' });
+    assert.deepEqual(await waitFor((m) => m.id === 2), { id: 2, ok: true, result: 'late' });
+  } finally { child.kill('SIGKILL'); }
+});
+
 test('ヒープ超過で落ちた子は task_out_of_memory、それ以外の異常終了（終了コード）は task_crashed で、どちらもプールは続行できる', async () => {
   await withPool({ size: 1, maxOldGenerationSizeMb: 32, timeoutMs: 20000 }, async (pool) => {
     assert.equal((await rejection(pool.run('alloc', null))).code, 'task_out_of_memory');

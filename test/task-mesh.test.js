@@ -151,6 +151,9 @@ test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイ
       } else {
         assert.equal(http.status, 422);
         // HTTP の本文には blocking が無い（AppError の extra は応答に載らない）ので、blocking は同じプロセスの検査結果と比べる
+        // 退行（書き出せない形でバイト列を返す）のとき、下の deepEqual が Uint8Array を全展開してメモリを使い切らないよう、先に確かめる
+        assert.equal('bytes' in child, false, 'バイト列を返してはいけない');
+        assert.deepEqual(Object.keys(child), ['notExportable']);
         assert.deepEqual(child, { notExportable: { message: http.data.error.message, blocking: app.jobs.build(asset.id).report.blocking } });
         assert.equal('bytes' in child, false);
       }

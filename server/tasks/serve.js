@@ -7,10 +7,11 @@ import { Worker } from 'node:worker_threads';
 const WATCHDOG = new URL('./watchdog.js', import.meta.url);
 const FAILED = { code: 'task_failed', message: 'タスクの実行に失敗しました。' };
 // 子の終了は自分への SIGKILL で行う（process.exit は使わない）。process.exit() は終了処理（見張りの thread の停止など）の途中で
-// 止まることがあり、負荷のある状態では親のいない子が残った（実測: 親が close せずに終わる場面で、Node 24.22 で 60 回中 23 回、
-// 形状カーネルを読み込まない入口でも 60 回中 2 回。止まった子は IPC も見張りも無く、自分では終われない）。
+// 止まることがあり、親のいない子が残った（数字と条件は docs/architecture.md の「子の寿命」）。
 // 子には書き出すもの（ファイル・標準出力）が無いので、終了処理を省いても失うものは無い。
+// IPC の送信の失敗と process の 'error'（親が消えたあとの EPIPE など）も die に流す。流さないと未捕捉の例外になり、Node の通常の終了処理（exit code 1）で終わる。
 const die = () => process.kill(process.pid, 'SIGKILL');
+const onSent = (err) => { if (err) die(); };
 
 /**
  * @param {(name: string) => Function | null} lookup タスクの名前 → 関数（同期）
@@ -22,23 +23,24 @@ export function serveTasks(lookup, { prepare } = {}) {
   let ready = false;
   // 親が落ちる・close するなど IPC が切れたら終了する（子を残さない）。
   process.on('disconnect', die);
+  process.on('error', die);
   process.on('message', (msg) => {
     const id = msg?.id;
     // ready の前（準備が済む前）の件は実行しない。親は ready の後にだけ送るので、届くのは取り決めに反する場合だけ。
     if (!ready) {
-      process.send({ id, ok: false, error: FAILED });
+      process.send({ id, ok: false, error: FAILED }, onSent);
       return;
     }
     try {
       const fn = typeof msg?.task === 'string' ? lookup(msg.task) : null;
       if (!fn) {
-        process.send({ id, ok: false, error: { code: 'unknown_task', message: '未対応のタスクです。' } });
+        process.send({ id, ok: false, error: { code: 'unknown_task', message: '未対応のタスクです。' } }, onSent);
         return;
       }
       const result = fn(msg.input);
-      process.send({ id, ok: true, result });
+      process.send({ id, ok: true, result }, onSent);
     } catch {
-      process.send({ id, ok: false, error: FAILED });
+      process.send({ id, ok: false, error: FAILED }, onSent);
     }
   });
   // 親の消失の見張り（worker_thread）。立ち上がって（'online'）から ready を送る。立たなければ ready は来ず、親の起動タイムアウトで task_unlimited になる（fail closed）。
@@ -51,6 +53,6 @@ export function serveTasks(lookup, { prepare } = {}) {
   Promise.all([online, prepared]).then(() => {
     ready = true;
     // 親はこの heap_size_limit で、ヒープ上限が効いているかを確かめてから件を送る。
-    process.send({ ready: true, heapLimit: getHeapStatistics().heap_size_limit });
+    process.send({ ready: true, heapLimit: getHeapStatistics().heap_size_limit }, onSent);
   }, die); // 準備（カーネルの読み込みなど）に失敗した子は、件を受けずに終了する。理由は出さない（親は task_crashed）
 }

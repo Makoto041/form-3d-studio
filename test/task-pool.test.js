@@ -1,7 +1,7 @@
 // 子プロセス（child_process.fork）のタスクプール（server/tasks/）。危険なタスクは test/task-worker.fixture.js 側にだけある。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createTaskPool, createTaskPoolForTest, heapLimitEffective } from '../server/tasks/pool.js';
 import { findTask, taskNames } from '../shared/tasks.js';
@@ -188,26 +188,81 @@ test('unref: 空いているプールはプロセスの終了を妨げず、実�
   assert.deepEqual(JSON.parse(running.stdout), { ok: true, value: 'done' });
 });
 
-test('親が close() せずに正常に終わったら、待機中の子も終了する（多数を同時に動かしても、終了の途中で止まった子が残らない）', async () => {
-  // 親を同時に 12 体起動し、それぞれ製品のプールで 1 件動かして close せずに終わらせる。子は IPC の切断で終了するはず。
-  // 負荷のある状態では、子の process.exit() が終了処理の途中で止まり（見張りの thread も終わったあと）、親のいない子が残ることがあった（Node 24 で 60 回中 23 回）。
-  const runs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
-    const parent = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, 'idle-exit-kids'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, NODE_OPTIONS: '' } });
-    let buf = '';
-    parent.stdout.on('data', (d) => { buf += d; });
-    parent.once('close', (status) => resolve({ status, buf }));
-  })));
-  const kids = [];
-  for (const { status, buf } of runs) {
-    assert.equal(status, 0);
-    const parsed = JSON.parse(buf.trim());
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.kids.length, 1);
-    kids.push(...parsed.kids);
+// 実行中の件の最中に親の IPC が切れても、子は自分への SIGKILL で終わる（送信の EPIPE が未捕捉の例外になって、通常の終了処理〔exit code 1〕に入らない）。
+test('実行中の件の最中に親が disconnect しても、子は SIGKILL で終わり、標準エラーに未捕捉の error を出さない', { timeout: 30000 }, async () => {
+  const worker = fork(FIXTURE.pathname, [], { serialization: 'advanced', env: {}, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  let stderr = '';
+  worker.stderr.on('data', (d) => { stderr += d; });
+  const timer = setTimeout(() => worker.kill('SIGKILL'), 20000);
+  try {
+    await new Promise((resolve, reject) => {
+      worker.on('message', (m) => { if (m?.ready) resolve(); });
+      worker.once('exit', () => reject(new Error('ready の前に終了した')));
+    });
+    const closed = new Promise((resolve) => worker.once('exit', (code, signal) => resolve({ code, signal })));
+    worker.send({ id: 1, task: 'slow', input: { ms: 300, tag: 'x' } });
+    await new Promise((r) => setTimeout(r, 50));
+    worker.disconnect();
+    const { code, signal } = await closed;
+    await new Promise((r) => setTimeout(r, 100)); // 標準エラーの残りを受ける
+    assert.equal(signal, 'SIGKILL', `code=${code} stderr=${stderr}`);
+    assert.doesNotMatch(stderr, /Unhandled|EPIPE|ERR_IPC/);
+    assert.equal(stderr, '');
+  } finally {
+    clearTimeout(timer);
+    worker.kill('SIGKILL');
   }
-  const left = await waitGone(kids, 8000);
-  for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ } }
-  assert.deepEqual(left, []);
+});
+
+// 子の pid と /proc/<pid>/stat の starttime（22 番目）。PID の再利用で無関係のプロセスを殺さないための印（/proc が無ければ null）。
+const startTime = (pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null; // ')' の後ろの先頭が 3 番目の項目
+  } catch { return null; }
+};
+const tag = (pid) => ({ pid, start: startTime(pid) });
+// starttime が記録と一致するときだけ kill する（記録が無い・/proc が読めないときは従来どおり pid だけで kill）。
+const killTagged = ({ pid, start }) => {
+  if (start !== null) {
+    const now = startTime(pid);
+    if (now !== null && now !== start) return; // 別のプロセスに再利用された
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ }
+};
+
+// 正常な終了で子が残らないことの確認。終了処理の途中で止まる元の現象は開発環境で稀に観測したもの（数字は docs/architecture.md の「子の寿命」）で、
+// レビュー環境（4 コア、Node 22.23・24.22）では process.exit に戻しても再現せず、このテストは確実な検出器ではない。検出できる回帰は上の disconnect のテスト。
+test('親が close() せずに正常に終わったら、待機中の子も終了する（多数を同時に動かしても子が残らない）', { timeout: 60000 }, async () => {
+  // 親を同時に 12 体起動し、それぞれ製品のプールで 1 件動かして close せずに終わらせる。子は IPC の切断で終了するはず。
+  const parents = [];
+  const kids = [];
+  try {
+    const runs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
+      const parent = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, 'idle-exit-kids'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, NODE_OPTIONS: '' } });
+      parents.push(parent);
+      const timer = setTimeout(() => parent.kill('SIGKILL'), 20000);
+      let buf = '';
+      parent.stdout.on('data', (d) => {
+        buf += d;
+        if (buf.includes('\n')) for (const pid of JSON.parse(buf.trim()).kids) kids.push(tag(pid)); // 親が終わる前に印を取る
+      });
+      parent.once('close', (status, signal) => { clearTimeout(timer); resolve({ status, signal, buf }); });
+    })));
+    for (const { status, signal, buf } of runs) {
+      assert.equal(status, 0, `signal=${signal}`);
+      const parsed = JSON.parse(buf.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.kids.length, 1);
+    }
+    assert.equal(kids.length, 12);
+    const left = await waitGone(kids.map((k) => k.pid), 8000);
+    for (const k of kids) if (left.includes(k.pid)) killTagged(k);
+    assert.deepEqual(left, []);
+  } finally {
+    for (const parent of parents) parent.kill('SIGKILL');
+    for (const k of kids) killTagged(k);
+  }
 });
 
 test('ヒープ上限の判定（純粋な関数）: old + 64MB 以下のときだけ「効いている」', () => {
@@ -372,13 +427,13 @@ const orphanCase = async (args, end) => {
       parent.stdout.on('data', (d) => { buf += d; if (buf.includes('\n')) resolve(buf); });
       parent.once('exit', () => reject(new Error('親が先に終了した')));
     });
-    kids = childrenOf(JSON.parse(line).pid);
+    kids = childrenOf(JSON.parse(line).pid).map(tag);
     assert.equal(kids.length, 1);
     await end(parent);
-    assert.deepEqual(await waitGone(kids, 8000), []);
+    assert.deepEqual(await waitGone(kids.map((k) => k.pid), 8000), []);
   } finally {
     parent.kill('SIGKILL');
-    for (const pid of kids) { try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ } }
+    for (const k of kids) killTagged(k);
   }
 };
 const exited = (parent) => new Promise((resolve) => { if (parent.exitCode !== null || parent.signalCode !== null) resolve(); else parent.once('exit', resolve); });

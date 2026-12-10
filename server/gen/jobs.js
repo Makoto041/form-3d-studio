@@ -12,9 +12,9 @@ import { AppError } from '../errors.js';
 import { classifyIntent } from '../../shared/gen/intent.js';
 import { describeProvider } from '../../shared/gen/providers.js';
 import { paidBlocker, providerFits, routeGeneration, validApproval } from '../../shared/gen/router.js';
-import { ASSET_FORMAT, ASSET_VERSION, applyOperations, assetReport, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
-import { checkMesh } from '../../shared/mesh/check.js';
-import { MeshInputError, parseMesh } from '../../shared/mesh/formats.js';
+import { ASSET_FORMAT, ASSET_VERSION, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
+import { parseMesh } from '../../shared/mesh/formats.js';
+import { buildAsset, ingestMesh } from '../../shared/mesh/pipeline.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -180,15 +180,10 @@ export class GenJobs {
       if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
 
       // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
-      let parsed;
-      try {
-        if (!(result?.bytes instanceof Uint8Array)) throw new MeshInputError('malformed', '生成結果にメッシュが含まれていません。');
-        parsed = parseMesh(result.bytes);
-      } catch (error) {
-        if (!(error instanceof MeshInputError)) throw error;
-        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${error.message}）` });
+      const parsed = ingestMesh(result?.bytes);
+      if (!parsed.ok) {
+        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${parsed.message}）` });
       }
-      const check = checkMesh(parsed.mesh);
       const sha256 = createHash('sha256').update(result.bytes).digest('hex');
       const license = typeof result.license === 'string' ? result.license.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) : null;
       const validated = validateAsset({
@@ -198,7 +193,7 @@ export class GenJobs {
         material: 'PLA',
         color: COLORS[0].hex,
         source: { tier: descriptor.tier, provider: descriptor.id, model, mock: descriptor.mock, prompt: text, image: hasImage, jobId: id, createdAt, costUsd: actual, license },
-        original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: check.vertices, triangles: check.triangles, size: check.dimensions },
+        original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: parsed.vertices, triangles: parsed.triangles, size: parsed.size },
         operations: [],
       });
       if (!validated.ok) throw new Error(`アセットを作れませんでした: ${validated.message}`);
@@ -268,8 +263,10 @@ export class GenJobs {
     if (entry) {
       this.#keepBuild(key, entry); // 最近使ったものとして残す
     } else {
-      const { mesh, steps } = applyOperations(this.#original(asset.original.sha256), asset.operations);
-      entry = { mesh, steps, report: assetReport(asset, mesh, this.printer, steps) };
+      const built = buildAsset(this.#original(asset.original.sha256), asset, this.printer);
+      // 保存済みの一覧は保存のときに適用できたもの（決定論的）なので、ここで適用できないのは内部の誤り（500）。
+      if (built.rejected !== undefined) throw new Error(built.rejected);
+      entry = { mesh: built.mesh, steps: built.steps, report: built.report };
       this.#keepBuild(key, entry);
     }
     return { id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at };
@@ -289,13 +286,15 @@ export class GenJobs {
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
     const next = { ...asset, operations: operations.operations };
-    let applied;
+    let original;
     try {
-      applied = applyOperations(this.#original(asset.original.sha256), next.operations);
+      original = this.#original(asset.original.sha256);
     } catch (error) {
-      throw new AppError(400, 'invalid_request', error.message);
+      throw new AppError(400, 'invalid_request', error.message); // 既存の挙動のまま（元のメッシュを読めないときも 400）
     }
-    const report = assetReport(next, applied.mesh, this.printer, applied.steps);
+    const applied = buildAsset(original, next, this.printer);
+    if (applied.rejected !== undefined) throw new AppError(400, 'invalid_request', applied.rejected);
+    const { report } = applied;
     const updatedAt = this.now().toISOString();
     this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
     // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。

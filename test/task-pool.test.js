@@ -26,7 +26,7 @@ const cube = () => ({
 });
 
 test('固定の一覧: 名前の照合は一覧の中だけ', () => {
-  assert.deepEqual([...taskNames()], ['mesh.check']);
+  assert.deepEqual([...taskNames()], ['mesh.check', 'asset.ingest', 'asset.build', 'mesh.selfIntersections', 'asset.export']);
   for (const bad of ['constructor', '__proto__', 'toString', '../x.js', 'file:///etc/passwd', '', 5, null]) assert.equal(findTask(bad), null, String(bad));
 });
 
@@ -185,6 +185,28 @@ test('unref: 空いているプールはプロセスの終了を妨げず、実�
   const running = child('running-keeps-alive', '', 20000);
   assert.equal(running.status, 0, running.stderr);
   assert.deepEqual(JSON.parse(running.stdout), { ok: true, value: 'done' });
+});
+
+test('親が close() せずに正常に終わったら、待機中の子も終了する（多数を同時に動かしても、終了の途中で止まった子が残らない）', async () => {
+  // 親を同時に 12 体起動し、それぞれ製品のプールで 1 件動かして close せずに終わらせる。子は IPC の切断で終了するはず。
+  // 負荷のある状態では、子の process.exit() が終了処理の途中で止まり（見張りの thread も終わったあと）、親のいない子が残ることがあった（Node 24 で 60 回中 23 回）。
+  const runs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
+    const parent = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, 'idle-exit-kids'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, NODE_OPTIONS: '' } });
+    let buf = '';
+    parent.stdout.on('data', (d) => { buf += d; });
+    parent.once('close', (status) => resolve({ status, buf }));
+  })));
+  const kids = [];
+  for (const { status, buf } of runs) {
+    assert.equal(status, 0);
+    const parsed = JSON.parse(buf.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.kids.length, 1);
+    kids.push(...parsed.kids);
+  }
+  const left = await waitGone(kids, 8000);
+  for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ } }
+  assert.deepEqual(left, []);
 });
 
 test('ヒープ上限の判定（純粋な関数）: old + 64MB 以下のときだけ「効いている」', () => {

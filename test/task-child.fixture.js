@@ -14,6 +14,13 @@ if (scenario === 'idle-exit') {
   // 製品のワーカーで 1 件動かし、close せずに main を抜ける。プロセスは終了するはず。
   const pool = createTaskPool({ size: 1 });
   out(await code(pool.run('mesh.check', { mesh: cube })));
+} else if (scenario === 'idle-exit-kids') {
+  // idle-exit と同じく close せずに main を抜ける。抜ける前に、自分の子（プールの子）の pid を知らせる（試験が、子が残らないかを見る）。
+  const { execFileSync } = await import('node:child_process');
+  const pool = createTaskPool({ size: 1 });
+  const result = await code(pool.run('mesh.check', { mesh: cube }));
+  const kids = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean).map(Number);
+  out({ ok: result.ok, kids });
 } else if (scenario === 'running-keeps-alive') {
   // 実行中の件があるまま main を抜ける。結果が返るまでプロセスは残るはず。
   const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false });

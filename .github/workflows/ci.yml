@@ -29,6 +29,12 @@ jobs:
   e2e:
     # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。
     # サーバー版（e2e/flow.test.js）と、プレビュー版の静的な配信物（e2e/static.test.js）の両方を通す。
+    # 1 つのジョブでは 10 分の上限に収まらないため、所要時間が近い 2 つの組に分けて別々に走らせる（組は scripts/e2e-group.js）。
+    # テストの内容と件数は変えない。組の抜け・重複は test/e2e-groups.test.js が確かめる。片方が落ちても、もう片方は最後まで走らせる。
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [a, b]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -39,4 +45,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm run e2e
+      - run: node scripts/e2e-group.js ${{ matrix.group }}

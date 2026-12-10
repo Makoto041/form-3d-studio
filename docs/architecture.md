@@ -586,6 +586,24 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   元のメッシュの読み直しは含まない）。件数の上限を入れる前は、操作 16 件で最大 約 60 秒（独立レビューの実測）で、表示のたびに適用し直していた。
   サーバーはこの間ほかの要求を処理しない。**実際の生成モデルの出力（壊れ方が違う）では未計測**。
 
+### 21. 重い処理を隔離するワーカー（土台のみ。まだ既存の処理には使っていない）
+
+メッシュの検査・修復・書き出しは、いまリクエストのスレッドで同期に動き、重い入力ではサーバー全体が止まる（「既知の弱点」参照）。
+その対策の土台として、`worker_threads` で隔離して時間切れで止められる部品を、**配線せずに**独立して置いた。`server/app.js` と `server/gen/*` からは呼ばず、起動時にプールも作らない（配線は後続の PR）。
+
+- `shared/tasks.js`: 実行してよい処理の固定の一覧（名前 → 純粋な関数）。いまは `mesh.check` だけ。名前は一覧との照合だけで解決し、任意のコードやモジュールのパスは渡せない。ブラウザでも読める（Node の API を使わない）。試験用のタスク（echo・sum・spin など）は `test/task-worker.fixture.js` にだけある。
+- `server/tasks/worker.js` / `serve.js`: ワーカー側。起動時に `{ready, heapLimit}`（`v8.getHeapStatistics().heap_size_limit`）を親へ送り、以後 `{id, task, input}` を受けて `{id, ok, result}` か `{id, ok:false, error}` を返す。エラーの文言は固定で、入力の中身を含めない。
+- `server/tasks/pool.js`: `createTaskPool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue })` → `run / close / stats`。options と `run` の `timeoutMs` は整数・範囲を検証する（不正な options は `TypeError` / `RangeError`、不正な `run` の `timeoutMs` は `task_bad_input`。タイマーの上限 2^31-1 を超えない）。時間切れは `terminate()` して `task_timeout`、ヒープ超過は `task_out_of_memory`、異常終了は `task_crashed`、待ち行列の超過は `task_busy`、`close()` 後は `task_closed`。壊れたワーカーは捨て、次の割り当てで補充する。`unref()` は listener を付け終えたあとに行う（先に呼ぶと、あとから `on('message')` を付けた時点で再び ref され、空いているプールがプロセスの終了を止める。Node 22 で実測）。実行中の件は各件のタイマーがプロセスを保持する。
+- 設定は `FORM_TASK_WORKERS` / `FORM_TASK_TIMEOUT_MS` / `FORM_TASK_HEAP_MB` / `FORM_TASK_MAX_QUEUE`。`server/config.js` の `tasks` は `{ size, timeoutMs, maxOldGenerationSizeMb, maxQueue }` で、`createTaskPool` にそのまま渡せる（環境変数の名前は変えていない）。
+- 試験用に、ワーカーの入口を差し替える `createTaskPoolForTest({ workerFile, checkHeap })` を `pool.js` から別に export している。製品の `createTaskPool` は `workerFile` を受け取らない。製品のコード（`app.js` `config.js` `index.js` ほか）がこの export を import していないことは試験で確認する。
+
+ヒープ上限の範囲と既知の制約:
+
+- 上限は V8 の old generation（`resourceLimits.maxOldGenerationSizeMb`）だけ。**`ArrayBuffer` / `Buffer` などヒープ外のメモリは対象外**で、transfer した大きなバッファや WASM のメモリは上限に数えられない。
+- **親プロセスのヒープ指定があると、ワーカーの上限が黙って上書きされる**（`NODE_OPTIONS` でも起動引数でも同じ。Node 22.23・24.22 で実測。old 256MB の設定に対して、`--max-old-space-size=320` → `heap_size_limit` 368MB、`=400` → 448MB、`=8192` → 8240MB、`=100` → 148MB。`--max-heap-size=400` → 400MB。`--max-semi-space-size=64` → old は設定どおりだが young が増えて 448MB）。`new Worker` の `env` で `NODE_OPTIONS` を空にしても、`execArgv: []` でも効かず、`execArgv` でのヒープ指定は `ERR_WORKER_INVALID_EXEC_ARGV` で拒否される（V8 のフラグはプロセス全体のため）。そこで、上限が効いているかを**実測で確かめてから**件を送り、確かめられなければ `task_unlimited`（503）で拒否する（fail closed）。
+- 確かめ方: `maxYoungGenerationSizeMb: 32` を明示したうえで、old を 8MB 小さくした確認用のワーカーをプールごとに 1 回だけ起動し、2 つの `heap_size_limit` を比べる。**効いていると見なすのは、(1) 差がちょうど 8MB で、young の分（`heap_size_limit` - old）が 0 以上・64MB 以下（実測は 48MB。Node 22.16・22.23・24.22）、または (2) `heap_size_limit` が設定した old 以下（親の指定が小さく、ヒープ全体が設定より小さい）のとき**。上書きされていると、old を変えても `heap_size_limit` が変わらない（差が 0）ので、上書きの大きさによらず見分けられる（以前の「old + 192MB 以内なら通す」判定は、320MB・400MB の上書きを通していた。PR #29 の PM の追加検証）。親の指定が設定よりわずかに小さいとき（例: 250）は、安全だが (1)(2) のどちらにも当たらないので拒否する（指定を外すか `FORM_TASK_HEAP_MB` を合わせる）。確認用のワーカーが応答しないときも拒否する。**対象は V8 のヒープだけで、ヒープ外（ArrayBuffer・WASM のメモリ）とプロセス全体のメモリは上限の対象外**。この開発環境のように大きな `NODE_OPTIONS` がある場所では全件を拒否するので、配線（B2）の前に、子プロセスへの切り替えなどで扱いを決める。
+- 既知の制約: ワーカーが結果を返した直後に落ちた場合、そのワーカーを割り当てられた次の無関係な件が `task_crashed` になりうる（ワーカーの終了を、結果を返した件ではなく次の件に結びつけるため）。挙動は変えていない。
+
 ## 既知の弱点
 
 - version 1 の実効肉厚は一次近似（面の傾きからの推定）。version 2 は表面の標本点からの実測だが、全面の厳密な最小値ではない。自己交差の検査器は外部メッシュの書き出しの関門にだけ使い、設計モデルには使っていない（設計モデルの自己交差は未検証のまま）。

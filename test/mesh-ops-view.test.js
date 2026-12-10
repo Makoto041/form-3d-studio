@@ -10,7 +10,8 @@ import { loadKernel } from '../shared/kernel.js';
 import { ApiError } from '../web/js/api-error.js';
 import {
   ADD_KINDS, AXIS_LABEL, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
-  addBlockedReason, blockedText, cleared, dockParts, failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
+  EXPORT_NOTE, EXPORT_TYPES, addBlockedReason, blockedText, checkModelFile, cleared, dockParts, exportBlockedText, exportFailure, exportFileName, exportOffered, stageLabel,
+   failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
   FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
   sizeText, sizingOf, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
@@ -57,7 +58,8 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.equal(view.mock, true);
     assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt']);
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
-    assert.equal(blockedText(sizingOf(view)), 'この形は保存・書き出しできません', '未指定でも常に同じ文（21-A には書き出しが無い）');
+    assert.equal(blockedText(sizingOf(view)), 'この形は保存・書き出しできません', '未指定は書き出せない旨（入口も出さない）');
+    assert.equal(exportOffered(sizingOf(view)), false);
     assert.ok(view.issues.some((issue) => issue.id === 'unsized' && issue.level === 'error'));
     // PUT の応答も同じ形
     const put = await t.put([{ op: 'orient', up: '+x' }, { op: 'scale', axis: 'longest', to: 100 }]);
@@ -86,10 +88,12 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.deepEqual(big.blocking, ['build']);
     assert.ok(big.issues.some((issue) => issue.id === 'build' && issue.level === 'error'));
     assert.deepEqual(issueRows(big).find((row) => /造形範囲/.test(row.text)), { level: 'error', text: big.issues.find((issue) => issue.id === 'build').text }, '造形範囲の超過は「問題」の行に出る');
-    assert.deepEqual(dockParts(sizingOf(big)), ['この形は保存・書き出しできません'], 'sized / exportable によらず同じ文');
-    assert.deepEqual(dockParts(sizingOf(sized)), ['この形は保存・書き出しできません']);
+    assert.deepEqual(dockParts(sizingOf(big)), ['この形は保存・書き出しできません'], '大きさ指定済みでも書き出せない形は、書き出せない旨');
+    assert.deepEqual(dockParts(sizingOf(sized)), ['保存はできません。STL / GLB を書き出せます'], '書き出せる形は、保存だけできない旨');
+    assert.equal(exportOffered(sizingOf(big)), false);
+    assert.equal(exportOffered(sizingOf(sized)), true, '大きさ指定済みで exportable のときだけ入口を出す');
     assert.equal(dockParts(sizingOf(view)), null, '未指定は gen.js の文に任せる');
-    assert.deepEqual(dockParts(sizingOf(sized), { stale: true }), ['形の表示を更新できませんでした', 'この形は保存・書き出しできません'], '形を取り直せていないときは、mm を出さない');
+    assert.deepEqual(dockParts(sizingOf(sized), { stale: true }), ['形の表示を更新できませんでした', 'この形は保存・書き出しできません'], '形を取り直せていないときは、mm も書き出しも出さない');
     assert.deepEqual(dockParts(sizingOf(view), { stale: true }), [STALE_TEXT, SAVE_TEXT]);
     // サーバーの問題の一覧に無い blocking は「問題」として補う
     assert.deepEqual(issueRows({ issues: [], blocking: ['build', 'self_intersection'] }), [{ level: 'error', text: '造形範囲に収まりません' }, { level: 'error', text: '面どうしが交差・接触しています' }]);
@@ -369,7 +373,7 @@ test('ドックの文: 書き出せない理由は、検査のコードから画
   assert.equal(blockingText(['zzz']), '書き出せない理由があります');
   assert.equal(blockingText(['self_intersection']), '面どうしが交差・接触しています');
   for (const sizing of [{ sized: true, exportable: false, blocking: ['build', 'thin'], dimensions: [1, 1, 1] }, { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] }, { sized: false, exportable: false, blocking: ['unsized'], dimensions: [1, 1, 1] }]) {
-    assert.equal(blockedText(sizing), 'この形は保存・書き出しできません', '書き出しの文は 1 か所・常に同じ');
+    assert.equal(blockedText(sizing), sizing.sized && sizing.exportable ? '保存はできません。STL / GLB を書き出せます' : 'この形は保存・書き出しできません', '書き出せるのは、大きさ指定済みで exportable のときだけ');
   }
   // 大きさ未指定の文は変えない
   const preview = validatePreview({
@@ -578,4 +582,49 @@ test('タスクのエラー区分（B2-3 の先取り）: 503 task_busy / 504 ta
   // 既存の区分は変わらない
   assert.equal(failureState(new ApiError('offline', 'x')).state, 'checking');
   assert.equal(failureState(new ApiError('offline', 'x')).task, undefined);
+});
+
+test('書き出し（21-C）: 入口の条件・文言・ファイル名・ファイルの確認', () => {
+  const ok = { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] };
+  assert.equal(exportOffered(ok), true);
+  assert.equal(exportOffered({ ...ok, exportable: false, blocking: ['build'] }), false);
+  assert.equal(exportOffered({ ...ok, sized: false }), false, '大きさ未指定では出さない（exportable が真でも）');
+  assert.equal(exportOffered(null), false);
+  assert.equal(EXPORT_NOTE, '保存はできません。STL / GLB を書き出せます');
+  assert.match(stageLabel(ok), /STL \/ GLB を書き出せます/);
+  assert.equal(stageLabel(ok, { stale: true }), '3D プレビュー（模擬の形。保存・書き出しはできません）', '表示が古いときは書き出せるとは言わない');
+  assert.equal(stageLabel({ ...ok, exportable: false }), '3D プレビュー（模擬の形。保存・書き出しはできません）');
+  assert.equal(exportBlockedText(['build', 'thin']), '書き出せません（造形範囲に収まりません・平均の厚みの目安が薄すぎます）。');
+  assert.equal(exportFileName('猫の置物', 'stl'), '猫の置物-mock.stl', '模擬と分かる名前');
+  assert.equal(exportFileName('a/b:c', 'glb'), 'abc-mock.glb', '使えない文字は除く');
+  assert.deepEqual(EXPORT_TYPES, { stl: 'model/stl', glb: 'model/gltf-binary' });
+  // ファイルの確認
+  const stl = new ArrayBuffer(84 + 50 * 2);
+  new DataView(stl).setUint32(80, 2, true);
+  assert.equal(checkModelFile(stl, 'stl'), true);
+  assert.equal(checkModelFile(stl.slice(0, 100), 'stl'), false, '長さが面の数と合わない');
+  assert.equal(checkModelFile(new ArrayBuffer(84), 'stl'), false, '面が無い');
+  const glb = new ArrayBuffer(24);
+  const dv = new DataView(glb);
+  dv.setUint32(0, 0x46546c67, true); dv.setUint32(4, 2, true); dv.setUint32(8, 24, true);
+  assert.equal(checkModelFile(glb, 'glb'), true);
+  dv.setUint32(0, 0, true);
+  assert.equal(checkModelFile(glb, 'glb'), false, 'magic が違う');
+  assert.equal(checkModelFile('glTF', 'glb'), false);
+  assert.equal(checkModelFile(glb, 'obj'), false);
+});
+
+test('書き出しの失敗: 422 は理由を GET し直して出す／それ以外はサーバーの文を出さず、いつも「ファイルは渡していません」', () => {
+  assert.deepEqual(exportFailure(new ApiError('not_exportable', 'サーバーの文（blocking は含まれない）', 422)), { kind: 'blocked' });
+  assert.equal(exportFailure(new ApiError('not_found', 'x', 404)).kind, 'gone');
+  for (const [code, status] of [['offline', 0], ['timeout', 0], ['task_busy', 503], ['task_timeout', 504], ['task_out_of_memory', 500], ['task_unlimited', 503], ['asset_broken', 500], ['http_error', 500], ['invalid_file', 0], ['invalid_response', 0]]) {
+    const failed = exportFailure(new ApiError(code, 'SERVER-SECRET-TEXT', status));
+    assert.equal(failed.kind, 'failed', code);
+    assert.ok(!failed.text.includes('SERVER-SECRET-TEXT'), `${code}: サーバーの文を出さない`);
+    assert.match(failed.text, /ファイルは渡していません|渡していません/, code);
+  }
+  assert.match(exportFailure(new ApiError('offline', 'x')).text, /もう一度試せます/);
+  assert.doesNotMatch(exportFailure(new ApiError('task_out_of_memory', 'x', 500)).text, /もう一度試せます/, '再試行は勧めない');
+  assert.doesNotMatch(exportFailure(new ApiError('task_unlimited', 'x', 503)).text, /もう一度試せます/);
+  assert.equal(exportFailure(new Error('x')).kind, 'failed');
 });

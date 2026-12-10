@@ -396,6 +396,9 @@ test('8. 静的版（サーバーなし）: メニューの入口は出ず、説
     await say(page, '猫の置物を作って');
     assert.equal(await page.locator('#note .badge').innerText(), '変更なし');
     assert.notEqual(await page.locator('#note-action').innerText(), '方式を見る');
+    // 書き出し（21-C）の入口も、静的版では出ない（模擬の形の画面に入れないため）
+    assert.equal(await page.locator('#gen-ops, #ops-export-box, #ops-export-stl, #ops-export-glb').evaluateAll((els) => els.filter((el) => el.getClientRects().length).length), 0);
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), false);
     assert.deepEqual(genRequests, []);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }

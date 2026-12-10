@@ -724,6 +724,10 @@ dialog.sheet {
 .ops-unverified { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .ops-issues .badge { margin-right: .6em; }
 .ops-foot { margin-top: 18px; }
+#ops-export-text, .ops-export-result { margin: 0 0 4px; overflow-wrap: anywhere; }
+.ops-export-result { margin-top: 6px; line-height: 1.6; }
+.ops-export-result .badge { margin-right: .6em; }
+#ops-export-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
 /* キーボードで数値を入れている間は、ステージを縮めて、パネルを見えている高さに収める（詳細シートと同じ） */

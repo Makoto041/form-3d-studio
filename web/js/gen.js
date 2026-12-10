@@ -310,7 +310,7 @@ export function resultDetail({ method, note, preview, job }) {
     `方式: ${method}`,
     note ? `メモ: ${note}` : null,
     `大きさ: ${preview.sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
-    `書き出し: ${preview.exportable ? 'この画面からは行いません' : `できません${blocked}`}`,
+    `書き出し: ${preview.exportable ? (preview.sized ? '「大きさ・加工」から STL / GLB を書き出せます（保存はできません）' : 'この画面からは行いません') : `できません${blocked}`}`,
     preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
     `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
     '検査は基本的なもので、印刷できることを保証しません。',

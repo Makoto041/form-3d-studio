@@ -136,7 +136,70 @@
     </div>
     <p class="note-text" id="gen-note" role="status"><span class="badge mock">模擬</span>決まった形を返す模擬です。指示は形に反映されません。</p>
     <button class="primary wide" id="gen-back" type="button">設計に戻る</button>
-    <p class="gen-status-line" id="gen-dock-status"></p>
+    <!-- 最下行: 状態の文と、大きさ・加工への入口（塗りのボタンは「設計に戻る」の 1 つだけ） -->
+    <div class="gen-foot">
+      <p class="gen-status-line" id="gen-dock-status"></p>
+      <button class="quiet" id="gen-ops" type="button" aria-haspopup="dialog" aria-controls="mesh-ops">大きさ・加工</button>
+    </div>
+  </section>
+
+  <!-- 模擬の形の大きさ・向きと取り消し（Issue #21）。#details と同じく会話の領域だけを覆い、ステージは見えたまま。 -->
+  <section class="details mesh-ops" id="mesh-ops" role="dialog" aria-labelledby="ops-title" data-state="loading" hidden>
+    <header class="ops-head">
+      <h2 id="ops-title" tabindex="-1">大きさ・加工</h2>
+      <span class="badge mock">模擬</span>
+      <button class="link" id="close-ops" type="button">完了</button>
+    </header>
+    <div class="ops-body">
+      <div class="ops-status" id="ops-status">
+        <p class="ops-line" id="ops-line"></p>
+        <p class="ops-result" id="ops-result" role="status" aria-live="polite" hidden></p>
+        <p class="fine ops-save" id="ops-save" hidden></p>
+      </div>
+      <button class="link minor" id="ops-retry" type="button" hidden>もう一度確かめる</button>
+      <section class="ops-box" id="ops-add-box" aria-labelledby="ops-add-title" hidden>
+        <h3 id="ops-add-title">操作を足す</h3>
+        <div class="ops-form" role="group" aria-label="大きさを合わせる">
+          <div class="ops-row">
+            <label class="ops-field"><span>大きさを合わせる向き</span>
+              <select id="ops-axis"><option value="longest">長辺</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option><option value="z">高さ（z）</option></select></label>
+            <label class="ops-field"><span>大きさ（5〜1000 mm）</span>
+              <input id="ops-to" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 100" aria-describedby="ops-error"></label>
+            <button class="link" id="ops-add-scale" type="button">大きさを合わせる</button>
+          </div>
+          <p class="notice" id="ops-error" role="alert" hidden></p>
+        </div>
+        <div class="ops-form" role="group" aria-label="向きを変える">
+          <div class="ops-row">
+            <label class="ops-field"><span>上にする向き（いまの形の軸）</span>
+              <select id="ops-up" aria-describedby="ops-orient-error"><option value="+z">+z（いまの向きのまま）</option><option value="-z">-z</option><option value="+x">+x</option><option value="-x">-x</option><option value="+y">+y</option><option value="-y">-y</option></select></label>
+            <button class="link" id="ops-add-orient" type="button">向きを足す</button>
+          </div>
+          <p class="notice" id="ops-orient-error" role="alert" hidden></p>
+        </div>
+      </section>
+      <section class="ops-box" id="ops-list-box" aria-labelledby="ops-list-title" hidden>
+        <h3 id="ops-list-title">操作の一覧</h3>
+        <p class="fine" id="ops-empty">操作はありません（元の形のままです）。</p>
+        <ol class="ops-list" id="ops-list"></ol>
+      </section>
+      <section class="ops-box" id="ops-undo-box" aria-label="取り消し" hidden>
+        <div class="ops-actions">
+          <button class="link" id="ops-undo" type="button">最後の操作を取り消す</button>
+          <button class="link" id="ops-reset" type="button">元の形に戻す</button>
+        </div>
+        <p class="fine">取り消すと、サーバーに残した操作の一覧も書き換わります。元のメッシュは変わりません。</p>
+      </section>
+      <section class="ops-box" id="ops-issues-box" aria-labelledby="ops-issues-title" hidden>
+        <h3 id="ops-issues-title">問題・注意</h3>
+        <p class="fine" id="ops-issues-none">見つかった問題・注意はありません（検査できた範囲のこと）。</p>
+        <ul class="ops-issues" id="ops-issues"></ul>
+      </section>
+      <section class="ops-box" id="ops-unverified-box" hidden>
+        <p class="fine ops-unverified" id="ops-unverified"></p>
+      </section>
+      <p class="fine ops-foot">検査は印刷できることを保証しません。作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
+    </div>
   </section>
 </div>
 

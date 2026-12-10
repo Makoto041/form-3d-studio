@@ -29,6 +29,7 @@ import { ARCHETYPES, SAMPLES } from '/shared/model/samples.js';
 import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt, getAt, isChoice, setAt } from '/shared/model/schema.js';
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
+import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText } from './mesh-ops.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -405,6 +406,7 @@ function savePrefs() {
 
 let viewer = null;
 let qualityTimer = 0;
+let meshOps = null; // 模擬の形の大きさ・加工のパネル（mesh-ops.js。設計の状態には触れない）
 let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
 
 function render() {
@@ -1810,7 +1812,7 @@ let previewView = null;
 
 // 模擬の形の結果の表示（Issue #19）。設計（state.spec）・下書き・履歴・版・書き出しには触れず、ステージとドックの見せ方だけを切り替える。
 // 入る前の視点と技術表示を覚え、戻るときに設計のメッシュを描き直して元へ戻す。結果は保存しない。
-let genShown = null; // { view, technical, labels, opener }
+let genShown = null; // { view, labels, opener, shown, drawn }
 function enterGenResult(shown) {
   if (genShown) return;
   closeDetails();
@@ -1819,11 +1821,12 @@ function enterGenResult(shown) {
     view: viewer?.getView?.() ?? null,
     labels: { stage: $('stage').getAttribute('aria-label'), view: $('view').getAttribute('aria-label') },
     opener: shown.opener,
+    shown, // gen.js が持つ結果。大きさ・加工のパネルが preview・sizing・updatedAt を更新する
+    drawn: null,
   };
   // ドックの高さは CSS が設計のドックと同じ規則でそろえる（向き・高さが変わっても追従する）
   $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt)), h('span', { class: 'sub-short' }, STAGE_SUBTITLE_SHORT));
-  $('gen-dims-text').textContent = sizeLine(preview);
-  $('gen-dock-status').replaceChildren(h('span', {}, ...dockStatusParts(preview).flatMap((part, i) => [i ? ' · ' : '', h('span', { class: 'part' }, part)]).filter(Boolean)));
+  paintGenText();
   $('gen-dock').hidden = false;
   $('app').dataset.gen = 'result';
   $('stage').setAttribute('aria-label', '3D プレビュー（模擬の形。保存・書き出しはできません）');
@@ -1833,18 +1836,47 @@ function enterGenResult(shown) {
     note.hidden = true;
     $('view').classList.remove('stale');
     viewer.resetView();
-    viewer.setMesh(preview.mesh, preview.color);
-    viewer.setTechnical(false); // 方眼は mm の目盛り。単位の無い形と並べると、大きさを誤解させる（state.technical は変えない）
+    paintGenMesh();
   } else {
     $('webgl-fallback').hidden = true; // 「寸法の編集と書き出しは使えます」は、結果の表示中は当てはまらない（下の文に置き換える）
     note.textContent = 'この端末では 3D 表示が使えないため、模擬の形は表示できません。';
     note.hidden = false;
   }
   $('view').focus({ preventScroll: true });
+  if (shown.seen) meshOps?.syncOnShow(); // 同じ結果を見せ直すたびに、サーバーの一覧を確かめる（初回は、いま作ったばかりなので確かめない）
+  shown.seen = true;
+}
+
+/** 寸法の行とドックの状態の行。大きさは、サーバーの検査結果（report.metrics.dimensions）から出す。座標からは計算しない。 */
+function paintGenText() {
+  const { shown } = genShown;
+  const sizing = shown.sizing ?? null;
+  const stale = shown.previewStale === true; // サーバーの状態に合う形を取り直せていない: 古い mm の寸法は、確定した値のようには出さない
+  $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
+  const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', h('span', { class: 'part' }, text)]).filter(Boolean)));
+}
+
+/** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */
+function paintGenMesh() {
+  if (!genShown || !viewer?.available) return;
+  const { shown } = genShown;
+  if (genShown.drawn !== shown.preview) {
+    genShown.drawn = shown.preview;
+    viewer.setMesh(shown.preview.mesh, shown.preview.color);
+  }
+  viewer.setTechnical(shown.sizing?.sized && !shown.previewStale ? state.technical : false);
+}
+
+function repaintGenResult() {
+  if (!genShown) return;
+  paintGenText();
+  paintGenMesh();
 }
 
 function leaveGenResult() {
   if (!genShown) return;
+  meshOps?.close({ force: true });
   const { view, labels, opener } = genShown;
   genShown = null;
   delete $('app').dataset.gen;
@@ -1970,7 +2002,11 @@ function bind() {
   });
   // 模擬の形の結果: Esc で設計に戻る（全画面表示中は、先に全画面だけを閉じる）
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && genShown && !state.preview && !e.defaultPrevented && !document.querySelector('dialog[open]')) { e.preventDefault(); leaveGenResult(); }
+    if (e.key === 'Escape' && genShown && !state.preview && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
+      e.preventDefault();
+      if (meshOps?.isOpen()) meshOps.close(); // 大きさ・加工のパネルが開いていれば、まずそれだけを閉じる
+      else leaveGenResult();
+    }
   });
   $('gen-back').addEventListener('click', leaveGenResult);
   fromMenu('undo', undo);
@@ -2103,6 +2139,15 @@ async function start() {
       field.focus();
     },
   });
+  meshOps = createMeshOps({
+    api,
+    getShown: () => genShown?.shown ?? null,
+    onShown: repaintGenResult,
+    notify: (text) => toast(text),
+    confirm: confirmDialog,
+    onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },
+    onClose: () => { $('gen-dock').hidden = !genShown; delete $('app').dataset.ops; },
+  });
   loadPrefs();
   setTechnical(state.technical);
   const restored = loadDraft();
@@ -2126,7 +2171,7 @@ async function start() {
     state: () => ({
       spec: structuredClone(state.spec), workId: state.work.id, dirty: isDirty(), versions: state.work.versions.length,
       online: state.online, busy: state.busy, mode: state.mode, tab: state.tab, technical: state.technical, preview: state.preview,
-      kernel: state.kernel, partId: state.partId, attached: Boolean(state.attachment), undoCount: state.undo.length, redoCount: state.redo.length, gen: gen?.snapshot() ?? null, genResult: Boolean(genShown),
+      kernel: state.kernel, partId: state.partId, attached: Boolean(state.attachment), undoCount: state.undo.length, redoCount: state.redo.length, gen: gen?.snapshot() ?? null, genResult: Boolean(genShown), ops: meshOps?.snapshot() ?? null,
       quality: state.quality?.json === JSON.stringify(state.spec) ? state.quality.report.level : null,
     }),
     probe: () => viewer?.probe() ?? null,

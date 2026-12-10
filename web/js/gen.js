@@ -211,7 +211,9 @@ export function readJob(raw) {
   // 詳細に使う項目は任意（足りなければ、その行を出さない）。ここでは表示用の文字と数だけを拾う。
   const report = isObject(raw.asset) && isObject(raw.asset.report) ? raw.asset.report : null;
   const components = Number.isInteger(report?.metrics?.components) ? report.metrics.components : null;
-  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components };
+  // 加工の画面（mesh-ops.js）が「別の画面で変更されたか」を見るための基準。足りなければ null（比べない）。
+  const updatedAt = isObject(raw.asset) && isText(raw.asset.updatedAt) && raw.asset.updatedAt.length <= 40 ? raw.asset.updatedAt : null;
+  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components, updatedAt };
 }
 
 /** 表示専用のメッシュの上限（server/gen/api.js の PREVIEW_MAX_* と同じ。応答側が守るが、画面側でも確かめる）。 */
@@ -278,7 +280,24 @@ export function dockStatus(preview) {
 }
 
 // 書き出せない理由（report.blocking のコード）の、この画面での言い方。サーバーの文はそのまま出さない（この画面でできない操作の指示が混ざるため）。
-const BLOCKING_TEXT = { unsized: '大きさ（mm）が決まっていません' };
+const BLOCKING_TEXT = {
+  unsized: '大きさ（mm）が決まっていません',
+  build: '造形範囲に収まりません',
+  thin: '平均の厚みの目安が薄すぎます',
+  kernel_rejected: '形状カーネルが立体として受け取れません',
+  precision: '書き出すファイルの精度で形が変わります',
+  open: '穴または開いた縁があります',
+  non_manifold: '3 つ以上の面が共有する辺があります',
+  orientation: '面の向きがそろっていません',
+  inverted: '面が裏返っています',
+  degenerate: '面積ゼロの面があります',
+  no_volume: '体積がありません',
+  inverted_shells: '一部の塊の面が裏返っています',
+  flat_shells: '体積の無い塊があります',
+  shells_unresolved: '塊どうしの内外の関係を確かめられません',
+  not_solid: '立体として成立していません',
+  self_intersection: '面どうしが交差・接触しています',
+};
 const BLOCKING_OTHER = '書き出せない理由があります';
 export function blockingText(codes) {
   return [...new Set(codes.map((code) => (Object.hasOwn(BLOCKING_TEXT, code) ? BLOCKING_TEXT[code] : BLOCKING_OTHER)))].join('・');

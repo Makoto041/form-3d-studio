@@ -9,13 +9,13 @@ import { createGenProviders } from '../server/gen/registry.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { createGenApi } from '../server/gen/api.js';
 
-export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], now } = {}) {
+export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], tasks = null, now } = {}) {
   const config = loadConfig(env);
   const db = openDb(':memory:');
   const budget = new Budget(db, config.ai, now);
   const logs = [];
   // genProviders: 追加の生成方式（有料の方式の規則を確かめるための偽物。実際の通信はしない）。
-  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), now });
+  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), tasks, now });
   const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', genApi: createGenApi({ jobs }), log: (entry) => logs.push(entry) });
   const server = http.createServer(handler);
   // テスト中に同期の重い計算（形状カーネル）を挟むと、既定の 5 秒で閉じられた接続を fetch が再利用して ECONNRESET になる。待機中の接続を閉じない。

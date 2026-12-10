@@ -13,8 +13,10 @@ import { classifyIntent } from '../../shared/gen/intent.js';
 import { describeProvider } from '../../shared/gen/providers.js';
 import { paidBlocker, providerFits, routeGeneration, validApproval } from '../../shared/gen/router.js';
 import { ASSET_FORMAT, ASSET_VERSION, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
-import { parseMesh } from '../../shared/mesh/formats.js';
-import { buildAsset, ingestMesh } from '../../shared/mesh/pipeline.js';
+import { MESH_LIMITS, parseMesh } from '../../shared/mesh/formats.js';
+import { unpackMesh } from '../../shared/mesh/pack.js';
+import { buildAsset, encodeAssetMesh, exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
+import { runTask } from './tasks.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -34,9 +36,14 @@ export class GenJobs {
    * @param {{timeoutMs: number, providerCapUsd: number}} deps.gen config.gen
    * @param {{name: string, build: number[]}} deps.printer
    * @param {Array<{descriptor: object, generate?: Function}>} deps.providers
+   * @param {{run: Function}} [deps.tasks] タスクのプール（server/tasks/pool.js）。渡すと、取り込み・組み立て・書き出しを子プロセスで行う
+   *   （製品の起動は必ず渡す）。無いときは同じプロセスで実行する（プールを使わない構成と単体の試験のため）。
+   *   プールが使えないとき（task_unlimited など）に同じプロセスへ黙って切り替えることはしない（エラーを返す）。
    */
-  constructor({ db, budget, gen, printer, providers, now = () => new Date() }) {
-    Object.assign(this, { db, budget, gen, printer, providers, now });
+  constructor({ db, budget, gen, printer, providers, tasks = null, now = () => new Date() }) {
+    Object.assign(this, { db, budget, gen, printer, providers, tasks, now });
+    this.pending = new Map(); // 実行中の組み立て・書き出し（キー → Promise）。同じキーは同時に 1 回だけ実行する
+    this.serial = new Map(); // 資産ごとの操作の置き換えの直列化（id → 最後の Promise）
     this.running = false;
     this.meshes = new Map(); // 読み取り済みの元メッシュ（sha256 → mesh）。直近の数個だけ持つ
     this.builds = new Map(); // 組み立て結果（キー → {mesh, steps, report}）。直近の BUILD_CACHE_ENTRIES 件だけ持つ
@@ -180,7 +187,14 @@ export class GenJobs {
       if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
 
       // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
-      const parsed = ingestMesh(result?.bytes);
+      let parsed;
+      try {
+        parsed = await this.#ingest(result?.bytes);
+      } catch (error) {
+        // タスク（子プロセス）の失敗。費用は発生済みなので、ジョブは task_* で失敗として終える（保存しない）。
+        if (!(error instanceof AppError)) throw error;
+        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: error.code, error_message: error.message });
+      }
       if (!parsed.ok) {
         return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${parsed.message}）` });
       }
@@ -207,7 +221,7 @@ export class GenJobs {
         this.db.exec('ROLLBACK');
         throw error;
       }
-      this.#remember(sha256, parsed.mesh);
+      if (parsed.mesh) this.#remember(sha256, parsed.mesh);
       const note = [typeof result.note === 'string' ? result.note.slice(0, 300) : null, ...parsed.notes].filter(Boolean).join('\n') || null;
       return finish({ status: 'succeeded', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, asset_id: assetId, note });
     } finally {
@@ -252,40 +266,155 @@ export class GenJobs {
     while (this.builds.size > BUILD_CACHE_ENTRIES) this.builds.delete(this.builds.keys().next().value);
   }
 
+  /** 生成結果の取り込み。タスクがあれば子プロセスで読み取り・検査する（親では parse しないので mesh は無い）。 */
+  async #ingest(bytes) {
+    if (!this.tasks) return ingestMesh(bytes);
+    // 子へ送る前の検査（同じ文言）。Uint8Array でない・大きすぎるものは送らない。
+    if (!(bytes instanceof Uint8Array)) return ingestMesh(bytes);
+    if (bytes.byteLength > MESH_LIMITS.maxBytes) return { ok: false, message: `データが大きすぎます（上限 ${Math.round(MESH_LIMITS.maxBytes / 1024 / 1024)}MB）。` };
+    const out = await runTask(this.tasks, 'asset.ingest', { bytes });
+    if (out?.ok === false && typeof out.message === 'string') return { ok: false, message: out.message };
+    if (!out?.ok || typeof out.format !== 'string' || !Array.isArray(out.notes) || !out.notes.every((n) => typeof n === 'string') || !Array.isArray(out.size)) throw new Error('取り込みの結果が不正です。');
+    return out;
+  }
+
+  /** 同じキーの処理は同時に 1 回だけ実行し、待っている側には同じ結果（失敗も）を返す。終われば残さない（失敗をキャッシュしない）。 */
+  #once(key, fn) {
+    let promise = this.pending.get(key);
+    if (!promise) {
+      promise = Promise.resolve().then(fn).finally(() => { if (this.pending.get(key) === promise) this.pending.delete(key); });
+      this.pending.set(key, promise);
+    }
+    return promise;
+  }
+
+  /** 元のファイルのバイト列（タスクに送る用）。保存の欠落・大きすぎる・sha256 の不一致は、子を呼ばずに asset_broken。 */
+  #originalBytes(sha256) {
+    const row = this.db.prepare('SELECT data FROM mesh_originals WHERE sha256 = ?').get(sha256);
+    if (!row) throw new AppError(500, 'asset_broken', '元のメッシュが見つかりません。');
+    const bytes = new Uint8Array(row.data);
+    if (bytes.byteLength > MESH_LIMITS.maxBytes || createHash('sha256').update(bytes).digest('hex') !== sha256) {
+      throw new AppError(500, 'asset_broken', '元のメッシュが保存時と一致しません。');
+    }
+    return bytes;
+  }
+
+  /** 子プロセスで組み立てる。結果は不信入力として検査する（unpackMesh）。{rejected} は呼び出し側が文言を決める。 */
+  async #buildInChild(asset, { onUnreadable } = {}) {
+    let bytes;
+    try {
+      bytes = this.#originalBytes(asset.original.sha256);
+    } catch (error) {
+      throw onUnreadable ? onUnreadable(error) : error;
+    }
+    const out = await runTask(this.tasks, 'asset.build', { bytes, asset, printer: this.printer });
+    if (typeof out?.broken === 'string') return { broken: out.broken };
+    if (typeof out?.rejected === 'string') return { rejected: out.rejected };
+    if (!out || typeof out.steps === 'undefined' || typeof out.report !== 'object' || out.report === null) throw new Error('組み立ての結果が不正です。');
+    return { mesh: unpackMesh(out.mesh), steps: out.steps, report: out.report };
+  }
+
   /**
    * 操作を適用したメッシュと、その検査結果。同じ元のメッシュ・同じ操作一覧の結果は持っておいたものを返す
    * （返すメッシュ・検査結果は共有なので、呼び出し側で書き換えない）。
+   * タスク（プール）があるときは Promise を返し、同じキーの組み立ては同時に 1 回だけ子で行う。無いときは同期で結果を返す
+   * （呼び出し側は await する。単体の試験が同期の戻り値を使うので、無いときの形は変えない）。
+   * @returns {{id, asset, mesh, steps, report, updatedAt} | Promise<{id, asset, mesh, steps, report, updatedAt}>}
    */
   build(id) {
     const { row, asset } = this.#assetRow(id);
     const key = GenJobs.#buildKey(asset);
+    const result = (entry) => ({ id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at });
     let entry = this.builds.get(key);
     if (entry) {
       this.#keepBuild(key, entry); // 最近使ったものとして残す
-    } else {
+      return this.tasks ? Promise.resolve(result(entry)) : result(entry);
+    }
+    if (!this.tasks) {
       const built = buildAsset(this.#original(asset.original.sha256), asset, this.printer);
       // 保存済みの一覧は保存のときに適用できたもの（決定論的）なので、ここで適用できないのは内部の誤り（500）。
       if (built.rejected !== undefined) throw new Error(built.rejected);
       entry = { mesh: built.mesh, steps: built.steps, report: built.report };
       this.#keepBuild(key, entry);
+      return result(entry);
     }
-    return { id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at };
+    return this.#once(`build\n${key}`, async () => {
+      const cached = this.builds.get(key);
+      if (cached) return cached;
+      const built = await this.#buildInChild(asset);
+      if (built.rejected !== undefined) throw new Error(built.rejected);
+      if (built.broken !== undefined) throw new Error(built.broken);
+      const made = { mesh: built.mesh, steps: built.steps, report: built.report };
+      this.#keepBuild(key, made);
+      return made;
+    }).then(result);
   }
 
   view(id) {
-    const { asset, steps, report, updatedAt } = this.build(id);
-    return { id, asset, steps, report, updatedAt };
+    const shape = ({ asset, steps, report, updatedAt }) => ({ id, asset, steps, report, updatedAt });
+    const built = this.build(id);
+    return this.tasks ? built.then(shape) : shape(built);
+  }
+
+  /**
+   * 書き出し（STL / GLB）。検査で「問題」のあるものは 422 not_exportable。バイト列を返すのはここだけ
+   * （タスクがあるときは asset.export が、書き出しの関門を通ったときだけバイト列を返す）。
+   * タスクが無いときは同期で返す。
+   * @returns {{asset: object, data: Uint8Array} | Promise<{asset: object, data: Uint8Array}>}
+   */
+  export(id, format) {
+    if (!this.tasks) {
+      const built = this.build(id);
+      const refusal = exportRefusal(built.report);
+      if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+      return { asset: built.asset, data: new Uint8Array(encodeAssetMesh(built.asset, built.mesh, format)) };
+    }
+    const { asset } = this.#assetRow(id);
+    return this.#once(`export\n${format}\n${GenJobs.#buildKey(asset)}`, async () => {
+      const bytes = this.#originalBytes(asset.original.sha256);
+      return runTask(this.tasks, 'asset.export', { bytes, asset, printer: this.printer, format });
+    }).then((out) => {
+      if (out?.notExportable) throw new AppError(422, 'not_exportable', String(out.notExportable.message), { blocking: out.notExportable.blocking });
+      if (typeof out?.broken === 'string') throw new Error(out.broken);
+      if (typeof out?.rejected === 'string') throw new Error(out.rejected);
+      if (!(out?.bytes instanceof Uint8Array)) throw new Error('書き出しの結果が不正です。');
+      return { asset, data: out.bytes };
+    });
   }
 
   /**
    * 操作の一覧を置き換える（向き・大きさ・修復・平坦化・穴あけ。生成はやり直さない。空にすれば元のメッシュに戻る）。
    * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない。
+   * タスクがあるときは Promise を返し、同じ資産への置き換えは直列に行う。無いときは同期で結果を返す。
    */
   setOperations(id, input) {
+    if (!this.tasks) return this.#setOperationsLocal(id, input);
+    const previous = this.serial.get(id) ?? Promise.resolve();
+    const run = previous.then(() => this.#setOperationsInChild(id, input));
+    const tail = run.catch(() => {});
+    this.serial.set(id, tail);
+    tail.then(() => { if (this.serial.get(id) === tail) this.serial.delete(id); });
+    return run;
+  }
+
+  #nextAsset(id, input) {
     const { asset } = this.#assetRow(id);
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
-    const next = { ...asset, operations: operations.operations };
+    return { asset, next: { ...asset, operations: operations.operations } };
+  }
+
+  #saveOperations(id, next, applied) {
+    const { report } = applied;
+    const updatedAt = this.now().toISOString();
+    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
+    // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。
+    this.#keepBuild(GenJobs.#buildKey(next), { mesh: applied.mesh, steps: applied.steps, report });
+    return { id, asset: next, steps: applied.steps, report, updatedAt };
+  }
+
+  #setOperationsLocal(id, input) {
+    const { asset, next } = this.#nextAsset(id, input);
     let original;
     try {
       original = this.#original(asset.original.sha256);
@@ -294,11 +423,15 @@ export class GenJobs {
     }
     const applied = buildAsset(original, next, this.printer);
     if (applied.rejected !== undefined) throw new AppError(400, 'invalid_request', applied.rejected);
-    const { report } = applied;
-    const updatedAt = this.now().toISOString();
-    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
-    // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。
-    this.#keepBuild(GenJobs.#buildKey(next), { mesh: applied.mesh, steps: applied.steps, report });
-    return { id, asset: next, steps: applied.steps, report, updatedAt };
+    return this.#saveOperations(id, next, applied);
+  }
+
+  async #setOperationsInChild(id, input) {
+    const { next } = this.#nextAsset(id, input);
+    // 既存の挙動のまま（元のメッシュを読めないときも 400）
+    const applied = await this.#buildInChild(next, { onUnreadable: (error) => new AppError(400, 'invalid_request', error.message) });
+    if (applied.broken !== undefined) throw new AppError(400, 'invalid_request', applied.broken);
+    if (applied.rejected !== undefined) throw new AppError(400, 'invalid_request', applied.rejected);
+    return this.#saveOperations(id, next, applied);
   }
 }

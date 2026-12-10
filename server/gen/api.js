@@ -11,7 +11,6 @@
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
-import { encodeAssetMesh, exportRefusal } from '../../shared/mesh/pipeline.js';
 
 const ID = '([0-9a-f-]{36})';
 const TYPES = { stl: 'model/stl', glb: 'model/gltf-binary' };
@@ -62,22 +61,22 @@ export function createGenApi({ jobs }) {
       onlyKeys(body, ['prompt', 'image', 'providerId', 'approval', 'idempotencyKey']);
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
       const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
-      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? jobs.view(job.assetId) : null, budget: jobs.budgetView() } };
+      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId) : null, budget: jobs.budgetView() } };
     }
     if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
       const job = jobs.get(m[1]);
       if (!job) throw new AppError(404, 'not_found', 'ジョブが見つかりません。');
       return { status: 200, json: { job } };
     }
-    if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: jobs.view(m[1]) } };
+    if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: await jobs.view(m[1]) } };
     if ((m = new RegExp(`^/api/gen/assets/${ID}/operations$`).exec(pathname)) && method === 'PUT') {
       const body = await readJson(MAX_BODY);
       onlyKeys(body, ['operations']);
-      return { status: 200, json: { asset: jobs.setOperations(m[1], body.operations) } };
+      return { status: 200, json: { asset: await jobs.setOperations(m[1], body.operations) } };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。
-      const { asset, mesh, report } = jobs.build(m[1]);
+      const { asset, mesh, report } = await jobs.build(m[1]);
       // 上限は表示専用（書き出しの関門は別。表示できない大きさでも model.stl|glb は検査結果で別に判定される）。
       if (mesh.f.length > PREVIEW_MAX_TRIANGLES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（面 ${mesh.f.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_TRIANGLES.toLocaleString('en-US')}）。`);
       if (mesh.v.length > PREVIEW_MAX_VERTICES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（頂点 ${mesh.v.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_VERTICES.toLocaleString('en-US')}）。`);
@@ -101,13 +100,10 @@ export function createGenApi({ jobs }) {
       };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
-      const { asset, mesh, report } = jobs.build(m[1]);
-      // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない。
-      const refusal = exportRefusal(report);
-      if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
-      const data = encodeAssetMesh(asset, mesh, m[2]);
+      // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない（422。判定は jobs.export の中）。
+      const { asset, data } = await jobs.export(m[1], m[2]);
       const filename = `${asset.name}-mesh.${m[2]}`.toWellFormed();
-      return { status: 200, data: Buffer.from(data), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
+      return { status: 200, data: Buffer.from(data.buffer, data.byteOffset, data.byteLength), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
     }
     throw new AppError(404, 'not_found', 'API が見つかりません。');
   };

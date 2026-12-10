@@ -580,7 +580,7 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 - 子を起動できない場合（EMFILE・存在しない execPath など）は、fork 直後に付けた `'error'` で `task_crashed` になり、親の未捕捉の例外にならない（`close()` も戻る。EMFILE は fd を使い切って手動で確認、Node 22・24。execPath の失敗は試験で固定）。
 - 既知の制約: 子が結果を返した直後に落ちた場合、その子を割り当てられた次の無関係な件が `task_crashed` になりうる（子の終了を、結果を返した件ではなく次の件に結びつけるため）。挙動は変えていない。
 
-メッシュのタスク（B2-1。**まだ配線していない**。`server/gen/jobs.js`・`api.js` は従来どおり同じプロセスで処理し、プールを使わない）:
+メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:
 
 - 判定と文言を 1 か所にそろえるため、取り込み・組み立て・書き出しの関門を純粋な関数として `shared/mesh/pipeline.js` に切り出し、同じプロセスの経路（`jobs.js`・`api.js`。挙動は不変）とタスクの両方から使う: `ingestMesh(bytes)`（読み取りと検査。読めなければ `{ok:false, message}`）、`buildAsset(original, asset, printer)`（操作の適用と `assetReport`。適用できなければ `{rejected}`）、`exportRefusal(report)`（422 `not_exportable` の文言と blocking。書き出せるなら `null`）、`encodeAssetMesh(asset, mesh, format)`。
 - プロセス間のメッシュは `shared/mesh/pack.js` の `packMesh` / `unpackMesh` で `{v: Float64Array, f: Uint32Array}` に詰める（Float64 のまま。往復でビット単位で同じ。受け取る側は型・長さが 3 の倍数・有限の数・番号の範囲を確かめ、違えば固定の文言で拒否）。
@@ -589,9 +589,25 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   - `asset.build {bytes, asset, printer}` → `{mesh（pack 済み）, steps, report}` | `{rejected: 文言}`（同じプロセスの PUT の 400 と同じ文言）| `{broken: 文言}`（元のファイルが読めない）。`asset` は `validateAsset` を通し、`printer` は `{name, build[3], nozzle?}` だけを受ける。カーネルが未初期化なら実行しない。report は同じプロセスで作ったものと構造化複製のまま deepEqual（試験で固定）。
   - `mesh.selfIntersections {mesh（pack 済み）, workLimit?, maxPairs?}` → 検査器（`shared/mesh/intersect.js`）の結果そのまま。上限は既定値以下の整数だけ（`Infinity` で外せない）。大きさの上限を超えるメッシュは詰め替えずに検査器と同じ `invalid`（`size`）。A2（自己交差の配線）は入っていない。
   - `asset.export {bytes, asset, printer, format: 'stl'|'glb'}` → `{bytes: Uint8Array}` | `{notExportable: {message, blocking}}`（exportable でなければバイト列を作らない）| `{rejected}` | `{broken}`。
-- 元のファイルの sha256 と `asset.original.sha256` の照合は子ではしない（shared/ は Node の API を使わないため。配線する側が DB から読んだものを渡す前提）。
+- 元のファイルの sha256 と `asset.original.sha256` の照合は子ではしない（shared/ は Node の API を使わないため。親の `GenJobs` が DB から読んだものを照合してから渡す。B2-2）。
 - 実測（開発機、合否には使わない）: 製品の子の fork から ready まで（10 回の中央値。カーネルを読み込まない同じ一覧の入口との比較）Node 22.23 で約 60→60ms、Node 24.22 で約 68→72ms（WASM の読み込みは見張りの起動と重なる）、子の RSS は約 58→61MB / 64→69MB、`heap_size_limit` は 304MB のまま。面 10 万: `packMesh` 約 3ms・`unpackMesh` 約 16〜28ms、自己交差の検査は子 約 0.5 秒（同じプロセスとほぼ同じ）、大きさだけの組み立ては子 約 0.6〜0.9 秒（同じプロセス 約 0.6〜0.8 秒）。
 - **ヒープ old 256MB（既定）では、面 39.9 万の模擬の形の組み立ては、大きさ（scale）だけなら通る（子 約 4.6 秒）が、重い操作を 1 つでも含むと `task_out_of_memory`**（修復 clean だけ・平坦化だけ・穴あけだけのどれでも。Node 22.23・24.22）。同じ一覧（修復・大きさ・平坦化・穴あけ）は old 320MB で通った（子 約 14.7 秒。同じプロセスでは約 12.8 秒）。面 30 万は 256MB で通った（約 11.3 秒）。既定値は変えていない（上げるかは本人の判断事項）。実際の生成モデルの出力では未計測。
+
+### タスクのプールの配線（B2-2）
+
+自由造形の取り込み・操作の適用・検査・書き出しを、HTTP を受けるプロセスから子プロセスのプールへ移した。重い形でサーバー全体が止まる・無限ループやメモリ超過を止められない、という問題への対応。
+
+- `server/index.js` がプールを 1 つ作り（`createTaskPool(config.tasks)`。既定は old 256MB・30 秒・待ち 16 のまま。上限を上げて通すことも、試験用の設定を製品で使うこともしない）、`GenJobs({ tasks })` に注入し、終了時に `close()`（子は残らない。実測 0）。**`tasks` を渡さない構成（既存の単体試験など）は従来どおり同じプロセスで実行**し、戻り値も同期のまま（`build` / `view` / `setOperations` / `export` は、tasks なしでは同期の値、ありでは Promise。`api.js` は常に `await`）。プールが使えない（`task_unlimited` など）ときに、同じプロセスへ黙って切り替えない（エラーを返す）。
+- 親で行う検査: 元ファイルの sha256 と `asset.original.sha256` の照合、子へ送る前の `byteLength <= MESH_LIMITS.maxBytes`（欠落・不一致・超過は子を呼ばずに 500 `asset_broken`、PUT は 400）、子から返ったメッシュは `unpackMesh` で検査してから使う。**ファイルのバイト列を返すのは `asset.export` だけ**（`asset.build` の mesh は表示用）。書き出しの関門（exportable・sized・422 の条件と本文）は現状と同じ。
+- 同じキー（元の sha256 + 操作一覧）の組み立ては同時に 1 回（`Map<key, Promise>`。失敗は残さない）、書き出しは（キー + 形式）で同様。`setOperations` は資産ごとに直列。組み立て結果のキャッシュ（`builds`、2 件）は親で維持し、当たれば子を呼ばない。build・export のたびに元ファイルを子へ送り直す（キャッシュに当たらない場合）。
+- 子の結果の対応（現在の応答を変えない）: `{rejected}` → build・view・export は 500 `internal`、PUT は 400 `invalid_request`（同じ文言）。`{broken}` → build・view・export は 500 `internal`、PUT は 400（文言は固定の「保存されている元のメッシュを読み込めません。」で、同じプロセスのときの `MeshInputError` の文言とは異なる）。`{notExportable}` → 422 `not_exportable`（同じ本文）。
+- プールのエラー → HTTP（`server/gen/tasks.js`。message は固定の日本語で、入力の中身・例外の文・パスを出さない）: `task_busy` 503／`task_timeout` 504／`task_out_of_memory` 500（「この形は大きすぎるため、この操作を処理できませんでした。面の数を減らすか、操作を減らしてください。」）／`task_unlimited`・`task_closed` 503／`task_crashed` 500／`task_failed`・`unknown_task`・`task_bad_input` は 500 `task_failed`。`Retry-After` は付けていない（app.js の応答に追加ヘッダーの仕組みが無く、いまの 503 にも付いていないため）。
+- 生成ジョブ（`POST /api/gen/jobs`）の取り込み（`asset.ingest`）がタスクで失敗したら、ジョブは `failed`（`error_code` = `task_*`）で終わり、保存しない。費用の記録・承認・予約の契約は、`invalid_output` で失敗した場合と同じ（プロバイダーを呼んだ後なので、費用は記録済み）。取り込みの後の表示（`view`）がタスクで失敗したときは、ジョブは `succeeded` で保存済みのまま、`POST` の応答がエラー（503/504/500）になる（再送は `replayed` で、表示は次の `GET` で通る）。
+- 自己交差（`mesh.selfIntersections`）はこの PR では配線していない（別 PR #37 が保留中）。
+- 親は取り込みのときにメッシュを読まないので、`meshes`（読み取り済みの元メッシュの 3 件キャッシュ）は tasks ありでは使わない。
+- 実測（開発機・Node 22.23、1 回ずつ、合否には使わない。生成〜PUT（大きさ）〜STL の合計）: 面 3 千 106ms → 215ms（同一プロセス → プール）、面 17 万 約 2.0 秒 → 約 4.6 秒（内訳 生成 1.2→2.0 秒、PUT 0.7→1.3 秒、STL 0.07→1.4 秒。STL はキャッシュに当たらず、元ファイルの送り直しと子での組み立てをやり直す）。
+- 既知の問題（直していない）: ① 256MB では 39.9 万面への修復・平坦化・穴あけが `task_out_of_memory` になる（保存済みの作品の表示・書き出しも同じ。本人の判断待ち）。② build・export のたびに元ファイルを子へ送り直す費用（0.2〜0.65 秒 / 27MB）。③ カーネルの読み込みに失敗し続けると、件ごとに子を起動し直す。④ WASM の異常終了後に同じ子を使い続けたときの挙動は未検証。⑤ 子はヒープ外（ArrayBuffer・WASM）の上限を持たない。
+
 
 ## 既知の弱点
 

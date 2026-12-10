@@ -421,7 +421,7 @@ export function mergeSelfIntersection(report, result) {
   let verified;
   if (summary.status === 'found') {
     const scope = summary.limited ? '。検査は計算量の上限で途中までで、ほかにもある可能性があります' : '';
-    issues.push({ id: 'self_intersection', level: 'error', text: `面どうしが交差・接触しています（${fmt(summary.count)} 組${scope}）。別々の塊が重なる・接する、面がほかの面を突き抜けるなどの形は、書き出すとスライサーで形が変わったり造形に失敗したりするおそれがあるため、書き出しません。` });
+    issues.push({ id: 'self_intersection', level: 'error', text: `面どうしが交差・接触しています（${fmt(summary.count)} 組${scope}）。別々の塊が重なる・接する、面がほかの面を突き抜けるなどの形は、書き出すとスライサーで形が変わったり造形に失敗したりするおそれがあるため、書き出しません。穴あけ・平坦化を足した後に出たときは、位置や大きさを少し変えると解消することがあります。` });
     verified = true;
   } else if (summary.status === 'clear') {
     verified = summary.degenerate === 0;

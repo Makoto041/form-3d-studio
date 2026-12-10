@@ -228,6 +228,25 @@ test('閉じていない形は検査しない（既存の問題で止まる）�
   } finally { await app.close(); }
 });
 
+// 既知の制約（安全側の誤検出）: 形状カーネルの穴あけの結果に、ごく近い別番号の頂点と細い面ができることがあり、接触として数えられる。
+// 不正な形を通すのではなく、書き出せる形を止める側の誤り。いまの挙動を固定する（カーネルの出力をまとめる変更をしたら、この期待を見直す）。
+test('既知の制約: 模擬の形への穴あけの結果が、まれに接触と判定されて書き出せない（位置を変えると書き出せる）', async () => {
+  const app = await startTestApp();
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '花瓶', providerId: 'mock-creative', idempotencyKey: key(90) });
+    const id = created.data.job.assetId;
+    const scale = { op: 'scale', axis: 'z', to: 90 };
+    const hit = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [scale, { op: 'drill', axis: 'z', at: [-10, -5], diameter: 12 }] });
+    const report = hit.data.asset.report;
+    assert.deepEqual([report.blocking, report.solid, report.check.watertight, report.selfIntersection.status], [['self_intersection'], true, true, 'found']);
+    assert.match(report.issues.find((issue) => issue.id === 'self_intersection').text, /位置や大きさを少し変えると解消することがあります。$/);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422);
+    const moved = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [scale, { op: 'drill', axis: 'z', at: [0, 0], diameter: 12 }] });
+    assert.deepEqual([moved.data.asset.report.blocking, moved.data.asset.report.selfIntersection.status], [[], 'clear']);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 200);
+  } finally { await app.close(); }
+});
+
 test('時間（参考の実測。合否には使わない）: 模擬の形の生成〜保存での検査の追加の時間', async () => {
   let spent = 0;
   const timed = (mesh) => { const t = performance.now(); const r = selfIntersections(mesh); spent += performance.now() - t; return r; };

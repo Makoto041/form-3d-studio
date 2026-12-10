@@ -11,7 +11,7 @@
     "build": "node --disable-warning=ExperimentalWarning scripts/build.js",
     "build:static": "node --disable-warning=ExperimentalWarning scripts/build-static.js",
     "preview:static": "node --disable-warning=ExperimentalWarning scripts/build-static.js && node scripts/serve-static.js",
-    "e2e": "node --disable-warning=ExperimentalWarning --test --test-concurrency=2 --test-reporter=spec \"e2e/*.test.js\"",
+    "e2e": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec \"e2e/*.test.js\"",
     "shots": "node --disable-warning=ExperimentalWarning scripts/screenshots.js"
   },
   "engines": {

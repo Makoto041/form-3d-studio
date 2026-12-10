@@ -336,6 +336,28 @@ test('送信中: 「送信中」と出て、画像を外す操作は無い。届
   } finally { await context.close(); }
 });
 
+test('初めての画像の送信を待つ間に開いた見比べは、形が変わる応答が届いても閉じず、適用後の形を指す', async () => {
+  const context = await browser.newContext({ ...iphone });
+  try {
+    const { page, problems } = await openApp(context);
+    const release = await gated(page);
+    await attach(page);
+    await sendNoWait(page, '花瓶にして'); // 形が変わる指示
+    await openCompare(page);
+    assert.equal(await stateOf(page), 'sending');
+    const before = await page.evaluate(() => JSON.stringify(window.__form.state().spec ?? null));
+    release();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    await page.waitForFunction(() => document.getElementById('compare').dataset.state !== 'sending');
+    const after = await page.evaluate(() => JSON.stringify(window.__form.state().spec ?? null));
+    assert.notEqual(after, before, '形が変わった');
+    assert.equal(await page.locator('#compare:not([hidden])').count(), 1, '開いたまま');
+    assert.equal(await stateOf(page), 'unanalyzed');
+    assert.equal(await page.locator('.compare-changed').count(), 0, '示す設計は適用後のもの（古い設計なら「形が変わっています」が出る）');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 test('中断: 「未送信」と言わず、届いた可能性を伝える。画像は付いたまま', async () => {
   const context = await browser.newContext({ ...iphone });
   try {

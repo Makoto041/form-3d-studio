@@ -410,6 +410,7 @@ let qualityTimer = 0;
 let meshOps = null; // 模擬の形の大きさ・加工のパネル（mesh-ops.js。設計の状態には触れない）
 let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
 let compare = null; // 参考画像と形の見比べ（compare.js。メモリ上の画像と観察だけを読む）
+let compareHold = false; // 送信の応答を適用している間だけ、見比べの更新を保留する（添付を外してから画像の結果を持つまでの途中で閉じない）
 
 function render() {
   renderHeader();
@@ -418,7 +419,7 @@ function render() {
   renderMaterial();
   renderHistory();
   renderMessages();
-  compare?.refresh();
+  if (!compareHold) compare?.refresh();
   scheduleQuality();
   saveDraft();
 }
@@ -1310,7 +1311,7 @@ async function attachFile(file) {
 
 // どの終わり方（成功・形が変わらない・適用されない・失敗・オフライン・中断）でも、開いている見比べの表示を更新する。
 async function sendPrompt(text) {
-  try { return await sendPromptInner(text); } finally { compare?.refresh(); }
+  try { return await sendPromptInner(text); } finally { compareHold = false; compare?.refresh(); }
 }
 
 async function sendPromptInner(text) {
@@ -1406,6 +1407,7 @@ async function sendPromptInner(text) {
   }
   state.aiStop = null; // 通ったので、止まっていた理由（画像つきの予算停止）は解けている
   // 送った画像は 1 回かぎり。会話の縮小画像は残すので、URL は解放しない。
+  compareHold = true; // 添付を外してから keepImage までの描き直しでは、見比べを更新しない（終わりに sendPrompt が更新する）
   if (attachment && state.attachment === attachment) clearAttachment({ keepUrl: true });
   if (result.budget && state.health) state.health.budget = result.budget;
   // 見比べ用に、画像の応答と、そのときの設計（参照だけ）を会話の 1 件にメモリ上で持つ。下書きには入れない。

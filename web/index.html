@@ -167,24 +167,82 @@
       </div>
       <button class="link minor" id="ops-retry" type="button" hidden>もう一度確かめる</button>
       <section class="ops-box" id="ops-add-box" aria-labelledby="ops-add-title" hidden>
-        <h3 id="ops-add-title">操作を足す</h3>
-        <div class="ops-form" role="group" aria-label="大きさを合わせる">
-          <div class="ops-row">
-            <label class="ops-field"><span>大きさを合わせる向き</span>
-              <select id="ops-axis"><option value="longest">長辺</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option><option value="z">高さ（z）</option></select></label>
-            <label class="ops-field"><span>大きさ（5〜1000 mm）</span>
-              <input id="ops-to" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 100" aria-describedby="ops-error"></label>
-            <button class="link" id="ops-add-scale" type="button">大きさを合わせる</button>
+        <!-- 結果・理由の文の複写（見るための複写で、読み上げは上の #ops-result だけ。二重に読ませない）。足す欄と同時に見えるようにする -->
+        <p class="ops-result ops-result-near" id="ops-result-near" aria-hidden="true" hidden></p>
+        <label class="ops-field ops-kind"><span id="ops-add-title">操作を足す（種類を選ぶ）</span>
+          <select id="ops-kind"><option value="scale">大きさを合わせる</option><option value="orient">向きを変える</option><option value="repair">修復</option><option value="flatten">底面を平らにする</option><option value="drill">穴をあける</option></select></label>
+        <div class="ops-form" data-kind="scale" role="group" aria-label="大きさを合わせる">
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>大きさを合わせる向き</span>
+                <select id="ops-axis"><option value="longest">長辺</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option><option value="z">高さ（z）</option></select></label>
+              <label class="ops-field"><span>大きさ（5〜1000 mm）</span>
+                <input id="ops-to" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 100" aria-describedby="ops-error"></label>
+              <button class="link" id="ops-add-scale" type="button">大きさを合わせる</button>
+            </div>
+            <p class="notice" id="ops-error" role="alert" hidden></p>
           </div>
-          <p class="notice" id="ops-error" role="alert" hidden></p>
         </div>
-        <div class="ops-form" role="group" aria-label="向きを変える">
-          <div class="ops-row">
-            <label class="ops-field"><span>上にする向き（いまの形の軸）</span>
-              <select id="ops-up" aria-describedby="ops-orient-error"><option value="+z">+z（いまの向きのまま）</option><option value="-z">-z</option><option value="+x">+x</option><option value="-x">-x</option><option value="+y">+y</option><option value="-y">-y</option></select></label>
-            <button class="link" id="ops-add-orient" type="button">向きを足す</button>
+        <div class="ops-form" data-kind="orient" role="group" aria-label="向きを変える" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>上にする向き（いまの形の軸）</span>
+                <select id="ops-up" aria-describedby="ops-orient-error"><option value="+z">+z（いまの向きのまま）</option><option value="-z">-z</option><option value="+x">+x</option><option value="-x">-x</option><option value="+y">+y</option><option value="-y">-y</option></select></label>
+              <button class="link" id="ops-add-orient" type="button">向きを足す</button>
+            </div>
+            <p class="notice" id="ops-orient-error" role="alert" hidden></p>
           </div>
-          <p class="notice" id="ops-orient-error" role="alert" hidden></p>
+        </div>
+        <div class="ops-form" data-kind="repair" role="group" aria-label="修復" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <p class="fine ops-hint" id="ops-repair-hint"></p>
+            <p class="fine">形を書き換えます。直す必要がなければ足さなくて構いません。</p>
+            <fieldset class="ops-checks" aria-describedby="ops-repair-error">
+              <legend>直す手順（大きさを合わせる前に 1 回だけ）</legend>
+              <label><input type="checkbox" id="ops-step-clean" checked>面積ゼロ・重複した面を除く</label>
+              <label><input type="checkbox" id="ops-step-debris">離れた破片を除く</label>
+              <label><input type="checkbox" id="ops-step-orient" checked>面の向きをそろえる</label>
+              <label><input type="checkbox" id="ops-step-holes">小さな穴を塞ぐ</label>
+            </fieldset>
+            <div class="ops-row"><button class="link" id="ops-add-repair" type="button">修復を足す</button></div>
+            <p class="notice" id="ops-repair-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="flatten" role="group" aria-label="底面を平らにする" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <p class="fine" id="ops-flatten-note">いちばん低い所から、指定の深さを水平に切り落とします。</p>
+            <div class="ops-row">
+              <label class="ops-field"><span>切り落とす深さ（0.2〜50 mm）</span>
+                <input id="ops-depth" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 2" aria-describedby="ops-flatten-error"></label>
+              <button class="link" id="ops-add-flatten" type="button">平らにする</button>
+            </div>
+            <p class="notice" id="ops-flatten-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="drill" role="group" aria-label="穴をあける" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>貫通させる向き</span>
+                <select id="ops-drill-axis"><option value="z">高さ（z）</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option></select></label>
+              <label class="ops-field"><span>直径（1〜100 mm）</span>
+                <input id="ops-drill-d" type="text" inputmode="decimal" autocomplete="off" placeholder="例: 5" aria-describedby="ops-drill-error"></label>
+            </div>
+            <div class="ops-row">
+              <label class="ops-field"><span id="ops-drill-a-name">幅（x）方向のずれ（mm）</span>
+                <!-- マイナスを打てるよう inputmode は text（iOS の decimal のキーパッドにはマイナスが無い、と推定。実機は未確認）。空欄は 0 として読む -->
+                <input id="ops-drill-a" type="text" inputmode="text" autocomplete="off" value="0" placeholder="0" aria-describedby="ops-drill-error"></label>
+              <label class="ops-field"><span id="ops-drill-b-name">奥行き（y）方向のずれ（mm）</span>
+                <input id="ops-drill-b" type="text" inputmode="text" autocomplete="off" enterkeyhint="done" value="0" placeholder="0" aria-describedby="ops-drill-error"></label>
+              <button class="link" id="ops-add-drill" type="button">穴をあける</button>
+            </div>
+            <p class="fine">穴は外寸の中心を通ります。0・0 で真ん中です。</p>
+            <p class="notice" id="ops-drill-error" role="alert" hidden></p>
+          </div>
         </div>
       </section>
       <section class="ops-box" id="ops-list-box" aria-labelledby="ops-list-title" hidden>

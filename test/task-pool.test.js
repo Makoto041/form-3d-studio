@@ -188,6 +188,28 @@ test('unref: 空いているプールはプロセスの終了を妨げず、実�
   assert.deepEqual(JSON.parse(running.stdout), { ok: true, value: 'done' });
 });
 
+test('親が close() せずに正常に終わったら、待機中の子も終了する（多数を同時に動かしても、終了の途中で止まった子が残らない）', async () => {
+  // 親を同時に 12 体起動し、それぞれ製品のプールで 1 件動かして close せずに終わらせる。子は IPC の切断で終了するはず。
+  // 負荷のある状態では、子の process.exit() が終了処理の途中で止まり（見張りの thread も終わったあと）、親のいない子が残ることがあった（Node 24 で 60 回中 23 回）。
+  const runs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
+    const parent = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, 'idle-exit-kids'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, NODE_OPTIONS: '' } });
+    let buf = '';
+    parent.stdout.on('data', (d) => { buf += d; });
+    parent.once('close', (status) => resolve({ status, buf }));
+  })));
+  const kids = [];
+  for (const { status, buf } of runs) {
+    assert.equal(status, 0);
+    const parsed = JSON.parse(buf.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.kids.length, 1);
+    kids.push(...parsed.kids);
+  }
+  const left = await waitGone(kids, 8000);
+  for (const pid of left) { try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ } }
+  assert.deepEqual(left, []);
+});
+
 test('ヒープ上限の判定（純粋な関数）: old + 64MB 以下のときだけ「効いている」', () => {
   const ok = (limitMb, old = 256) => heapLimitEffective({ maxOldGenerationSizeMb: old, limitBytes: limitMb * MB });
   assert.equal(ok(304), true); // 実測の通常の値（old 256 + young の分 48）

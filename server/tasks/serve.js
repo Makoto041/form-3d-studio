@@ -5,11 +5,15 @@ import { getHeapStatistics } from 'node:v8';
 import { Worker } from 'node:worker_threads';
 
 const WATCHDOG = new URL('./watchdog.js', import.meta.url);
+// 子の終了は自分への SIGKILL で行う（process.exit は使わない）。process.exit() は終了処理（見張りの thread の停止など）の途中で
+// 止まることがあり、負荷のある状態では親のいない子が残った（実測: 親が close せずに終わる場面で、Node 24.22 で 60 回中 2 回。
+// 止まった子は IPC も見張りも無く、自分では終われない）。子には書き出すもの（ファイル・標準出力）が無いので、終了処理を省いても失うものは無い。
+const die = () => process.kill(process.pid, 'SIGKILL');
 
 export function serveTasks(lookup) {
   if (typeof process.send !== 'function') throw new Error('child_process.fork の子としてだけ起動できます。');
   // 親が落ちる・close するなど IPC が切れたら終了する（子を残さない）。
-  process.on('disconnect', () => process.exit(0));
+  process.on('disconnect', die);
   process.on('message', (msg) => {
     const id = msg?.id;
     try {
@@ -28,7 +32,7 @@ export function serveTasks(lookup) {
   // 見張りの thread は別の isolate なので、この子の heap_size_limit は変わらない。unref なので子の終了は妨げない。
   const watchdog = new Worker(WATCHDOG, { workerData: { ppid: process.ppid } });
   watchdog.unref();
-  watchdog.on('error', () => process.exit(1));
+  watchdog.on('error', die);
   watchdog.once('online', () => {
     // 親はこの heap_size_limit で、ヒープ上限が効いているかを確かめてから件を送る。
     process.send({ ready: true, heapLimit: getHeapStatistics().heap_size_limit });

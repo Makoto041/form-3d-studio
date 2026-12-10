@@ -50,6 +50,10 @@ tailscale serve status
 ```
 
 - **`tailscale funnel` は使わない**（Funnel はインターネットへ公開する機能）。
+- **`docker run -p 8787:8787` のようにポートを直接公開しない**。イメージの中では全インターフェース（`FORM_HOST=0.0.0.0`）で待ち受けており、ホスト側の割り当てを `127.0.0.1:8787:8787`（`compose.yaml` の指定）に限ることで外から届かなくしている。Docker のポート公開は、ホストのファイアウォール（ufw など）を通らずに届くことがある。
+- **`FORM_ALLOWED_HOSTS=*` にしない**（Host の検査が無効になる）。Host と Origin の検査は、ブラウザ経由の攻撃を防ぐためのもので、認証ではない。
+- **tailnet に入れる端末を本人のものに限る**（ACL で絞る。machine sharing で他人に共有しない）。サーバーに届いた人は、全作品の閲覧・削除と、実 API を有効にしていれば予算の上限までの利用ができる。
+- このリポジトリのコードは公開されている。API の形は誰でも読めるので、「場所を知られていないこと」を保護として当てにしない。
 - Serve 経由のホスト名を許可リストに足す。`.env` に `FORM_ALLOWED_HOSTS=<マシン名>.<tailnet>.ts.net` を設定して再起動する。
   設定しないと「このホスト名でのアクセスは許可されていません」(421) になる。
 - iPhone 側は Tailscale アプリで同じ tailnet に接続し、Safari で上の URL を開いて「ホーム画面に追加」。
@@ -117,7 +121,7 @@ curl http://127.0.0.1:8787/api/health    # provider.name が anthropic、budget 
 ### 5.1 仕組み
 
 ```
-GitHub（非公開リポジトリ）──push / PR──▶ Vercel がビルド: npm run build:static（依存のインストールなし）
+GitHub ──push / PR──▶ Vercel がビルド: npm run build:static（依存のインストールなし）
                                             └─▶ dist/site/ = web/ + shared/ + sw.js（静的ファイルだけ）
 iPhone の Safari ──Vercel ログイン──▶ PR ごとのプレビュー URL ──▶ ブラウザの中で モック解釈・メッシュ生成・保存・STL/GLB/3MF 出力
 ```
@@ -210,6 +214,16 @@ main へのマージのたびに本番が更新されないよう、既定では
 本番ドメインには最初のデプロイが残り、更新されない。確認には PR（ブランチ）の URL を使う。
 「main の最新をいつも同じ URL で開きたい（作品も同じ場所に残したい）」場合は、All Deployments の保護を確かめたうえで、
 `vercel.json` の `git.deploymentEnabled` を消す（別の PR で行う。`test/static-site.test.js` の期待値も合わせて変える）。
+
+### 5.4.1 リポジトリを公開した後の注意
+
+5.4 の「非公開リポジトリ」の行は、公開した後は当てにできない。公開後は次を確かめる（どれも Vercel の画面での本人の操作。実環境では未検証）。
+
+- **フォークからの PR**: `vercel.json` と `scripts/vercel-ignore.js` は PR 側のコミットのものが使われるので、フォークの PR はビルドを止める仕組み（`FORM_PREVIEW_PROTECTED`）を書き換えられる。Settings → Git の **Git Fork Protection** を有効のままにし、フォークの PR のデプロイを承認しない。
+- **Deployment Protection**: Vercel Authentication を **All Deployments** にする。Shareable Links と Protection Bypass を作らない。リポジトリの公開・非公開とは別の設定で、公開しても自動では変わらない。
+- **確認**: ログアウトしたブラウザで、本番ドメインと既存のプレビュー URL がログイン画面になる（またはデプロイが存在しない）こと。
+- **環境変数**: `FORM_PREVIEW_PROTECTED` 以外を入れない（秘密を置かない）。配信物はサーバーも鍵も含まない。
+- PR に付く Vercel のコメント（プレビューの URL）と GitHub Actions のログは、公開後は誰でも読める。
 
 ### 5.5 未検証（完了扱いにしない）
 

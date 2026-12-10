@@ -31,6 +31,26 @@ if (scenario === 'idle-exit') {
   const oom = await code(pool.run('alloc', null));
   out({ limit, oom });
   await pool.close();
+} else if (scenario === 'orphan') {
+  // 子を 1 体起動して親の pid を知らせ、そのまま生き続ける（試験が親を SIGKILL して、子が残らないかを見る）。
+  // 3 つ目の引数が 'spin' なら、子は無限ループの最中。
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, timeoutMs: 600000 });
+  await pool.run('echo', 1);
+  if (process.argv[3] === 'spin') { pool.run('spin', null).catch(() => {}); await new Promise((r) => setTimeout(r, 300)); }
+  out({ pid: process.pid });
+  // 3 つ目の引数が 'spin' のあとの 4 つ目が 'throw' なら、親は未捕捉の例外で落ちる。
+  if (process.argv[4] === 'throw') setTimeout(() => { throw new Error('boom'); }, 20);
+  else setInterval(() => {}, 1 << 30);
+} else if (scenario === 'badexec') {
+  // 子を起動できない（存在しない execPath）。未捕捉の例外を出さず task_crashed になり、close() が戻るはず。
+  let uncaught = null;
+  process.on('uncaughtException', (e) => { uncaught = e.code ?? e.name; });
+  process.execPath = '/nonexistent/node';
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, timeoutMs: 5000 });
+  const result = await code(pool.run('echo', 1));
+  await pool.close();
+  await new Promise((r) => setTimeout(r, 100));
+  out({ result, uncaught });
 } else {
   throw new Error('unknown scenario');
 }

@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createTaskPool, createTaskPoolForTest, heapLimitEffective } from '../server/tasks/pool.js';
 import { findTask, taskNames } from '../shared/tasks.js';
 import { loadConfig } from '../server/config.js';
@@ -311,7 +312,16 @@ test('子の環境変数は空: 親の NODE_OPTIONS も、秘密を含みうる�
   } finally { delete process.env.FORM_TEST_SECRET; }
 });
 
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// 動いているプロセスか。終了済みで回収待ち（ゾンビ）のものは「止まった」と数える: 親が先に終わった子は PID 1 に引き取られ、
+// PID 1 が回収しないコンテナではゾンビのまま残る（kill(pid, 0) は成功する）。Linux では /proc の状態（Z・X）で見分ける。
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch { return false; }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+    return state !== 'Z' && state !== 'X';
+  } catch { return true; } // /proc が無い OS・読めないときは、kill の結果に従う
+};
 const childrenOf = (pid) => spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).map(Number);
 const waitGone = async (pids, ms = 5000) => {
   const end = Date.now() + ms;

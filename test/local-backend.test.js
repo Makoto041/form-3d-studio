@@ -475,3 +475,42 @@ test('プレビュー版: 参考画像は検査するが解析しない。サー
     assert.deepEqual(readImage(image), serverSide);
   } finally { await app.close(); }
 });
+
+/** コールバックが同期で throw すると、そのロックを二度と解放しない偽の locks（Node 24 の navigator.locks の実測の挙動）。 */
+function stickyOnSyncThrowLocks() {
+  let chain = Promise.resolve();
+  return {
+    request(_name, fn) {
+      const run = chain.then(() => {
+        let result;
+        try {
+          result = fn();
+        } catch (error) {
+          chain = new Promise(() => {}); // 解放されない: 以後の request は永久に待つ
+          return Promise.reject(error);
+        }
+        return result;
+      });
+      chain = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
+test('プレビュー版: 更新が失敗（not_found・保存領域の失敗）しても、ロックを持ったままにしない（同期の throw を locks に渡さない）', async () => {
+  const withTimeout = (promise, label) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`待ち続けています: ${label}`)), 2000))]);
+  const storage = fakeStorage();
+  const backend = createLocalBackend({ storage, locks: stickyOnSyncThrowLocks() });
+  const spec = defaultSpec('planter');
+  const a = (await withTimeout(backend.createWork(version(spec)), 'createWork')).work;
+  await assert.rejects(withTimeout(backend.deleteWork('00000000-0000-4000-8000-000000000000'), 'deleteWork（無い作品）'), (error) => error.code === 'not_found');
+  await assert.rejects(withTimeout(backend.addVersion('00000000-0000-4000-8000-000000000000', version(spec)), 'addVersion（無い作品）'), (error) => error.code === 'not_found');
+  // 失敗の後も、同じ名前のロックを取る更新が進む。
+  const a2 = (await withTimeout(backend.addVersion(a.id, version({ ...spec, name: '2 版目' })), 'addVersion')).work;
+  assert.equal(a2.versions.length, 2);
+  // 保存領域がいっぱい（同期の throw）でも同じ。
+  const full = createLocalBackend({ storage: fakeStorage({ quota: 10 }), locks: stickyOnSyncThrowLocks() });
+  await assert.rejects(withTimeout(full.createWork(version(spec)), 'createWork（容量超過）'), (error) => error.code === 'storage_full');
+  await assert.rejects(withTimeout(full.createWork(version(spec)), 'createWork（容量超過の後）'), (error) => error.code === 'storage_full');
+  await withTimeout(backend.deleteWork(a.id), 'deleteWork');
+});

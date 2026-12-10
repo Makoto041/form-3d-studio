@@ -69,7 +69,7 @@ const DETAIL_LABELS = Object.freeze({
   throughHoles: { label: '貫通した穴', unit: '個' },
   filledHoles: { label: '塞いだ穴', unit: '個' },
   addedFaces: { label: '足した面', unit: '個' },
-  contactAfter: { label: '接地する面積', unit: 'mm²' },
+  contactAfter: { label: '平坦化した時点の接地面積', unit: 'mm²' }, // 平坦化の後の穴あけで減りうるので「いま」の面積ではない
 });
 const SKIPPED_KEYS = ['skippedLong', 'skippedTangled', 'skippedShape', 'skippedNested', 'skippedThin'];
 const FIX_KEYS = ['removedFaces', 'removedComponents', 'flippedFaces', 'filledHoles'];
@@ -202,19 +202,27 @@ export function issueRows(view) {
   const rows = view.issues.map((issue) => ({ level: issue.level, text: issue.text }));
   const have = new Set(view.issues.map((issue) => issue.id));
   for (const code of view.blocking) if (!have.has(code)) rows.push({ level: 'error', text: blockingText([code]) });
+  // 別の画面での変更などで、平坦化のあとに向きが入っていると、平らにした面は底ではない
+  const operations = view.operations ?? [];
+  const flatAt = operations.findIndex((op) => op.op === 'flatten');
+  if (flatAt !== -1 && operations.slice(flatAt + 1).some((op) => op.op === 'orient')) rows.push({ level: 'warn', text: FLATTEN_MOVED_TEXT });
   return rows;
 }
 
 /** 穴あけの軸ごとの、ずれ 2 つの向き（shared/mesh/solid.js の drillHole と同じ: 軸 k の (k+1)%3, (k+2)%3）。 */
 export const DRILL_OFFSET_AXES = Object.freeze({ x: ['y', 'z'], y: ['z', 'x'], z: ['x', 'y'] });
+const offsetName = (axis) => `${AXIS_LABEL[axis]}方向のずれ`;
 const drillWhere = (op) => `中心からのずれ ${DRILL_OFFSET_AXES[op.axis][0]} ${trim(op.at[0], 1)} mm・${DRILL_OFFSET_AXES[op.axis][1]} ${trim(op.at[1], 1)} mm`;
+
+/** 体積・面積は整数（小さいときは有効 3 桁）に丸めて出す。個数などはそのまま。 */
+const detailNumber = (d) => (d.unit === 'mm³' || d.unit === 'mm²' ? (d.value >= 100 ? String(Math.round(d.value)) : String(Number(d.value.toPrecision(3)))) : trim(d.value, 2));
 
 export function operationLabel(op) {
   if (op.op === 'orient') return `向き: ${op.up} を上にする`;
   if (op.op === 'scale') return `大きさ: ${AXIS_LABEL[op.axis]}を ${op.to} mm に`;
   if (op.op === 'stretch') return `伸縮: ${op.factors.join(' × ')} 倍`;
-  if (op.op === 'repair') return `修復（${op.steps.join('・')}）`;
-  if (op.op === 'flatten') return `底面を ${op.depth} mm 平らにする`;
+  if (op.op === 'repair') return `修復（${op.steps.length} 手順）`; // 手順の名前は行の下に出す（内部の名前は出さない）
+  if (op.op === 'flatten') return `底面を ${op.depth} mm 切り落とす`;
   return `穴あけ: ${op.axis} 向き・直径 ${op.diameter} mm`;
 }
 
@@ -230,7 +238,8 @@ export function operationRows(view) {
       label: operationLabel(op),
       before: before ? sizedDimensions(step.before) : unitlessDimensions(step.before),
       after: sized ? sizedDimensions(step.after) : unitlessDimensions(step.after),
-      details: [...(op.op === 'drill' ? [drillWhere(op)] : []), ...step.details.map((d) => `${d.label} ${trim(d.value, 2)} ${d.unit}`), ...step.notes],
+      details: [...(op.op === 'repair' ? [op.steps.map((step) => REPAIR_LABEL[step]).join('・')] : []), ...(op.op === 'drill' ? [drillWhere(op)] : []), ...step.details.map((d) => `${d.label} ${detailNumber(d)} ${d.unit}`), ...step.notes],
+      same: step.before.every((n, k) => trim(n, 2) === trim(step.after[k], 2)) && before === sized, // 寸法が変わらない行は、前後を 1 行にまとめる
     };
   });
 }
@@ -251,10 +260,15 @@ export function withScale(operations, { axis, to }) {
   return { ok: true, operations: [...clone(operations), { op: 'scale', axis, to: Math.round(to * 10) / 10 }] };
 }
 
-/** 向きの操作を末尾に足した一覧。 */
+export const ORIENT_AFTER_FLATTEN = '底面を平らにしたあとで向きを変えることはできません（平らにした面が底でなくなるため）。';
+export const FLATTEN_MOVED_TEXT = '平らにした面が底にありません（平坦化のあとで向きが変わっています）。';
+
+/** 向きの操作を末尾に足した一覧。平坦化のあとには足せない（画面側の規則。shared の規則より厳しい）。 */
 export function withOrient(operations, up) {
   if (!UPS.includes(up)) return reject('上にする向きが不正です。');
   if (operations.length >= OPERATIONS_MAX) return reject(`操作は ${OPERATIONS_MAX} 件までです。`);
+  // 画面だけ、サーバーより厳しい: 平坦化のあとで向きを変えると、平らにした面が底でなくなる（サーバーは許す）
+  if (operations.some((op) => op.op === 'flatten')) return reject(ORIENT_AFTER_FLATTEN);
   return { ok: true, operations: [...clone(operations), { op: 'orient', up }] };
 }
 
@@ -303,7 +317,12 @@ const PROBES = {
 /** いまの一覧に、この種類の操作を足せない理由（足せるなら null）。入力の値ではなく、件数と順序の規則だけ。 */
 export function addBlockedReason(operations, kind) {
   const probe = PROBES[kind]?.(operations);
-  return probe && !probe.ok ? probe.message : null;
+  if (!probe || probe.ok) return null;
+  // 取り消せば足せるときだけ、その案内を添える（実際にできる手順だけを言う）
+  for (let drop = 1; drop <= operations.length; drop++) {
+    if (PROBES[kind](operations.slice(0, operations.length - drop)).ok) return `${probe.message}${drop === 1 ? '最後の操作を取り消すと足せます。' : '後ろの操作から順に取り消すと足せます。'}`;
+  }
+  return probe.message;
 }
 
 /** 最後の操作を外した一覧（一覧の先頭部分）。途中の操作だけを外すことはしない。 */
@@ -357,13 +376,26 @@ export const GUARANTEE_TEXT = '検査は印刷できることを保証しませ�
 export const REJECTED_TEXT = 'この操作は適用できませんでした。一覧は変わっていません。';
 export const NOOP_ORIENT_TEXT = '+z は、いまの向きのままです。変わらない操作は足しません。別の向きを選んでください。';
 export const EMPTY_TEXT = '操作はありません（元の形のままです）。';
+export const flattenConfirmText = (height, depth) => `高さ ${trim(height, 1)} mm のうち ${trim(depth, 1)} mm を切り落とします。`;
 export const resetConfirmText = (count) => `${count} 件の操作を消して元の形に戻します。この操作は取り消せません。`;
 
 export const TASK_TEXT = Object.freeze({
   task_busy: 'いま混み合っています。少し待ってからもう一度試してください。',
-  task_timeout: '時間内に終わりませんでした。形が大きすぎる可能性があります。',
-  task_out_of_memory: 'この形は大きすぎて処理できませんでした。',
+  task_timeout: '時間内に終わりませんでした。少し待ってからもう一度試すか、操作を減らしてください。',
+  task_out_of_memory: 'この形は大きすぎて処理できませんでした。操作を減らすか、取り消してください。', // 再試行は勧めない（同じ操作は同じ結果になる）
   task_unlimited: 'このサーバーでは加工を実行できません。',
+});
+
+/**
+ * 区分ごとの、サーバー（shared/mesh/solid.js）の文に含まれる決まった言い回し。test/mesh-ops-view.test.js が、実際の文・ソースの文と照らして、文が変われば落ちるようにしている。
+ * 「形が残らない」は「当たらない」と別の区分（穴が形より大きい・全部切り落とす、は位置の問題ではない）。
+ */
+export const REJECTION_PHRASES = Object.freeze({
+  not_closed: ['閉じた立体にしか使えません'],
+  vanished: ['形が残りませんでした'],
+  no_effect: ['当たっていません', '体積がほぼ 0'],
+  too_deep: ['大きすぎます'],
+  not_solid: ['立体として成立しない', 'の結果を確かめると'],
 });
 
 /**
@@ -373,15 +405,13 @@ export const TASK_TEXT = Object.freeze({
  */
 export function rejectionKind(message) {
   const text = typeof message === 'string' ? message : '';
-  if (text.includes('閉じた立体にしか使えません')) return 'not_closed';
-  if (text.includes('当たっていません') || text.includes('形が残りませんでした') || text.includes('体積がほぼ 0')) return 'no_effect';
-  if (text.includes('大きすぎます')) return 'too_deep';
-  if (text.includes('立体として成立しない') || text.includes('の結果を確かめると')) return 'not_solid';
+  for (const [kind, phrases] of Object.entries(REJECTION_PHRASES)) if (phrases.some((phrase) => text.includes(phrase))) return kind;
   return null;
 }
 
 const REJECT_TEXT = Object.freeze({
-  not_closed: { all: 'この形は閉じていないため、平坦化・穴あけはできません。先に「修復」を足してください。' },
+  not_closed: { all: 'この形は閉じていないため、平坦化・穴あけはできません。操作を取り消してから、先に修復を足してください。' },
+  vanished: { drill: '穴が形より大きく、形が残りません。直径を小さくしてください。', flatten: '形が残りません。深さを小さくしてください。', all: 'この操作では形が残りません。値を見直してください。' },
   no_effect: { drill: 'この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。', flatten: '平坦化で削れる部分がありません。深さを見直してください。', all: 'この操作では形が変わりません。値を見直してください。' },
   too_deep: { all: '切り落とす深さが、形の高さに対して大きすぎます。深さを小さくしてください。' },
   not_solid: { all: 'この操作の結果が立体として成り立たないため、適用しませんでした。位置や大きさを少し変えてください。' },
@@ -403,7 +433,7 @@ export function failureState(error, adding = null) {
     return { state: 'rejected', text: text ? `${text} ${UNCHANGED}` : REJECTED_TEXT, ...(kind ? { kind } : {}) };
   }
   if (code === 'task_unlimited') return { state: 'rejected', text: TASK_TEXT.task_unlimited, retry: false, task: true };
-  if (Object.hasOwn(TASK_TEXT, code)) return { state: 'checking', text: TASK_TEXT[code], task: true };
+  if (Object.hasOwn(TASK_TEXT, code)) return { state: 'checking', text: TASK_TEXT[code], task: true, ...(code === 'task_out_of_memory' ? { noRetry: true } : {}) };
   if (code === 'offline' || code === 'timeout') return { state: 'checking', text: code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : 'サーバーに接続できませんでした。' };
   if (code === 'not_found') return { state: 'unavailable', text: 'この形はサーバーに見つかりません。', retry: false };
   if (code === 'invalid_preview' || code === 'preview_too_large') return { state: 'stale', text: `${STALE_TEXT}。` };
@@ -491,15 +521,21 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-line').replaceChildren(...line);
     $('ops-result').replaceChildren(...result);
     $('ops-result').hidden = result.length === 0;
+    // 足す欄が一覧の後ろにあるとき（大きさ指定済み）は、結果・理由の文を足す欄の上にも複写する（読み上げは上の 1 か所だけ）。連続して足す・断られた直しが、理由と同時に見える
+    const near = Boolean(view?.sized) && state !== 'unavailable' && state !== 'loading';
+    $('ops-result-near').replaceChildren(...(near ? result.map((node) => node.cloneNode(true)) : []));
+    $('ops-result-near').hidden = !(near && result.length);
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
     $('ops-save').textContent = showSave ? blockedText(sizing) : '';
-    if (result.length || state === 'applying' || state === 'checking' || state === 'unavailable') $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
+    const keepForm = !$('ops-result-near').hidden;
+    if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
     $('ops-retry').hidden = pending || !((state === 'checking' || state === 'unavailable') && failure?.retry);
     setBusy($('close-ops'), state === 'applying'); // 本文を出さない状態（開けません）でも必ず戻す。残すと、タップでは閉じられなくなる
     const showBody = Boolean(view) && state !== 'unavailable' && state !== 'loading';
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
     if (showBody) renderBody(view);
+    if (keepForm) $('ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
   }
@@ -510,7 +546,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-list').hidden = rows.length === 0;
     $('ops-list').replaceChildren(...rows.map((row) => el('li', {},
       el('b', {}, row.label),
-      el('span', { class: 'ops-dims' }, el('span', {}, `前 ${row.before}`), el('span', {}, `後 ${row.after}`)),
+      el('span', { class: 'ops-dims' }, ...(row.same ? [el('span', {}, `寸法は変わりません: ${row.after}`)] : [el('span', {}, `前 ${row.before}`), el('span', {}, `後 ${row.after}`)])),
       ...row.details.map((line) => el('span', { class: 'fine' }, line)))));
     $('ops-undo-box').hidden = rows.length === 0; // 操作が無ければ、取り消しの欄ごと隠す
     // 大きさ未指定のときは「操作を足す」を状態の行のすぐ下へ。指定済みなら一覧・取り消しの後ろへ（DOM の順＝見える順）
@@ -551,6 +587,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       form.querySelector('.ops-fields').hidden = reason !== null;
     }
     for (const id of ['ops-add-scale', 'ops-add-orient', 'ops-add-repair', 'ops-add-flatten', 'ops-add-drill']) setBusy($(id), locked);
+    $('ops-flatten-note').textContent = `いちばん低い所から、指定の深さを水平に切り落とします（いまの高さ ${trim(view.dimensions[2], 1)} mm）。`;
     const hint = view.repair;
     const names = (steps) => steps.map((step) => REPAIR_LABEL[step]).join('・');
     const lines = [hint.needed.length ? `この形への提案: ${names(hint.needed)}` : 'この形に、必ず直す所は見つかっていません。', ...(hint.optional.length ? [`場合によって: ${names(hint.optional)}`] : []), ...hint.notes];
@@ -629,7 +666,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // 通信が切れた後の確認: 送った一覧と同じなら適用されていた
         note = applied
           ? { text: `${expected.reason ? `${expected.reason} ` : ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
-          : { text: `${expected.reason ? `${expected.reason} ` : ''}${expected.label}は適用されていませんでした。もう一度試せます。`, kind: 'warn' };
+          : { text: `${expected.reason ? `${expected.reason} ` : ''}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
       } else {
         note = result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
       }
@@ -693,7 +730,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (next2.state === 'checking') {
         // 届いたかどうか分からない。次の操作の前に、GET して実際の状態を確かめる
         failure = { text: next2.text, retry: true };
-        expectedAfter = { operations: next, label, reason: next2.task ? next2.text : null };
+        expectedAfter = { operations: next, label, reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
         state = 'checking';
         load();
         return;
@@ -746,13 +783,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     apply(built.operations, DONE.repair, 'repair');
   }
 
-  function addFlatten() {
+  async function addFlatten() {
     if (busy() || !confirmed) return;
     clearErrors();
     const entry = readMmEntry($('ops-depth').value, { name: '深さ', ...FLATTEN_RANGE });
     if (!entry.ok) { showError(entry.message, 'flatten'); $('ops-depth').focus({ preventScroll: true }); return; }
-    const built = withFlatten(confirmed.operations, entry.value);
+    let built = withFlatten(confirmed.operations, entry.value);
     if (!built.ok) { showError(built.message, 'flatten'); return; }
+    // 高さの半分を超えて切り落とすときは、送る前に確認する（高さはサーバーの検査結果の寸法）
+    const height = confirmed.dimensions[2];
+    if (entry.value > height / 2) {
+      const ok = await confirm(flattenConfirmText(height, entry.value), '切り落とす');
+      if (!ok || !open) return;
+      if (busy() || !confirmed) return;
+      built = withFlatten(confirmed.operations, entry.value);
+      if (!built.ok) { showError(built.message, 'flatten'); return; }
+    }
     apply(built.operations, DONE.flatten, 'flatten');
   }
 
@@ -762,13 +808,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const axis = $('ops-drill-axis').value;
     const [nameA, nameB] = DRILL_OFFSET_AXES[axis] ?? ['', ''];
     const fields = [
-      [$('ops-drill-a'), { name: `ずれ（${nameA}）`, ...DRILL_OFFSET }],
-      [$('ops-drill-b'), { name: `ずれ（${nameB}）`, ...DRILL_OFFSET }],
-      [$('ops-drill-d'), { name: '直径', ...DRILL_DIAMETER }],
+      [$('ops-drill-a'), { name: offsetName(nameA), ...DRILL_OFFSET }, true],
+      [$('ops-drill-b'), { name: offsetName(nameB), ...DRILL_OFFSET }, true],
+      [$('ops-drill-d'), { name: '直径', ...DRILL_DIAMETER }, false],
     ];
     const values = [];
-    for (const [input, spec] of fields) {
-      const entry = readMmEntry(input.value, spec);
+    for (const [input, spec, zeroIfEmpty] of fields) {
+      const entry = readMmEntry(zeroIfEmpty && input.value.trim() === '' ? '0' : input.value, spec); // ずれの空欄は 0（真ん中）
       if (!entry.ok) { showError(entry.message, 'drill'); input.focus({ preventScroll: true }); return; }
       values.push(entry.value);
     }
@@ -779,8 +825,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   function renderDrillAxes() {
     const [a, b] = DRILL_OFFSET_AXES[$('ops-drill-axis').value] ?? ['', ''];
-    $('ops-drill-a-name').textContent = `中心からのずれ ${a}（mm）`;
-    $('ops-drill-b-name').textContent = `中心からのずれ ${b}（mm）`;
+    $('ops-drill-a-name').textContent = `${offsetName(a)}（mm）`;
+    $('ops-drill-b-name').textContent = `${offsetName(b)}（mm）`;
   }
 
   function undo(build, kind) {

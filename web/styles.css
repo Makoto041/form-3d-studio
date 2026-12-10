@@ -685,7 +685,10 @@ dialog.sheet {
 .ops-head .badge { margin-right: 0; }
 .ops-head .link { font-size: 13px; }
 .ops-body { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 12px var(--pad-r) calc(28px + env(safe-area-inset-bottom)) var(--pad-l); }
-.ops-status p { margin: 0 0 4px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.ops-status p, .ops-result-near { margin: 0 0 4px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.ops-result-near { margin-bottom: 8px; }
+.ops-result-near .badge { margin-right: .6em; }
+.ops-result-near[hidden] { display: none; }
 .ops-status .ops-line { min-height: 24px; font-size: 15px; }
 .ops-status .ops-line:empty { display: none; }
 .ops-status .ops-save { margin-top: 2px; }
@@ -892,3 +895,7 @@ dialog.prompt {
   @keyframes rise { from { transform: translateY(28px); opacity: 0; } }
   @keyframes fade { from { opacity: 0; } }
 }
+/* 大きさの行（320 幅）: 欄の幅を中身に合わせ、ラベル「大きさ（5〜1000 mm）」を折り返さない（最初の画面に「大きさを合わせる」を収めるため） */
+.ops-form[data-kind="scale"] .ops-field { flex: 1 1 112px; }
+.ops-form[data-kind="scale"] .ops-field:nth-child(2) { flex: 1.4 1 136px; }
+.ops-form[data-kind="scale"] .ops-field > span { white-space: nowrap; }

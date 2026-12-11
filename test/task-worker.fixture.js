@@ -1,5 +1,4 @@
-// 試験専用のワーカー入口。製品の一覧（shared/tasks.js）には入れない危険なタスクを持つ。
-import { parentPort } from 'node:worker_threads';
+// 試験専用の子プロセスの入口。製品の一覧（shared/tasks.js）には入れない危険なタスクを持つ。
 import { getHeapStatistics } from 'node:v8';
 import { serveTasks } from '../server/tasks/serve.js';
 
@@ -12,10 +11,13 @@ const TASKS = {
     for (let i = 0; i <= n; i++) total += i;
     return total;
   },
+  env: () => Object.keys(process.env).sort(),
   heapLimit: () => getHeapStatistics().heap_size_limit,
   spin: () => { for (;;); },
   throws: (input) => { throw new Error(`secret ${JSON.stringify(input)}`); },
   exit: () => process.exit(3),
+  abort: () => process.abort(), // SIGABRT だが、ヒープ超過ではない（標準エラーに理由が出ない）
+  selfkill: () => process.kill(process.pid, 'SIGKILL'), // コンテナの OOM kill 相当
   alloc: () => {
     const keep = [];
     for (;;) keep.push(new Array(1e6).fill(Math.random()));
@@ -27,4 +29,4 @@ const TASKS = {
     return input.tag;
   },
 };
-serveTasks(parentPort, (name) => (Object.hasOwn(TASKS, name) ? TASKS[name] : null));
+serveTasks((name) => (Object.hasOwn(TASKS, name) ? TASKS[name] : null));

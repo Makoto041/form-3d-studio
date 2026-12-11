@@ -1,21 +1,22 @@
-// 別スレッドのタスクプール（server/tasks/）。危険なタスクは test/task-worker.fixture.js 側にだけある。
+// 子プロセス（child_process.fork）のタスクプール（server/tasks/）。危険なタスクは test/task-worker.fixture.js 側にだけある。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createTaskPool, createTaskPoolForTest, heapLimitEffective } from '../server/tasks/pool.js';
 import { findTask, taskNames } from '../shared/tasks.js';
 import { loadConfig } from '../server/config.js';
 import { AppError } from '../server/errors.js';
 
 const FIXTURE = new URL('./task-worker.fixture.js', import.meta.url);
+const MB = 1048576;
 const rejection = async (promise) => {
   try { await promise; } catch (error) { return error; }
   return assert.fail('拒否されるはずが成功した');
 };
 const PRODUCT_WORKER = new URL('../server/tasks/worker.js', import.meta.url);
 const CHILD = new URL('./task-child.fixture.js', import.meta.url);
-// 同じプロセス内の試験では、NODE_OPTIONS のヒープ指定の有無に左右されないよう、ヒープ上限の確認（task_unlimited）を外す。
-// 確認そのものは、子プロセスの試験（環境変数を明示）で行う。
+// 子プロセスは親の NODE_OPTIONS を引き継がないが、速さのため、ヒープ上限の確認（task_unlimited）は専用の試験だけで行う。
 const withPool = async (options, fn) => {
   const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, ...options });
   try { return await fn(pool); } finally { await pool.close(); }
@@ -30,7 +31,7 @@ test('固定の一覧: 名前の照合は一覧の中だけ', () => {
   for (const bad of ['constructor', '__proto__', 'toString', '../x.js', 'file:///etc/passwd', '', 5, null]) assert.equal(findTask(bad), null, String(bad));
 });
 
-test('正常: 製品の一覧のタスクが別スレッドで動く', async () => {
+test('正常: 製品の一覧のタスクが子プロセスで動く', async () => {
   await withPool({ size: 1, workerFile: PRODUCT_WORKER }, async (pool) => {
     const check = await pool.run('mesh.check', { mesh: cube() });
     assert.equal(check.watertight, true);
@@ -132,11 +133,11 @@ test('時間切れの影響は、同時に動いている別のタスクに及�
   });
 });
 
-test('TypedArray は transfer でき、構造化複製できない入力は task_bad_input', async () => {
+test('TypedArray は子プロセスへコピーで渡り（transfer を指定しても呼び出し側は空にならない）、複製できない入力は task_bad_input', async () => {
   await withPool({ size: 1 }, async (pool) => {
     const buf = new Float32Array(1000).buffer;
     assert.equal(await pool.run('bytes', { buf }, { transfer: [buf] }), 4000);
-    assert.equal(buf.byteLength, 0); // 転送されて呼び出し側では空になる
+    assert.equal(buf.byteLength, 4000); // worker_threads と違い、プロセス間では転送できないのでコピー。呼び出し側のバッファは残る
     assert.equal((await rejection(pool.run('echo', { fn() {} }))).code, 'task_bad_input');
     assert.equal(await pool.run('echo', 1), 1);
   });
@@ -187,36 +188,106 @@ test('unref: 空いているプールはプロセスの終了を妨げず、実�
   assert.deepEqual(JSON.parse(running.stdout), { ok: true, value: 'done' });
 });
 
-test('ヒープ上限の判定（純粋な関数）: 設定に従っているか、設定より厳しいときだけ「効いている」', () => {
-  const MB = 1048576;
-  const ok = (limitMb, probeMb, old = 256) => heapLimitEffective({ maxOldGenerationSizeMb: old, limitBytes: limitMb * MB, probeLimitBytes: probeMb * MB });
-  assert.equal(ok(304, 296), true); // 実測の通常の値（old 256 + young の分 48。確認用は old 248）
-  assert.equal(ok(256 + 64, 248 + 64), true); // young の分が指定の 2 倍まで（版の差の余裕）
-  assert.equal(ok(256 + 65, 248 + 65), false); // それを超える young（--max-semi-space-size の上書きなど）
-  assert.equal(ok(448, 440), false); // old は従っているが young が 192MB（実測: --max-semi-space-size=64）
-  // 親のヒープ指定による上書き: old を変えても変わらない（差が 0）。大きさによらず拒否する。
-  for (const overridden of [298, 348, 368, 400, 448, 8240]) assert.equal(ok(overridden, overridden), false, String(overridden));
-  // 設定より厳しい（ヒープ全体が old の設定以下）なら実行してよい。
-  assert.equal(ok(148, 148), true);
-  assert.equal(ok(256, 256), true);
-  assert.equal(ok(257, 257), false);
-  // 差が合わない・分からない値は拒否する。
-  assert.equal(ok(304, 272), false);
-  assert.equal(ok(304, 304.5), false);
-  for (const bad of [NaN, Infinity, 0, -1, undefined, null, '304']) {
-    assert.equal(heapLimitEffective({ maxOldGenerationSizeMb: 256, limitBytes: bad, probeLimitBytes: 296 * MB }), false, String(bad));
-    assert.equal(heapLimitEffective({ maxOldGenerationSizeMb: 256, limitBytes: 304 * MB, probeLimitBytes: bad }), false, String(bad));
+// 実行中の件の最中に親の IPC が切れても、子は自分への SIGKILL で終わる（送信の EPIPE が未捕捉の例外になって、通常の終了処理〔exit code 1〕に入らない）。
+test('実行中の件の最中に親が disconnect しても、子は SIGKILL で終わり、標準エラーに未捕捉の error を出さない', { timeout: 30000 }, async () => {
+  const worker = fork(FIXTURE.pathname, [], { serialization: 'advanced', env: {}, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  let stderr = '';
+  worker.stderr.on('data', (d) => { stderr += d; });
+  const timer = setTimeout(() => worker.kill('SIGKILL'), 20000);
+  try {
+    await new Promise((resolve, reject) => {
+      worker.on('message', (m) => { if (m?.ready) resolve(); });
+      worker.once('exit', () => reject(new Error('ready の前に終了した')));
+    });
+    const closed = new Promise((resolve) => worker.once('exit', (code, signal) => resolve({ code, signal })));
+    worker.send({ id: 1, task: 'slow', input: { ms: 300, tag: 'x' } });
+    await new Promise((r) => setTimeout(r, 50));
+    worker.disconnect();
+    const { code, signal } = await closed;
+    await new Promise((r) => setTimeout(r, 100)); // 標準エラーの残りを受ける
+    assert.equal(signal, 'SIGKILL', `code=${code} stderr=${stderr}`);
+    assert.doesNotMatch(stderr, /Unhandled|EPIPE|ERR_IPC/);
+    assert.equal(stderr, '');
+  } finally {
+    clearTimeout(timer);
+    worker.kill('SIGKILL');
   }
 });
 
-test('ヒープ上限: 効いていれば heap_size_limit は「old + young の分」で、超過は task_out_of_memory（数 GB を確保しない）', () => {
-  const r = child('heap-limit', '');
-  assert.equal(r.status, 0, r.stderr);
-  const { limit, oom } = JSON.parse(r.stdout);
-  const mb = limit.value / 1048576;
-  // young generation を明示しているので、合計は Node の版の既定値によらない（実測 Node 22・24: old + 48MB）。
-  assert.ok(mb >= 32 && mb <= 32 + 64, `heap_size_limit ${mb}MB`);
-  assert.equal(oom.code, 'task_out_of_memory');
+// 子の pid と /proc/<pid>/stat の starttime（22 番目）。PID の再利用で無関係のプロセスを殺さないための印（/proc が無ければ null）。
+const startTime = (pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null; // ')' の後ろの先頭が 3 番目の項目
+  } catch { return null; }
+};
+const tag = (pid) => ({ pid, start: startTime(pid) });
+// starttime が記録と一致するときだけ kill する（記録が無い・/proc が読めないときは従来どおり pid だけで kill）。
+const killTagged = ({ pid, start }) => {
+  if (start !== null) {
+    const now = startTime(pid);
+    if (now !== null && now !== start) return; // 別のプロセスに再利用された
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* 終了済み */ }
+};
+
+// 正常な終了で子が残らないことの確認。終了処理の途中で止まる元の現象は開発環境で稀に観測したもの（数字は docs/architecture.md の「子の寿命」）で、
+// レビュー環境（4 コア、Node 22.23・24.22）では process.exit に戻しても再現せず、このテストは確実な検出器ではない。検出できる回帰は上の disconnect のテスト。
+test('親が close() せずに正常に終わったら、待機中の子も終了する（多数を同時に動かしても子が残らない）', { timeout: 60000 }, async () => {
+  // 親を同時に 12 体起動し、それぞれ製品のプールで 1 件動かして close せずに終わらせる。子は IPC の切断で終了するはず。
+  const parents = [];
+  const kids = [];
+  try {
+    const runs = await Promise.all(Array.from({ length: 12 }, () => new Promise((resolve) => {
+      const parent = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', CHILD.pathname, 'idle-exit-kids'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, NODE_OPTIONS: '' } });
+      parents.push(parent);
+      const timer = setTimeout(() => parent.kill('SIGKILL'), 20000);
+      let buf = '';
+      parent.stdout.on('data', (d) => {
+        buf += d;
+        if (buf.includes('\n')) for (const pid of JSON.parse(buf.trim()).kids) kids.push(tag(pid)); // 親が終わる前に印を取る
+      });
+      parent.once('close', (status, signal) => { clearTimeout(timer); resolve({ status, signal, buf }); });
+    })));
+    for (const { status, signal, buf } of runs) {
+      assert.equal(status, 0, `signal=${signal}`);
+      const parsed = JSON.parse(buf.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.kids.length, 1);
+    }
+    assert.equal(kids.length, 12);
+    const left = await waitGone(kids.map((k) => k.pid), 8000);
+    for (const k of kids) if (left.includes(k.pid)) killTagged(k);
+    assert.deepEqual(left, []);
+  } finally {
+    for (const parent of parents) parent.kill('SIGKILL');
+    for (const k of kids) killTagged(k);
+  }
+});
+
+test('ヒープ上限の判定（純粋な関数）: old + 64MB 以下のときだけ「効いている」', () => {
+  const ok = (limitMb, old = 256) => heapLimitEffective({ maxOldGenerationSizeMb: old, limitBytes: limitMb * MB });
+  assert.equal(ok(304), true); // 実測の通常の値（old 256 + young の分 48）
+  assert.equal(ok(320), true); // 境界（old + 64）
+  assert.equal(ok(321), false);
+  assert.equal(ok(448), false); // young が大きい
+  for (const overridden of [368, 400, 8240]) assert.equal(ok(overridden), false, String(overridden));
+  assert.equal(ok(148), true); // 設定より厳しいのは安全
+  for (const bad of [NaN, Infinity, 0, -1, undefined, null, '304']) {
+    assert.equal(heapLimitEffective({ maxOldGenerationSizeMb: 256, limitBytes: bad }), false, String(bad));
+  }
+});
+
+test('ヒープ上限: 効いていれば heap_size_limit は「old + young の分」で、超過は task_out_of_memory（数 GB を確保しない）。親の NODE_OPTIONS があっても同じ', () => {
+  for (const nodeOptions of ['', '--max-old-space-size=8192', '--max-old-space-size=100 --max-semi-space-size=64']) {
+    const r = child('heap-limit', nodeOptions);
+    assert.equal(r.status, 0, r.stderr);
+    const { limit, oom } = JSON.parse(r.stdout);
+    const mb = limit.value / MB;
+    // 子の old は 32MB。young の分は semi-space の 3 倍（実測 Node 22・24: 48MB）。親の指定は効かない。
+    assert.ok(mb >= 32 && mb <= 32 + 64, `heap_size_limit ${mb}MB (NODE_OPTIONS: ${nodeOptions})`);
+    assert.equal(oom.code, 'task_out_of_memory', nodeOptions);
+  }
 });
 
 // 製品の createTaskPool（old は既定の 256MB）を、親のヒープ指定を変えた子プロセスで起動する。
@@ -225,40 +296,150 @@ const productHeap = (nodeOptions, execArgv = []) => {
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
 };
-const REFUSED = { ok: false, code: 'task_unlimited' };
 
-test('ヒープ上限: 親の指定が無ければ実行し、設定より大きい上書きは、中程度でも極端でも task_unlimited で拒否する（fail closed）', () => {
+test('ヒープ上限: 親に NODE_OPTIONS・起動引数の大きなヒープ指定があっても、製品のプールは実行できる（task_unlimited にならない）', () => {
   assert.equal(productHeap('').ok, true);
-  // 中程度の上書き（設定 256MB に対して 300・320・400）も、極端な上書き（8192）も通さない。
-  for (const mb of [300, 320, 400, 8192]) assert.deepEqual(productHeap(`--max-old-space-size=${mb}`), REFUSED, `NODE_OPTIONS ${mb}`);
+  for (const mb of [100, 250, 256, 300, 400, 8192]) assert.equal(productHeap(`--max-old-space-size=${mb}`).ok, true, `NODE_OPTIONS ${mb}`);
+  assert.equal(productHeap('', ['--max-old-space-size=8192']).ok, true);
+  assert.equal(productHeap('', ['--max-heap-size=400']).ok, true);
+  assert.equal(productHeap('', ['--max-semi-space-size=64']).ok, true);
 });
 
-test('ヒープ上限: 親の起動引数での上書き（old・合計・young）も同じく拒否する', () => {
-  assert.deepEqual(productHeap('', ['--max-old-space-size=400']), REFUSED);
-  assert.deepEqual(productHeap('', ['--max_old_space_size=400']), REFUSED);
-  assert.deepEqual(productHeap('', ['--max-heap-size=400']), REFUSED);
-  assert.deepEqual(productHeap('', ['--max-semi-space-size=64']), REFUSED);
-});
-
-test('ヒープ上限: 親の指定が設定より十分小さければ（ヒープ全体が設定以下）実行する。わずかに小さいだけの指定は、確かめられないので拒否する', () => {
-  assert.equal(productHeap('--max-old-space-size=100').ok, true);
-  assert.equal(productHeap('', ['--max-old-space-size=100']).ok, true);
-  assert.deepEqual(productHeap('--max-old-space-size=250'), REFUSED); // old 250 + young の分 > 256。安全だが、従っているとは確かめられない
-});
-
-test('ヒープ上限: 確認用のワーカーが応答しないときは、分からないまま実行せず task_unlimited で拒否する', async () => {
-  // 対象のワーカーは起動を知らせるが、確認用のワーカーだけが応答しない入口。確認の待ち時間（10 秒）のあとに拒否される。
-  const pool = createTaskPoolForTest({ size: 1, timeoutMs: 30000, maxOldGenerationSizeMb: 64, workerFile: new URL('./task-noprobe.fixture.js', import.meta.url) });
+test('ヒープ上限: 子が上限より大きい heap_size_limit を知らせたら、件を実行せず task_unlimited で拒否し、以後も拒否する（fail closed）', async () => {
+  const pool = createTaskPoolForTest({ size: 1, workerFile: new URL('./task-badlimit.fixture.js', import.meta.url) });
   try {
-    const error = await rejection(pool.run('echo', { value: 1 }));
-    assert.equal(error.code, 'task_unlimited'); // 'ran' が返れば、確かめずに実行したことになる
+    assert.equal((await rejection(pool.run('echo', 1))).code, 'task_unlimited');
+    assert.equal(pool.stats().workers, 0); // 拒否した子は捨てた
+    const before = new Set(childrenOf(process.pid));
+    assert.equal((await rejection(pool.run('echo', 2))).code, 'task_unlimited');
+    assert.equal(pool.stats().workers, 0);
+    assert.deepEqual(childrenOf(process.pid).filter((pid) => !before.has(pid)), []); // 2 件目では子を起動していない
   } finally { await pool.close(); }
 });
 
-test('試験用のワーカー差し替えは、製品のコードから import されない', async () => {
-  const { readFile } = await import('node:fs/promises');
-  for (const f of ['../server/app.js', '../server/config.js', '../server/index.js', '../server/tasks/worker.js', '../shared/tasks.js']) {
-    const src = await readFile(new URL(f, import.meta.url), 'utf8');
+test('ヒープ上限: 起動の知らせが来ないときは、実行せず task_unlimited で拒否し、次の割り当てでは新しい子で確かめ直して実行する', async () => {
+  const { rmSync } = await import('node:fs');
+  const mark = `/tmp/form-task-noready-${process.pid}`; // 子（task-noprobe.fixture.js）と同じ規則
+  rmSync(mark, { force: true });
+  const pool = createTaskPoolForTest({ size: 1, startTimeoutMs: 2000, workerFile: new URL('./task-noprobe.fixture.js', import.meta.url) });
+  try {
+    const first = await rejection(pool.run('echo', { value: 1 }));
+    assert.equal(first.code, 'task_unlimited');
+    assert.equal(pool.stats().workers, 0); // 固まった子は捨てた
+    assert.deepEqual(await pool.run('echo', { value: 2 }), { value: 2 }); // 確かめ直して通った
+  } finally { await pool.close(); rmSync(mark, { force: true }); }
+});
+
+test('子は ready の前に件を受け取らない（ready を遅らせる入口に、ready 後にだけ件が届く）', async () => {
+  const pool = createTaskPoolForTest({ size: 1, workerFile: new URL('./task-lateready.fixture.js', import.meta.url) });
+  try {
+    assert.equal(await pool.run('echo', 1), 'ok'); // 'early' なら、ready 前に送っている
+  } finally { await pool.close(); }
+});
+
+test('ヒープ超過で落ちた子は task_out_of_memory、それ以外の異常終了（終了コード）は task_crashed で、どちらもプールは続行できる', async () => {
+  await withPool({ size: 1, maxOldGenerationSizeMb: 32, timeoutMs: 20000 }, async (pool) => {
+    assert.equal((await rejection(pool.run('alloc', null))).code, 'task_out_of_memory');
+    assert.equal((await rejection(pool.run('exit', null))).code, 'task_crashed');
+    assert.equal(await pool.run('echo', 'ok'), 'ok');
+  });
+});
+
+test('OOM 判定の否定側: process.abort()・自分への SIGKILL は task_crashed（task_out_of_memory ではない）', async () => {
+  await withPool({ size: 1 }, async (pool) => {
+    assert.equal((await rejection(pool.run('abort', null))).code, 'task_crashed');
+    assert.equal((await rejection(pool.run('selfkill', null))).code, 'task_crashed');
+    assert.equal(await pool.run('echo', 'ok'), 'ok');
+  });
+});
+
+test('子を起動できない（存在しない execPath）ときも、未捕捉の例外を出さず task_crashed になり、close() が戻る', () => {
+  const r = child('badexec', '', 20000);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { result: { ok: false, code: 'task_crashed' }, uncaught: null });
+});
+
+test('子の環境変数は空: 親の NODE_OPTIONS も、秘密を含みうる環境変数も渡さない', async () => {
+  process.env.FORM_TEST_SECRET = 'hunter2';
+  process.env.NODE_OPTIONS ||= '--max-old-space-size=8192';
+  try {
+    await withPool({ size: 1 }, async (pool) => assert.deepEqual(await pool.run('env', null), []));
+  } finally { delete process.env.FORM_TEST_SECRET; }
+});
+
+// 動いているプロセスか。終了済みで回収待ち（ゾンビ）のものは「止まった」と数える: 親が先に終わった子は PID 1 に引き取られ、
+// PID 1 が回収しないコンテナではゾンビのまま残る（kill(pid, 0) は成功する）。Linux では /proc の状態（Z・X）で見分ける。
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch { return false; }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+    return state !== 'Z' && state !== 'X';
+  } catch { return true; } // /proc が無い OS・読めないときは、kill の結果に従う
+};
+const childrenOf = (pid) => spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).map(Number);
+const waitGone = async (pids, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end && pids.some(alive)) await new Promise((r) => setTimeout(r, 50));
+  return pids.filter(alive);
+};
+
+test('close(): 待ち行列・実行中（無限ループ中）の子まで、子プロセスを残さない', async () => {
+  const baseline = new Set(childrenOf(process.pid));
+  const pool = createTaskPoolForTest({ size: 2, timeoutMs: 20000, workerFile: FIXTURE, checkHeap: false });
+  const running = [rejection(pool.run('spin', null)), rejection(pool.run('spin', null)), rejection(pool.run('echo', 1))];
+  await new Promise((r) => setTimeout(r, 400));
+  const pids = childrenOf(process.pid).filter((pid) => !baseline.has(pid));
+  assert.equal(pids.length, 2);
+  await pool.close();
+  assert.deepEqual(await Promise.all(running.map(async (p) => (await p).code)), ['task_closed', 'task_closed', 'task_closed']);
+  assert.deepEqual(pids.filter(alive), []); // close() が戻った時点で子は終了している
+});
+
+// 親（task-child.fixture.js の orphan 場面）を起こし、親が close() を待たずに終わったあとに、子が消えるかを見る。
+const orphanCase = async (args, end) => {
+  const parent = spawn(process.execPath, [CHILD.pathname, 'orphan', ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let kids = [];
+  try {
+    const line = await new Promise((resolve, reject) => {
+      let buf = '';
+      parent.stdout.on('data', (d) => { buf += d; if (buf.includes('\n')) resolve(buf); });
+      parent.once('exit', () => reject(new Error('親が先に終了した')));
+    });
+    kids = childrenOf(JSON.parse(line).pid).map(tag);
+    assert.equal(kids.length, 1);
+    await end(parent);
+    assert.deepEqual(await waitGone(kids.map((k) => k.pid), 8000), []);
+  } finally {
+    parent.kill('SIGKILL');
+    for (const k of kids) killTagged(k);
+  }
+};
+const exited = (parent) => new Promise((resolve) => { if (parent.exitCode !== null || parent.signalCode !== null) resolve(); else parent.once('exit', resolve); });
+
+test('親が SIGKILL で落ちたら、IPC の切断で子も終了する（待機中の子）', async () => {
+  await orphanCase([], async (parent) => { parent.kill('SIGKILL'); await exited(parent); });
+});
+
+test('親が SIGKILL で落ちたら、無限ループ中の子も見張りで終了する', async () => {
+  await orphanCase(['spin'], async (parent) => { parent.kill('SIGKILL'); await exited(parent); });
+});
+
+test('親が未捕捉の例外で落ちたら、無限ループ中の子も見張りで終了する', async () => {
+  await orphanCase(['spin', 'throw'], async (parent) => { await exited(parent); });
+});
+
+test('試験用のワーカー差し替えは、製品のコードから import されない（server/ と shared/ の全ファイル）', async () => {
+  const { readFile, readdir } = await import('node:fs/promises');
+  const root = new URL('../', import.meta.url).pathname;
+  const files = [];
+  for (const dir of ['server', 'shared']) {
+    for (const f of await readdir(`${root}${dir}`, { recursive: true })) if (/\.(m?js|cjs|ts)$/.test(f)) files.push(`${dir}/${f}`);
+  }
+  assert.ok(files.length > 20 && files.includes('server/tasks/worker.js'), `${files.length} files`);
+  for (const f of files) {
+    if (f === 'server/tasks/pool.js') continue; // 定義の場所
+    const src = await readFile(`${root}${f}`, 'utf8');
     assert.ok(!/createTaskPoolForTest|workerFile/.test(src), f);
   }
 });

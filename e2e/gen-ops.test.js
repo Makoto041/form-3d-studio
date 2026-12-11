@@ -561,6 +561,8 @@ test('11. 320×568: 横スクロール 0・押せる要素は 44px 以上。入�
     for (const part of await page.locator('#gen-dock-status .part').all()) assert.equal(await part.evaluate((el) => el.getClientRects().length), 1, '未指定の文は、語の途中で折り返さない');
     await openPanel(page);
     await checkLayout(page, '11 panel（未指定）');
+    // パネルのせり上がり（rise、0.32 秒で 28px）が終わってから測る。途中で測ると、下にずれた位置で判定してしまう（結果が実行の時間取りで変わる）
+    await page.locator('#mesh-ops').evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
     const first = await page.evaluate(() => {
       const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
       const button = document.getElementById('ops-add-scale').getBoundingClientRect();

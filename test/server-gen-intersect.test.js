@@ -316,8 +316,12 @@ test('失敗経路: 検査器の例外は持っておかない。直ったら次
     assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.blocking, sized.data.asset.report.selfIntersection.reason], [false, ['self_intersection_unchecked'], { code: 'task_failed' }]);
     assert.ok(!JSON.stringify(sized.data).includes('boom'), '例外の文を返さない');
     assert.equal(app.jobs.intersections.size, 0, '例外の結果は検査の結果として持っておかない');
-    // 壊れている間は、使うたびに調べ直し、毎回止める
+    // preview（表示専用。画面が PUT の直後に自動で送る）では調べ直さず、同じ理由の invalid を返す
     let before = calls;
+    const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['self_intersection_unchecked']]);
+    assert.equal(calls, before, 'preview では調べ直さない');
+    // 壊れている間は、書き出しのたびに調べ直し、毎回止める
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422);
     assert.equal(calls, before + 1, '書き出しの前に調べ直す');
     before = calls;

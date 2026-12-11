@@ -2,7 +2,8 @@
 //   - 検査は子のタスク mesh.selfIntersections で行い、親で mergeSelfIntersection に合流させる。取り込み・操作の適用（PUT）・
 //     書き出しのどの経路でも、found / invalid は書き出せない（422 と blocking、preview の exportable: false）。
 //   - 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときも書き出さず、理由のコードと文を返す（fail closed）。
-//     行えなかった結果は持たず、次の要求で検査だけやり直す。親で検査器を走らせることはしない。
+//     行えなかった結果は持たず、利用者の操作に当たる要求（開き直す GET /assets/:id・PUT・書き出し）でだけ検査をやり直す。
+//     画面が自動で送る表示専用の preview ではやり直さず、同じ理由の invalid を返す（自動の再試行をしない）。親で検査器を走らせることはしない。
 //   - 計算量の上限での打ち切り（limited）かつ検出なしだけは書き出せ、「自己交差」は未検証に残る。
 //   - 検査の結果は形そのもの（詰めたメッシュの指紋）をキーに持つ。同じ形は検査し直さず、形が変われば検査し直す。
 // 失敗は実際の子で起こす（試験用の子の入口 task-selfint-faults.fixture.js と、件ごとの制限時間・待ち行列 0 の注入）。
@@ -171,13 +172,36 @@ test('子の経路: 検査器の invalid（面の数が検査の上限を超え�
   } finally { await app.close(); await pool.close(); }
 });
 
-test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときは書き出さず、理由のコードと文を返す。結果は持たず、次の要求で検査だけやり直す', { timeout: 300_000 }, async () => {
+test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときは書き出さず、理由のコードと文を返す。結果は持たず、preview ではやり直さず、開き直し・書き出しでだけ検査をやり直す', { timeout: 300_000 }, async () => {
   // 試験用の子の入口（製品のタスク＋失敗の印）。ヒープ超過を短く起こすため old を 64MB に（製品の既定 256MB は変えない）。
   // 待ち行列 0・1 体で、子をふさいだときの拒否（混雑）を起こす。
   assert.deepEqual([loadConfig({}).tasks.maxOldGenerationSizeMb, loadConfig({}).tasks.timeoutMs], [256, 30000]);
   const pool = faultPool(createTaskPoolForTest({ workerFile: FAULT_CHILD, size: 1, maxQueue: 0, maxOldGenerationSizeMb: 64, timeoutMs: 60000 }));
   const app = await startTestApp({ tasks: pool });
   try {
+    // 生成の直後（画面は応答を受けてすぐ preview を自動で送る）: 生成時の検査が混雑・時間切れなら、preview は検査をやり直さず、同じ理由を返す
+    for (const [n, fault, code] of [[31, 'busy', 'task_busy'], [32, 'timeout', 'task_timeout']]) {
+      pool.fault = fault;
+      const made = await app.call('POST', '/api/gen/jobs', { prompt: `猫の置物 ${n}`, providerId: 'mock-creative', idempotencyKey: key(n) });
+      assert.deepEqual([made.data.job.status, made.data.asset.report.selfIntersection.reason], ['succeeded', { code }], fault);
+      const madeId = made.data.job.assetId;
+      const before = count(pool, 'mesh.selfIntersections');
+      for (let k = 0; k < 2; k += 1) {
+        const preview = await app.call('GET', `/api/gen/assets/${madeId}/preview`);
+        assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['unsized', 'self_intersection_unchecked']], fault);
+      }
+      assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: 生成直後の自動の preview では検査をやり直さない`);
+      pool.fault = null;
+      await new Promise((resolve) => setTimeout(resolve, fault === 'busy' ? 1600 : 0)); // ふさいだ件が終わるのを待つ
+      const reopened = await app.call('GET', `/api/gen/assets/${madeId}`);
+      assert.deepEqual([reopened.status, reopened.data.asset.report.selfIntersection.status], [200, 'clear'], fault);
+      assert.equal(count(pool, 'mesh.selfIntersections'), before + 1, `${fault}: 開き直すと検査をやり直す`);
+      const after = await app.call('GET', `/api/gen/assets/${madeId}/preview`);
+      assert.deepEqual(after.data.report.blocking, ['unsized'], `${fault}: 開き直した後の preview は新しい判定（問題の一覧と食い違わない）`);
+      assert.equal(count(pool, 'mesh.selfIntersections'), before + 1);
+    }
+    pool.calls.length = 0;
+
     const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(3) });
     assert.equal(created.data.job.status, 'succeeded');
     const id = created.data.job.assetId;
@@ -206,11 +230,19 @@ test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過
       const saved = JSON.parse(app.db.prepare('SELECT doc_json FROM mesh_assets WHERE id = ?').get(id).doc_json);
       assert.deepEqual(saved.operations, scale(to));
 
-      // 失敗が続く間は、使うたびに検査をやり直し、毎回止める（親で検査器を走らせることはしない）
+      // preview（画面が PUT の直後に自動で送る）: 検査をやり直さず（+0）、同じ理由の invalid を返す。組み立て結果を捨てても同じ
       let before = count(pool, 'mesh.selfIntersections');
-      const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
-      assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['self_intersection_unchecked']], fault);
-      assert.equal(count(pool, 'mesh.selfIntersections'), before + 1, `${fault}: 次の要求で検査だけやり直す`);
+      for (const drop of [false, true]) {
+        if (drop && fault === 'busy') await new Promise((resolve) => setTimeout(resolve, 1600)); // 組み立て直し（asset.build）が混雑で断られないよう、ふさいだ件を待つ
+        if (drop) app.jobs.builds.clear();
+        const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
+        assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['self_intersection_unchecked']], fault);
+      }
+      assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: preview では検査をやり直さない`);
+      // 開き直す（GET /assets/:id。利用者の操作）: 検査をやり直す（+1）。失敗が続く間は、同じく止める（親で検査器を走らせることはしない）
+      const reopened = await app.call('GET', `/api/gen/assets/${id}`);
+      assert.deepEqual([reopened.status, reopened.data.asset.report.exportable, reopened.data.asset.report.selfIntersection.reason], [200, false, { code }], fault);
+      assert.equal(count(pool, 'mesh.selfIntersections'), before + 1, `${fault}: 開き直すと検査をやり直す`);
       before = count(pool, 'mesh.selfIntersections');
       const builds = count(pool, 'asset.build');
       const stl = await app.call('GET', `/api/gen/assets/${id}/model.stl`);

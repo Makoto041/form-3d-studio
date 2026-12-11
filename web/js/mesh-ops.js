@@ -173,6 +173,16 @@ export function sizeText(sizing) {
 }
 
 /** サーバーの検査結果から、画面が持つ大きさの状態を作る。 */
+/**
+ * 表示中の preview と、サーバーの最新の状態（view）で、書き出しの可否・理由が食い違うか。
+ * 自己交差の検査は、開き直し（GET）でやり直すことがあり（表示専用の preview ではやり直さない）、判定が変わりうる。食い違えば preview を取り直す。
+ */
+export function verdictDiffers(preview, view) {
+  if (preview?.exportable !== view.exportable) return true;
+  const shown = Array.isArray(preview?.report?.blocking) ? preview.report.blocking : [];
+  return shown.length !== view.blocking.length || shown.some((code, index) => code !== view.blocking[index]);
+}
+
 export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exportable, blocking: view.blocking.slice(), dimensions: view.dimensions.slice() });
 
 export const SAVE_TEXT = 'この形は保存・書き出しできません';
@@ -615,7 +625,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const changed = baseline !== null && baseline !== view.updatedAt;
     const own = sent.get(captured) === JSON.stringify(view.operations);
     const conflict = !force && changed && !own;
-    const mismatch = captured.preview.sized !== view.sized;
+    const mismatch = captured.preview.sized !== view.sized || verdictDiffers(captured.preview, view);
     if (force || changed || mismatch || captured.previewStale) {
       let preview;
       try {

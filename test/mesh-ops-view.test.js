@@ -12,7 +12,7 @@ import {
   ADD_KINDS, AXIS_LABEL, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   addBlockedReason, blockedText, cleared, dockParts, failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
   FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
-  sizeText, sizingOf, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
+  sizeText, sizingOf, verdictDiffers, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
 
@@ -598,4 +598,18 @@ test('タスクのエラー区分（B2-3 の先取り）: 503 task_busy / 504 ta
   // 既存の区分は変わらない
   assert.equal(failureState(new ApiError('offline', 'x')).state, 'checking');
   assert.equal(failureState(new ApiError('offline', 'x')).task, undefined);
+});
+
+test('書き出しの可否・理由が preview と GET の結果で食い違えば、preview を取り直す（開き直しで自己交差の検査がやり直されたとき）', () => {
+  const preview = (exportable, blocking) => ({ exportable, report: { level: blocking.length ? 'error' : 'ok', blocking, unverified: [] } });
+  const view = (exportable, blocking) => ({ exportable, blocking });
+  // 同じ判定なら取り直さない
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(false, ['self_intersection_unchecked'])), false);
+  assert.equal(verdictDiffers(preview(true, []), view(true, [])), false);
+  // 検査をやり直して判定が変わった（検査できなかった → 書き出せる / 交差あり）
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(true, [])), true);
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(false, ['self_intersection'])), true);
+  assert.equal(verdictDiffers(preview(false, ['unsized', 'self_intersection_unchecked']), view(false, ['unsized'])), true);
+  // preview の形が欠けていても、食い違いとして扱う（取り直す側）
+  assert.equal(verdictDiffers(undefined, view(true, [])), true);
 });

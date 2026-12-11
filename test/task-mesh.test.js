@@ -14,6 +14,8 @@ import { toGlb } from '../shared/geometry/export.js';
 import { blobMesh, createMockMeshProvider } from '../server/gen/mock.js';
 import { loadConfig } from '../server/config.js';
 import { startTestApp } from './helpers.js';
+import { meshDigest } from '../server/gen/jobs.js';
+import { packedMeshDigest, sha256Hex } from '../shared/mesh/digest.js';
 
 const FAILED = 'タスクの実行に失敗しました。';
 const rejection = async (promise) => {
@@ -135,7 +137,7 @@ test('asset.build: 適用できない一覧は {rejected}（同じプロセス�
   assert.deepEqual(child, { rejected: put.data.error.message });
   assert.deepEqual(child, buildAsset(ingestMesh(bytes).mesh, validateAsset(doc).asset, printer));
   assert.deepEqual(await pool.run('asset.build', { bytes: new TextEncoder().encode('garbage'), asset: asset.doc, printer }), { broken: BROKEN_ORIGINAL });
-  assert.deepEqual(await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: null }), { rejected: put.data.error.message });
+  assert.deepEqual(await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: null, shape: null }), { rejected: put.data.error.message });
 });
 
 test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイト列。書き出せない形はバイト列を返さず、422 と同じ文言と blocking', async () => {
@@ -144,11 +146,12 @@ test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイ
   for (const operations of OPERATION_LISTS) {
     assert.equal((await app.call('PUT', `/api/gen/assets/${asset.id}/operations`, { operations })).status, 200);
     const { asset: doc, report: localReport } = app.jobs.view(asset.id);
-    // 書き出しのタスクには、同じ形の自己交差の検査の結果を渡す（閉じていない形は null）
+    // 書き出しのタスクには、同じ形の自己交差の検査の結果と、その形の指紋を渡す（閉じていない形は null）
     const selfIntersection = localReport.selfIntersection ?? null;
+    const shape = localReport.check.watertight ? meshDigest(packMesh(app.jobs.build(asset.id).mesh)) : null;
     for (const format of ['stl', 'glb']) {
       const http = await app.call('GET', `/api/gen/assets/${asset.id}/model.${format}`);
-      const child = await pool.run('asset.export', { bytes, asset: doc, printer, format, selfIntersection });
+      const child = await pool.run('asset.export', { bytes, asset: doc, printer, format, selfIntersection, shape });
       seen.add(http.status);
       if (http.status === 200) {
         assert.deepEqual(Object.keys(child), ['bytes']);
@@ -176,13 +179,15 @@ test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイ
 test('asset.export: 閉じた形は、自己交差の検査の結果が無ければ（null）書き出さない。found・invalid・知らない形も書き出さず、limited（検出なし）と clear は書き出す', async () => {
   const printer = app.config.printer;
   const doc = { ...asset.doc, operations: [SCALE] };
-  const mesh = unpackMesh((await pool.run('asset.build', { bytes, asset: doc, printer })).mesh);
+  const packed = (await pool.run('asset.build', { bytes, asset: doc, printer })).mesh;
+  const mesh = unpackMesh(packed);
+  const shape = meshDigest(packed);
   const clear = selfIntersections(mesh);
   assert.equal(clear.status, 'clear', '前提: 模擬の形は交差なし');
-  assert.ok((await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: clear })).bytes instanceof Uint8Array);
+  assert.ok((await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: clear, shape })).bytes instanceof Uint8Array);
   const limited = selfIntersections(mesh, { workLimit: 1000 });
   assert.equal(limited.status, 'limited', '前提: 小さな上限で打ち切り');
-  assert.ok((await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: limited })).bytes instanceof Uint8Array);
+  assert.ok((await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: limited, shape })).bytes instanceof Uint8Array);
   const cases = [
     [null, ['self_intersection_unchecked'], SELF_INTERSECTION_UNCHECKED_REASONS.missing],
     [{ ...clear, status: 'found', count: 1, pairs: [[0, 1]] }, ['self_intersection'], '面どうしが交差・接触しています（1 組）'],
@@ -192,12 +197,50 @@ test('asset.export: 閉じた形は、自己交差の検査の結果が無けれ
     [{}, ['self_intersection_unchecked'], '自己交差を検査できなかったため'],
   ];
   for (const [selfIntersection, blocking, text] of cases) {
-    const out = await pool.run('asset.export', { bytes, asset: doc, printer, format: 'glb', selfIntersection });
+    const out = await pool.run('asset.export', { bytes, asset: doc, printer, format: 'glb', selfIntersection, shape });
     // 退行（書き出してしまう）のとき、deepEqual が Uint8Array を全展開しないよう、先に確かめる
     assert.equal('bytes' in out, false, JSON.stringify(selfIntersection));
     assert.deepEqual(out.notExportable.blocking, blocking, JSON.stringify(selfIntersection));
     assert.ok(out.notExportable.message.includes(text), `${JSON.stringify(selfIntersection)}: ${out.notExportable.message}`);
   }
+});
+
+test('asset.export: 検査した形の指紋が、組み立て直した形と違えば（別の形の結果・null）、clear の結果でも書き出さない（missing）', async () => {
+  const printer = app.config.printer;
+  const doc = { ...asset.doc, operations: [SCALE] };
+  const packed = (await pool.run('asset.build', { bytes, asset: doc, printer })).mesh;
+  const clear = selfIntersections(unpackMesh(packed));
+  assert.equal(clear.status, 'clear', '前提: 模擬の形は交差なし');
+  const shape = meshDigest(packed);
+  assert.ok((await pool.run('asset.export', { bytes, asset: doc, printer, format: 'stl', selfIntersection: clear, shape })).bytes instanceof Uint8Array, '前提: 同じ形の指紋なら書き出せる');
+  // 別の形（大きさだけ違う）の指紋・1 文字違い・null
+  const other = meshDigest((await pool.run('asset.build', { bytes, asset: { ...asset.doc, operations: [{ ...SCALE, to: 81 }] }, printer })).mesh);
+  const flipped = `${shape.slice(0, -1)}${shape.endsWith('0') ? '1' : '0'}`;
+  for (const wrong of [other, flipped, null]) {
+    assert.notEqual(wrong, shape);
+    for (const format of ['stl', 'glb']) {
+      const out = await pool.run('asset.export', { bytes, asset: doc, printer, format, selfIntersection: clear, shape: wrong });
+      assert.equal('bytes' in out, false, `${format} ${wrong}`);
+      assert.deepEqual(out.notExportable.blocking, ['self_intersection_unchecked'], `${format} ${wrong}`);
+      assert.ok(out.notExportable.message.includes(SELF_INTERSECTION_UNCHECKED_REASONS.missing), out.notExportable.message);
+    }
+  }
+});
+
+test('形の指紋: 子の純粋な JS の SHA-256（packedMeshDigest）は、親の node:crypto の meshDigest と同じ値', () => {
+  assert.equal(sha256Hex(new TextEncoder().encode('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'); // FIPS 180-2 の例
+  assert.equal(sha256Hex(), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  const meshes = [
+    { v: new Float64Array(0), f: new Uint32Array(0) },
+    packMesh(cubeAt([0, 0, 0])),
+    { v: Float64Array.of(-0, 1e-300, 5e300, 1, 2, 3, 4, 5, 6), f: Uint32Array.of(0, 1, 2) },
+    packMesh(blobMesh(3)),
+  ];
+  // 塊の境目（64 バイト）をまたぐ長さと、部分配列（byteOffset が 0 でない）
+  const big = packMesh(blobMesh(9));
+  meshes.push({ v: big.v.subarray(3, 3 + 3 * 7), f: big.f.subarray(6, 6 + 3 * 5) });
+  for (const [n, mesh] of meshes.entries()) assert.equal(packedMeshDigest(mesh), meshDigest(mesh), String(n));
+  assert.notEqual(packedMeshDigest({ v: Float64Array.of(0, 0, 0), f: new Uint32Array(0) }), packedMeshDigest({ v: Float64Array.of(-0, 0, 0), f: new Uint32Array(0) }), '-0 と 0 は別');
 });
 
 const cubeAt = ([x, y, z], s = 2) => ({
@@ -258,14 +301,20 @@ test('不正な入力: 固定の文言の task_failed（入力の中身を含め
     ['mesh.selfIntersections', { mesh: good, maxPairs: 1.5 }],
     ['mesh.selfIntersections', { mesh: good, maxPairs: 101 }],
     ['mesh.selfIntersections', { mesh: good, code: secret }],
-    ['asset.export', { bytes, asset: asset.doc, printer, format: 'obj', selfIntersection: null }],
-    ['asset.export', { bytes, asset: asset.doc, printer, format: '../../etc/passwd', selfIntersection: null }],
-    ['asset.export', { bytes, asset: asset.doc, printer, selfIntersection: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'obj', selfIntersection: null, shape: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: '../../etc/passwd', selfIntersection: null, shape: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, selfIntersection: null, shape: null }],
     // 自己交差の検査の結果は必須の項目（null か オブジェクト）。省略・オブジェクトでない値は拒否する
-    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl' }],
-    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: secret }],
-    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: [] }],
-    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: 1 }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', shape: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: secret, shape: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: [], shape: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: 1, shape: null }],
+    // 形の指紋も必須の項目（null か 64 桁の小文字の 16 進）
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: null }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: null, shape: secret }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: null, shape: 'A'.repeat(64) }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: null, shape: '0'.repeat(63) }],
+    ['asset.export', { bytes, asset: asset.doc, printer, format: 'stl', selfIntersection: null, shape: 1 }],
   ];
   for (const [task, input] of cases) {
     const error = await rejection(pool.run(task, input));

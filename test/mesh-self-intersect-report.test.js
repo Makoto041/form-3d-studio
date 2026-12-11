@@ -144,6 +144,25 @@ test('mergeSelfIntersection: 見つけたあとで打ち切った found は書�
   assert.equal(merged.unverified.includes('自己交差'), false);
 });
 
+test('summarizeSelfIntersection: 状態が limited / clear でも、交差を数えていれば found として書き出しを止める（limited の印は残す）', () => {
+  const { report } = built(merge(cube(), moved(blobMesh(7), [50, 0, 0])), SCALE);
+  const cases = [
+    [{ status: 'limited', limited: true, count: 2, pairs: [[0, 12], [1, 13]] }, true],
+    [{ status: 'limited', limited: true, count: 1, pairs: [] }, true],
+    [{ status: 'limited', limited: true, count: 0, pairs: [[0, 12]] }, true],
+    [{ status: 'clear', count: 3, pairs: [[0, 12]] }, false],
+  ];
+  for (const [result, limited] of cases) {
+    const summary = summarizeSelfIntersection(result);
+    assert.deepEqual([summary.status, summary.limited], ['found', limited], JSON.stringify(result));
+    const merged = mergeSelfIntersection(report, result);
+    assert.deepEqual([merged.exportable, merged.blocking.includes('self_intersection')], [false, true], JSON.stringify(result));
+  }
+  // 検出なしの limited は従来どおり（書き出せる。warn）
+  const none = mergeSelfIntersection(report, { status: 'limited', limited: true, count: 0, pairs: [] });
+  assert.deepEqual([none.selfIntersection.status, none.blocking.includes('self_intersection')], ['limited', false]);
+});
+
 // 内部の語（検査器の status・reason の code・例外の名前）を利用者向けの文に出さない
 const INTERNAL_WORDS = /invalid|limited|reason|size|error|Error|shape|index|coordinate|unknown|weird/;
 

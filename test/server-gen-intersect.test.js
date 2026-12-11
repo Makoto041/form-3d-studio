@@ -242,6 +242,67 @@ test('状態ごとの経路（生成直後・PUT・GET・preview・STL・GLB）:
   } finally { await app.close(); }
 });
 
+// 面積ゼロの面（checkMesh の degenerate）を持つ形は、閉じた形（watertight）にならない。検査器は呼ばれず、既存の問題 degenerate で止まる。
+test('面積ゼロの面がある形: 検査器を呼ばず（閉じた形ではない）、degenerate で書き出しが止まる。「自己交差」は未検証に残る', async () => {
+  let calls = 0;
+  const text = `${new TextDecoder().decode(cubesObj([[0, 0, 0], 2]))}\nf 1 1 2`; // 同じ頂点を 2 度使う面を足す
+  const { app, id, created } = await appWith(new TextEncoder().encode(text), { selfIntersect: (mesh) => { calls += 1; return selfIntersections(mesh); } });
+  try {
+    assert.equal(created.data.asset.report.check.degenerate, 1, '前提: 面積ゼロの面が 1 つある');
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
+    const report = sized.data.asset.report;
+    assert.deepEqual([report.check.watertight, report.exportable, report.blocking.includes('degenerate'), 'selfIntersection' in report, report.unverified], [false, false, true, false, ALL_UNVERIFIED]);
+    assert.equal(calls, 0);
+    for (const kind of ['stl', 'glb']) {
+      const response = await app.call('GET', `/api/gen/assets/${id}/model.${kind}`);
+      assert.deepEqual([response.status, response.data.error.code], [422, 'not_exportable'], kind);
+      assert.ok((await thrown(app, `/api/gen/assets/${id}/model.${kind}`)).extra.blocking.includes('degenerate'), kind);
+    }
+  } finally { await app.close(); }
+});
+
+// 検査器が「調べていない面がある clear」を返す場合の契約（閉じた形は面積ゼロの面を持たないので、実際の経路では起きない。上の試験のとおり）。
+// 検査器の戻り値だけを差し替えて、サーバーの経路（保存 → レポート → 書き出し）が「検証済み」と言わず、止めもしないことを確かめる。
+test('調べていない面がある clear: 「自己交差」は未検証に残り、書き出しは止めない（STL / GLB は 200）。issue は足さない', async () => {
+  const skipped = (mesh) => { const r = selfIntersections(mesh); return { ...r, degenerate: 1, tested: r.tested - 1, scanned: r.scanned - 1 }; };
+  const { app, id } = await appWith(cubesObj([[0, 0, 0], 2]), { selfIntersect: skipped });
+  try {
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
+    const report = sized.data.asset.report;
+    assert.deepEqual([report.selfIntersection.status, report.selfIntersection.degenerate, report.exportable, report.blocking, report.level], ['clear', 1, true, [], 'ok']);
+    assert.deepEqual(report.unverified, ALL_UNVERIFIED, '調べていない面があるので、未検証から外さない');
+    assert.deepEqual(selfIds(report), []);
+    const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.unverified], [200, true, ALL_UNVERIFIED]);
+    for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 200, kind);
+  } finally { await app.close(); }
+});
+
+test('交差が見つかり、かつ計算量の上限で途中までの検査（found ＋ limited）: 書き出しは 422（limited の許容は、交差が見つかっていないときだけ）', async () => {
+  // 貫通する 2 つの立方体（先に交差が見つかる）＋ 離れた立方体。全体の半分の計算量で打ち切る
+  const half = (mesh) => selfIntersections(mesh, { workLimit: Math.floor(selfIntersections(mesh).work / 2) });
+  const { app, id, created } = await appWith(cubesObj([[0, 0, 0], 2], [[1, 1, 1], 2], [[20, 0, 0], 2], [[30, 0, 0], 2], [[40, 0, 0], 2]), { selfIntersect: half });
+  try {
+    assert.deepEqual([created.data.asset.report.selfIntersection.status, created.data.asset.report.selfIntersection.limited], ['found', true], '前提: 見つかったあとで打ち切った');
+    const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
+    const report = sized.data.asset.report;
+    assert.deepEqual([report.selfIntersection.status, report.selfIntersection.limited, report.exportable, report.blocking, report.level], ['found', true, false, ['self_intersection'], 'error']);
+    assert.ok(report.selfIntersection.scanned < report.selfIntersection.tested, '全部は調べていない');
+    assert.deepEqual(selfIds(report), [['self_intersection', 'error']], 'limited の warn は足さない（found の error だけ）');
+    const issue = report.issues.find((entry) => entry.id === 'self_intersection');
+    assert.match(issue.text, /検査は計算量の上限で途中までで、ほかにもある可能性があります/);
+    assert.deepEqual(report.unverified, ALL_UNVERIFIED.slice(1), '交差は分かっているので、自己交差は未検証ではない');
+    const preview = await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['self_intersection']]);
+    for (const kind of ['stl', 'glb']) {
+      const response = await app.call('GET', `/api/gen/assets/${id}/model.${kind}`);
+      assert.deepEqual([response.status, response.data.error.code], [422, 'not_exportable'], kind);
+      assert.ok(response.data.error.message.includes(issue.text), kind);
+      assert.deepEqual((await thrown(app, `/api/gen/assets/${id}/model.${kind}`)).extra.blocking, ['self_intersection'], kind);
+    }
+  } finally { await app.close(); }
+});
+
 test('失敗経路: 検査器の例外は持っておかない。直ったら次の GET で調べ直して書き出せる（操作の適用はやり直さない）', async () => {
   let broken = true;
   let calls = 0;

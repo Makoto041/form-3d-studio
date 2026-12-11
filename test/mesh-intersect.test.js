@@ -6,7 +6,8 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES, SELF_INTERSECT_WORK_LIMIT, selfIntersections,
+  SELF_CANDIDATE_WEIGHT, SELF_FOUND_WEIGHT, SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES,
+  SELF_INTERSECT_WORK_LIMIT, SELF_TEST_WEIGHT, selfIntersections,
 } from '../shared/mesh/intersect.js';
 import { CONTACT_TOLERANCE, FLAT_OVERLAP_TOLERANCE } from '../shared/mesh/repair.js';
 import { DEGENERATE_CROSS, checkMesh } from '../shared/mesh/check.js';
@@ -305,6 +306,87 @@ test('intersect: 大きさの上限 — length だけ大きい疎な配列は、
   const v = [...tri];
   v.length = SELF_INTERSECT_MAX_VERTICES;
   assert.equal(selfIntersections({ v, f: [[0, 1, 2], [0, 1, 2]] }).status, 'found');
+});
+
+test('intersect: 大きさの上限ちょうど（面 40 万・頂点 120 万）は受理されて実際に検査される。1 つ超えると invalid（size）', () => {
+  // 貫通する 2 枚の三角形（最後の面が最後の頂点を使う）。残りは面積ゼロの面（調べずに数えるだけなので軽い）で上限まで埋める
+  const base = [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, -1], [1, 1, 2], [2, 1, 2]];
+  const sized = (faces, vertices) => {
+    const v = base.slice(0, 5);
+    v.length = vertices - 1; // 使われない頂点は疎（読まれない）。最後の 1 つだけ使う
+    v.push(base[5]);
+    const f = new Array(faces).fill([0, 0, 0]);
+    f[7] = [0, 1, 2];
+    f[faces - 1] = [3, 4, vertices - 1];
+    return { v, f };
+  };
+  const at = selfIntersections(sized(SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES));
+  assert.equal(at.status, 'found', `上限ちょうどは検査される: ${JSON.stringify(at.reason ?? at.status)}`);
+  assert.deepEqual(at.pairs, [[7, SELF_INTERSECT_MAX_TRIANGLES - 1]], '先頭近くの面と最後の面（最後の頂点を使う）の組を見つける');
+  assert.deepEqual([at.triangles, at.tested, at.degenerate, at.limited], [SELF_INTERSECT_MAX_TRIANGLES, 2, SELF_INTERSECT_MAX_TRIANGLES - 2, false]);
+  // どちらか 1 つでも超えれば、配列を読む前に invalid（size）
+  for (const [label, mesh] of [
+    ['面 +1', sized(SELF_INTERSECT_MAX_TRIANGLES + 1, SELF_INTERSECT_MAX_VERTICES)],
+    ['頂点 +1', sized(SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES + 1)],
+  ]) {
+    const over = selfIntersections(mesh);
+    assert.deepEqual([over.status, over.reason.code, over.count, over.limited], ['invalid', 'size', 0, false], label);
+  }
+});
+
+test('intersect: 計算量の上限ちょうど — 重みの和（節 1・候補 CANDIDATE・判定 TEST・交差 FOUND）が上限に等しければ最後まで調べ、1 つ足りなければ打ち切る', () => {
+  // 外接直方体が重ならない 2 枚: 節 1 ＋ 候補 1 組。判定（trianglesConflict）には進まない
+  const apart = { v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, 5], [1, 1, 7], [2, 1, 7]], f: [[0, 1, 2], [3, 4, 5]] };
+  const apartWork = 1 + SELF_CANDIDATE_WEIGHT;
+  assert.equal(check(apart).work, apartWork, '数え方（式）');
+  assert.equal(check(apart, { workLimit: apartWork }).status, 'clear');
+  const shortApart = check(apart, { workLimit: apartWork - 1 });
+  assert.deepEqual([shortApart.status, shortApart.limited, shortApart.count, shortApart.work], ['limited', true, 0, apartWork - 1]);
+  // 貫通する 2 枚: 節 1 ＋ 候補 ＋ 判定 ＋ 交差。交差を見つけるには、判定まで（節＋候補＋判定）が上限に収まっている必要がある
+  const pierce = { v: [[0, 0, 0], [4, 0, 0], [0, 4, 0], [1, 1, -1], [1, 1, 2], [2, 1, 2]], f: [[0, 1, 2], [3, 4, 5]] };
+  const toTest = 1 + SELF_CANDIDATE_WEIGHT + SELF_TEST_WEIGHT;
+  const whole = check(pierce);
+  assert.deepEqual([whole.status, whole.count, whole.work], ['found', 1, toTest + SELF_FOUND_WEIGHT]);
+  const exact = check(pierce, { workLimit: toTest });
+  assert.deepEqual([exact.status, exact.limited, exact.count], ['found', false, 1], '判定まで進めればよい（交差の重みは打ち切らない）');
+  const short = check(pierce, { workLimit: toTest - 1 });
+  assert.deepEqual([short.status, short.limited, short.count], ['limited', true, 0], '判定の 1 つ手前で打ち切れば、交差があっても limited（clear でも found でもない）');
+  // いろいろな形で、使った量ちょうどは clear、1 つ少なければ limited（最後に足す重みが節でも候補でも判定でも同じ）
+  for (const [label, mesh] of [['立方体', cube()], ['離れた 2 つの立方体', merge(cube(), moved(cube(), [10, 0, 0]))], ['四面体', tetra()], ['球', sphere()], ['blob 3', blobMesh(3)]]) {
+    const used = clear(mesh, label).work;
+    assert.equal(check(mesh, { workLimit: used }, `${label} ちょうど`).status, 'clear', label);
+    const less = check(mesh, { workLimit: used - 1 }, `${label} -1`);
+    assert.deepEqual([less.status, less.limited, less.work], ['limited', true, used - 1], label);
+    assert.equal(check(mesh, { workLimit: used + 1 }).status, 'clear', `${label} +1`);
+  }
+  // 種を固定した、バラバラの三角形（節で終わる走査・候補で終わる走査の両方が現れる）。clear になったものすべてで、ちょうど / 1 つ少ない
+  let seed = 7;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  let boundaries = 0;
+  for (let n = 2; n <= 14; n++) {
+    for (let spread = 6; spread < 42; spread += 3) {
+      const soup = { v: [], f: [] };
+      for (let i = 0; i < n; i++) {
+        const o = [rnd() * spread, rnd() * spread, rnd() * spread];
+        soup.f.push([soup.v.length, soup.v.length + 1, soup.v.length + 2]);
+        for (let j = 0; j < 3; j++) soup.v.push(o.map((x) => x + rnd() * 2));
+      }
+      const whole = check(soup);
+      if (whole.status !== 'clear') continue;
+      boundaries += 1;
+      const label = `soup n=${n} spread=${spread} work=${whole.work}`;
+      assert.equal(check(soup, { workLimit: whole.work }, label).status, 'clear', label);
+      assert.equal(check(soup, { workLimit: whole.work - 1 }, label).status, 'limited', label);
+    }
+  }
+  assert.ok(boundaries > 100, `境界を確かめた形の数 ${boundaries}`);
+  // 交差のある形（貫通する立方体）も、ちょうどなら最後まで調べて limited:false
+  const pair = merge(cube(), cube([1, 1, 1]));
+  const all = check(pair, { maxPairs: Infinity });
+  assert.deepEqual([all.status, all.limited], ['found', false]);
+  const same = check(pair, { workLimit: all.work, maxPairs: Infinity });
+  assert.deepEqual([same.status, same.limited, same.count, same.pairs], ['found', false, all.count, all.pairs]);
+  assert.equal(check(pair, { workLimit: all.work - 1, maxPairs: Infinity }).status, 'found');
 });
 
 test('intersect: 入力は 1 度だけ読む — 後から値が変わる getter でも確かめた値で調べる。例外を投げる getter・Proxy は invalid（read）', () => {

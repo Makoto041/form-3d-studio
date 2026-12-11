@@ -1,7 +1,8 @@
 // 自由造形の資産の自己交差の検査（server/gen/jobs.js の組み立て → レポート → 書き出しの関門）。
 // 偽の生成（有料の方式を模した偽物。実際の通信はしない）で貫通する 2 つの立方体を返し、書き出しが 422 になることを確かめる。
 // 検査できなかった形（invalid: 面数超え・検査器の例外）も 422、計算量の上限での打ち切り（limited）は書き出せる（2026-12-10 の決定）。
-// 小さな上限は GenJobs の selfIntersect に注入する（製品の既定値は変えない）。鍵・外部通信なし。
+// 小さな上限・例外は、startTestApp の selfIntersect（試験の代役 inlineTasks のタスク mesh.selfIntersections を差し替える。
+// jobs.js は子プロセスの経路のコードを通る）に注入する（製品の既定値は変えず、製品のコードに注入口は無い）。鍵・外部通信なし。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -194,7 +195,7 @@ test('状態ごとの経路（生成直後・PUT・GET・preview・STL・GLB）:
     { name: 'clear', bytes: cubesObj([[0, 0, 0], 2]), options: {}, blocking: [], unverified: ALL_UNVERIFIED.slice(1), self: [], level: 'ok' },
     { name: 'limited', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: (mesh) => selfIntersections(mesh, { workLimit: 0 }) }, blocking: [], unverified: ALL_UNVERIFIED, self: [['self_intersection_unverified', 'warn']], level: 'warn' },
     { name: 'invalid', reason: 'size', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: oversize }, blocking: ['self_intersection_unchecked'], unverified: ALL_UNVERIFIED, self: UNCHECKED, level: 'error' },
-    { name: 'invalid', reason: 'error', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: throwing }, blocking: ['self_intersection_unchecked'], unverified: ALL_UNVERIFIED, self: UNCHECKED, level: 'error' },
+    { name: 'invalid', reason: 'task_failed', bytes: cubesObj([[0, 0, 0], 2]), options: { selfIntersect: throwing }, blocking: ['self_intersection_unchecked'], unverified: ALL_UNVERIFIED, self: UNCHECKED, level: 'error' },
   ];
   for (const c of cases) {
     const label = `${c.name}${c.reason ? `(${c.reason})` : ''}`;
@@ -311,7 +312,8 @@ test('失敗経路: 検査器の例外は持っておかない。直ったら次
   try {
     const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: SIZE });
     assert.equal(sized.status, 200);
-    assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.blocking, sized.data.asset.report.selfIntersection.reason], [false, ['self_intersection_unchecked'], { code: 'error' }]);
+    // 検査は子プロセスのタスク（ここでは同じプロセスの代役 inlineTasks）で行う。例外はタスクの失敗 task_failed になる
+    assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.blocking, sized.data.asset.report.selfIntersection.reason], [false, ['self_intersection_unchecked'], { code: 'task_failed' }]);
     assert.ok(!JSON.stringify(sized.data).includes('boom'), '例外の文を返さない');
     assert.equal(app.jobs.intersections.size, 0, '例外の結果は検査の結果として持っておかない');
     // 壊れている間は、使うたびに調べ直し、毎回止める

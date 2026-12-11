@@ -12,7 +12,7 @@ import { checkMesh } from './mesh/check.js';
 import { MeshInputError, parseMesh } from './mesh/formats.js';
 import { SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES, SELF_INTERSECT_WORK_LIMIT, selfIntersections } from './mesh/intersect.js';
 import { packMesh, unpackMesh } from './mesh/pack.js';
-import { EXPORT_FORMATS, buildAsset, encodeAssetMesh, exportRefusal, ingestMesh } from './mesh/pipeline.js';
+import { EXPORT_FORMATS, buildAsset, encodeAssetMesh, exportRefusal, gatedReport, ingestMesh } from './mesh/pipeline.js';
 
 export class TaskInputError extends Error {
   constructor() {
@@ -114,14 +114,17 @@ const TASKS = Object.freeze({
     return selfIntersections(unpacked, options);
   },
 
-  // 書き出し。{bytes, asset, printer, format: 'stl' | 'glb'} → {bytes: Uint8Array} | {notExportable: {message, blocking}} | {rejected} | {broken}。
+  // 書き出し。{bytes, asset, printer, format: 'stl' | 'glb', selfIntersection} → {bytes: Uint8Array} | {notExportable: {message, blocking}} | {rejected} | {broken}。
+  // selfIntersection は、同じ形の自己交差の検査（mesh.selfIntersections）の結果か null（必須の項目）。組み立て直したレポートに合流させてから
+  // 関門を確かめる（gatedReport）。閉じた形で null なら「検査できなかった」として書き出さない（関門が黙って外れない）。
   // 検査で「問題」がある（exportable でない）ときはバイト列を作らない（同じプロセスの 422 not_exportable と同じ判定・文言）。
   'asset.export': (input) => {
-    const { bytes, asset, printer, format } = record(input, ['bytes', 'asset', 'printer', 'format']);
+    const { bytes, asset, printer, format, selfIntersection } = record(input, ['bytes', 'asset', 'printer', 'format', 'selfIntersection']);
     if (!EXPORT_FORMATS.includes(format)) bad();
+    if (selfIntersection !== null && (typeof selfIntersection !== 'object' || Array.isArray(selfIntersection))) bad();
     const result = assemble(bytes, asset, printer);
     if (!result.built) return result;
-    const refusal = exportRefusal(result.built.report);
+    const refusal = exportRefusal(gatedReport(result.built.report, selfIntersection));
     if (refusal) return { notExportable: refusal };
     return { bytes: new Uint8Array(encodeAssetMesh(result.asset, result.built.mesh, format)) };
   },

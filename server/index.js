@@ -9,13 +9,16 @@ import { createApp } from './app.js';
 import { createGenProviders } from './gen/registry.js';
 import { GenJobs } from './gen/jobs.js';
 import { createGenApi } from './gen/api.js';
+import { createTaskPool } from './tasks/pool.js';
 
 export async function startServer(env = process.env, { log = (entry) => console.log(JSON.stringify(entry)) } = {}) {
   const config = loadConfig(env);
   const db = openDb(env.FORM_DB_FILE || path.join(config.dataDir, 'form-studio.sqlite'));
   const { provider, use, reason } = await createProvider(config.ai);
   const budget = new Budget(db, config.ai);
-  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen) });
+  // 重い形状処理（自由造形の取り込み・組み立て・書き出し）は、子プロセスのプールで行う（製品の起動は必ずプールを渡す）。子は最初の件で起動する。
+  const tasks = createTaskPool(config.tasks);
+  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen), tasks });
   const handler = await createApp({ config, works: new WorkStore(db), budget, provider, providerReason: reason, genApi: createGenApi({ jobs }), log });
   const server = http.createServer(handler);
   server.requestTimeout = Math.max(120000, config.ai.timeoutMs * (config.ai.maxRetries + 1) + 30000, config.gen.timeoutMs + 30000);
@@ -29,7 +32,7 @@ export async function startServer(env = process.env, { log = (entry) => console.
     port,
     url: `http://127.0.0.1:${port}`,
     close: () => new Promise((resolve) => {
-      server.close(() => { db.close(); resolve(); });
+      server.close(() => { tasks.close().then(() => { db.close(); resolve(); }); });
       server.closeAllConnections();
     }),
   };

@@ -1,6 +1,7 @@
 // メッシュの自己交差の検査（面どうしの交差・接触・同じ平面での重なり）。決定論的で、Node の API を使わない（ブラウザとサーバーで共用）。
-// 配線: 外部メッシュ（自由造形の資産）だけ。server/gen/jobs.js が組み立て後の閉じた形で走らせ、asset.js の mergeSelfIntersection で
-// レポートと書き出しの関門へ合流させる（found と invalid は書き出し不可、limited は未検証のまま通す）。設計モデル（shared/model/）には使っていない。
+// 配線: 外部メッシュ（自由造形の資産）だけ。server/gen/jobs.js が組み立て後の閉じた形を、子プロセスのタスク mesh.selfIntersections
+// （shared/tasks.js）で調べさせ、asset.js の mergeSelfIntersection でレポートと書き出しの関門へ合流させる（found と invalid は書き出し不可、
+// limited は未検証のまま通す。タスクの失敗は invalid）。プールを使わない構成（単体の試験）だけ同じプロセスで呼ぶ。設計モデル（shared/model/）には使っていない。
 //
 // 判定: 三角形の組ごとに contact.js の trianglesConflict（分離軸）で調べる。候補は外接直方体の木（boxTree）で絞る。
 //   - 頂点・辺を番号で共有する組（隣り合う面）は、共有する頂点・辺で接するだけなら交差としない。メッシュの面は必ず隣と頂点・辺を

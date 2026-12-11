@@ -9,3 +9,13 @@ __pycache__/
 *.log
 .DS_Store
 test-results/
+
+# 秘密・端末ごとの設定・実データを誤って入れない
+.vercel/
+.npmrc
+*.pem
+*.key
+*.db
+*.sqlite
+*.sqlite3
+playwright-report/

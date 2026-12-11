@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit の設定。目的は、このリポジトリの Issue・PR に、ほかのリポジトリの情報を出さないこと。
+# - Issue への自動の書き込み（補足・実装計画）を止める。
+# - 知識ベースの参照範囲を、このリポジトリだけにする（既定の auto は、非公開リポジトリではアカウント全体になる）。
+# - PR の説明に「関連する PR・Issue」を出さない。
+# - ほかのリポジトリとの連携（自動・手動）を作らない。既定でも無効だが、画面側の設定に左右されないよう明記する。
+# この設定だけでは保証にならない（フォークの PR 側の設定ファイルが使われるかは未確認）。あわせて本人が、CodeRabbit の GitHub App の対象を
+# このリポジトリだけにし、CodeRabbit の画面（組織の設定）でも同じ値にする。
+reviews:
+  related_prs: false
+  related_issues: false
+issue_enrichment:
+  auto_enrich:
+    enabled: false
+  planning:
+    enabled: false
+knowledge_base:
+  automatic_linking_mode: "disabled"
+  linked_repositories: []
+  pull_requests:
+    scope: "local"
+  issues:
+    scope: "local"
+  learnings:
+    scope: "local"

@@ -58,6 +58,15 @@
     </div>
   </section>
 
+  <!-- 参考画像と形を見比べる（#20）。設計のドックの位置に出し、ステージは見えたまま。画像と観察はメモリ上だけで、中身は compare.js が組み立てる。 -->
+  <section class="compare" id="compare" aria-labelledby="compare-title" data-state="none" hidden>
+    <header class="compare-head">
+      <h2 id="compare-title" tabindex="-1">参考画像と比べる</h2>
+      <button class="link" id="compare-close" type="button">閉じる</button>
+    </header>
+    <div class="compare-body" id="compare-body"></div>
+  </section>
+
   <main class="dock" id="studio">
     <div class="dock-head">
       <h2 class="label"><span class="label-text">Studio note</span><span class="ai-inline" id="ai-inline"></span></h2>
@@ -136,7 +145,128 @@
     </div>
     <p class="note-text" id="gen-note" role="status"><span class="badge mock">模擬</span>決まった形を返す模擬です。指示は形に反映されません。</p>
     <button class="primary wide" id="gen-back" type="button">設計に戻る</button>
-    <p class="gen-status-line" id="gen-dock-status"></p>
+    <!-- 最下行: 状態の文と、大きさ・加工への入口（塗りのボタンは「設計に戻る」の 1 つだけ） -->
+    <div class="gen-foot">
+      <p class="gen-status-line" id="gen-dock-status"></p>
+      <button class="quiet" id="gen-ops" type="button" aria-haspopup="dialog" aria-controls="mesh-ops">大きさ・加工</button>
+    </div>
+  </section>
+
+  <!-- 模擬の形の大きさ・向きと取り消し（Issue #21）。#details と同じく会話の領域だけを覆い、ステージは見えたまま。 -->
+  <section class="details mesh-ops" id="mesh-ops" role="dialog" aria-labelledby="ops-title" data-state="loading" hidden>
+    <header class="ops-head">
+      <h2 id="ops-title" tabindex="-1">大きさ・加工</h2>
+      <span class="badge mock">模擬</span>
+      <button class="link" id="close-ops" type="button">完了</button>
+    </header>
+    <div class="ops-body">
+      <div class="ops-status" id="ops-status">
+        <p class="ops-line" id="ops-line"></p>
+        <p class="ops-result" id="ops-result" role="status" aria-live="polite" hidden></p>
+        <p class="fine ops-save" id="ops-save" hidden></p>
+      </div>
+      <button class="link minor" id="ops-retry" type="button" hidden>もう一度確かめる</button>
+      <section class="ops-box" id="ops-add-box" aria-labelledby="ops-add-title" hidden>
+        <!-- 結果・理由の文の複写（見るための複写で、読み上げは上の #ops-result だけ。二重に読ませない）。足す欄と同時に見えるようにする -->
+        <p class="ops-result ops-result-near" id="ops-result-near" aria-hidden="true" hidden></p>
+        <label class="ops-field ops-kind"><span id="ops-add-title">操作を足す（種類を選ぶ）</span>
+          <select id="ops-kind"><option value="scale">大きさを合わせる</option><option value="orient">向きを変える</option><option value="repair">修復</option><option value="flatten">底面を平らにする</option><option value="drill">穴をあける</option></select></label>
+        <div class="ops-form" data-kind="scale" role="group" aria-label="大きさを合わせる">
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>大きさを合わせる向き</span>
+                <select id="ops-axis"><option value="longest">長辺</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option><option value="z">高さ（z）</option></select></label>
+              <label class="ops-field"><span>大きさ（5〜1000 mm）</span>
+                <input id="ops-to" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 100" aria-describedby="ops-error"></label>
+              <button class="link" id="ops-add-scale" type="button">大きさを合わせる</button>
+            </div>
+            <p class="notice" id="ops-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="orient" role="group" aria-label="向きを変える" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>上にする向き（いまの形の軸）</span>
+                <select id="ops-up" aria-describedby="ops-orient-error"><option value="+z">+z（いまの向きのまま）</option><option value="-z">-z</option><option value="+x">+x</option><option value="-x">-x</option><option value="+y">+y</option><option value="-y">-y</option></select></label>
+              <button class="link" id="ops-add-orient" type="button">向きを足す</button>
+            </div>
+            <p class="notice" id="ops-orient-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="repair" role="group" aria-label="修復" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <p class="fine ops-hint" id="ops-repair-hint"></p>
+            <p class="fine">形を書き換えます。直す必要がなければ足さなくて構いません。</p>
+            <fieldset class="ops-checks" aria-describedby="ops-repair-error">
+              <legend>直す手順（大きさを合わせる前に 1 回だけ）</legend>
+              <label><input type="checkbox" id="ops-step-clean" checked>面積ゼロ・重複した面を除く</label>
+              <label><input type="checkbox" id="ops-step-debris">離れた破片を除く</label>
+              <label><input type="checkbox" id="ops-step-orient" checked>面の向きをそろえる</label>
+              <label><input type="checkbox" id="ops-step-holes">小さな穴を塞ぐ</label>
+            </fieldset>
+            <div class="ops-row"><button class="link" id="ops-add-repair" type="button">修復を足す</button></div>
+            <p class="notice" id="ops-repair-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="flatten" role="group" aria-label="底面を平らにする" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <p class="fine" id="ops-flatten-note">いちばん低い所から、指定の深さを水平に切り落とします。</p>
+            <div class="ops-row">
+              <label class="ops-field"><span>切り落とす深さ（0.2〜50 mm）</span>
+                <input id="ops-depth" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="例: 2" aria-describedby="ops-flatten-error"></label>
+              <button class="link" id="ops-add-flatten" type="button">平らにする</button>
+            </div>
+            <p class="notice" id="ops-flatten-error" role="alert" hidden></p>
+          </div>
+        </div>
+        <div class="ops-form" data-kind="drill" role="group" aria-label="穴をあける" hidden>
+          <p class="fine ops-why" hidden></p>
+          <div class="ops-fields">
+            <div class="ops-row">
+              <label class="ops-field"><span>貫通させる向き</span>
+                <select id="ops-drill-axis"><option value="z">高さ（z）</option><option value="x">幅（x）</option><option value="y">奥行き（y）</option></select></label>
+              <label class="ops-field"><span>直径（1〜100 mm）</span>
+                <input id="ops-drill-d" type="text" inputmode="decimal" autocomplete="off" placeholder="例: 5" aria-describedby="ops-drill-error"></label>
+            </div>
+            <div class="ops-row">
+              <label class="ops-field"><span id="ops-drill-a-name">幅（x）方向のずれ（mm）</span>
+                <!-- マイナスを打てるよう inputmode は text（iOS の decimal のキーパッドにはマイナスが無い、と推定。実機は未確認）。空欄は 0 として読む -->
+                <input id="ops-drill-a" type="text" inputmode="text" autocomplete="off" value="0" placeholder="0" aria-describedby="ops-drill-error"></label>
+              <label class="ops-field"><span id="ops-drill-b-name">奥行き（y）方向のずれ（mm）</span>
+                <input id="ops-drill-b" type="text" inputmode="text" autocomplete="off" enterkeyhint="done" value="0" placeholder="0" aria-describedby="ops-drill-error"></label>
+              <button class="link" id="ops-add-drill" type="button">穴をあける</button>
+            </div>
+            <p class="fine">穴は外寸の中心を通ります。0・0 で真ん中です。</p>
+            <p class="notice" id="ops-drill-error" role="alert" hidden></p>
+          </div>
+        </div>
+      </section>
+      <section class="ops-box" id="ops-list-box" aria-labelledby="ops-list-title" hidden>
+        <h3 id="ops-list-title">操作の一覧</h3>
+        <p class="fine" id="ops-empty">操作はありません（元の形のままです）。</p>
+        <ol class="ops-list" id="ops-list"></ol>
+      </section>
+      <section class="ops-box" id="ops-undo-box" aria-label="取り消し" hidden>
+        <div class="ops-actions">
+          <button class="link" id="ops-undo" type="button">最後の操作を取り消す</button>
+          <button class="link" id="ops-reset" type="button">元の形に戻す</button>
+        </div>
+        <p class="fine">取り消すと、サーバーに残した操作の一覧も書き換わります。元のメッシュは変わりません。</p>
+      </section>
+      <section class="ops-box" id="ops-issues-box" aria-labelledby="ops-issues-title" hidden>
+        <h3 id="ops-issues-title">問題・注意</h3>
+        <p class="fine" id="ops-issues-none">見つかった問題・注意はありません（検査できた範囲のこと）。</p>
+        <ul class="ops-issues" id="ops-issues"></ul>
+      </section>
+      <section class="ops-box" id="ops-unverified-box" hidden>
+        <p class="fine ops-unverified" id="ops-unverified"></p>
+      </section>
+      <p class="fine ops-foot">検査は印刷できることを保証しません。作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
+    </div>
   </section>
 </div>
 
@@ -192,6 +322,9 @@
   </div>
   <div class="rows">
     <button class="row-button" id="menu-gen" type="button" aria-haspopup="dialog" hidden><span><b>生成方式の提案</b><small>この指示に合う作り方を確かめます</small></span></button>
+  </div>
+  <div class="rows">
+    <button class="row-button" id="menu-compare" type="button" hidden><span><b>参考画像と比べる</b><small>画像と、いまの形を並べて見ます</small></span></button>
   </div>
   <div class="rows">
     <button class="row-button" id="menu-rename" type="button">名前を変更</button>

@@ -381,6 +381,26 @@ test('ドックの文: 書き出せない理由は、検査のコードから画
   assert.equal(operationLabel({ op: 'scale', axis: 'longest', to: 100 }), '大きさ: 長辺を 100 mm に');
 });
 
+test('ドックの文: 自己交差の 2 つのコードは、それぞれの文になる。既定の文に落ちるのは未知のコード（継承された名前を含む）だけ', () => {
+  const FALLBACK = '書き出せない理由があります';
+  const crossing = blockingText(['self_intersection']);
+  const unchecked = blockingText(['self_intersection_unchecked']);
+  assert.equal(crossing, '面どうしが交差・接触しています');
+  assert.equal(unchecked, '自己交差を検査できませんでした');
+  for (const text of [crossing, unchecked]) assert.notEqual(text, FALLBACK, '既定の文ではない');
+  assert.notEqual(crossing, unchecked, '見つかったことと、検査できなかったことは別の文');
+  // 未知のコードだけが既定の文。接頭辞が同じでも別のコード（warn の id・綴り違い）、空・Object のプロパティ名は、文を取り違えない
+  for (const code of ['zzz', 'self_intersection_unverified', 'self_intersection_', 'self_intersections', 'SELF_INTERSECTION', '', 'constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.equal(blockingText([code]), FALLBACK, JSON.stringify(code));
+  }
+  // 並べる: 順序どおりに「・」でつなぎ、同じ文は 1 つにまとめる。未知のコードが混ざっても、知っているコードの文は消えない
+  assert.equal(blockingText(['self_intersection', 'self_intersection_unchecked']), `${crossing}・${unchecked}`);
+  assert.equal(blockingText(['unsized', 'self_intersection', 'zzz']), `大きさ（mm）が決まっていません・${crossing}・${FALLBACK}`);
+  assert.equal(blockingText(['zzz', 'self_intersection_unchecked', 'yyy', 'zzz']), `${FALLBACK}・${unchecked}`, '未知のコードは何個あっても既定の文 1 つ');
+  assert.equal(blockingText(['self_intersection', 'self_intersection']), crossing);
+  assert.equal(blockingText([]), '');
+});
+
 test('足す操作（修復・平坦化・穴あけ）: 既定の値・丸め・範囲・順序の理由。元の一覧は書き換えない', () => {
   const base = [{ op: 'orient', up: '+x' }];
   const frozen = JSON.stringify(base);

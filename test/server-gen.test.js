@@ -352,7 +352,10 @@ test('書き出し: float32 に丸めると頂点が重なり面が潰れるメ�
     const id = created.data.job.assetId;
     const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'x', to: 100 }] });
     const report = sized.data.asset.report;
-    assert.deepEqual([report.level, report.exportable, report.blocking, report.check.watertight], ['error', false, ['precision'], true]);
+    // 自己交差の検査も同じ所（端点から 2e-8 の、番号の違う頂点）を「接触」として見つける。検査の許容（形の大きさの 1.5e-7 倍）は、
+    // float32 の丸めで重なる組を通さないために選んであるので、両方が出るのが正しい
+    assert.deepEqual([report.level, report.exportable, report.blocking, report.check.watertight], ['error', false, ['precision', 'self_intersection'], true]);
+    assert.equal(report.selfIntersection.status, 'found');
     for (const kind of ['stl', 'glb']) {
       const response = await app.call('GET', `/api/gen/assets/${id}/model.${kind}`);
       assert.deepEqual([response.status, response.data.error.code], [422, 'not_exportable'], kind);
@@ -362,7 +365,7 @@ test('書き出し: float32 に丸めると頂点が重なり面が潰れるメ�
     }
     // 大きさを変えても重なるなら、やはり書き出さない（判定は大きさを変えるたびにやり直す）
     const resized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'x', to: 50 }] });
-    assert.deepEqual(resized.data.asset.report.blocking, ['precision']);
+    assert.deepEqual(resized.data.asset.report.blocking, ['precision', 'self_intersection']);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422);
   } finally { await app.close(); }
   // 普通のメッシュは、従来どおり書き出せ、読み直しても閉じた立体

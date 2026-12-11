@@ -8,7 +8,7 @@ import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
 import { BROKEN_ORIGINAL, TaskInputError, findTask } from '../shared/tasks.js';
 import { packMesh, unpackMesh } from '../shared/mesh/pack.js';
 import { buildAsset, encodeAssetMesh, exportRefusal, ingestMesh } from '../shared/mesh/pipeline.js';
-import { validateAsset } from '../shared/mesh/asset.js';
+import { mergeSelfIntersection, validateAsset } from '../shared/mesh/asset.js';
 import { SELF_INTERSECT_MAX_TRIANGLES, selfIntersections } from '../shared/mesh/intersect.js';
 import { toGlb } from '../shared/geometry/export.js';
 import { blobMesh, createMockMeshProvider } from '../server/gen/mock.js';
@@ -107,14 +107,18 @@ test('asset.build: 操作の一覧（向き・修復・大きさ・平坦化・�
     const local = app.jobs.build(asset.id); // 同じプロセスの結果（PUT で組み立てたもの）
     const child = await pool.run('asset.build', { bytes, asset: local.asset, printer });
     assert.deepEqual(Object.keys(child).sort(), ['mesh', 'report', 'steps']);
-    assert.deepEqual(child.report, local.report, JSON.stringify(operations)); // 構造化複製のまま（-0・undefined も区別）
+    // 子の組み立ては自己交差を含まないレポートを返す。閉じた形なら、子の自己交差の検査（mesh.selfIntersections）を合流させると同じプロセスの結果になる
+    assert.equal(child.report.selfIntersection, undefined);
+    const intersections = child.report.check.watertight ? await pool.run('mesh.selfIntersections', { mesh: child.mesh }) : null;
+    const report = mergeSelfIntersection(child.report, intersections);
+    assert.deepEqual(report, local.report, JSON.stringify(operations)); // 構造化複製のまま（-0・undefined も区別）
     assert.deepEqual(child.steps, local.steps);
     const packed = packMesh(local.mesh);
     assert.equal(Buffer.compare(Buffer.from(child.mesh.v.buffer, child.mesh.v.byteOffset, child.mesh.v.byteLength), Buffer.from(packed.v.buffer)), 0, '座標がビット単位で同じ');
     assert.equal(Buffer.compare(Buffer.from(child.mesh.f.buffer, child.mesh.f.byteOffset, child.mesh.f.byteLength), Buffer.from(packed.f.buffer)), 0);
     assert.deepEqual(unpackMesh(child.mesh), local.mesh);
     // HTTP の応答（JSON）とも一致する
-    assert.deepEqual(JSON.parse(JSON.stringify({ steps: child.steps, report: child.report })), { steps: put.data.asset.steps, report: put.data.asset.report });
+    assert.deepEqual(JSON.parse(JSON.stringify({ steps: child.steps, report })), { steps: put.data.asset.steps, report: put.data.asset.report });
     // 子でも形状カーネルが読み込まれている（閉じた形は立体として確かめられ、null にならない）
     if (child.report.check.watertight) assert.equal(child.report.solid, true, JSON.stringify(operations));
   }

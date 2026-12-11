@@ -11,7 +11,7 @@
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
-import { toGlb, toStl } from '../../shared/geometry/export.js';
+import { encodeAssetMesh, exportRefusal } from '../../shared/mesh/pipeline.js';
 
 const ID = '([0-9a-f-]{36})';
 const TYPES = { stl: 'model/stl', glb: 'model/gltf-binary' };
@@ -103,10 +103,9 @@ export function createGenApi({ jobs }) {
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
       const { asset, mesh, report } = jobs.build(m[1]);
       // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない。
-      if (!report.exportable) {
-        throw new AppError(422, 'not_exportable', `メッシュの検査に「問題」があるため、出力を中止しました（${report.issues.filter((issue) => issue.level === 'error').map((issue) => issue.text).join(' ')}）`, { blocking: report.blocking });
-      }
-      const data = m[2] === 'stl' ? toStl(mesh) : toGlb(mesh, { color: asset.color, name: asset.name });
+      const refusal = exportRefusal(report);
+      if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+      const data = encodeAssetMesh(asset, mesh, m[2]);
       const filename = `${asset.name}-mesh.${m[2]}`.toWellFormed();
       return { status: 200, data: Buffer.from(data), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
     }

@@ -590,7 +590,7 @@ const DONE = Object.freeze({
  * @param {() => void} [deps.onOpen]
  * @param {() => void} [deps.onClose]
  */
-export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false }) {
+export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null }) {
   const root = $('mesh-ops');
   const requests = latestOnly(); // 古い応答（閉じた後・別の要求の後に届いたもの）を捨てる
   const sent = new WeakMap(); // shown → 最後に送った一覧（JSON）。照合で自分の変更を「別の画面での変更」と取り違えないため
@@ -649,6 +649,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (note?.near && state === 'ready' && nearNodes.length) nearNodes.at(-1).textContent = note.near; // 理由・次の操作は上の結果の文に。ボタンのそばには 1 文目だけ
     $('ops-result-near').replaceChildren(...(near ? nearNodes : []));
     $('ops-result-near').hidden = !(near && nearResult.length);
+    // 作品から開いたとき: どの作品の何版か（資産のいまの版が作品の最新の版と違えば、番号を出さずに変更があることを言う）
+    const wn = workNote(shownOf());
+    $('ops-work').hidden = wn === null;
+    $('ops-work').replaceChildren(...(wn === null ? [] : [el('b', {}, wn.title), ...(wn.warning ? [el('span', { class: 'warn' }, el('span', { class: 'badge' }, '注意'), wn.warning)] : [])]));
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
     $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true }) : '';

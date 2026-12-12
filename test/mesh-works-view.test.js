@@ -1,7 +1,9 @@
 // 作品一覧の「メッシュ」の節の、応答の厳格な読み取り（C-2b）。サーバーから来た値は信用せず、行ごとに検証する。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readMeshWorkList, readMeshWork, rowMeta, LIST_MAX, VERSIONS_MAX, NAME_LIMIT } from '../web/js/mesh-works.js';
+import { readMeshWorkList, readMeshWork, rowMeta, workNote, openFailureText, LIST_MAX, VERSIONS_MAX, NAME_LIMIT } from '../web/js/mesh-works.js';
+import { sizedDimensions } from '../web/js/mesh-ops.js';
+import { ApiError } from '../web/js/api-error.js';
 import { stageSubtitle } from '../web/js/gen.js';
 
 const ID = '11111111-1111-4111-8111-111111111111';
@@ -55,6 +57,7 @@ test('一覧: 模擬でない行は読める（押せないのは描画側）', 
   assert.equal(readMeshWorkList(list([row({}, { mock: false })])).rows[0].head.mock, false);
 });
 
+const T = 'b'.repeat(64);
 const work = (extra = {}) => ({
   work: {
     id: ID, name: '猫の置物', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-02T00:00:00.000Z', versionCount: 3,
@@ -65,8 +68,8 @@ const work = (extra = {}) => ({
 test('作品 1 件: 最新の版（seq が最大）の assetId と模擬かだけを取り出す。並びは信用しない', () => {
   const other = '33333333-3333-4333-8333-333333333333';
   const raw = work();
-  raw.work.versions = [{ id: ID, seq: 1, assetId: ASSET, source: { mock: true } }, { id: ID, seq: 5, assetId: other, source: { mock: true } }, { id: ID, seq: 2, assetId: ASSET, source: { mock: true } }];
-  assert.deepEqual(readMeshWork(raw, ID), { id: ID, name: '猫の置物', versionCount: 3, head: { seq: 5, assetId: other, mock: true } });
+  raw.work.versions = [{ id: ID, seq: 1, assetId: ASSET, token: T, source: { mock: true } }, { id: ID, seq: 5, assetId: other, token: T, source: { mock: true } }, { id: ID, seq: 2, assetId: ASSET, token: T, source: { mock: true } }];
+  assert.deepEqual(readMeshWork(raw, ID), { id: ID, name: '猫の置物', versionCount: 3, head: { seq: 5, assetId: other, token: T, mock: true } });
 });
 
 test('作品 1 件: 別の id・名前が文字列でない・版が 0 件や多すぎ・最新の版が broken・型違いは null', () => {
@@ -75,19 +78,48 @@ test('作品 1 件: 別の id・名前が文字列でない・版が 0 件や多
   for (const name of [undefined, 5, '', 'あ'.repeat(NAME_LIMIT + 1)]) assert.equal(readMeshWork(work({ name }), ID), null);
   assert.equal(readMeshWork(work({ versions: [] }), ID), null);
   assert.equal(readMeshWork(work({ versions: {} }), ID), null);
-  assert.equal(readMeshWork(work({ versions: Array.from({ length: VERSIONS_MAX + 1 }, (_, i) => ({ id: ID, seq: i + 1, assetId: ASSET, source: { mock: true } })) }), ID), null);
-  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, broken: true }, { id: ID, seq: 2, assetId: ASSET, source: { mock: true } }] }), ID), null, '最新の版が読めなければ、古い版では開かない');
-  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, assetId: '../x', source: { mock: true } }] }), ID), null);
-  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, assetId: ASSET, source: { mock: 'yes' } }] }), ID), null);
+  assert.equal(readMeshWork(work({ versions: Array.from({ length: VERSIONS_MAX + 1 }, (_, i) => ({ id: ID, seq: i + 1, assetId: ASSET, token: T, source: { mock: true } })) }), ID), null);
+  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, broken: true }, { id: ID, seq: 2, assetId: ASSET, token: T, source: { mock: true } }] }), ID), null, '最新の版が読めなければ、古い版では開かない');
+  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, assetId: '../x', token: T, source: { mock: true } }] }), ID), null);
+  assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, assetId: ASSET, token: T, source: { mock: 'yes' } }] }), ID), null);
   assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 3, assetId: ASSET }] }), ID), null);
   assert.equal(readMeshWork(work({ versions: [null] }), ID), null);
   assert.equal(readMeshWork(work({ versionCount: 0 }), ID), null);
 });
 
-test('副題: 作品から開いた形は作品名と版を添える（長い名前は省略）。作品が無ければ従来のまま。「確定」「下書き」「token」は使わない', () => {
-  assert.equal(stageSubtitle('', '猫の置物', { id: ID, name: '猫の置物', seq: 3 }), '作品: 猫の置物 ・ v3');
-  assert.match(stageSubtitle('', 'x', { id: ID, name: 'あ'.repeat(30), seq: 2 }), /^作品: あ{20}… ・ v2$/);
+test('作品 1 件: 最新の版の token が無い・64 桁の 16 進でなければ null（資産の状態と比べられない版では開かない）', () => {
+  for (const token of [undefined, 5, '', 'abc', 'Z'.repeat(64)]) assert.equal(readMeshWork(work({ versions: [{ id: ID, seq: 1, assetId: ASSET, token, source: { mock: true } }] }), ID), null, String(token));
+});
+
+test('作品と資産の関係: token が同じときだけ版の番号を出す。違えば番号を出さず変更を言う。読めない間は名前だけ（fail closed）', () => {
+  const w = { name: '猫の置物', seq: 2, token: T };
+  assert.deepEqual(workNote(w, T), { kind: 'same', title: '猫の置物 ・ v2', warning: null, subtitle: '作品: 猫の置物 ・ v2' });
+  const changed = workNote(w, 'c'.repeat(64));
+  assert.equal(changed.kind, 'changed');
+  assert.equal(changed.title, '猫の置物');
+  assert.equal(changed.warning, 'v2 のあとに、作品に入っていない変更があります。');
+  assert.equal(changed.subtitle, '作品: 猫の置物 ・ v2 のあとに、作品に入っていない変更があります。');
+  for (const token of [null, undefined, 5]) { const n = workNote(w, token); assert.deepEqual([n.kind, n.title, n.subtitle], ['unknown', '猫の置物', '作品: 猫の置物']); assert.doesNotMatch(n.subtitle + n.title, /v2/); }
+  assert.equal(workNote(null, T), null);
+  assert.equal(workNote({ name: 'a', seq: 1 }, T).kind, 'unknown', '作品の版の token が無ければ同じとは言わない');
+  assert.match(workNote({ ...w, name: 'あ'.repeat(30) }, T).title, /^あ{20}… ・ v2$/);
+  for (const n of [workNote(w, T), changed, workNote(w, null)]) assert.doesNotMatch(JSON.stringify(n), /確定|下書き|token/);
+});
+
+test('一覧の寸法は、開いたあとの画面と同じ丸め（sizedDimensions）', () => {
+  const parsed = readMeshWorkList(list([row({}, { dimensions: [96.35, 80.04, 60] })])).rows[0];
+  assert.match(rowMeta(parsed), new RegExp(`^最新 v3 ・ ${sizedDimensions([96.35, 80.04, 60])} ・ `));
+});
+
+test('開けなかった文: 作品名を前置きし、サーバーの文は出さず固定の文にする', () => {
+  assert.equal(openFailureText(new ApiError('not_found', 'サーバーの文 <b>', 404), '猫'), '「猫」を開けませんでした。作品が見つかりません。');
+  assert.equal(openFailureText(new ApiError('http_error', 'サーバーの文', 500), '猫'), '「猫」を開けませんでした。作品を読み込めませんでした。');
+  assert.equal(openFailureText(new ApiError('offline', 'サーバーに接続できません。'), '猫'), '「猫」を開けませんでした。サーバーに接続できません。');
+  assert.equal(openFailureText(new Error('x'), 'あ'.repeat(30)), `「${'あ'.repeat(20)}…」を開けませんでした。作品を読み込めませんでした。`);
+});
+
+test('副題: 作品の文があれば、指示の無い形ではそれを使う。無ければ従来のまま', () => {
+  assert.equal(stageSubtitle('', '猫の置物', '作品: 猫の置物 ・ v3'), '作品: 猫の置物 ・ v3');
   assert.equal(stageSubtitle('', '猫の置物'), '生成したメッシュ: 猫の置物');
   assert.equal(stageSubtitle('猫', '猫', null), '指示: 猫・内容は形に反映されていません');
-  assert.doesNotMatch(stageSubtitle('', 'x', { name: 'n', seq: 1 }), /確定|下書き|token/);
 });

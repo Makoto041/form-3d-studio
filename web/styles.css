@@ -859,6 +859,13 @@ dialog.view {
 .mesh-row .open { grid-template-columns: 64px minmax(0, 1fr) 24px; column-gap: 14px; min-height: 44px; }
 .mesh-row .mesh-body { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 14px; align-items: center; padding: 12px 0; }
 .mesh-row .label { display: block; }
+.mesh-row small .seg { white-space: nowrap; }
+.work-list > .asset-note { margin-bottom: 14px; }
+.ops-work { margin: 0; padding: 8px var(--pad-r) 8px var(--pad-l); border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.ops-work[hidden] { display: none; }
+.ops-work b { font-weight: 600; }
+.ops-work .warn { display: block; }
+.ops-work .badge { margin-right: .6em; }
 .mesh-frame { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 12px; border: 1px solid var(--line); color: var(--muted); background: transparent; }
 .mesh-frame .i { width: 28px; height: 28px; }
 .mesh-row .open:disabled .mesh-frame { color: var(--line-strong); }

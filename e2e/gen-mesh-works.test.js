@@ -78,7 +78,8 @@ test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の�
     assert.match(await page.locator('#work-list .work .label').innerText(), /^no\. 001/i);
     assert.equal(await page.locator('#mesh-work-list .mesh-row').count(), 1);
     const text = await page.locator('#mesh-work-list .mesh-row').innerText();
-    assert.match(text, /メッシュ ・ 模擬/);
+    assert.match(text, /^模擬\n/i);
+    assert.doesNotMatch(text, /メッシュ ・/, '小見出しは「模擬」だけ（見出し Mesh と重ねない）');
     assert.match(text, /猫の置物/);
     assert.match(text, /最新 v1 ・ [\d.]+ × [\d.]+ × [\d.]+ mm ・ /);
     assert.doesNotMatch(text, /no\.\s*\d/i, '番号は付けない');
@@ -98,6 +99,7 @@ test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の�
     assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: 猫の置物 ・ v1/);
     assert.deepEqual(requests.map((r) => r.replace(workId, ':work').replace(assetId, ':id')), ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST・書き出しは 1 つも送らない');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1', '開いた形が作品の最新の版と同じなら、名前と版');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -167,6 +169,7 @@ test('4. 壊れた行・模擬でない行は押せない / 名前は文字と�
     assert.equal(await rows.count(), 3);
     assert.match(await rows.nth(0).innerText(), /読み込めない項目/);
     assert.match(await rows.nth(1).innerText(), /実の形[\s\S]*表示できない形式です/);
+    assert.doesNotMatch(await rows.nth(1).innerText(), /模擬/, '模擬でない行に「模擬」は出さない');
     assert.match(await rows.nth(2).innerText(), /読み込めない項目/, 'name が文字列でない行は broken');
     requests.length = 0;
     for (let i = 0; i < 3; i += 1) await rows.nth(i).tap({ force: true });
@@ -189,7 +192,7 @@ test('5. 開いている間は行に「開いています…」と aria-busy、�
     const gate = new Promise((resolve) => { release = resolve; });
     const other = meshRow({ id: '66666666-6666-4666-8666-666666666666', name: '別の形' });
     await listRoute(page, (route) => route.fulfill(json(200, { works: [meshRow({ id: workId }, { assetId }), other], more: false })));
-    await page.route(new RegExp(`/api/gen/mesh-works/${workId}$`), async (route) => { await gate; await route.fulfill(json(404, { error: { code: 'not_found', message: '作品が見つかりません。' } })); });
+    await page.route(new RegExp(`/api/gen/mesh-works/${workId}$`), async (route) => { await gate; await route.fulfill(json(404, { error: { code: 'not_found', message: 'SERVER-TEXT' } })); });
     await openCollection(page);
     await page.waitForSelector('#mesh-work-list .mesh-row');
     requests.length = 0;
@@ -199,7 +202,7 @@ test('5. 開いている間は行に「開いています…」と aria-busy、�
     assert.equal(await page.locator('#mesh-work-list button.open:disabled').count(), 1);
     release();
     await page.waitForSelector('#mesh-works-status:not([hidden])');
-    assert.match(await page.locator('#mesh-works-status').innerText(), /作品が見つかりません。/);
+    assert.equal(await page.locator('#mesh-works-status').innerText(), '「猫の置物」を開けませんでした。作品が見つかりません。', '作品名つき・サーバーの文は出さない');
     assert.equal(await page.locator('#mesh-work-list button.open:disabled').count(), 0);
     assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0);
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), true);
@@ -229,15 +232,77 @@ test('6. 320×568 で横スクロールが出ない（長い名前・多い行�
   } finally { await context.close(); }
 });
 
-test('7. 資産の一覧の注記は、作品一覧の「メッシュ」を指す（利用者に保存の画面があるかのようには言わない）', async () => {
+test('7. 資産の一覧の注記は、作品一覧の「Mesh」を指す（利用者に保存の画面があるかのようには言わない）', async () => {
   await prepare();
   const { context, page, problems } = await openApp();
   try {
     await page.locator('#open-collection').tap();
     await page.locator('#open-assets').tap();
     await page.waitForSelector('#assets .asset-note');
-    assert.equal(await page.locator('#assets .asset-note').innerText(), '生成した模擬の形をすべて並べます。作品に入っているものは、作品一覧の「メッシュ」にも並びます。');
+    assert.equal(await page.locator('#assets .asset-note').innerText(), '生成した模擬の形をすべて並べます。作品に入っているものは、作品一覧の「Mesh」にも並びます。');
+    assert.ok(await page.locator('#assets .asset-note').evaluate((el) => parseFloat(getComputedStyle(el).marginBottom) >= 12), '注記が罫線に接しない');
     assert.doesNotMatch(await page.locator('#assets').innerText(), FORBIDDEN);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('8. 資産が作品の最新の版と違う形（保存していない加工）のとき、版の番号だけを出さず、副題とパネルの上部に注意が出る。読むだけ（PUT・POST なし）。320×568 でも見える', async () => {
+  const assetId = (await post('/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'e2e-meshworks-0002' })).job.assetId;
+  const put = (z) => fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: z }] }) });
+  assert.equal((await put(100)).status, 200);
+  const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
+  await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
+  const workId = (await (await fetch(`${server.url}/api/gen/mesh-works?limit=50&asset=${assetId}`)).json()).works[0].id;
+  assert.equal((await put(180)).status, 200, '保存しないまま、資産の形だけ変える');
+  for (const viewport of [null, { width: 320, height: 568 }]) {
+    const { context, page, problems, requests } = await openApp(viewport);
+    try {
+      await listRoute(page, (route) => route.fulfill(json(200, { works: [meshRow({ id: workId, name: '猫の置物' }, { assetId, token })], more: false })));
+      await openCollection(page);
+      await page.waitForSelector('#mesh-work-list .mesh-row');
+      requests.length = 0;
+      await page.locator('#mesh-work-list .mesh-row button.open').tap();
+      await page.waitForSelector('#mesh-ops[data-state=ready]');
+      const note = 'v1 のあとに、作品に入っていない変更があります。';
+      const panel = await page.locator('#ops-work').innerText();
+      assert.match(panel, /猫の置物/);
+      assert.ok(panel.includes(note), panel);
+      assert.doesNotMatch(panel, /猫の置物 ・ v1/, '版の番号だけを出さない');
+      const sub = await page.locator('#gen-subtitle').evaluate((el) => [...el.children].map((c) => c.textContent));
+      for (const text of sub) { assert.ok(text.includes(note), text); assert.notEqual(text, '作品: 猫の置物 ・ v1'); }
+      const box = await page.locator('#ops-work').evaluate((el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, vh: innerHeight, w: el.scrollWidth, cw: el.clientWidth }; });
+      assert.ok(box.top >= 0 && box.bottom <= box.vh && box.w <= box.cw, JSON.stringify(box));
+      assert.match(await page.locator('#ops-size').innerText(), /180/, '開いた形はいまの資産の形（自動では戻さない）');
+      await page.locator('#ops-export-box').scrollIntoViewIfNeeded();
+      assert.equal(await page.locator('#ops-work').isVisible(), true, '書き出しの欄を見ている間も注意が見える');
+      assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+      const sent = requests.map((r) => r.replace(workId, ':work').replace(assetId, ':id'));
+      assert.deepEqual(sent, ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST は送らない');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  }
+});
+
+test('9. more の注記 / 一覧は list（名前が読み上げの先頭）/ 「もう一度読み込む」のあとのフォーカス', async () => {
+  await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    let mode = 'fail';
+    await listRoute(page, (route) => (mode === 'fail' ? route.fulfill(json(500, { error: { code: 'x', message: 'boom' } })) : route.fulfill(json(200, { works: [meshRow()], more: true }))));
+    await openCollection(page);
+    await page.waitForSelector('#mesh-works-retry');
+    await page.locator('#mesh-works-retry').tap();
+    await page.waitForSelector('#mesh-works-retry');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'mesh-works-retry', '失敗したら新しいボタンへ');
+    mode = 'ok';
+    await page.locator('#mesh-works-retry').tap();
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('#mesh-work-list') !== null && document.activeElement.tagName), 'BUTTON', '成功したら最初の行へ');
+    assert.equal(await page.locator('#mesh-work-list .asset-more').innerText(), '新しい 1 件を表示しています。それより古いものはここには出ません。');
+    const list = page.locator('#mesh-work-list ul');
+    assert.equal(await list.getAttribute('role'), 'list');
+    assert.equal(await list.getAttribute('aria-labelledby'), 'mesh-works-label');
+    assert.match(await page.locator('#mesh-work-list button.open').getAttribute('aria-label'), /^猫の置物。/);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

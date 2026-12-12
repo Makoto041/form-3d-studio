@@ -159,6 +159,8 @@
       <span class="badge mock">模擬</span>
       <button class="link" id="close-ops" type="button">完了</button>
     </header>
+    <!-- 作品から開いたとき: どの作品の何版か。作品の最新の版と違う形なら、その旨（開いたあとのどの位置でも見えるよう、本文の外に置く） -->
+    <p class="ops-work" id="ops-work" hidden></p>
     <div class="ops-body">
       <div class="ops-status" id="ops-status">
         <p class="ops-line" id="ops-line"></p>
@@ -397,7 +399,7 @@
   <!-- メッシュの作品（サーバー版だけ。0 件なら節ごと隠す。番号は付けない） -->
   <p class="label" id="mesh-works-label" hidden>Mesh</p>
   <p class="notice asset-status" id="mesh-works-status" role="alert" hidden></p>
-  <div class="work-list mesh-works" id="mesh-work-list" aria-labelledby="mesh-works-label" hidden></div>
+  <div class="work-list mesh-works" id="mesh-work-list" hidden></div>
   <!-- サンプル作品: 設計データから毎回作る。開いて保存するまではコレクションに入らない。 -->
   <p class="label" id="samples-label">Samples</p>
   <div class="work-list samples" id="sample-list" aria-labelledby="samples-label"></div>

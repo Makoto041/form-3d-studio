@@ -8,7 +8,7 @@ import path from 'node:path';
 import { openDb, WorkStore } from '../server/db.js';
 import { AppError } from '../server/errors.js';
 import { assetToken } from '../server/gen/token.js';
-import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
+import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, PRINTER_NAME_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
 import { MATERIAL_IDS, defaultSpec } from '../shared/spec.js';
 import { startTestApp } from './helpers.js';
 
@@ -68,7 +68,7 @@ test('追記: 新規作成（作品 1 件 content=mesh、版 seq 1）と、版�
 test('追記: 既存の作品へ seq+1。updated_at は更新され、名前は変わらない。冪等（同じ token の再送）で版は増えない', () => {
   const db = setup();
   const first = append(db);
-  const asset2 = makeAsset(70);
+  const asset2 = makeAsset(70, { name: '別の名前' });
   putAsset(db, ID, asset2, 't2');
   const second = append(db, { asset: asset2, workId: first.workId, baseSeq: 1, at: '2026-12-13T00:00:00.000Z' });
   assert.deepEqual([second.created, second.workId], [true, first.workId]);
@@ -133,6 +133,13 @@ test('追記: 別の資産の作品は 409 asset_mismatch、作品が無い・�
   before = dump(db);
   assert.equal(code(() => append(db, { workId: design.id, baseSeq: 1 })), '404 not_found');
   assert.equal(dump(db), before);
+});
+
+test('snapshot: 長いプリンター名は読む側の上限（PRINTER_NAME_MAX）に切り詰めて写す（保存が 500 にならない）', () => {
+  const asset = makeAsset();
+  const json = meshSnapshot({ assetId: ID, asset, token: assetToken(asset), shape: SHAPE, report: report(), printer: { name: 'P'.repeat(200), build: [1, 2, 3] }, confirmedAt: AT, savedAt: AT });
+  assert.equal(JSON.parse(json).printer.name.length, PRINTER_NAME_MAX);
+  assert.ok(readMeshVersion({ id: 'x', seq: 1, asset_id: ID, original_sha256: SHA, token: assetToken(asset), shape: SHAPE, snapshot_json: json, created_at: AT }));
 });
 
 test('追記: 失敗したら何も書かれない（版の挿入で失敗 → 作品の行も残らない。トランザクションも閉じている）', () => {

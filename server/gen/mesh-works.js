@@ -7,6 +7,7 @@ import { validateAsset } from '../../shared/mesh/asset.js';
 import { assetToken } from './token.js';
 
 export const MESH_VERSION_SNAPSHOT_MAX = 32 * 1024;
+export const PRINTER_NAME_MAX = 80;
 const FORMAT = 'form-mesh-version';
 const LIST_MAX = 16;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -56,7 +57,7 @@ export function meshSnapshot({ assetId, asset, token, shape, report, printer, co
       meanThicknessMm: report.metrics.meanThicknessMm,
       selfIntersection: si ? { status: si.status, tested: si.tested, degenerate: si.degenerate } : null,
     },
-    printer: { name: printer.name, build: [...printer.build] },
+    printer: { name: printer.name.slice(0, PRINTER_NAME_MAX), build: [...printer.build] },
     confirmedAt,
     savedAt,
   };
@@ -76,7 +77,7 @@ function parseSnapshot(json, row) {
   if (!HEX64.test(s.token) || !HEX64.test(s.shape) || !time(s.confirmedAt) || !time(s.savedAt)) return null;
   if (!validCheck(s.check)) return null;
   const p = s.printer;
-  if (!exactKeys(p, ['name', 'build']) || typeof p.name !== 'string' || p.name.length > 80 || !triple(p.build)) return null;
+  if (!exactKeys(p, ['name', 'build']) || typeof p.name !== 'string' || p.name.length > PRINTER_NAME_MAX || !triple(p.build)) return null;
   const valid = validateAsset(s.asset);
   if (!valid.ok || valid.asset.original.sha256 !== row.original_sha256 || assetToken(valid.asset) !== row.token) return null;
   return { ...s, asset: valid.asset };

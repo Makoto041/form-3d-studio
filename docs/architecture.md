@@ -461,7 +461,7 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
     **未確定の下書き**として `doc_json` だけを保存し（応答 200）、**確定版は上書きしない**。応答（GET・PUT・生成の応答の `asset`）の `version` が
     `{state: 'confirmed' | 'draft', confirmed: {operations, savedAt} | null, token}` で、いまの形が確定版か下書きか、保存されている確定版を明示し、理由は `report`（`blocking`・`issues`）で返す。
     `state` が `confirmed` なのは、いまの判定が関門を通り、確定版の一覧と形の指紋がいまの形と一致するときだけ。確定版を書き込むのは、関門を通ったときの
-    **変更メソッド**だけ（`PUT /assets/:id/operations`・`POST /assets/:id/confirm`・`POST /jobs`）。**GET / HEAD は永続状態を一切変えない**（2026-12-12 の PM の REVISE、#50 指摘 2）:
+    **変更メソッド**だけ（`PUT /assets/:id/operations`・`POST /assets/:id/confirm`。`POST /jobs` は資産を新しく作るだけで、既存の確定版は書き換えない）。**GET / HEAD は永続状態を一切変えない**（2026-12-12 の PM の REVISE、#50 指摘 2）:
     開き直す `?recheck=1`・preview・書き出し（`/model.stl|glb`）は、検査のやり直しなどプロセス内のメモリ（組み立て結果・失敗の記憶〔上限 256〕）だけを更新し、DB は書かない。
     書き出しの可否の判定（関門を通らなければ 422）は従来どおり。確定にする操作は `POST /api/gen/assets/:id/confirm`（本文は `{token}` だけ。JSON 以外は 415・`token` の欠落・形式違い・未知の項目は 400 で何も書かない）で、
     `app.js` の書き込み保護（同一オリジンの確認 403）を受ける。サーバーは検査をやり直し、関門を通らなければ 422 `not_exportable`（何も書かない）、通れば確定版を書いて

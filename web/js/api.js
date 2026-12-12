@@ -77,7 +77,7 @@ const server = {
   // token: 画面が確かめた版（asset の GET の version.token）。サーバーは、ファイルの元にした版と違えば 409 でファイルを返さない。
   // 成功の応答の token は、サーバーが実際にファイルを作った版（X-Form-Asset-Token）。
   genModel: (assetId, ext, token, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/model.${ext === 'glb' ? 'glb' : 'stl'}?token=${encodeURIComponent(token)}`, undefined, 60000, cancel, true),
-  // メッシュ作品の読み取り（GET のみ。id・asset は UUID 形式だけを URL へ入れる）。書く操作（保存）はここには置かない。
+  // メッシュ作品の読み取り（GET のみ。id・asset は UUID 形式だけを URL へ入れる）。書く操作（保存）は genSave。
   genMeshWorks: ({ limit = 50, asset = null } = {}, cancel) => {
     const query = [`limit=${Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : 50}`];
     if (asset !== null) {
@@ -87,6 +87,13 @@ const server = {
     return request('GET', `/api/gen/mesh-works?${query.join('&')}`, undefined, 15000, cancel);
   },
   genMeshWork: (id, cancel) => (isUuid(id) ? request('GET', `/api/gen/mesh-works/${id}`, undefined, 15000, cancel) : Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'))),
+  // 確定版を作品の版として保存する（POST。同一オリジンの確認を受ける）。利用者が「作品に保存」を押したときだけ呼ぶ（自動の同期・再表示・再送からは呼ばない）。
+  // 本文は { token, workId: null } か { token, workId, baseSeq }（token: 画面が確かめた版の version.token）。60 秒で時間切れ（再送しても版は増えない）。
+  genSave: (assetId, { token, workId, baseSeq }, cancel) => {
+    if (!isUuid(assetId)) return Promise.reject(new ApiError('invalid_request', '資産の指定が正しくありません。'));
+    if (workId !== null && !isUuid(workId)) return Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'));
+    return request('POST', `/api/gen/assets/${assetId}/save`, workId === null ? { token, workId: null } : { token, workId, baseSeq }, 60000, cancel);
+  },
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

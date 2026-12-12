@@ -2,7 +2,7 @@
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
 // 小さな絵は描かない（実メッシュを偽らない）。中立の枠に線のアイコンを置く。画面の文言に「確定」「下書き」「token」は使わない。
 import { icon } from './icons.js';
-import { OPERATIONS_MAX, operationLabel, readOperation, sizedDimensions } from './mesh-ops.js';
+import { CONFLICT_TEXT, OPERATIONS_MAX, TASK_TEXT, operationLabel, readOperation, sizedDimensions } from './mesh-ops.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const LIST_MAX = 100;
@@ -151,6 +151,121 @@ export function workNote(work, token) {
     warning: kind === 'changed' ? changed : null,
     subtitle: kind === 'same' ? `作品: ${name} ・ v${work.seq}` : kind === 'past' ? `作品: ${name} ・ ${pastText}` : kind === 'changed' ? `作品: ${name} ・ ${changed}` : `作品: ${name}`,
   };
+}
+
+// ---------------------------------------------------------------- 作品に保存（C-3）。純粋な関数だけ（通信・描画は mesh-ops.js）
+
+export const SAVE_TEXT_SET = Object.freeze({
+  title: '作品に保存',
+  checking: '保存先を確かめています…',
+  checkFailed: '保存先を確かめられませんでした。',
+  recheck: 'もう一度確かめる',
+  notExportable: 'この形は作品に保存できません。書き出せない理由は「問題・注意」にあります。',
+  stale: '形の表示を更新できていないため、保存できません。',
+  needConfirm: '作品に保存する前に、もう一度確かめてください。',
+  fresh: '新しい作品として作品一覧に入ります。',
+  freshLabel: '作品に保存',
+  saving: '保存しています…',
+  notSaved: '作品には保存していません。',
+  again: 'もう一度押すと保存できます。',
+  closedWhileSaving: '保存の途中で閉じました。保存できたかは、もう一度開くと分かります。',
+  unknownOutcome: '通信が途切れたため、保存できたか分かりません。',
+  verifyFailed: '保存できたかを確かめられませんでした。',
+  notThere: '保存されていませんでした。もう一度押せます。',
+});
+
+const saveLabel = (seq) => `v${seq} として保存`;
+const savedAs = (name, seq) => `「${short(name)}」を v${seq} として作品に保存しました。`;
+const alreadyAs = (seq) => `すでに v${seq} として保存されています。`;
+
+/**
+ * 作品の文脈（パネルが持つ shown.work と、解決の状態）から、保存先の見え方を決める。
+ *  - work: shown.work。{ id, name, seq, token, versions } = 作品あり（seq は最新の版の番号） / { id: null } = 作品なし（新しい作品になる） / undefined = まだ解決していない
+ *  - resolve: 'resolving' | 'failed' | null。解決に失敗したら保存を出さない（fail closed。workId: null に倒さない）
+ * 作品の形が読めない（id・名前・版・token のどれかが違う）ときも 'failed'。
+ */
+export function workContext(work, resolve = null) {
+  if (resolve === 'failed') return { status: 'failed' };
+  if (work === undefined || work === null) return { status: resolve === 'resolving' ? 'resolving' : 'failed' };
+  if (!isObject(work)) return { status: 'failed' };
+  if (work.id === null) return { status: 'none' };
+  if (!isUuid(work.id) || !isText(work.name, NAME_LIMIT) || !isSeq(work.seq) || typeof work.token !== 'string' || !HEX64.test(work.token)) return { status: 'failed' };
+  return { status: 'work', id: work.id, name: work.name, seq: work.seq, token: work.token, versions: Array.isArray(work.versions) ? work.versions : [] };
+}
+
+/**
+ * 「作品に保存」の欄の見え方。表の 1 行を返す（本文・札・ボタン・送る内容）。
+ *  - view: 資産の読み取り結果（readAssetView）。sizing: sizingOf(view)。stale: 形の表示が古い。saving: 保存中
+ *  - 戻り値: { hidden } | { hidden: false, text, kind: 'info'|'warn', button: null | { action: 'save'|'recheck', label, disabled }, send: null | { token, workId, baseSeq? } }
+ * 保存のボタン（action: 'save'）を出すのは、大きさが決まり・書き出せ・表示が最新で・確定版で・保存先が解決していて・いまの形が最新の版と違うときだけ。
+ * 送る token は、画面が確かめた版（view.version.token）。
+ */
+export function saveView({ view, sizing, stale = false, work, saving = false }) {
+  const T = SAVE_TEXT_SET;
+  const text = (t, kind = 'info', button = null, send = null) => ({ hidden: false, text: t, kind, button, send });
+  const recheck = { action: 'recheck', label: T.recheck, disabled: false };
+  if (!view || !sizing?.sized) return { hidden: true };
+  if (!sizing.exportable) return text(T.notExportable, 'warn');
+  if (stale) return text(T.stale, 'warn', recheck);
+  const ctx = work && typeof work.status === 'string' ? work : workContext(work);
+  if (ctx.status === 'resolving') return text(T.checking);
+  if (ctx.status === 'failed') return text(T.checkFailed, 'warn', recheck);
+  if (view.version.state !== 'confirmed') return text(T.needConfirm, 'warn', recheck);
+  const token = view.version.token;
+  let text0;
+  let label;
+  let send;
+  if (ctx.status === 'none') {
+    text0 = T.fresh; label = T.freshLabel; send = { token, workId: null };
+  } else {
+    if (token === ctx.token) return text(`作品「${short(ctx.name)}」の v${ctx.seq} と同じ形です。`);
+    const past = Math.max(0, ...ctx.versions.filter((v) => v && !v.broken && v.token === token && Number.isSafeInteger(v.seq) && v.seq !== ctx.seq).map((v) => v.seq));
+    text0 = past > 0 ? `v${past} と同じ形です。保存すると v${ctx.seq + 1} として残ります。` : `「${short(ctx.name)}」に v${ctx.seq + 1} として残します（いまは v${ctx.seq}）。`;
+    label = saveLabel(ctx.seq + 1);
+    send = { token, workId: ctx.id, baseSeq: ctx.seq };
+  }
+  if (saving) return text(T.saving, 'info', { action: 'save', label, disabled: true }, send);
+  return text(text0, 'info', { action: 'save', label, disabled: false }, send);
+}
+
+/**
+ * 保存の応答（201 / 200）を読む。形が違えば null（画面は「保存した」と言わない）。
+ * 受けるのは { work, version, created }（version は asset を含んでもよい。必要な項目だけ読む）。
+ */
+export function readSaved(raw) {
+  if (!isObject(raw) || Object.keys(raw).length !== 3 || !isObject(raw.work) || !isObject(raw.version) || typeof raw.created !== 'boolean') return null;
+  const { work, version } = raw;
+  if (!isUuid(work.id) || !isText(work.name, NAME_LIMIT) || !isSeq(work.versionCount) || !isSeq(version.seq) || version.seq > work.versionCount) return null;
+  if (typeof version.token !== 'string' || !HEX64.test(version.token) || !isUuid(version.assetId)) return null;
+  return { workId: work.id, name: work.name, seq: version.seq, token: version.token, assetId: version.assetId, versionCount: work.versionCount, created: raw.created };
+}
+
+/** 保存の結果の文（201 は「…として作品に保存しました」、200 の再送は「すでに…として保存されています」）。 */
+export const savedText = (saved) => (saved.created ? savedAs(saved.name, saved.seq) : alreadyAs(saved.seq));
+
+/** 通信断の後に作品を読み直した結果の文。作品の最新の版の token が送った token と同じなら保存されていた。 */
+export const verifiedText = (seq) => `保存されていました（v${seq}）。`;
+
+/**
+ * 保存の失敗の区分（サーバーの文は出さず、決まった文にする）。どれも成功とは言わない。
+ *  conflict（409。token・baseSeq が古い）/ work_exists / asset_mismatch / not_confirmed（422）/ not_exportable（422。理由は資産の GET から）/ not_found（404）
+ *  unknown（通信断・時間切れ・応答の形が違う。保存できたか分からない → 作品を読み直して確かめる）/ task（タスクの失敗。保存していない）/ cancelled / failed（それ以外。サーバーの文は出さない）
+ */
+export function saveFailure(error) {
+  const T = SAVE_TEXT_SET;
+  const code = error instanceof Error && typeof error.code === 'string' ? error.code : 'unknown_error';
+  const status = error?.status;
+  if (code === 'cancelled') return { kind: 'cancelled', text: '' };
+  if (code === 'work_exists' && status === 409) return { kind: 'work_exists', text: `この形の作品がすでにあります。${T.notSaved}` };
+  if (code === 'asset_mismatch' && status === 409) return { kind: 'asset_mismatch', text: `保存先を確かめ直しました。${T.notSaved}` };
+  if (code === 'conflict' && status === 409) return { kind: 'conflict', text: `${CONFLICT_TEXT}${T.notSaved}` };
+  if (code === 'not_confirmed' && status === 422) return { kind: 'not_confirmed', text: `書き出せることを確かめ直してから保存してください。${T.notSaved}` };
+  if (code === 'not_exportable' && status === 422) return { kind: 'not_exportable', text: T.notSaved };
+  if (code === 'not_found' && status === 404) return { kind: 'not_found', text: `保存先の作品か形が見つかりません。${T.notSaved}` };
+  if (Object.hasOwn(TASK_TEXT, code)) return { kind: 'task', text: `${TASK_TEXT[code]}${T.notSaved}` };
+  if (code === 'offline' || code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
+  if (code === 'timeout') return { kind: 'unknown', text: 'サーバーの応答が時間内に届かなかったため、保存できたか分かりません。' };
+  return { kind: 'failed', text: '作品に保存できませんでした。' };
 }
 
 /** 開けなかった理由の固定の文（サーバーの文は出さない）。 */

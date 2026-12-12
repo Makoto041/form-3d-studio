@@ -185,7 +185,15 @@ test('一覧: id が不正な行は limit を消費しない（件数と more �
     assert.deepEqual([r.assets.map((x) => x.id), r.more], [[ids[1], ids[0]], false]);
     const one = (await app.call('GET', '/api/gen/assets?limit=1')).data;
     assert.deepEqual([one.assets.length, one.more], [1, true]);
-    const plan = app.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM mesh_assets WHERE typeof(id) = 'text' AND length(id) = 36 ORDER BY updated_at DESC, id DESC LIMIT 3").all().map((x) => x.detail).join('\n');
+    // 36 文字でも文字種が不正な id（例: z を 36 個）も、SQL の段階で除く（取得枠を埋めて、正常な資産を隠さない）
+    app.db.prepare("UPDATE mesh_assets SET id = ?, updated_at = '9999' WHERE id = 'short'").run('z'.repeat(36));
+    const wide = (await app.call('GET', '/api/gen/assets?limit=2')).data;
+    assert.deepEqual([wide.assets.map((x) => x.id), wide.more], [[ids[1], ids[0]], false]);
+    const top = (await app.call('GET', '/api/gen/assets?limit=1')).data;
+    assert.deepEqual([top.assets.map((x) => x.id), top.more], [[ids[1]], true]);
+    app.db.prepare("UPDATE mesh_assets SET id = ? WHERE id = ?").run('A'.repeat(36), 'z'.repeat(36)); // 大文字も不正（GLOB は大文字と小文字を区別する）
+    assert.deepEqual((await app.call('GET', '/api/gen/assets?limit=1')).data.assets.map((x) => x.id), [ids[1]]);
+    const plan = app.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM mesh_assets WHERE typeof(id) = 'text' AND length(id) = 36 AND id NOT GLOB '*[^0-9a-f-]*' ORDER BY updated_at DESC, id DESC LIMIT 3").all().map((x) => x.detail).join('\n');
     assert.match(plan, /mesh_assets_updated/);
   } finally { await app.close(); }
 });

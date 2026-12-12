@@ -294,7 +294,7 @@ export class GenJobs {
    * limit + 1 件を読んで more を決める。読めない行（JSON の破損・検証を通らない）は { id, broken: true }、id が不正な行は SQL で除く（limit を消費しない。JS 側でも形を確かめる）。
    */
   listAssets(limit) {
-    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets WHERE typeof(id) = \'text\' AND length(id) = 36 ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
+    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets WHERE typeof(id) = \'text\' AND length(id) = 36 AND id NOT GLOB \'*[^0-9a-f-]*\' ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
     const assets = [];
     const stamp = (v) => (typeof v === 'string' && v.length <= 40 ? v : null);
     for (const row of rows.slice(0, limit)) {
@@ -570,8 +570,12 @@ export class GenJobs {
    * 前に失敗した組み立て・検査はやり直す（メモリだけ）。書き出しは GET なので、確定版は書かない（確定は confirm）。
    * @returns {Promise<{asset: object, data: Uint8Array}>}
    */
-  async export(id, format) {
+  async export(id, format, { token = null } = {}) {
     const { row, asset } = this.#assetRow(id);
+    // 期待する版（token）は、ファイルの元にする snapshot（この asset。下で組み立て・書き出しに渡すのと同じ値）と照合する。
+    // 関門（組み立て・検査）より前に行う: 古い版のために重い処理をしない。token は内容から決まる値なので、先に 409 にしても関門は緩まない
+    // （通るのは token 一致のあとに同じ関門を通ったものだけ）。
+    if (token !== null && token !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
     const entry = await this.#built(asset, true);
     const refusal = exportRefusal(entry.report);
     if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });

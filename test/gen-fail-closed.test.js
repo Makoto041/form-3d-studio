@@ -289,7 +289,7 @@ test('決定 4: 自動の読み取りが始めた組み立てに、開き直す�
     assert.equal(check.state.calls, calls + 1, '合流した開き直しのために、検査を 1 回だけやり直す');
     assert.equal(count(pool, 'asset.build'), 3, '生成・PUT・組み立て直しの 3 回（重なった 3 件で 1 回）');
     for (const report of [p.report, r.report, a.report]) assert.deepEqual([report.selfIntersection.status, report.exportable], ['clear', true]);
-    assert.equal(r.version.state, 'confirmed');
+    assert.equal(r.version.state, 'draft', '開き直す GET は確定版を書かない（確定は POST confirm）');
     // 自動の読み取りだけのときは、やり直さない（同じ理由の invalid）
     check.state.mode = 'task_crashed';
     await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(91) });
@@ -430,7 +430,9 @@ test('決定 5: 確定版にするのは利用者の明示的な操作だけ: �
     const auto = await app.call('GET', `/api/gen/assets/${id}`);
     assert.deepEqual([auto.data.asset.version.state, confirmedJson(app, id), check.state.calls], ['draft', stored, calls], '自動の GET は検査も書き込みもしない');
     const reopened = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
-    assert.deepEqual([reopened.data.asset.version.state, reopened.data.asset.report.exportable, check.state.calls], ['confirmed', true, calls + 1]);
+    assert.deepEqual([reopened.data.asset.version.state, reopened.data.asset.report.exportable, check.state.calls, confirmedJson(app, id)], ['draft', true, calls + 1, stored], '開き直す GET は検査をやり直すが、確定版は書かない');
+    const confirmedNow = await app.call('POST', `/api/gen/assets/${id}/confirm`, {});
+    assert.deepEqual([confirmedNow.status, confirmedNow.data.asset.version.state], [200, 'confirmed']);
     assert.deepEqual(readConfirmed(confirmedJson(app, id)).operations, scale(95));
     assert.equal(reopened.data.asset.updatedAt, auto.data.asset.updatedAt, '確定版にしても、作業中の一覧の更新時刻は変えない');
     // 確定版の列が無い（移行前の行など）関門を通る形: 自動の GET は下書きのまま書き込まず、書き出しで確定版になる
@@ -438,6 +440,8 @@ test('決定 5: 確定版にするのは利用者の明示的な操作だけ: �
     assert.equal((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.state, 'draft');
     assert.equal(confirmedJson(app, id), null);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.glb`)).status, 200);
+    assert.equal(confirmedJson(app, id), null, '書き出し（GET）は確定版を書かない');
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, {})).status, 200);
     assert.deepEqual(readConfirmed(confirmedJson(app, id)).operations, scale(95));
     assert.equal((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.state, 'confirmed');
     // 壊れた確定版の列は、確定版が無いものとして扱う（下書き。例外にしない）

@@ -494,7 +494,8 @@ export class GenJobs {
   // （確定版: {operations, shape（形の指紋）, savedAt}）。関門を通らない形（found / invalid / 例外 / 時間切れ / メモリ不足 /
   // 異常終了 / 混雑 / 形の不一致 / 閉じていない / 大きさ未指定 / 造形範囲の超過など）の保存は、未確定の下書きとして doc_json だけを
   // 書き換え、確定版は上書きしない。応答の version.state で、いまの形が確定版か下書きかを明示する。
-  // 確定版にするのは、関門を通ったときの利用者の明示的な操作（PUT・開き直す GET ?recheck=1・書き出し）だけ。自動の読み取りは書き込まない。
+  // 確定版を書くのは変更メソッドだけ（PUT operations・POST assets/:id/confirm・POST jobs）。GET / HEAD（開き直す ?recheck=1・preview・
+  // 書き出し STL / GLB を含む）は永続状態を変えない。確定にしたい画面は、関門を通ったあとに POST confirm を明示的に呼ぶ。
 
   /** いまの形が確定版か（state）と、保存されている確定版（無ければ null）。 */
   #version(confirmedJson, asset, entry) {
@@ -506,15 +507,16 @@ export class GenJobs {
 
   /**
    * 関門を通った いまの形を、確定版として書き込む（すでに同じなら書かない）。row を読んだ後に作業中の一覧が変わっていれば
-   * 書かない（doc_json と updated_at の比較つきの更新）。書き込んだ confirmed_json を返す（書かなければ null）。
+   * 書かない（doc_json と updated_at の比較つきの更新）。変更メソッドからだけ呼ぶ。
+   * @returns {{json: string|null, conflict: boolean}} json: 書き込んだ confirmed_json（書かなければ null）。conflict: 比較に負けて書かなかった
    */
   #promote(row, asset, entry) {
-    if (entry.report.exportable !== true || typeof entry.digest !== 'string') return null;
+    if (entry.report.exportable !== true || typeof entry.digest !== 'string') return { json: null, conflict: false };
     const current = readConfirmed(row.confirmed_json);
-    if (current && current.shape === entry.digest && JSON.stringify(current.operations) === JSON.stringify(asset.operations)) return null;
+    if (current && current.shape === entry.digest && JSON.stringify(current.operations) === JSON.stringify(asset.operations)) return { json: null, conflict: false };
     const json = JSON.stringify({ operations: asset.operations, shape: entry.digest, savedAt: this.now().toISOString() });
     const { changes } = this.db.prepare('UPDATE mesh_assets SET confirmed_json = ? WHERE id = ? AND doc_json = ? AND updated_at = ?').run(json, row.id, row.doc_json, row.updated_at);
-    return changes === 1 ? json : null;
+    return changes === 1 ? { json, conflict: false } : { json: null, conflict: true };
   }
 
   /**
@@ -529,12 +531,13 @@ export class GenJobs {
 
   /**
    * 資産を開く（GET /assets/:id）。recheck: 利用者が開き直す・もう一度確かめる明示的な操作（?recheck=1）。前に失敗した組み立て・
-   * 検査をやり直し、関門を通れば確定版にする。既定（画面が自動で送る同期・保存の失敗の後の確認）は、いまの状態を読むだけ。
+   * 検査をやり直す（プロセス内のメモリだけを更新する。DB は書かない）。既定（画面が自動で送る同期・保存の失敗の後の確認）は、いまの状態を読むだけ。
+   * promote: 関門を通ったら確定版を書く。変更メソッド（POST /jobs）の内部だけが true にする。GET の経路は渡さない。
    */
-  async view(id, { recheck = false } = {}) {
+  async view(id, { recheck = false, promote = false } = {}) {
     const { row, asset } = this.#assetRow(id);
     const entry = await this.#built(asset, recheck);
-    const confirmedJson = (recheck ? this.#promote(row, asset, entry) : null) ?? row.confirmed_json;
+    const confirmedJson = (promote ? this.#promote(row, asset, entry).json : null) ?? row.confirmed_json;
     return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(confirmedJson, asset, entry) };
   }
 
@@ -543,7 +546,7 @@ export class GenJobs {
    * バイト列を返すのはここだけ。親が組み立て結果（自己交差を合流させたレポート）で関門を確かめてから、asset.export に自己交差の検査の
    * 結果と形の指紋を渡す。子は自分で組み立て直したレポートにその結果を合流させ、指紋が一致して関門を通ったときだけバイト列を返す
    * （閉じた形で結果が無い・指紋が違えば書き出さない。shared/mesh/pipeline.js の gatedReport）。書き出しは利用者の明示的な操作なので、
-   * 前に失敗した組み立て・検査はやり直す。書き出せたら、いまの形を確定版にする。
+   * 前に失敗した組み立て・検査はやり直す（メモリだけ）。書き出しは GET なので、確定版は書かない（確定は confirm）。
    * @returns {Promise<{asset: object, data: Uint8Array}>}
    */
   async export(id, format) {
@@ -562,8 +565,23 @@ export class GenJobs {
     if (typeof out?.broken === 'string') throw new Error(out.broken);
     if (typeof out?.rejected === 'string') throw new Error(out.rejected);
     if (!(out?.bytes instanceof Uint8Array)) throw new Error('書き出しの結果が不正です。');
-    this.#promote(row, asset, entry);
     return { asset, data: out.bytes };
+  }
+
+  /**
+   * 確定版にする（POST /assets/:id/confirm。書き込み保護を受ける変更リクエスト）。検査をやり直し、関門を通らなければ 422 not_exportable で
+   * 何も書かない。通れば、いまの形を確定版として書く（doc_json と updated_at の比較つきの更新）。待っている間に別の保存が入っていれば
+   * 古い形では書かず 409 conflict（確定版も作業中の一覧も変えない）。すでに同じ確定版なら何も書かず、いまの状態を返す。
+   */
+  async confirm(id) {
+    const { row, asset } = this.#assetRow(id);
+    const entry = await this.#built(asset, true);
+    const refusal = exportRefusal(entry.report);
+    if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+    if (entry.report.exportable !== true || typeof entry.digest !== 'string') throw new AppError(422, 'not_exportable', '形の検査を終えていないため、確定版にできません。', { blocking: entry.report.blocking ?? [] });
+    const { json, conflict } = this.#promote(row, asset, entry);
+    if (conflict) throw new AppError(409, 'conflict', '確定している間に、別の画面で変更されました。最新の状態を開き直してください。');
+    return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(json ?? row.confirmed_json, asset, entry) };
   }
 
   /**

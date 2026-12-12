@@ -3,6 +3,7 @@
 //    表示専用の preview は、PUT が成功したときだけ取り直す。書き出し（model.stl|glb）・承認・画像は、この画面からは送らない。
 //  - GET に ?recheck=1（前に失敗した組み立て・自己交差の検査をサーバーがやり直す）を付けるのは、利用者の明示的な操作（パネルを開く・
 //    「もう一度確かめる」）だけ。再表示のときの同期・保存の失敗の後の自動の確認は、いまの状態を読むだけ（2026-12-12 の決定）。
+//  - 確定版は GET では書かれない。開き直し・「もう一度確かめる」で関門を通ったのに下書きなら、POST /confirm を 1 回だけ送る（自動の同期・再表示・再送では送らない）。
 //  - PUT の応答の version.state が draft（関門を通らない形）なら、未確定の下書きとして保存されたことを結果の文で明示する。
 //  - 足せる操作は scale（大きさ）・orient（向き）・repair（修復）・flatten（底面の平坦化）・drill（穴あけ）。stretch は一覧に入っていれば表示するだけで足さない。
 //    足す操作は「種類を選ぶ → その入力だけが出る」。いまの一覧に足せない操作は、選べるが理由を出す（サーバーの規則と同じ。性質テストで一致を確かめる）。
@@ -702,9 +703,21 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (expected) { state = 'checking'; } else { state = 'loading'; note = null; failure = null; }
     render();
     try {
-      const view = readAssetView(await api.genAsset(assetId, signal, { recheck }), assetId);
+      let view = readAssetView(await api.genAsset(assetId, signal, { recheck }), assetId);
       if (!requests.isLatest(id)) return;
       if (!view) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      // GET は確定版を書かない。利用者の明示的な操作（開き直し・もう一度確かめる）で関門を通ったときだけ、確定の変更リクエストを送る。
+      // 失敗（別の画面の変更による 409・関門を通らない 422・通信断）は、下書きのまま表示する（確定版は書かれていない）。
+      if (recheck && !expected && view.exportable && view.version.state !== 'confirmed' && typeof api.genConfirm === 'function') {
+        try {
+          const confirmedView = readAssetView(await api.genConfirm(assetId, signal), assetId);
+          if (!requests.isLatest(id)) return;
+          if (confirmedView) view = confirmedView;
+        } catch (error) {
+          if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
+          if (!(error instanceof ApiError)) console.error(error);
+        }
+      }
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);
       const result = await adopt(view, { captured, force: applied, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return;

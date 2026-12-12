@@ -267,7 +267,7 @@ test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過
       await new Promise((resolve) => setTimeout(resolve, fault === 'busy' ? 1600 : 0)); // ふさいだ件が終わるのを待つ
       before = count(pool, 'mesh.selfIntersections');
       const got = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
-      assert.deepEqual([got.status, got.data.asset.report.exportable, got.data.asset.report.selfIntersection.status, got.data.asset.version.state], [200, true, 'clear', 'confirmed'], fault);
+      assert.deepEqual([got.status, got.data.asset.report.exportable, got.data.asset.report.selfIntersection.status, got.data.asset.version.state], [200, true, 'clear', 'draft'], fault); // GET は確定版を書かない
       assert.equal(count(pool, 'mesh.selfIntersections'), before + 1);
       assert.equal(app.jobs.intersections.size, cachedBefore + 1);
       const exports = count(pool, 'asset.export');

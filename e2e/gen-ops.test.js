@@ -1267,3 +1267,44 @@ test('27. PM の決定 1・5: パネルを開く・「もう一度確かめる�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+test('28. #50 指摘 2: GET は確定版を書かない。開き直しで関門を通ったのに下書きのときだけ、POST /confirm を 1 回送る。自動の同期・再表示では送らない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
+    // 開き直し（?recheck=1）の応答だけ、確定版が書かれていない下書きに見せる（サーバーの GET は確定版を書かない状態の再現）
+    let hideConfirmed = true;
+    await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (hideConfirmed) json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
+    await openPanel(page);
+    assert.equal(confirms().length, 0, '大きさ未指定は関門を通らない: 確定を求めない');
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    assert.equal(confirms().length, 0, 'PUT（変更メソッド）が確定版を書く。確定の要求は送らない');
+    await page.locator('#close-ops').tap();
+    await openPanel(page); // 開き直す: 応答は下書き（関門は通る）
+    for (let i = 0; i < 100 && confirms().length === 0; i += 1) await page.waitForTimeout(50);
+    await ready(page);
+    assert.equal(confirms().length, 1, '関門を通ったのに下書きなら、確定の要求を 1 回だけ送る');
+    assert.equal(confirms()[0].body, '{}');
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '確定の応答を表示する');
+    // 自動の同期（結果の見せ直し）では確定の要求を送らない
+    hideConfirmed = true;
+    await page.keyboard.press('Escape');
+    await page.locator('#gen-back').tap();
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.waitForTimeout(500);
+    assert.equal(confirms().length, 1, '自動の同期・再表示は確定の要求を送らない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

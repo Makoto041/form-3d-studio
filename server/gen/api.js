@@ -6,10 +6,11 @@
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
-//   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直し、関門を通れば確定版にする
+//   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
+//   POST /api/gen/assets/:id/confirm     確定版にする（本文 {}）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
-//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）
+//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）。DB は書かない（確定版も書かない）
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
@@ -72,7 +73,7 @@ export function createGenApi({ jobs }) {
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
       const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
       // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す
-      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true }) : null, budget: jobs.budgetView() } };
+      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true, promote: true }) : null, budget: jobs.budgetView() } };
     }
     if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
       const job = jobs.get(m[1]);
@@ -84,6 +85,11 @@ export function createGenApi({ jobs }) {
       const body = await readJson(MAX_BODY);
       onlyKeys(body, ['operations']);
       return { status: 200, json: { asset: await jobs.setOperations(m[1], body.operations) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/confirm$`).exec(pathname)) && method === 'POST') {
+      // 確定版にする明示的な変更リクエスト（app.js の書き込み保護〔同一オリジンの確認・JSON〕を受ける）。本文は空のオブジェクト。
+      onlyKeys(await readJson(MAX_BODY), []);
+      return { status: 200, json: { asset: await jobs.confirm(m[1]) } };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。

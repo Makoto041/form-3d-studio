@@ -887,7 +887,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (saved) {
         // 一覧は保存されたが、形を取り直せなかった（ステージは前の形のまま。ドックは mm を出さない）
         state = 'ready';
-        note = { text: `${label}は保存されましたが、${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
+        note = { text: `${label}は反映されましたが、${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
         render();
         return;
       }

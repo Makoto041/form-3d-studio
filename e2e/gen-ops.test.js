@@ -718,7 +718,7 @@ test('15. 保存されたが形を取り直せなかったとき: ドックは m
     assert.match(await page.locator('#gen-dims-text').innerText(), DIMS);
     await page.route('**/api/gen/assets/*/preview', (route) => route.abort('connectionreset'));
     await page.locator('#ops-reset').tap(); // 1 件なので確認なし
-    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
+    await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
     await ready(page);
     assert.match(await page.locator('#ops-status').innerText(), /形の表示を更新できませんでした。/);
     assert.equal(await page.locator('#ops-size').innerText(), '大きさ未指定（単位なし）', 'パネルはサーバーの状態');
@@ -1087,8 +1087,8 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
     await pickKind(page, 'flatten');
     await page.locator('#ops-depth').fill('2');
     await page.locator('#ops-add-flatten').tap();
-    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
-    assert.match(await page.locator('#ops-status').innerText(), /底面の平坦化は保存されましたが、形の表示を更新できませんでした。/);
+    await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
+    assert.match(await page.locator('#ops-status').innerText(), /底面の平坦化は反映されましたが、形の表示を更新できませんでした。/);
     // 表示を更新できなかった状態: 上部のやり直しも出る。押すと明示的な開き直し（recheck=1）
     assert.equal(await page.locator('#ops-retry').isVisible(), true, '表示を更新できなかったら、上部にもやり直しを出す');
     assert.equal(await page.locator('#ops-retry').evaluate((el) => el.className), await page.locator('#ops-export-retry').evaluate((el) => el.className), '二つの「もう一度確かめる」は同じ様式');
@@ -1746,7 +1746,7 @@ test('37. 形の表示を取り直せないとき（previewStale）: パネル�
     await ready(page);
     await page.route('**/api/gen/assets/*/preview', (route) => route.abort('connectionreset'));
     await addOrient(page, '+x'); // 保存はされるが、形の表示を取り直せない
-    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
+    await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
     await ready(page);
     // 1. パネル上部
     assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません');
@@ -1797,7 +1797,7 @@ test('38. 表示が古いまま開いたパネルでは、「もう一度確か�
     const route = (r) => r.abort('connectionreset');
     await page.route('**/api/gen/assets/*/preview', route);
     await addOrient(page, '+x');
-    await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
+    await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
     await ready(page);
     assert.equal(await page.locator('#ops-export-retry').isVisible(), true);
     await page.locator('#ops-export-retry').tap(); // まだ取り直せない: 確かめられない状態（書き出せるとは言わない）

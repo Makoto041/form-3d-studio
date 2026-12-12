@@ -2,7 +2,7 @@
 //  - 既存の API を呼ぶだけ: GET /api/gen/assets/:id と PUT /api/gen/assets/:id/operations（操作の一覧を丸ごと置き換える）。
 //    表示専用の preview は、PUT が成功したときだけ取り直す。承認・画像は、この画面からは送らない。
 //  - 書き出し（21-C）: サーバーが「書き出せる」と言い（report.exportable）、大きさ（mm）が決まっているときだけ、STL / GLB の入口を出す。
-//    押した直後に GET して updatedAt を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。保存はしない。
+//    押した直後に GET して updatedAt と版の token を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。保存はしない。
 //    書き出し（GET）は確定版を書かない。前後の照合の GET は recheck なし。
 //  - GET に ?recheck=1（前に失敗した組み立て・自己交差の検査をサーバーがやり直す）を付けるのは、利用者の明示的な操作（パネルを開く・
 //    「もう一度確かめる」）だけ。再表示のときの同期・保存の失敗の後の自動の確認は、いまの状態を読むだけ（2026-12-12 の決定）。
@@ -607,6 +607,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
+  const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
   const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null;
 
   function begin() {
@@ -741,10 +742,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-repair-hint').replaceChildren(...lines.map((line) => el('span', {}, line)));
   }
 
-  async function fetchPreview(assetId, signal) {
+  async function fetchPreview(assetId, signal, expectedToken) {
     const checked = validatePreview(await api.genPreview(assetId, signal));
     if (!checked.ok) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（${checked.reason}）`);
     if (checked.preview.id !== assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（模擬の形ではありません）`);
+    // 表示するメッシュは、期待する版（直前に読んだ asset の version.token）で組み立てたものだけ。欠落・不一致は、確かめられない表示として扱う
+    if (typeof expectedToken !== 'string' || checked.preview.token === null || checked.preview.token !== expectedToken) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（表示する形の版を確かめられませんでした）`);
     return checked.preview;
   }
 
@@ -759,19 +762,21 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (!live()) return { stale: true };
     confirmed = view;
     const baseline = baselineOf(captured);
-    const changed = baseline !== null && baseline !== view.updatedAt;
+    const knownToken = captured.token ?? captured.job?.token ?? null; // 同じ時刻で内容が変わった（A → B）場合も、版の識別子で見つける
+    const changed = (baseline !== null && baseline !== view.updatedAt) || (knownToken !== null && knownToken !== view.version.token);
     const own = sent.get(captured) === JSON.stringify(view.operations);
     const conflict = !force && changed && !own;
     const mismatch = captured.preview.sized !== view.sized || verdictDiffers(captured.preview, view);
-    if (force || changed || mismatch || captured.previewStale) {
+    if (force || changed || mismatch || captured.previewStale || captured.preview.token !== view.version.token) {
       let preview;
       try {
-        preview = await fetchPreview(view.id, signal);
+        preview = await fetchPreview(view.id, signal, view.version.token);
       } catch (error) {
         if (isLatest() && live()) {
           captured.previewStale = true;
           captured.sizing = sizingOf(view);
           captured.updatedAt = view.updatedAt;
+          captured.token = view.version.token;
           onShown(captured);
         }
         throw error;
@@ -781,6 +786,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       captured.previewStale = false;
     }
     captured.updatedAt = view.updatedAt;
+    captured.token = view.version.token;
     captured.sizing = sizingOf(view);
     sent.delete(captured);
     onShown(captured);
@@ -913,15 +919,15 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /**
-   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を取る。
-   * 受け取った後、渡す前にもう一度 asset を GET し、updatedAt と操作の一覧が最初と同じときだけ deliverFile で渡す（取っている間の別の画面の変更で、画面と違う形を渡さない）。
+   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt と版の token を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を token つきで取る（サーバーは版が違えば 409）。
+   * 受け取った後、応答の X-Form-Asset-Token が確かめた版と同じか確かめ、渡す前にもう一度 asset を GET し、token・updatedAt・操作の一覧が最初と同じときだけ deliverFile で渡す（取っている間の別の画面の変更で、画面と違う形を渡さない）。
    * 書き出し中にパネルを閉じる・設計に戻る・別の結果に替わったら、あとから届いた応答ではファイルを渡さない（live）。
    */
   async function exportModel(ext) {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !open || !assetId || !confirmed || typeof api.genModel !== 'function') return;
-    if (!exportOffered(sizingOf(confirmed)) || captured.previewStale) return;
+    if (!exportOffered(sizingOf(confirmed)) || captured.previewStale || captured.preview.token !== confirmed.version.token) return;
     const id = begin();
     const signal = abort.signal;
     exporting = id;
@@ -950,20 +956,23 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     try {
       const view = await readAsset();
       if (!live()) return;
-      if (view.updatedAt === baselineOf(captured)) {
+      const shownToken = shownTokenOf(captured);
+      if (view.updatedAt === baselineOf(captured) && (shownToken === null || view.version.token === shownToken) && captured.preview.token === view.version.token) {
         confirmed = view;
       } else {
         const out = await refreshOrConflict(view);
         if (out) return;
       }
-      if (!exportOffered(sizingOf(view)) || shownOf().previewStale) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
-      const file = await api.genModel(assetId, ext, signal);
+      if (!exportOffered(sizingOf(view)) || shownOf().previewStale || shownOf().preview.token !== view.version.token) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
+      const file = await api.genModel(assetId, ext, view.version.token, signal);
       if (!live()) return;
       if (!file || !checkModelFile(file.bytes, ext)) throw new ApiError('invalid_file', 'ファイルの形が想定と違います。');
-      // 受け取る間に別の画面が変更していないか、渡す前に確かめる
+      // サーバーが実際にファイルを作った版が、確かめた版と違えば渡さない（応答に版が無い・形式違いも同じ。確かめられないものは渡さない）
+      if (file.token !== view.version.token) throw new ApiError('invalid_file', 'ファイルの版を確かめられませんでした。');
+      // 受け取る間に別の画面が変更していないか、渡す前に確かめる（版の token で。時刻・操作の一覧も併用）
       const after = await readAsset();
       if (!live()) return;
-      if (after.updatedAt !== view.updatedAt || JSON.stringify(after.operations) !== JSON.stringify(view.operations)) {
+      if (after.version.token !== view.version.token || after.updatedAt !== view.updatedAt || JSON.stringify(after.operations) !== JSON.stringify(view.operations)) {
         if (await refreshOrConflict(after)) return;
         if (!live()) return;
         say(`${CONFLICT_TEXT}${EXPORT_NO_FILE}`, 'warn');
@@ -980,6 +989,24 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!(error instanceof ApiError)) console.error(error);
       const failed = exportFailure(error);
       if (failed.kind === 'gone') { state = 'unavailable'; failure = { text: failed.text, retry: false }; return; }
+      if (error instanceof ApiError && error.code === 'conflict' && error.status === 409) {
+        // サーバーが、確かめた版と違う（ファイルを作らなかった）と答えた。最新を取り込み、渡さずに知らせる
+        let refreshed = true;
+        let latest = null;
+        try {
+          latest = await readAsset();
+          if (!live()) return;
+          await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) });
+        } catch (e) {
+          if (!live() || (e instanceof ApiError && e.code === 'cancelled')) return;
+          if (!(e instanceof ApiError)) console.error(e);
+          refreshed = false;
+        }
+        if (!live()) return;
+        const again = refreshed && latest && exportOffered(sizingOf(latest)) && !shownOf().previewStale;
+        say(`${CONFLICT_TEXT}${refreshed ? '' : PREVIEW_FAILED}${EXPORT_NO_FILE}${again ? EXPORT_AGAIN : ''}`, 'warn');
+        return;
+      }
       if (failed.kind === 'blocked') {
         // 422 の応答には理由（blocking）が入っていない。asset を取り直して、report.blocking から出す
         let reason = null;

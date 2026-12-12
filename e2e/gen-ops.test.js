@@ -1399,7 +1399,7 @@ test('29. 422 not_exportable（応答を差し替え）: 応答には blocking �
       if (reads >= 2) { body.asset.report.exportable = false; body.asset.report.blocking = ['build']; body.asset.version = { state: 'draft', confirmed: body.asset.version.confirmed, token: body.asset.version.token }; } // 2 回目（422 のあとの GET）だけ、書き出せない形にする
       await route.fulfill({ response, json: body });
     });
-    await page.route('**/model.stl', (route) => route.fulfill(json(422, { error: { code: 'not_exportable', message: 'SERVER-SECRET-TEXT' } })));
+    await page.route(/\/model\.stl(\?|$)/, (route) => route.fulfill(json(422, { error: { code: 'not_exportable', message: 'SERVER-SECRET-TEXT' } })));
     await page.locator('#ops-export-stl').tap();
     await page.waitForFunction(() => /書き出せません/.test(document.getElementById('ops-export-result').innerText));
     assert.equal(reads, 2, '押した直後の GET と、422 のあとの GET');
@@ -1438,7 +1438,7 @@ test('30. そのほかの失敗（通信断・時間切れ・404・500・task_*�
       ['無効なファイル', (route) => route.fulfill({ status: 200, contentType: 'model/stl', body: Buffer.from('not an stl') }), /受け取ったファイルの形が想定と違うため、渡していません。/],
     ];
     for (const [name, handler, pattern] of cases) {
-      await page.route('**/model.stl', handler);
+      await page.route(/\/model\.stl(\?|$)/, handler);
       await page.locator('#ops-export-stl').tap();
       await page.waitForFunction(() => /(渡していません)/.test(document.getElementById('ops-export-result').innerText));
       const text = await page.locator('#ops-export-result').innerText();
@@ -1446,10 +1446,10 @@ test('30. そのほかの失敗（通信断・時間切れ・404・500・task_*�
       assert.doesNotMatch(text, /SERVER-SECRET-TEXT/, `${name}: サーバーの文を出さない`);
       await ready(page);
       assert.deepEqual((await exportButtons(page)).map((b) => [b.visible, b.busy]), [[true, null], [true, null]], `${name}: 押し直せる`);
-      await page.unroute('**/model.stl', handler);
+      await page.unroute(/\/model\.stl(\?|$)/, handler);
     }
     // 404（形がサーバーに無い）
-    await page.route('**/model.stl', (route) => route.fulfill(json(404, { error: { code: 'not_found', message: 'SERVER-SECRET-TEXT' } })));
+    await page.route(/\/model\.stl(\?|$)/, (route) => route.fulfill(json(404, { error: { code: 'not_found', message: 'SERVER-SECRET-TEXT' } })));
     await page.locator('#ops-export-stl').tap();
     await page.waitForSelector('#mesh-ops[data-state=unavailable]');
     assert.match(await page.locator('#ops-result').innerText(), /この形はサーバーに見つかりません。/);
@@ -1502,7 +1502,7 @@ test('32. 書き出し中: 二重に押せない。閉じる・設計に戻る�
     const files = countDownloads(page);
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
-    await page.route('**/model.stl', async (route) => { await gate; await route.continue(); });
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { await gate; await route.continue(); });
     // 1. 二重に押せない
     await page.locator('#ops-export-stl').tap();
     await page.waitForFunction(() => document.getElementById('ops-export-stl').getAttribute('aria-disabled') === 'true');
@@ -1537,7 +1537,7 @@ test('33. 書き出し中に別の結果に替わっても、遅れて届いた�
     const gate = new Promise((resolve) => { release = resolve; });
     let entered;
     const inFlight = new Promise((resolve) => { entered = resolve; });
-    await page.route('**/model.glb', async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
+    await page.route(/\/model\.glb(\?|$)/, async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
     await page.locator('#ops-export-glb').tap();
     await page.waitForFunction(() => document.getElementById('ops-export-glb').getAttribute('aria-disabled') === 'true');
     await inFlight; // model の取得が始まってから閉じる（始まる前に閉じて「渡さない」を見かけ上通すことがないように）
@@ -1641,7 +1641,7 @@ test('34. 適用中（PUT 中）は書き出せない。書き出し中は適用
     // 書き出し中の適用・取り消しは受け付けない
     let free;
     const gate2 = new Promise((resolve) => { free = resolve; });
-    await page.route('**/model.stl', async (route) => { await gate2; await route.continue(); });
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { await gate2; await route.continue(); });
     const putsBefore = puts(genRequests).length;
     await page.locator('#ops-export-stl').tap();
     await page.waitForFunction(() => document.getElementById('ops-export-stl').getAttribute('aria-disabled') === 'true');
@@ -1716,7 +1716,7 @@ test('36. 競合: model を取っている間に別の画面が変更しても�
       assert.equal(put.status, 200);
       await route.continue();
     };
-    await page.route('**/model.stl', handler);
+    await page.route(/\/model\.stl(\?|$)/, handler);
     await page.locator('#ops-export-stl').tap();
     await page.waitForFunction(() => /別の画面で変更されています/.test(document.getElementById('ops-export-result').innerText));
     await ready(page);
@@ -1730,12 +1730,13 @@ test('36. 競合: model を取っている間に別の画面が変更しても�
     assert.match(await page.locator('#ops-result').innerText(), /別の画面で変更されています/);
     assert.equal(await page.locator('#toast').isVisible().catch(() => false) && /別の画面/.test(await page.locator('#toast').innerText()), false, 'トーストと #ops-result の二重の読み上げをしない');
     // 押し直せば、最新の形（200 mm の形）が渡る
-    await page.unroute('**/model.stl', handler);
+    await page.unroute(/\/model\.stl(\?|$)/, handler);
     const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
     assert.ok((await readDownload(download)).length > 84);
     await page.waitForFunction(() => /書き出しました/.test(document.getElementById('ops-result').innerText));
     assert.match(await page.locator('#ops-result').innerText(), /\b200(\.0)?\b/, '渡したのは最新（200 mm）の形');
-    assert.deepEqual(problems, []);
+    assert.equal(problems.filter((p) => /status of 409/.test(p)).length, 1, '409 の記録（サーバーが版の違いを断った印）はちょうど 1 件');
+    assert.deepEqual(problems.filter((p) => !/status of 409/.test(p)), [], 'それ以外の問題は無い');
   } finally { await context.close(); }
 });
 
@@ -1853,7 +1854,7 @@ test('40. 書き出し中に閉じて開き直す: 遅れた model の応答で�
     const gate = new Promise((resolve) => { release = resolve; });
     let entered;
     const inFlight = new Promise((resolve) => { entered = resolve; });
-    await page.route('**/model.stl', async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
     await page.locator('#ops-export-stl').tap();
     await inFlight; // model の取得に入ってから閉じる
     await page.keyboard.press('Escape');
@@ -1882,7 +1883,7 @@ test('41. 書き出し中に設計へ戻り、別の結果 B を開いてパネ�
     const gate = new Promise((resolve) => { release = resolve; });
     let entered;
     const inFlight = new Promise((resolve) => { entered = resolve; });
-    await page.route('**/model.stl', async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { entered(); await gate; await route.continue().catch(() => {}); });
     await page.locator('#ops-export-stl').tap();
     await inFlight;
     await page.keyboard.press('Escape');
@@ -2069,3 +2070,292 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
     } finally { await context.close(); }
   });
 }
+
+// ---------------------------------------------------------------- 書き出しの版 token（ファイルの版と、確かめた版の結び付き）
+
+/** 画面で 100 mm にして書き出せる状態にする。 */
+async function readyToExport(page) {
+  await enterResult(page);
+  await openPanel(page);
+  await addScale(page, 100);
+  await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+  await ready(page);
+}
+const ASSET_URL = /\/api\/gen\/assets\/[0-9a-f-]{36}(\?.*)?$/;
+
+test('49. 書き出しの要求には、確かめた版の token（asset の version.token）が付き、一致すればファイルが渡る', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const id = assetIdOf(genRequests);
+    const token = (await serverAsset(id)).version.token;
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(download)).length > 84);
+    const models = modelRequests(genRequests);
+    assert.equal(models.length, 1);
+    assert.equal(models[0].search, `?token=${token}`, '期待する版を付けて取る');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('50. サーバーが 409（版が違う）を返したら、ファイルを渡さず最新を表示して知らせる。ダウンロードは起きない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    await page.route(/\/model\.stl(\?|$)/, (route) => route.fulfill(json(409, { error: { code: 'conflict', message: 'SERVER-SECRET-TEXT' } })));
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /別の画面で変更されています/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    const text = await page.locator('#ops-export-result').innerText();
+    assert.match(text, /別の画面で変更されています。.*ファイルは渡していません。/);
+    assert.doesNotMatch(text, /SERVER-SECRET-TEXT|書き出しました/);
+    await page.waitForTimeout(300);
+    assert.equal(files.length, 0);
+    assert.equal(modelRequests(genRequests).length, 1);
+    assert.equal(problems.filter((p) => /status of 409/.test(p)).length, 1, '409 の記録はちょうど 1 件');
+    assert.deepEqual(problems.filter((p) => !/status of 409/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('51. 同じ時刻（updatedAt が同じ）で内容だけが変わっていても、書き出し直前の読み直しの token が違えば書き出さない（model は取りに行かない）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    const other = 'f'.repeat(64);
+    await page.route(ASSET_URL, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      body.asset.version.token = other; // 時刻・操作の一覧は同じ。版の識別子だけ違う
+      return route.fulfill({ response, json: body });
+    });
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /別の画面で変更されています/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    assert.match(await page.locator('#ops-export-result').innerText(), /ファイルは渡していません。/);
+    assert.deepEqual(modelRequests(genRequests), [], 'token が違う版のファイルは取りに行かない');
+    assert.equal(files.length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('52. 取得後の照合: ファイルの版（応答の X-Form-Asset-Token）が確かめた版と違う・無いときは渡さない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    for (const [name, header] of [['違う版', { 'X-Form-Asset-Token': 'a'.repeat(64) }], ['版が無い', {}]]) {
+      const handler = async (route) => {
+        const response = await route.fetch();
+        const { 'x-form-asset-token': _drop, ...rest } = response.headers();
+        await route.fulfill({ status: 200, headers: { ...rest, ...header }, body: await response.body() });
+      };
+      await page.route(/\/model\.stl(\?|$)/, handler);
+      await page.locator('#ops-export-stl').tap();
+      await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
+      await ready(page);
+      assert.match(await page.locator('#ops-export-result').innerText(), /渡していません。/, name);
+      await page.unroute(/\/model\.stl(\?|$)/, handler);
+    }
+    await page.waitForTimeout(300);
+    assert.equal(files.length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('53. 取得後の読み直し: token が違えば渡さない（model は取った。読み直しの応答だけ別の版）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    let modelSeen = false;
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { modelSeen = true; await route.continue(); });
+    await page.route(ASSET_URL, async (route) => {
+      if (route.request().method() !== 'GET' || !modelSeen) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      body.asset.version.token = 'e'.repeat(64);
+      return route.fulfill({ response, json: body });
+    });
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    assert.ok(modelSeen, '取得後の照合まで進んだ（model の要求が出た）');
+    assert.match(await page.locator('#ops-export-result').innerText(), /別の画面で変更されています。.*ファイルは渡していません。/);
+    await page.waitForTimeout(300);
+    assert.equal(files.length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('54. 取得後の読み直しに失敗したら渡さない（確かめられないものは渡さない）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    let modelSeen = false;
+    let aborted = 0;
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { modelSeen = true; await route.continue(); });
+    await page.route(ASSET_URL, (route) => {
+      if (route.request().method() !== 'GET' || !modelSeen) return route.continue();
+      aborted += 1;
+      return route.abort('failed');
+    });
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    assert.ok(modelSeen, '取得後の照合まで進んだ（model の要求が出た）');
+    assert.ok(aborted >= 1, '読み直しが実際に失敗した');
+    assert.match(await page.locator('#ops-export-result').innerText(), /ファイルは渡していません。/);
+    await page.waitForTimeout(300);
+    assert.equal(files.length, 0);
+    assert.equal(problems.filter((p) => /net::ERR_FAILED/.test(p)).length, 1, '失敗の記録はちょうど 1 件');
+    assert.deepEqual(problems.filter((p) => !/net::ERR_FAILED/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 表示メッシュと版の結び付き（preview の token）
+
+const PREVIEW_URL = /\/api\/gen\/assets\/[0-9a-f-]{36}\/preview$/;
+const STALE_EXPORT = /形の表示を更新できていないため、書き出せません/;
+const putOps = async (id, operations) => {
+  const response = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Origin: server.url }, body: JSON.stringify({ operations }) });
+  assert.equal(response.status, 200, 'サーバー側の版の変更');
+};
+/** 適用（PUT）のあとの preview の取り直しを、変えた応答に差し替える。画面は、その直前の PUT の応答（版 A）を持っている。 */
+async function applyWithPreview(page, edit) {
+  await page.route(PREVIEW_URL, edit);
+  await addOrient(page, '+x');
+  await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
+  await ready(page);
+}
+async function expectStale(page, files, genRequests, label) {
+  assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], `${label}: 書き出しの入口を出さない`);
+  assert.match(await page.locator('#ops-export-text').innerText(), STALE_EXPORT, label);
+  assert.equal(await page.locator('#ops-export-retry').isVisible(), true, `${label}: 読み直しの入口`);
+  await page.waitForTimeout(200);
+  assert.equal(files.length, 0, `${label}: ファイルは渡さない`);
+  assert.deepEqual(modelRequests(genRequests), [], `${label}: model も取りに行かない`);
+}
+
+test('55. A → B → A: 画面が A を持つ間に preview だけ B になっても、B を A として表示済みにしない。stale になり書き出せず、A に戻って読み直すと書き出せる', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const id = assetIdOf(genRequests);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const a = (await serverAsset(id)).asset.operations; // 画面が持つ版 A（PUT の直後）
+      await putOps(id, a.map((o) => (o.op === 'scale' ? { ...o, to: 95 } : o))); // 別の画面が B にする
+      const response = await route.fetch(); // preview は B で組み立てられる
+      await putOps(id, a); // その後 A に戻る
+      await route.fulfill({ response });
+    });
+    await expectStale(page, files, genRequests, 'A→B→A');
+    // サーバーは A に戻っているが、表示済みの形は B。token つきの書き出しで A を出させない
+    await page.unroute(PREVIEW_URL);
+    await page.locator('#ops-export-retry').tap();
+    await ready(page);
+    await page.waitForFunction(() => document.getElementById('ops-export-retry').getClientRects().length === 0);
+    const token = (await serverAsset(id)).version.token;
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(download)).length > 84);
+    assert.equal(modelRequests(genRequests).at(-1).search, `?token=${token}`);
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('56. 生成直後の表示で preview の版が違えば stale（パネルを開くと読み直す）。適用のあとに版だけ違う preview も stale', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    // 生成直後: 表示した preview の token が生成の応答の版と違う
+    await page.route(PREVIEW_URL, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = 'd'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    await enterResult(page);
+    const files = countDownloads(page);
+    assert.equal(await page.locator('#gen-dims-text').innerText(), '形の表示が古いままです', '生成直後: 版の違う preview は表示済みと扱わない');
+    assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /書き出せます/, '確かめられない表示は「書き出せます」と言わない');
+    await page.unroute(PREVIEW_URL);
+    await page.locator('#gen-ops').tap(); // 開くと、表示の版が違うので preview を取り直す（asset の updatedAt は変わっていない）
+    await ready(page);
+    assert.equal(genRequests.filter((r) => r.pathname.endsWith('/preview')).length, 2, '版が違うので取り直した');
+    await addScale(page, 100);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    // 適用のあと: preview の版だけ違う（同じ時刻で版が違う場合は、サーバーの単体テストが固定時刻で確かめる）
+    const id = assetIdOf(genRequests);
+    const before = (await serverAsset(id)).updatedAt;
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = 'b'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    assert.ok((await serverAsset(id)).updatedAt >= before);
+    await expectStale(page, files, genRequests, '版だけ違う');
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('57. preview に token が無い（欠落）: 確かめられない表示として stale。書き出せない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      delete body.token;
+      await route.fulfill({ response, json: body });
+    });
+    await expectStale(page, files, genRequests, 'token 欠落');
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('58. preview の token が、期待する版と違う（形式は正しい）: stale。書き出せない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = '0'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    await expectStale(page, files, genRequests, 'token 不一致');
+    await checkLayout(page, '58 stale panel');
+    if (process.env.FORM_SHOT_DIR) await page.screenshot({ path: `${process.env.FORM_SHOT_DIR}/stale-390.png` });
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('59. 通常の成功: preview の token が asset の version.token と一致し、表示と書き出しが従来どおり進む（stale にならない）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const id = assetIdOf(genRequests);
+    const tokens = [];
+    await page.route(PREVIEW_URL, async (route) => {
+      const response = await route.fetch();
+      tokens.push((await response.json()).token);
+      await route.fulfill({ response });
+    });
+    await addOrient(page, '+x');
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
+    await ready(page);
+    assert.deepEqual(tokens, [(await serverAsset(id)).version.token], '取り直した preview の版は、サーバーの版と同じ');
+    assert.equal(await page.locator('#ops-export-retry').isVisible(), false);
+    assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(download)).length > 84);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

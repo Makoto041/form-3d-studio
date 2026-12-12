@@ -1105,6 +1105,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const sv = saveNow();
     if (sv.hidden || sv.button?.action !== 'save' || sv.button.disabled || !sv.send) return;
     const { send } = sv;
+    if (captured.preview?.token !== send.token) return; // 表示中の形の版と、保存する版が同じときだけ送る（書き出しと同じ照合。食い違いは adopt が取り直すか previewStale を立てるので、ここは二重の守り）
     const id = begin();
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）

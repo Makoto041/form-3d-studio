@@ -488,3 +488,47 @@ test('決定 5: 生成で found の形（貫通する 2 つの立方体）は、
     assert.equal(confirmedJson(app, id), null, '開き直しても、関門を通らない形は確定版にしない');
   } finally { await app.close(); }
 });
+
+test('決定 5: 開き直しの古い結果は、その間に保存された新しい確定版を上書きしない（比較つき更新）', async () => {
+  let failCheck = false;
+  const inner = inlineTasks({
+    selfIntersect: (mesh) => {
+      if (failCheck) throw new AppError(504, 'task_timeout', 'x');
+      return selfIntersections(mesh);
+    },
+  });
+  let hold = null;
+  const tasks = {
+    calls: inner.calls,
+    async run(name, input) {
+      if (name === 'asset.build' && hold) {
+        const waiting = hold;
+        hold = null;
+        await waiting;
+      }
+      return inner.run(name, input);
+    },
+  };
+  const app = await startTestApp({ tasks });
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(9001) });
+    const id = created.data.job.assetId;
+    failCheck = true;
+    const draft = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(90) });
+    assert.equal(draft.data.asset.version.state, 'draft');
+    failCheck = false;
+    app.jobs.builds.clear();
+    let open;
+    hold = new Promise((resolve) => { open = resolve; });
+    const stale = app.jobs.view(id, { recheck: true }); // 90mm の組み立てを止めておく
+    await tick();
+    const newer = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(70) });
+    assert.equal(newer.data.asset.version.state, 'confirmed');
+    open();
+    await stale;
+    const row = app.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id);
+    assert.deepEqual(readConfirmed(row.confirmed_json).operations, scale(70), '新しい確定版が残る');
+  } finally {
+    await app.close();
+  }
+});

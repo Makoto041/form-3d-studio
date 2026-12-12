@@ -165,7 +165,7 @@ export const SAVE_TEXT_SET = Object.freeze({
   stale: '形の表示を更新できていないため、保存できません。',
   needConfirm: '作品に保存する前に、もう一度確かめてください。',
   fresh: '新しい作品として作品一覧に入ります。',
-  freshLabel: '作品に保存',
+  freshLabel: '新しい作品として保存',
   saving: '保存しています…',
   notSaved: '作品には保存していません。',
   again: 'もう一度押すと保存できます。',
@@ -173,11 +173,32 @@ export const SAVE_TEXT_SET = Object.freeze({
   unknownOutcome: '通信が途切れたため、保存できたか分かりません。',
   verifyFailed: '保存できたかを確かめられませんでした。',
   notThere: '保存されていませんでした。もう一度押せます。',
+  notYet: 'いまのところ作品には見当たりません（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。',
+  serverError: '作品に保存できませんでした。',
+  serverNotThere: '読み直したところ、作品には見当たりません。もう一度押せます。',
+  serverButSaved: '応答はエラーでしたが、読み直したところ、',
 });
 
 const saveLabel = (seq) => `v${seq} として保存`;
 const savedAs = (name, seq) => `「${short(name)}」を v${seq} として作品に保存しました。`;
 const alreadyAs = (seq) => `すでに v${seq} として保存されています。`;
+
+/**
+ * 保存の欄の状態を、書き出しの文（ドック・ステージ・パネルの 1 行）に使う 3 つに分ける。
+ *  - offer: 保存のボタンが出ている（作品に保存・書き出しができる） / saved: 最新の版と同じ形（seq つき） / other: それ以外（確認中・確認失敗・過去の版と同じ形・確かめていない形など）
+ * token は画面が確かめた版の識別子（文字列でなければ other）。resolve: 'resolving' | 'failed' | null
+ */
+export function saveStanding({ sizing, stale = false, work, resolve = null, token }) {
+  const other = { kind: 'other' };
+  if (!sizing?.sized || !sizing.exportable || stale || typeof token !== 'string') return other;
+  const ctx = workContext(work, resolve);
+  const view = { version: { state: sizing.confirmed === true ? 'confirmed' : 'draft', token } };
+  const sv = saveView({ view, sizing, stale, work: ctx });
+  if (sv.hidden) return other;
+  if (sv.button?.action === 'save') return { kind: 'offer' };
+  if (ctx.status === 'work' && sv.button === null && token === ctx.token) return { kind: 'saved', seq: ctx.seq };
+  return other;
+}
 
 /**
  * 作品の文脈（パネルが持つ shown.work と、解決の状態）から、保存先の見え方を決める。
@@ -281,8 +302,10 @@ export function saveFailure(error) {
   if (code === 'not_exportable' && status === 422) return { kind: 'not_exportable', text: T.notSaved };
   if (code === 'not_found' && status === 404) return { kind: 'not_found', text: `保存先の作品か形が見つかりません。${T.notSaved}` };
   if (Object.hasOwn(TASK_TEXT, code)) return { kind: 'task', text: `${TASK_TEXT[code]}${T.notSaved}` };
-  if (code === 'offline' || code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
-  if (code === 'timeout') return { kind: 'unknown', text: 'サーバーの応答が時間内に届かなかったため、保存できたか分かりません。' };
+  if (code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
+  if (code === 'offline') return { kind: 'unknown', text: T.unknownOutcome, cut: true }; // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）
+  if (code === 'timeout') return { kind: 'unknown', text: 'サーバーの応答が時間内に届かなかったため、保存できたか分かりません。', cut: true };
+  if (Number.isInteger(status) && status >= 500) return { kind: 'server', text: T.serverError }; // 書いた後に 500 になり得る: 作品を読み直して事実を言う
   return { kind: 'failed', text: '作品に保存できませんでした。' };
 }
 

@@ -133,4 +133,8 @@ test('副題: 作品の文があれば、指示の無い形ではそれを使う
   assert.equal(stageSubtitle('', '猫の置物', '作品: 猫の置物 ・ v3'), '作品: 猫の置物 ・ v3');
   assert.equal(stageSubtitle('', '猫の置物'), '生成したメッシュ: 猫の置物');
   assert.equal(stageSubtitle('猫', '猫', null), '指示: 猫・内容は形に反映されていません');
+  // 指示から作った形でも、作品に保存したあと（preferWork）は作品と版を出す。保存していなければ（作品の文が無ければ）指示の副題のまま
+  assert.equal(stageSubtitle('猫', '猫', '作品: 猫 ・ v1', true), '作品: 猫 ・ v1');
+  assert.equal(stageSubtitle('猫', '猫', '作品: 猫 ・ v1'), '指示: 猫・内容は形に反映されていません', '保存済みと分からなければ、指示の副題のまま');
+  assert.equal(stageSubtitle('猫', '猫', null, true), '指示: 猫・内容は形に反映されていません');
 });

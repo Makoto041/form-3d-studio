@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveFailure, readSaved, savedText, verifiedText, workContext, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -48,7 +48,7 @@ test('saveView: 保存先の確認中・失敗・未解決は、保存のボタ�
 
 test('saveView: 新しい作品 → { token, workId: null }（baseSeq を持たない）', () => {
   const r = sv();
-  assert.deepEqual([r.text, r.button, r.send], [T.fresh, { action: 'save', label: '作品に保存', disabled: false }, { token: NOW, workId: null }]);
+  assert.deepEqual([r.text, r.button, r.send], [T.fresh, { action: 'save', label: '新しい作品として保存', disabled: false }, { token: NOW, workId: null }]);
   assert.equal(Object.hasOwn(r.send, 'baseSeq'), false);
 });
 
@@ -73,7 +73,7 @@ test('saveView: 過去の版と同じ形 → 「vN と同じ形です。保存�
 test('saveView: 保存中は「保存しています…」でボタンは disabled。送る内容は変わらない。確定版でなければ（保存中でも）送らない', () => {
   const r = sv({ saving: true, work: workContext(workOf()) });
   assert.deepEqual([r.text, r.button.disabled, r.button.action, r.button.label], [T.saving, true, 'save', 'v4 として保存']);
-  assert.equal(sv({ saving: true }).button.label, '作品に保存');
+  assert.equal(sv({ saving: true }).button.label, '新しい作品として保存');
   // 最新の版と同じ形（保存済み）なら、保存中でもボタンは出さない
   assert.equal(sv({ saving: true, view: view({}, 'confirmed', HEAD), work: workContext(workOf()) }).button, null);
 });
@@ -131,26 +131,30 @@ test('saveFailure: 区分と固定の文（サーバーの文は出さない）'
   assert.deepEqual(saveFailure(err('not_exportable', 422)), { kind: 'not_exportable', text: '作品には保存していません。' });
   assert.equal(saveFailure(err('not_found', 404)).kind, 'not_found');
   for (const code of Object.keys(TASK_TEXT)) assert.deepEqual(saveFailure(err(code, 503)), { kind: 'task', text: `${TASK_TEXT[code]}作品には保存していません。` }, code);
-  assert.deepEqual(saveFailure(err('http_error', 500)), { kind: 'failed', text: '作品に保存できませんでした。' });
-  assert.deepEqual(saveFailure(err('internal', 500)), { kind: 'failed', text: '作品に保存できませんでした。' });
+  // 5xx は、書いた後に失敗し得る: 作品を読み直して事実を言う区分（server）
+  assert.deepEqual(saveFailure(err('http_error', 500)), { kind: 'server', text: '作品に保存できませんでした。' });
+  assert.deepEqual(saveFailure(err('internal', 500)), { kind: 'server', text: '作品に保存できませんでした。' });
+  assert.equal(saveFailure(err('internal', 502)).kind, 'server');
   assert.deepEqual(saveFailure(err('invalid_request', 400)), { kind: 'failed', text: '作品に保存できませんでした。' });
   assert.equal(saveFailure(err('cancelled', undefined)).kind, 'cancelled');
 });
 
 test('saveFailure: 通信断・時間切れ・応答の形の違いは「保存できたか分からない」（成功とも失敗とも言わない）', () => {
-  assert.deepEqual(saveFailure(err('offline', undefined)), { kind: 'unknown', text: '通信が途切れたため、保存できたか分かりません。' });
-  assert.equal(saveFailure(err('invalid_response', 200)).kind, 'unknown');
+  // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）。応答の形の違いは、サーバーが答えているので cut ではない
+  assert.deepEqual(saveFailure(err('offline', undefined)), { kind: 'unknown', text: '通信が途切れたため、保存できたか分かりません。', cut: true });
+  assert.deepEqual(saveFailure(err('invalid_response', 200)), { kind: 'unknown', text: '通信が途切れたため、保存できたか分かりません。' });
   const timeout = saveFailure(err('timeout', undefined));
   assert.equal(timeout.kind, 'unknown');
+  assert.equal(timeout.cut, true);
   assert.match(timeout.text, /保存できたか分かりません/);
 });
 
 test('saveFailure: 区分は status とも一致したときだけ（同じ code でも別の status は一般の失敗）。どの文にもサーバーの文・内部の語は入らない', () => {
-  assert.equal(saveFailure(err('conflict', 500)).kind, 'failed');
   assert.equal(saveFailure(err('not_confirmed', 409)).kind, 'failed');
   assert.equal(saveFailure(new Error('boom')).kind, 'failed');
   assert.equal(saveFailure(null).kind, 'failed');
   assert.equal(saveFailure('x').kind, 'failed');
+  assert.equal(saveFailure(err('conflict', 500)).kind, 'server', '5xx は code にかかわらず、読み直して確かめる区分');
   const all = [err('conflict', 409), err('work_exists', 409), err('asset_mismatch', 409), err('not_confirmed', 422), err('not_exportable', 422), err('not_found', 404), err('task_busy', 503), err('offline'), err('timeout'), err('http_error', 500)];
   for (const e of all) { const r = saveFailure(e); assert.doesNotMatch(r.text, /サーバーの文|<b>|確定|下書き|token/); }
 });
@@ -168,4 +172,15 @@ test('api.genSave: 本文は { token, workId: null } か { token, workId, baseSe
     await assert.rejects(api.genSave(ASSET, { token: NOW, workId: '../x', baseSeq: 1 }), { code: 'invalid_request' });
     assert.equal(calls.length, 2);
   } finally { globalThis.fetch = original; }
+});
+
+test('saveStanding: 保存の欄の状態を、書き出しの文のための 3 つ（offer / saved / other）に分ける', () => {
+  const base = { sizing: { ...sizing(), confirmed: true }, work: { id: null }, token: NOW };
+  assert.deepEqual(saveStanding(base), { kind: 'offer' }, '新しい作品として保存できる');
+  assert.deepEqual(saveStanding({ ...base, work: workOf() }), { kind: 'offer' }, '最新の版と違う形は、保存できる');
+  assert.deepEqual(saveStanding({ ...base, work: workOf({ token: NOW }) }), { kind: 'saved', seq: 3 }, '最新の版と同じ形は保存済み（版つき）');
+  assert.deepEqual(saveStanding({ ...base, work: workOf({ versions: [{ seq: 3, token: HEAD }, { seq: 2, token: NOW }] }) }), { kind: 'offer' }, '過去の版と同じ形でも、新しい版として保存できる（保存のボタンが出る）');
+  for (const over of [{ work: undefined, resolve: 'resolving' }, { work: undefined, resolve: 'failed' }, { work: workOf(), resolve: 'failed' }, { work: undefined }, { stale: true }, { token: null }, { sizing: { ...sizing(), confirmed: false } }, { sizing: sizing({ exportable: false }) }, { sizing: sizing({ sized: false }) }]) {
+    assert.deepEqual(saveStanding({ ...base, ...over }), { kind: 'other' }, JSON.stringify(over));
+  }
 });

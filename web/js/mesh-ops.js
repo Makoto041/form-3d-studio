@@ -219,7 +219,11 @@ export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exporta
 
 export const SAVE_TEXT = 'この形は保存・書き出しできません';
 export const EXPORT_NOTE = '作品に保存・STL / GLB の書き出しができます';
-export const EXPORT_ONLY_NOTE = 'STL / GLB を書き出せます'; // 書き出せるが、まだ確かめていない形（作品に保存する前に、もう一度確かめる）
+export const EXPORT_ONLY_NOTE = 'STL / GLB を書き出せます'; // 書き出せるが、作品には（いまの形では）保存できない・保存先を確かめていない・確かめていない形
+/** 保存済み（作品の最新の版と同じ形）のときの、書き出しの文。ドック・ステージ・パネルで共通。 */
+export const savedExportNote = (seq) => `作品の v${seq} として保存済み・STL / GLB を書き出せます`;
+/** 書き出せるときの文を、保存の欄の状態（save: saveStanding の結果）に合わせる。保存のボタンが出ているときだけ「作品に保存」と言う。 */
+const exportNote = (save) => (save?.kind === 'offer' ? EXPORT_NOTE : save?.kind === 'saved' ? savedExportNote(save.seq) : EXPORT_ONLY_NOTE);
 export const EXPORT_TYPES = Object.freeze({ stl: 'model/stl', glb: 'model/gltf-binary' });
 export const BLOCKED_SEE_TEXT = '書き出せない理由は「問題・注意」にあります。';
 export const CONFIRMED_KEPT_TEXT = '前に書き出せた形の記録は残っています。';
@@ -243,29 +247,30 @@ export const STALE_DIMS_TEXT = '形の表示が古いままです';
 export const exportOffered = (sizing) => Boolean(sizing?.sized && sizing.exportable);
 
 /**
- * 保存・書き出しについての文（ドックの状態の行とパネルの状態で共通）。保存は常にできない。書き出せるのは exportOffered のときだけ。
+ * 保存・書き出しについての文（ドックの状態の行とパネルの状態で共通）。書き出せるのは exportOffered のときだけ。
+ * 作品への保存は、save（保存の欄の状態）が offer のときだけ言い、保存済み（saved）なら版を言う。それ以外（確認中・確認失敗・過去の版と同じ形など）は書き出しだけ。
  * 書き出せない理由（造形範囲の超過など）は、ここではなく「問題・注意」と書き出しの欄に出す。
  */
-export function blockedText(sizing, { stale = false } = {}) {
+export function blockedText(sizing, { stale = false, save = null } = {}) {
   if (!sizing) return null;
   if (stale) return SAVE_TEXT; // 形の表示を取り直せていないときは、書き出せるとは言わない（ドック・ステージ・詳細と同じ）
   if (!sizing.sized) return UNSIZED_TEXT;
-  return exportOffered(sizing) ? (sizing.confirmed === true ? EXPORT_NOTE : EXPORT_ONLY_NOTE) : SAVE_TEXT;
+  return exportOffered(sizing) ? exportNote(save) : SAVE_TEXT;
 }
 
 /** ステージの aria-label（書き出せるときは、書き出せることも言う）。 */
-export const stageLabel = (sizing, { stale = false } = {}) => (exportOffered(sizing) && !stale
-  ? `3D プレビュー（模擬の形。${sizing.confirmed === true ? EXPORT_NOTE : EXPORT_ONLY_NOTE}）`
+export const stageLabel = (sizing, { stale = false, save = null } = {}) => (exportOffered(sizing) && !stale
+  ? `3D プレビュー（模擬の形。${exportNote(save)}）`
   : '3D プレビュー（模擬の形。保存・書き出しはできません）');
 
 /**
  * ドックの状態の行の各部分（各部分は語の途中で折り返さない）。stale: サーバーの状態に合う形を取り直せていない。
  * 未指定のときは null（gen.js の dockStatusParts に任せる）。書き出しのボタンは、この画面には出さない。
  */
-export function dockParts(sizing, { stale = false } = {}) {
+export function dockParts(sizing, { stale = false, save = null } = {}) {
   if (stale) return [STALE_TEXT, SAVE_TEXT];
   if (!sizing?.sized) return null;
-  return [blockedText(sizing)];
+  return [blockedText(sizing, { save })];
 }
 
 /** 「問題・注意」の行。書き出せない理由（blocking）が、サーバーの問題の一覧に無ければ「問題」として補う。 */
@@ -331,7 +336,8 @@ export const exportBlockedText = (blocking) => `書き出せません（${blocki
 /** 書き出せない理由に応じた、実際にできる次の操作（造形範囲の数値は、サーバーの検査の値をこの画面が持たないので書かない）。 */
 export const exportBlockedNext = (blocking) => (blocking.includes('build') ? '大きさを小さく合わせ直すか、操作を取り消してください。' : '操作を取り消すと、書き出せる形に戻ることがあります。');
 /** 大きさを合わせた直後の結果の文に添える、書き出せるかどうか。 */
-export const exportAfterScale = (sizing) => (exportOffered(sizing) ? '下の「書き出し」から STL / GLB を書き出せます。' : sizing.sized ? exportBlockedText(sizing.blocking) : '');
+export const exportAfterScale = (sizing, save = null) => (exportOffered(sizing)
+  ? (save?.kind === 'offer' ? '下の「作品に保存」「書き出し」から、作品に保存・STL / GLB の書き出しができます。' : '下の「書き出し」から STL / GLB を書き出せます。') : sizing.sized ? exportBlockedText(sizing.blocking) : '');
 // 一覧の入口が使える版（サーバー版）では、再読み込みしても作品一覧の「生成したメッシュ」から開き直せる
 export const REOPEN_NOTE = '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。';
 export const RELOAD_NOTE = '再読み込みすると、この形と加工の内容は開けなくなります。';
@@ -619,6 +625,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let reveal = false; // 戻した結果を履歴の欄の中で見える位置に出す（次に結果を描くとき 1 回だけ）
   let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
   let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
+  let unsureShown = null; // 保存の途中で閉じた結果（保存できたか分からない。開き直すとき保存先を必ず読み直す）
   let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
   const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
   let workAbort = null;
@@ -674,7 +681,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-work').replaceChildren(...(wn === null ? [] : [el('b', {}, wn.title), ...(wn.warning ? [el('span', { class: 'warn' }, el('span', { class: 'badge' }, '注意'), wn.warning)] : [])]));
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
-    $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true }) : '';
+    $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true, save: standing(view) }) : '';
     const keepForm = !$('ops-result-near').hidden;
     if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
     $('ops-retry').hidden = pending || !(((state === 'checking' || state === 'unavailable') && failure?.retry) || (state === 'ready' && shownOf()?.previewStale === true));
@@ -725,6 +732,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-unverified-box').hidden = view.unverified.length === 0;
   }
 
+  /** 書き出しの文に使う、保存の欄の状態（保存先の解決の結果と、いまの形の関係）。保存の機能が無い版では other。 */
+  function standing(view = confirmed) {
+    if (!saveOffered() || !view) return { kind: 'other' };
+    const shown = shownOf();
+    return works.standing({ sizing: sizingOf(view), stale: shown?.previewStale === true, work: shown?.work, resolve, token: view.version.token });
+  }
+
   const saveOffered = () => Boolean(works) && ['genSave', 'genMeshWorks', 'genMeshWork'].every((name) => typeof api[name] === 'function');
   /** 「作品に保存」の欄の見え方（純粋関数 saveView の結果）。大きさが決まり、サーバーの版が分かっているときだけ。 */
   function saveNow(view = confirmed) {
@@ -752,7 +766,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const lines = mine ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
     $('ops-work-result').replaceChildren(...lines);
     $('ops-work-result').hidden = lines.length === 0;
-    if (lines.length) $('ops-work-result').scrollIntoView({ block: 'nearest' });
+    if (lines.length) box.scrollIntoView({ block: 'nearest' }); // 欄の見出しから結果の文まで見せる（320 幅で見出しが画面の外へ出ない）
     // 押したボタンが消えた（保存できて「同じ形です」になった・文が変わった）ときは、欄の見出しへフォーカスを戻す
     if (lostFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-work-title').focus({ preventScroll: true });
   }
@@ -989,15 +1003,17 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       saved = true; // サーバーには保存された。以降の失敗は「形の表示を更新できなかった」だけ
       const result = await adopt(view, { captured, force: true, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return 'gone';
+      // 大きさを決めた直後は、保存先を先に確かめる（保存のボタンが出るかで、結果の文の案内が変わる）
+      if (adding === 'scale') { await ensureWork(captured, { whileApplying: true }); if (!requests.isLatest(id) || !open) return 'gone'; }
       state = 'ready';
       pending = false;
       failure = null;
       // 大きさを合わせた直後は、書き出せるようになったか（できないなら理由）も、同じ結果の文に添える。下書きなら、そのあとに下書きの注記が付く
-      const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed)) : '';
-      ensureWork(captured);
+      const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed), standing(confirmed)) : '';
       note = restore && confirmed?.version.token !== restore.token
         ? tag({ text: `${restoreFailedText(restore.seq)}いまの形は v${restore.seq} と同じになりませんでした。`, kind: 'error' })
         : tag({ ...savedNote(view, `${done}${after}`, { explained: after !== '' }), near: done });
+      ensureWork(captured);
       render();
       return 'ok';
     } catch (error) {
@@ -1036,8 +1052,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /** 大きさが決まった形だけ、保存先（その形の作品があるか）を読む。作品から開いたとき・解決済みのときは読み直さない（大きさ未指定の形では通信を増やさない）。 */
-  function ensureWork(captured) {
-    if (saveOffered() && confirmed?.sized && captured.work == null && resolve !== 'resolving' && state === 'ready') resolveWork();
+  function ensureWork(captured, { whileApplying = false } = {}) {
+    if (saveOffered() && confirmed?.sized && captured.work == null && resolve !== 'resolving' && (state === 'ready' || whileApplying)) return resolveWork();
+    return Promise.resolve(false);
   }
 
   /**
@@ -1082,7 +1099,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   async function saveToWork() {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
-    if (!saveOffered() || busy() || !open || !assetId || !confirmed || captured.previewStale) return;
+    if (!saveOffered() || busy() || !open || !assetId || !confirmed || captured.previewStale || !['ready', 'rejected'].includes(state)) return;
     const sv = saveNow();
     if (sv.hidden || sv.button?.action !== 'save' || sv.button.disabled || !sv.send) return;
     const { send } = sv;
@@ -1127,25 +1144,28 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (aborted(error)) return;
       if (!(error instanceof ApiError)) console.error(error);
       const failed = works.failure(error);
-      if (failed.kind === 'unknown') {
-        // 届いたか分からない: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
+      if (failed.kind === 'unknown' || failed.kind === 'server') {
+        // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
+        const T = works.SAVE_TEXT_SET;
         let after = null;
         try { after = send.workId === null ? await works.findFor(api, assetId, signal) : await works.loadById(api, send.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
         if (!live()) return;
         if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
-          say(`${failed.text}${works.SAVE_TEXT_SET.verifyFailed}`, 'warn');
-        } else if (after.id !== null && after.token === send.token) {
-          captured.work = after;
-          resolve = null;
-          onShown(captured);
-          say(`${failed.text}読み直したところ、${works.verifiedText(after.seq)}`, 'info');
+          say(`${failed.text}${T.verifyFailed}`, 'warn');
         } else {
           captured.work = after;
           resolve = null;
           onShown(captured);
-          say(`${failed.text}読み直したところ、${works.SAVE_TEXT_SET.notThere}`, 'warn');
+          if (after.id !== null && after.token === send.token) {
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(after.seq)}` : `${failed.text}読み直したところ、${works.verifiedText(after.seq)}`, 'info');
+          } else if (failed.kind === 'server') {
+            say(`${failed.text}${T.serverNotThere}`, 'warn');
+          } else {
+            // 通信が途切れた・時間切れのときは、サーバーが処理を続けている場合がある: 「保存されていません」と言い切らない
+            say(`${failed.text}読み直したところ、${failed.cut ? T.notYet : T.notThere}`, 'warn');
+          }
         }
       } else if (failed.kind === 'conflict' || failed.kind === 'work_exists' || failed.kind === 'asset_mismatch') {
         // 古い版・古い保存先: 最新の資産を取り込み、保存先を読み直す。自動では送り直さない（もう一度押すと保存できる）
@@ -1482,7 +1502,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     exporting = null;
     saving = null;
     resolve = null;
-    if (shown.work && shown.work.id === null) shown.work = undefined; // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）
+    // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
+    if ((shown.work && shown.work.id === null) || unsureShown === shown) shown.work = undefined;
+    unsureShown = null;
     clearErrors();
     root.hidden = false;
     onOpen();
@@ -1494,7 +1516,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
-    if (open && saving !== null) notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
+    if (open && saving !== null) { unsureShown = shownOf(); notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
     if (force) { exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
@@ -1572,6 +1594,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   return {
     isOpen: () => open,
+    /** 保存先と書き出しの文に使う、保存の欄の状態（ドック・ステージの文用）。 */
+    saveStanding: () => standing(),
+    /** 保存の途中（または途中で閉じたまま）で、保存できたか分からない。設計に戻る通知で「保存していません」と言い切らないために使う。 */
+    saveUnsure: () => saving !== null || (unsureShown !== null && unsureShown === shownOf()),
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

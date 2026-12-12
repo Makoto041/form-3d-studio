@@ -260,8 +260,9 @@ export function validatePreview(raw) {
 }
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
-export function stageSubtitle(prompt, name = '', workText = null) {
-  if (!String(prompt ?? '').trim() && typeof workText === 'string' && workText) return workText; // 作品から開いた形: 作品名と版（開いたあとの資産の状態と照らして、main.js が作る）
+export function stageSubtitle(prompt, name = '', workText = null, preferWork = false) {
+  // 作品から開いた形（指示が無い）と、指示から作った形を作品に保存したあと（preferWork）は、作品名と版を出す（開いたあとの資産の状態と照らして、main.js が作る）
+  if ((preferWork || !String(prompt ?? '').trim()) && typeof workText === 'string' && workText) return workText;
   if (!String(prompt ?? '').trim()) { // 一覧から開き直した形: 指示は無い。どの形かを名前で示す（長ければ省略）
     const chars = Array.from(String(name ?? '').replace(/\s+/g, ' ').trim());
     return chars.length ? `生成したメッシュ: ${chars.slice(0, 20).join('')}${chars.length > 20 ? '…' : ''}` : STAGE_SUBTITLE_SHORT;

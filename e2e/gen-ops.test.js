@@ -186,7 +186,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelector('#ops-list li') !== null);
     await ready(page);
-    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます', '100 mm（書き出せる形）のパネルは、保存だけできない旨');
+    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます', '100 mm（書き出せる形）のパネルは、作品に保存・書き出しができる旨（保存のボタンが出る形）');
     assert.equal(await page.locator('#ops-save').isVisible(), true);
     assert.equal(puts(genRequests).length, 1);
     assert.deepEqual(JSON.parse(puts(genRequests)[0].body), { operations: [{ op: 'scale', axis: 'longest', to: 100 }] }, '送るのは operations だけ');
@@ -1266,7 +1266,7 @@ test('27. 書き出しの入口: 大きさ未指定では出ない。scale の�
     // 入口と、模擬の札・保証しない旨が、同じ欄に見える
     const box = page.locator('#ops-export-box');
     assert.equal(await box.isVisible(), true);
-    assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。下の「書き出し」から STL \/ GLB を書き出せます。/);
+    assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。下の「作品に保存」「書き出し」から、作品に保存・STL \/ GLB の書き出しができます。/); // 保存のボタンが出る形なので、作品に保存もできると案内する
     assert.equal(await page.locator('#ops-result').evaluate((el) => el.getAttribute('aria-live')), 'polite', '読み上げは 1 か所');
     assert.equal(await page.locator('#ops-result-near').getAttribute('aria-hidden'), 'true');
     assert.equal(await page.locator('#ops-foot').innerText(), '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。');

@@ -31,6 +31,7 @@ import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
+import { createAssetList } from './asset-list.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -408,6 +409,7 @@ function savePrefs() {
 let viewer = null;
 let qualityTimer = 0;
 let meshOps = null; // 模擬の形の大きさ・加工のパネル（mesh-ops.js。設計の状態には触れない）
+let assetList = null; // 生成したメッシュの一覧（asset-list.js。読むだけ）
 let gen = null; // 生成方式の提案のシート（gen.js。設計の状態には触れない）
 let compare = null; // 参考画像と形の見比べ（compare.js。メモリ上の画像と観察だけを読む）
 let compareHold = false; // 送信の応答を適用している間だけ、見比べの更新を保留する（添付を外してから画像の結果を持つまでの途中で閉じない）
@@ -1705,6 +1707,7 @@ async function openCollection() {
   const dialog = $('collection');
   renderSamples();
   $('collection-count').textContent = '';
+  $('open-assets').hidden = !(typeof api.genAssets === 'function' && typeof api.genPreview === 'function' && !isDeviceStorage());
   $('work-list').replaceChildren(h('p', {}, '読み込み中…'));
   if (!dialog.open) dialog.showModal();
   try {
@@ -1805,6 +1808,16 @@ async function newWork() {
   render();
 }
 
+/** 一覧の行から、生成したメッシュを開き直す。結果の表示に入り、既存の「大きさ・加工」を開く（再検査 ?recheck=1 と確定は、そのパネルの既存の流れ）。 */
+async function openGeneratedAsset(id) {
+  const result = await gen.openAsset(id);
+  if (!result.ok) return result;
+  assetList.close();
+  if ($('collection').open) $('collection').close();
+  $('gen-ops').click();
+  return result;
+}
+
 /** 作品の通し番号のために、保存済み作品の一覧を読み込む。失敗しても番号を出さないだけで、ほかは動く。 */
 async function loadCatalog() {
   try {
@@ -1840,7 +1853,10 @@ let previewView = null;
 // 入る前の視点と技術表示を覚え、戻るときに設計のメッシュを描き直して元へ戻す。結果は保存しない。
 let genShown = null; // { view, labels, opener, shown, drawn }
 function enterGenResult(shown) {
-  if (genShown) return;
+  if (genShown) {
+    if (genShown.shown === shown) return;
+    leaveGenResult({ quiet: true }); // 一覧から別の形を開き直すとき: いまの結果の表示を静かに閉じて入り直す
+  }
   closeDetails();
   const { preview } = shown;
   genShown = {
@@ -1901,7 +1917,7 @@ function repaintGenResult() {
   paintGenMesh();
 }
 
-function leaveGenResult() {
+function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
   meshOps?.close({ force: true });
   const { view, labels, opener } = genShown;
@@ -1915,7 +1931,7 @@ function leaveGenResult() {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  toast('設計に戻りました。模擬の形は作品に保存していません。');
+  if (!quiet) toast('設計に戻りました。模擬の形は作品に保存していません。');
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }
@@ -2183,6 +2199,8 @@ async function start() {
     onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },
     onClose: () => { $('gen-dock').hidden = !genShown; delete $('app').dataset.ops; },
   });
+  assetList = createAssetList({ api, onOpen: openGeneratedAsset });
+  $('open-assets').addEventListener('click', () => assetList.open());
   loadPrefs();
   setTechnical(state.technical);
   const restored = loadDraft();

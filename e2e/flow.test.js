@@ -1651,7 +1651,8 @@ test('作品一覧: 空のときは作る操作 1 つだけを見せ、未保存
     await page.waitForSelector('.empty-state');
     assert.match(await page.locator('.empty-state').innerText(), /保存した作品はまだありません/);
     // サンプル（別の見出しの下の選択肢）を除いて、作品の一覧としての操作は 1 つだけ
-    assert.equal(await page.locator('#collection button:visible:not(#close-collection):not(.sample .open)').count(), 1);
+    assert.equal(await page.locator('#collection button:visible:not(#close-collection):not(#open-assets):not(.sample .open)').count(), 1);
+    assert.equal(await page.locator('#open-assets').isVisible(), true, '生成したメッシュへの入口は、作品の操作とは別の末尾の 1 行');
     assert.equal(await page.locator('#sample-list .sample .open').count(), 6);
     assert.equal(await page.locator('#empty-create').innerText(), '作品をつくる');
     assert.deepEqual(await overflowing(page), []);

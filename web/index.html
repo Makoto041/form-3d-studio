@@ -397,6 +397,19 @@
   <!-- サンプル作品: 設計データから毎回作る。開いて保存するまではコレクションに入らない。 -->
   <p class="label" id="samples-label">Samples</p>
   <div class="work-list samples" id="sample-list" aria-labelledby="samples-label"></div>
+  <!-- 生成したメッシュの一覧への入口（サーバー版だけ。1 行） -->
+  <button class="row-button assets-entry" id="open-assets" type="button" aria-haspopup="dialog" hidden><span>生成したメッシュ</span><span class="i" data-icon="chevron" aria-hidden="true"></span></button>
+</dialog>
+
+<!-- 生成したメッシュの一覧（読むだけ。行を押すと、生成結果の画面で開き直す） -->
+<dialog class="view" id="assets" aria-labelledby="assets-title">
+  <header class="view-head">
+    <button class="icon-button" id="close-assets" type="button" aria-label="閉じる" data-icon="close"></button>
+  </header>
+  <p class="label">Meshes</p>
+  <h2 class="display" id="assets-title" tabindex="-1">生成したメッシュ</h2>
+  <div class="work-list" id="assets-body"></div>
+  <p class="fine asset-status" id="assets-status" role="alert" hidden></p>
 </dialog>
 
 <!-- 一覧の 1 点に対する操作（削除は一覧の行に直接置かず、ここで確認を挟む）。 -->

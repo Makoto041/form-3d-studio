@@ -836,6 +836,18 @@ dialog.view {
 .sample .work-title { font-size: 22px; }
 .view > #samples-label { margin-top: 44px; }
 .work-list.samples { margin-top: 12px; }
+/* 生成したメッシュ: 入口は作品一覧の末尾に 1 行。一覧の行は作品と同じ罫線・明朝の名前（縮小表示は付けない） */
+.assets-entry { margin-top: 28px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.assets-entry[hidden] { display: none; }
+.asset-list { list-style: none; margin: 0; padding: 0; }
+.asset-row { border-top: 1px solid var(--line); }
+.asset-row:last-child { border-bottom: 1px solid var(--line); }
+.asset-row .open, .asset-row > .asset-text { display: block; width: 100%; padding: 14px 0; text-align: left; min-width: 0; }
+.asset-text { display: block; min-width: 0; }
+.asset-row .work-title { font-size: 20px; }
+.asset-row small { display: block; font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.asset-row.broken { color: var(--muted); }
+.asset-more { margin-top: 12px; }
 
 /* ---------- 小さな確認（名前の変更・破棄や削除の確認） ---------- */
 dialog.prompt {

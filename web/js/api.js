@@ -60,6 +60,8 @@ const server = {
   genPlan: ({ prompt, hasImage }, cancel) => request('POST', '/api/gen/plan', { prompt, hasImage: hasImage === true }, 10000, cancel),
   // 模擬の形の生成（費用なし）。送るのは 3 項目だけ（画像・approval は、ここで取り除く）。表示専用のメッシュ取得は GET のみ。
   genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
+  // 生成したメッシュの一覧（読むだけ。limit は 1〜100）。
+  genAssets: (limit, cancel) => request('GET', `/api/gen/assets?limit=${Number.isInteger(limit) ? limit : 50}`, undefined, 15000, cancel),
   genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),
   // 外部メッシュの加工（Issue #21）。読むのと、操作の一覧を丸ごと置き換えるのだけ（書き出し model.stl|glb は genModel（21-C））。
   // recheck: 利用者の明示的な操作（パネルを開く・「もう一度確かめる」）。前に失敗した組み立て・検査をサーバーがやり直す。

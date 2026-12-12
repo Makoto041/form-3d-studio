@@ -259,6 +259,7 @@ export function validatePreview(raw) {
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
 export function stageSubtitle(prompt) {
+  if (!String(prompt ?? '').trim()) return STAGE_SUBTITLE_SHORT; // 一覧から開き直した形は、指示を持たない
   const chars = Array.from(String(prompt ?? '').replace(/\s+/g, ' ').trim());
   return `指示: ${chars.slice(0, 24).join('')}${chars.length > 24 ? '…' : ''}・内容は形に反映されていません`;
 }
@@ -542,6 +543,29 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     }
   }
 
+  /**
+   * 一覧から資産を開き直す（結果の表示へ入る。そのあと main.js が「大きさ・加工」を開き、再検査と確定の既存の流れに乗せる）。
+   * 書き込みはしない（表示用の GET だけ）。id は UUID の形だけ通す。返すのは { ok } か { ok: false, message }。
+   */
+  async function openAsset(assetId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(assetId)) || typeof api.genPreview !== 'function') return { ok: false, message: '開けません' };
+    if (isBusy()) return { ok: false, message: BUSY_AI_TEXT };
+    const id = requests.begin();
+    abort?.abort();
+    abort = new AbortController();
+    try {
+      const checked = validatePreview(await api.genPreview(assetId, abort.signal));
+      if (!requests.isLatest(id)) return { ok: false, message: '' };
+      if (!checked.ok || checked.preview.id !== assetId || checked.preview.mock !== true) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
+      shown = { prompt: '', providerId: null, source: null, method: '生成したメッシュ', note: null, preview: checked.preview, job: null, opener: null };
+      showResult(shown);
+      return { ok: true };
+    } catch (error) {
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return { ok: false, message: '' };
+      return { ok: false, message: error instanceof ApiError ? error.message : '開けませんでした。' };
+    }
+  }
+
   /** 待つのをやめる。サーバー側の処理は止まらない（同じキーで再試行すれば、結果をそのまま返す）。 */
   function giveUp() {
     if (phase !== 'running') return;
@@ -604,6 +628,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   return {
     open,
+    openAsset,
     /** AI の返答待ちが変わったとき（開いている間だけ描き直す）。 */
     refresh() {
       if (root.open && phase === 'idle' && root.dataset.state !== 'result' && isBusy() !== lastBusy) show();

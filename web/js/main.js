@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, openFailureText, historyView, readMeshVersions, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, findWorkFor, historyView, loadWorkById, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, saveFailure, saveView, savedText, verifiedText, workContext, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1956,8 +1956,8 @@ function paintGenText() {
   $('stage').setAttribute('aria-label', stageLabel(sizing, { stale }));
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
   const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
-  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「保存はできません。STL / GLB を書き出せます」）は、文の切れ目（。と、）では折り返してよい
-  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
+  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「作品に保存・STL / GLB の書き出しができます」）は、文の切れ目（。と、）では折り返してよい
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、・])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
 }
 
 /** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */
@@ -1988,7 +1988,7 @@ function repaintGenResult() {
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
   meshOps?.close({ force: true });
-  const { view, labels, opener } = genShown;
+  const { view, labels, opener, shown } = genShown;
   genShown = null;
   delete $('app').dataset.gen;
   $('gen-dock').hidden = true;
@@ -1999,7 +1999,9 @@ function leaveGenResult({ quiet = false } = {}) {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  if (!quiet) toast('設計に戻りました。模擬の形は作品に保存していません。');
+  // 作品の版と同じ形（保存済み）なら、保存していないとは言わない
+  const kept = ['same', 'past'].includes(workNote(shown.work, shown.token ?? null)?.kind);
+  if (!quiet) toast(kept ? '設計に戻りました。' : '設計に戻りました。模擬の形は作品に保存していません。');
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }
@@ -2264,6 +2266,7 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
+    works: { view: saveView, context: workContext, readSaved, failure: saveFailure, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET },
     notify: (text) => toast(text),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

@@ -49,7 +49,7 @@ const make = async (n, prompt = '猫の置物') => (await (await fetch(`${server
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, providerId: 'mock-creative', idempotencyKey: `e2e-list-${String(n).padStart(4, '0')}` }),
 })).json()).job.assetId;
 const row = (id, extra = {}) => ({ id, name: '猫の置物', color: '#c0c0c0', material: 'PLA', mock: true, tier: 'creative', provider: 'mock-creative', createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', triangles: 120, sized: false, hasConfirmed: false, ...extra });
-const NOT_ALLOWED = /保存|下書き|確定/;
+const NOT_ALLOWED = /下書き|確定|token/i; // 「保存」は、作品に保存の入口ができたので使ってよい（C-3b）
 
 test('1. 入口は作品一覧の末尾に 1 行。一覧が出て、行から開き直せる（再検査つきの GET は開いたときだけ。書き込みは確定の POST 以外に無い）', async () => {
   const id = await make(1);
@@ -246,7 +246,7 @@ test('8. 大きさを合わせて再読み込みしても、一覧から開き�
     await page.locator('#assets .asset-row button.open').first().tap();
     await page.waitForSelector('#mesh-ops[data-state=ready]');
     assert.equal(await page.locator('#ops-list li').count(), 1, '加工の操作が残っている');
-    assert.equal(await page.locator('#ops-foot').innerText(), '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。');
+    assert.equal(await page.locator('#ops-foot').innerText(), '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /開けなくなります/);
     await page.locator('#close-ops').tap();
     await page.locator('#gen-detail').tap();

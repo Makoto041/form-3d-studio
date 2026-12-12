@@ -1,0 +1,559 @@
+// 「作品に保存」（C-3b）の通し確認: iPhone 相当の画面で、パネルの「作品に保存」の欄 → 保存 → 作品一覧・履歴・書き出し名に反映される。
+// 実サーバー（一時ポート・メモリ上の DB・モック）に対して行い、失敗の再現にだけ route を使う。鍵・外部通信なし。Chromium による模擬で、実機 Safari の確認ではない。
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { startServer } from '../server/index.js';
+import { defaultSpec } from '../shared/spec.js';
+
+const { chromium, devices } = createRequire(import.meta.url)('playwright');
+const { defaultBrowserType, ...iphone } = devices['iPhone 14'];
+const SMALL = { width: 320, height: 568 };
+
+let server;
+let browser;
+before(async () => {
+  server = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:' }, { log: () => {} });
+  browser = await chromium.launch();
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+const FORBIDDEN = /確定|下書き|token/i;
+const json = (status, body) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
+const post = async (path, body) => { const res = await fetch(`${server.url}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
+const getJson = async (path) => (await fetch(`${server.url}${path}`)).json();
+const tokenOf = async (assetId) => (await getJson(`/api/gen/assets/${assetId}`)).asset.version.token;
+const putOps = async (assetId, operations) => { const res = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) }); assert.equal(res.status, 200); return tokenOf(assetId); };
+const SCALE = [{ op: 'scale', axis: 'z', to: 100 }];
+const meshWorks = async (assetId) => (await getJson(`/api/gen/mesh-works?limit=50${assetId ? `&asset=${assetId}` : ''}`)).works;
+
+let jobs = 0;
+/** 資産を 1 つ作る。sized: 大きさ（mm）を決める（確定版になる）。名前は指示の文から付く。 */
+async function makeAsset({ sized = true, ops = null } = {}) {
+  jobs += 1;
+  const made = await post('/api/gen/jobs', { prompt: `保存の試験 ${jobs}`, providerId: 'mock-creative', idempotencyKey: `e2e-save-${String(jobs).padStart(4, '0')}` });
+  const assetId = made.data.job.assetId;
+  if (ops ?? sized) await putOps(assetId, ops ?? SCALE);
+  return assetId;
+}
+
+async function openApp(viewport = null) {
+  const context = await browser.newContext(viewport ? { ...iphone, viewport, screen: viewport } : iphone);
+  const page = await context.newPage();
+  const problems = [];
+  const requests = [];
+  const saves = []; // POST /save の本文
+  page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
+  page.on('console', (message) => { if (message.type() === 'error' && !/status of (4\d\d|5\d\d)|ERR_FAILED|ERR_CONNECTION|ERR_ABORTED/.test(message.text())) problems.push(`console: ${message.text()}`); });
+  page.on('request', (request) => {
+    const { pathname, search } = new URL(request.url());
+    if (pathname.startsWith('/api/gen/') || pathname === '/api/works') requests.push(`${request.method()} ${pathname}${search}`);
+    if (request.method() === 'POST' && pathname.endsWith('/save')) saves.push(JSON.parse(request.postData()));
+  });
+  await page.goto(server.url);
+  await page.waitForFunction(() => window.__form?.state().online === true);
+  return { context, page, problems, requests, saves };
+}
+
+const ready = (page) => page.waitForSelector('#mesh-ops[data-state=ready]');
+const box = (page) => page.locator('#ops-work-box');
+const text = (page) => page.locator('#ops-work-text').innerText();
+/** 保存先の確認が終わる（「確かめています…」でなくなる）まで待つ */
+const settled = (page) => page.waitForFunction(() => !document.getElementById('ops-work-box').hidden && !/確かめています/.test(document.getElementById('ops-work-text').innerText));
+
+/** 「生成したメッシュ」の一覧から資産を開く（大きさ・加工のパネルまで）。 */
+async function openAsset(page, assetId) {
+  await page.locator('#open-collection').tap();
+  await page.locator('#open-assets').tap();
+  await page.waitForSelector(`#assets .asset-row[data-id="${assetId}"] button.open`);
+  await page.locator(`#assets .asset-row[data-id="${assetId}"] button.open`).tap();
+  await ready(page);
+}
+async function openReady(page, assetId) {
+  await openAsset(page, assetId);
+  await settled(page);
+}
+const saveButton = (page) => page.locator('#ops-work-save');
+/** 保存を押す（押すまでの確認と、押したあとの結果が出るまで）。 */
+async function pressSave(page) {
+  assert.equal(await saveButton(page).isVisible(), true, '保存のボタンが見える');
+  await saveButton(page).tap();
+}
+const resultText = (page) => page.locator('#ops-result').innerText();
+const waitResult = (page, re) => page.waitForFunction((src) => new RegExp(src).test(document.getElementById('ops-result').innerText), re.source);
+const addOrient = async (page, up) => {
+  await page.locator('#ops-kind').selectOption('orient');
+  await page.locator('#ops-up').selectOption(up);
+  await page.locator('#ops-add-orient').tap();
+  await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'ready' && !document.getElementById('mesh-ops').hasAttribute('aria-busy'));
+};
+
+/** この資産の作品がサーバーにできるまで待つ（ブラウザの外から確かめる）。 */
+async function waitSaved(assetId) {
+  for (let i = 0; i < 100; i += 1) {
+    if ((await meshWorks(assetId)).length > 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.fail('保存が届かなかった');
+}
+
+let designed = false;
+const ensureDesign = async () => { if (!designed) { designed = true; const r = await post('/api/works', { spec: defaultSpec(), source: 'manual', prompt: null, reply: null }); assert.ok(r.data.work?.id); } };
+
+test('1. 新しい作品として保存: 本文はちょうど { token, workId: null }。結果の文が出て、作品一覧の「Mesh」に 1 行。設計の作品の件数・番号は変わらない', async () => {
+  await ensureDesign();
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    assert.equal(await text(page), '新しい作品として作品一覧に入ります。');
+    assert.equal(await saveButton(page).innerText(), '作品に保存');
+    assert.equal(saves.length, 0, '開いただけでは保存を送らない');
+    const token = await tokenOf(assetId);
+    await pressSave(page);
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    assert.deepEqual(saves, [{ token, workId: null }]);
+    assert.match(await resultText(page), /^「保存の試験 \d+」を v1 として作品に保存しました。$/);
+    assert.match(await text(page), /^作品「保存の試験 \d+」の v1 と同じ形です。$/);
+    assert.equal(await saveButton(page).isVisible(), false, '保存したあとは、同じ形をもう一度保存する操作を出さない');
+    assert.equal((await meshWorks(assetId)).length, 1);
+    assert.match(await page.locator('#ops-work b').innerText(), /v1$/, '作品の行・副題が新しい版を言う');
+    assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: .* ・ v1/);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    assert.equal(await page.locator('#mesh-work-list .mesh-row').filter({ hasText: /保存の試験/ }).count() >= 1, true);
+    assert.match(await page.locator('#mesh-work-list .mesh-row').filter({ hasText: `保存の試験 ${jobs}` }).first().innerText(), /最新 v1/);
+    assert.equal(await page.locator('#work-list .work').count(), 1, '設計の作品は 1 件のまま');
+    assert.match(await page.locator('#work-list .work .label').innerText(), /^no\. 001/i);
+    assert.equal(await page.locator('#collection-count').innerText(), '1 点');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('2. 次の版として保存: 本文は { token, workId, baseSeq }。v2 になり、履歴・作品の行・副題・作品一覧が新しい版を言う。作品は 1 つのまま', async () => {
+  const assetId = await makeAsset();
+  const t1 = await tokenOf(assetId);
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: t1, workId: null });
+  assert.equal(first.status, 201);
+  const workId = first.data.work.id;
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    assert.match(await text(page), /^作品「.+」の v1 と同じ形です。$/);
+    assert.equal(await saveButton(page).isVisible(), false);
+    await addOrient(page, '+x');
+    const t2 = await tokenOf(assetId);
+    assert.notEqual(t1, t2);
+    assert.match(await text(page), /^「保存の試験 \d+」に v2 として残します（いまは v1）。$/);
+    assert.equal(await saveButton(page).innerText(), 'v2 として保存');
+    await pressSave(page);
+    await waitResult(page, /を v2 として作品に保存しました。/);
+    assert.deepEqual(saves, [{ token: t2, workId, baseSeq: 1 }]);
+    assert.equal((await meshWorks(assetId)).length, 1, '作品は 1 つのまま');
+    assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 2);
+    assert.match(await text(page), /の v2 と同じ形です。$/);
+    assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（2 件）');
+    await page.locator('#ops-history-title').tap();
+    assert.match(await page.locator('#ops-history-list .ops-version').first().innerText(), /v2\s*最新\s*いまの形|v2[\s\S]*最新[\s\S]*いまの形/);
+    assert.equal(await page.locator('#ops-history-list .ops-version button').count(), 1, '戻せるのは v1 だけ');
+    assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: .* ・ v2/);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    await page.waitForFunction((name) => [...document.querySelectorAll('#mesh-work-list .mesh-row')].some((row) => row.innerText.includes(name) && /最新 v2/.test(row.innerText)), `保存の試験 ${jobs}`);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('3. 保存できない形では、保存のボタンを出さず、POST も送らない（大きさ未指定・書き出せない形・確かめていない形）', async () => {
+  const unsized = await makeAsset({ sized: false });
+  const tooBig = await makeAsset({ ops: [{ op: 'scale', axis: 'longest', to: 500 }] });
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openAsset(page, unsized);
+    assert.equal(await box(page).isVisible(), false, '大きさ未指定では欄ごと隠す（状態の行が理由を言う）');
+    assert.match(await page.locator('#ops-save').innerText(), /大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります/);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    await openAsset(page, tooBig);
+    await settled(page);
+    assert.equal(await text(page), 'この形は作品に保存できません。書き出せない理由は「問題・注意」にあります。');
+    assert.equal(await saveButton(page).isVisible(), false);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    // 確かめていない形（書き出せるが確定版ではない）: GET の応答の version を「確定していない」に差し替える（サーバーの検査結果は変えない）。確定の要求も通さない
+    const draft = await makeAsset({ ops: SCALE });
+    await page.route(new RegExp(`/api/gen/assets/${draft}(\\?recheck=1)?$`), async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      body.asset.version = { ...body.asset.version, state: 'draft', confirmed: null };
+      await route.fulfill({ response: res, json: body });
+    });
+    await page.route('**/confirm', (route) => route.abort('connectionreset'));
+    await openAsset(page, draft);
+    await settled(page);
+    assert.equal(await text(page), '作品に保存する前に、もう一度確かめてください。');
+    assert.equal(await saveButton(page).isVisible(), false, '確かめていない形には保存のボタンを出さない');
+    assert.equal(await page.locator('#ops-work-recheck').innerText(), 'もう一度確かめる');
+    assert.equal(saves.length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('4. 保存の直前に資産が変わっていた（409 conflict）: 保存せず、最新を取り込んで知らせる。自動では送り直さず、もう一度押すと保存できる', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    const stale = await tokenOf(assetId);
+    const fresh = await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]); // 別の画面が変更した
+    assert.notEqual(stale, fresh);
+    await pressSave(page);
+    await waitResult(page, /作品には保存していません。/);
+    assert.deepEqual(saves, [{ token: stale, workId: null }], '古い版の token で 1 回だけ送った');
+    const shown = await resultText(page);
+    assert.match(shown, /別の画面で変更されています。最新の内容を表示しました。作品には保存していません。もう一度押すと保存できます。/);
+    assert.equal((await meshWorks(assetId)).length, 0, '何も保存されていない');
+    await page.waitForTimeout(400);
+    assert.equal(saves.length, 1, '自動の再送はしない');
+    assert.equal(await saveButton(page).isVisible(), true);
+    await pressSave(page);
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    assert.deepEqual(saves.at(-1), { token: fresh, workId: null }, '取り込んだ最新の版の token で保存した');
+    assert.equal(saves.length, 2);
+    assert.equal((await meshWorks(assetId)).length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('5. 通信断のあと: 作品を読み直して事実を言う。届いていなければ「保存されていませんでした」（もう一度押せる）、届いていれば「保存されていました」（版は 1 つ）', async () => {
+  const lost = await makeAsset();
+  const arrived = await makeAsset();
+  const { context, page, problems, saves, requests } = await openApp();
+  try {
+    // (a) 要求がサーバーに届かない
+    await openReady(page, lost);
+    await page.route('**/save', (route) => route.abort('connectionreset'));
+    requests.length = 0;
+    await pressSave(page);
+    await waitResult(page, /保存されていませんでした。もう一度押せます。/);
+    assert.match(await resultText(page), /^注意通信が途切れたため、保存できたか分かりません。読み直したところ、保存されていませんでした。もう一度押せます。$/);
+    assert.ok(requests.some((r) => r.startsWith(`GET /api/gen/mesh-works?limit=1&asset=${lost}`)), '作品を読み直して確かめた');
+    assert.equal((await meshWorks(lost)).length, 0);
+    assert.equal(await saveButton(page).isVisible(), true, 'もう一度押せる');
+    await page.unroute('**/save');
+    await pressSave(page);
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    assert.equal((await meshWorks(lost)).length, 1);
+    assert.equal((await getJson(`/api/gen/mesh-works/${(await meshWorks(lost))[0].id}`)).work.versionCount, 1);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    // (b) 要求は届いて保存されたが、応答が届かない
+    await openReady(page, arrived);
+    await page.route('**/save', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
+    await pressSave(page);
+    await waitResult(page, /保存されていました（v1）。/);
+    assert.match(await resultText(page), /^通信が途切れたため、保存できたか分かりません。読み直したところ、保存されていました（v1）。$/);
+    assert.equal((await meshWorks(arrived)).length, 1);
+    assert.equal(saves.length, 3);
+    assert.equal(await saveButton(page).isVisible(), false, '保存済みなので、もう一度保存する操作は出さない');
+    assert.match(await text(page), /の v1 と同じ形です。$/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('6. 二重タップ: 保存は 1 回だけ送られ、版は 1 つ。保存中は押せず（aria-disabled）、適用・書き出しもできない', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/save', async (route) => { await gate; await route.continue(); });
+    await saveButton(page).dispatchEvent('click');
+    await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
+    await saveButton(page).dispatchEvent('click');
+    await saveButton(page).dispatchEvent('click');
+    assert.equal(await text(page), '保存しています…');
+    assert.equal(await page.locator('#mesh-ops').getAttribute('aria-busy'), 'true');
+    assert.equal(await page.locator('#ops-export-stl').getAttribute('aria-disabled'), 'true', '保存中は書き出せない');
+    assert.equal(await page.locator('#ops-add-orient').getAttribute('aria-disabled'), 'true', '保存中は適用できない');
+    await page.waitForTimeout(150);
+    release();
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    assert.equal(saves.length, 1);
+    assert.equal((await getJson(`/api/gen/mesh-works/${(await meshWorks(assetId))[0].id}`)).work.versionCount, 1);
+    assert.equal(await page.locator('#ops-export-stl').getAttribute('aria-disabled'), null, '終われば書き出せる');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('7. 保存中にパネルを閉じると、保存できたかは開き直すと分かる旨を知らせる。応答では何も書き換えない。開き直すと事実が見える', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/save', async (route) => { await gate; await route.continue(); });
+    await saveButton(page).tap();
+    await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
+    await page.locator('#close-ops').tap();
+    await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/.test(document.body.innerText));
+    release();
+    await waitSaved(assetId); // この資産の作品ができるまで待つ（ほかの試験の作品では待ち終えない）
+    await page.unroute('**/save');
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    assert.match(await text(page), /^作品「.+」の v1 と同じ形です。$/, '開き直すと、保存されていた事実が見える');
+    assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('8. 保存先が分からないときは保存を出さない（POST は 0 回）。「もう一度確かめる」で読み直せる。workId: null に倒さない', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await page.route('**/api/gen/mesh-works?*', (route) => route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })));
+    await openAsset(page, assetId);
+    await settled(page);
+    assert.equal(await text(page), '保存先を確かめられませんでした。');
+    assert.equal(await saveButton(page).isVisible(), false);
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true);
+    await addOrient(page, '+x'); // 形を変えても、保存先が分からないうちは保存を出さない
+    assert.equal(await saveButton(page).isVisible(), false);
+    assert.equal(saves.length, 0);
+    await page.unroute('**/api/gen/mesh-works?*');
+    await page.locator('#ops-work-recheck').tap();
+    await page.waitForFunction(() => /に v2 として残します/.test(document.getElementById('ops-work-text').innerText));
+    assert.equal(await saveButton(page).innerText(), 'v2 として保存');
+    await pressSave(page);
+    await waitResult(page, /を v2 として作品に保存しました。/);
+    assert.deepEqual(saves.map((s) => [s.workId === null, s.baseSeq]), [[false, 1]], '作品に追記した（新しい作品は作らない）');
+    assert.equal((await meshWorks(assetId)).length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('9. すでに作品がある資産に新規として送ってしまう状況（work_exists）: 保存せず、その作品に版として保存する導線を出す', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const workId = first.data.work.id;
+  await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]);
+  const { context, page, problems, saves } = await openApp();
+  try {
+    // 保存先の読み取りが「作品なし」と答える（読み取りの古さ・別の画面との行き違いの再現）
+    await page.route('**/api/gen/mesh-works?*', (route) => route.fulfill(json(200, { works: [], more: false })));
+    await openReady(page, assetId);
+    assert.equal(await text(page), '新しい作品として作品一覧に入ります。');
+    await page.unroute('**/api/gen/mesh-works?*');
+    await pressSave(page);
+    await waitResult(page, /この形の作品がすでにあります。/);
+    assert.match(await resultText(page), /^注意この形の作品がすでにあります。作品には保存していません。この作品に版として保存できます。もう一度押すと保存できます。$/);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].workId, null);
+    assert.equal((await meshWorks(assetId)).length, 1, '2 つ目の作品は作られない');
+    assert.equal(await saveButton(page).innerText(), 'v2 として保存');
+    await pressSave(page);
+    await waitResult(page, /を v2 として作品に保存しました。/);
+    assert.deepEqual(saves.at(-1), { token: await tokenOf(assetId), workId, baseSeq: 1 });
+    assert.equal((await meshWorks(assetId)).length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('10. サーバーの断り: 422 not_confirmed / 422 not_exportable / 404 / 504 task_timeout / 500 / 応答の形が違う、のどれでも成功とは言わず、固定の文だけを出す', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    const fail = async (status, code, message = 'サーバーの文 <b>x</b>') => { await page.unroute('**/save'); await page.route('**/save', (route) => route.fulfill(json(status, { error: { code, message } }))); };
+    const press = async (re) => { await pressSave(page); await waitResult(page, re); };
+
+    await fail(422, 'not_confirmed');
+    await press(/書き出せることを確かめ直してから保存してください。作品には保存していません。/);
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true, '次の操作（もう一度確かめる）が出る');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|<b>/);
+    await page.locator('#ops-work-recheck').tap();
+    await ready(page);
+    await settled(page);
+
+    await fail(422, 'not_exportable');
+    await press(/作品には保存していません。/);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文/);
+    assert.doesNotMatch(await resultText(page), /保存しました/);
+
+    await fail(504, 'task_timeout');
+    await press(/時間内に終わりませんでした。.*作品には保存していません。/);
+
+    await fail(404, 'not_found');
+    await press(/保存先の作品か形が見つかりません。作品には保存していません。/);
+
+    await fail(500, 'internal');
+    await press(/作品に保存できませんでした。$/);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|保存しました/);
+
+    // 応答の形が違う（200 だが想定と違う）: 保存したとは言わず、作品を読み直して事実を言う
+    await page.unroute('**/save');
+    await page.route('**/save', (route) => route.fulfill(json(201, { ok: true })));
+    await press(/通信が途切れたため、保存できたか分かりません。読み直したところ、保存されていませんでした。/);
+    assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
+    assert.equal((await meshWorks(assetId)).length, 0);
+    assert.ok(saves.length >= 6);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('11. 応答の版の token が送った token と違えば「保存しました」と言わない（再読み込みで事実を確かめる）', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await page.route('**/save', async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      body.version.token = 'f'.repeat(64); // 別の版の応答（サーバーは実際には保存した）
+      await route.fulfill({ response: res, json: body });
+    });
+    await pressSave(page);
+    await waitResult(page, /通信が途切れたため、保存できたか分かりません。/);
+    assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
+    assert.match(await resultText(page), /読み直したところ、保存されていました（v1）。/, '事実（作品を読み直した結果）を言う');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('12. 保存したあとの書き出し名に版の番号が付く（<名前>-v1-mock.stl）。保存していない形（別の加工のあと）には付かない', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await pressSave(page);
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    // ファイル名は結果の文で確かめる（日本語の名前は、Chromium の模擬では suggestedFilename が 'download' になる。既存の deliverFile の挙動で、実機は未確認）
+    const name = `保存の試験 ${jobs}`;
+    await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    await waitResult(page, /-v1-mock\.stl を書き出しました/);
+    assert.match(await resultText(page), new RegExp(`^${name}-v1-mock\\.stl を書き出しました（模擬の形。.* mm。作品の v1 と同じ形）。`));
+    await addOrient(page, '+x');
+    await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    await waitResult(page, /-mock\.stl を書き出しました/);
+    assert.doesNotMatch(await resultText(page), /-v1-|作品の v1/, '作品の版と同じ形でなければ版の番号は付けない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('13. 文言: 保存できるので「保存はできません」「作品には保存されません」「作品には入りません」は出ない。確かめていない形は作品に保存できるとは言わない', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    const body = await page.locator('#mesh-ops').innerText();
+    assert.doesNotMatch(body, /保存はできません|作品には保存されません|作品には入りません/);
+    assert.match(await page.locator('#ops-save').innerText(), /^作品に保存・STL \/ GLB の書き出しができます$/);
+    assert.equal(await page.locator('#ops-foot').innerText().then((t) => t.includes('作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。')), true);
+    assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。作品に保存・STL / GLB の書き出しができます）');
+    assert.doesNotMatch(body, FORBIDDEN);
+    await page.locator('#close-ops').tap();
+    assert.match(await page.locator('#gen-dock-status').innerText(), /作品に保存・STL \/ GLB の書き出しができます/);
+    assert.doesNotMatch(await page.locator('#gen-dock').innerText(), FORBIDDEN);
+    await page.locator('#gen-back').tap();
+    assert.match(await page.locator('.toast, #toast, [role=status]').allInnerTexts().then((a) => a.join('\n')), /設計に戻りました。/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('14. 保存済みの形から設計に戻ると「保存していません」とは言わない。保存していない形では従来どおり言う', async () => {
+  const saved = await makeAsset();
+  const unsaved = await makeAsset();
+  assert.equal((await post(`/api/gen/assets/${saved}/save`, { token: await tokenOf(saved), workId: null })).status, 201);
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, saved);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    const toast = (p) => p.locator('#toast, .toast').allInnerTexts().then((a) => a.join('\n'));
+    await page.waitForFunction(() => /設計に戻りました。/.test(document.body.innerText));
+    assert.doesNotMatch(await toast(page), /作品に保存していません/);
+    await page.waitForTimeout(100);
+    await openReady(page, unsaved);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /模擬の形は作品に保存していません。/.test(document.body.innerText));
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`15. ${label}: 保存の欄（本文・結果・履歴）が横にはみ出さず、押せる要素は 44px 以上。キーボードで押せる`, async () => {
+    const assetId = await makeAsset();
+    const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+    assert.equal(first.status, 201);
+    await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]);
+    const { context, page, problems, saves } = await openApp(viewport);
+    try {
+      await openReady(page, assetId);
+      await box(page).scrollIntoViewIfNeeded();
+      const metrics = () => page.evaluate(() => {
+        const panel = document.getElementById('mesh-ops');
+        const out = [];
+        for (const sel of ['#ops-work-save', '#ops-work-recheck', '#ops-export-stl', '#ops-export-glb', '#ops-history-title']) {
+          const el = document.querySelector(sel);
+          if (!el || el.offsetParent === null) continue;
+          const r = el.getBoundingClientRect();
+          out.push([sel, Math.round(r.height), Math.round(r.right)]);
+        }
+        const body = document.querySelector('#mesh-ops .ops-body');
+        return { out, scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, bodyScroll: body.scrollWidth, bodyClient: body.clientWidth, panelRight: panel.getBoundingClientRect().right };
+      });
+      let m = await metrics();
+      for (const [sel, height] of m.out) assert.ok(height >= 44, `${sel} の高さ ${height}`);
+      assert.ok(m.out.some(([sel]) => sel === '#ops-work-save'), '保存のボタンが見える');
+      assert.ok(m.scroll <= m.client && m.bodyScroll <= m.bodyClient + 1, `横スクロールなし ${JSON.stringify(m)}`);
+      // キーボード: フォーカスして Enter で押せる（読み上げの名前はボタンの文字）
+      assert.equal(await saveButton(page).evaluate((el) => el.tagName), 'BUTTON');
+      await saveButton(page).focus();
+      await page.keyboard.press('Enter');
+      await waitResult(page, /を v2 として作品に保存しました。/);
+      assert.equal(saves.length, 1);
+      m = await metrics();
+      assert.ok(m.scroll <= m.client && m.bodyScroll <= m.bodyClient + 1, `保存後も横スクロールなし ${JSON.stringify(m)}`);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-work-title', '押したボタンが消えたあとは、欄の見出しへフォーカスが移る');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('16. 保存の欄は読み上げに優しい: 結果は #ops-result だけが live 領域（欄の中の複写は aria-hidden）。保存先を確かめている間・保存中は状態を言う', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    assert.equal(await page.locator('#ops-result').getAttribute('aria-live'), 'polite');
+    assert.equal(await page.locator('#ops-work-result').getAttribute('aria-hidden'), 'true');
+    assert.equal(await page.locator('#ops-work-box').getAttribute('aria-labelledby'), 'ops-work-title');
+    assert.equal(await page.locator('#ops-work-box [aria-live]').count(), 0, '欄の中に live 領域を作らない（二重に読ませない）');
+    await pressSave(page);
+    await waitResult(page, /を v1 として作品に保存しました。/);
+    assert.equal(await page.locator('#ops-work-result').isVisible(), true);
+    assert.match(await page.locator('#ops-work-result').innerText(), /v1 として作品に保存しました。/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

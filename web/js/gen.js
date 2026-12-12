@@ -279,11 +279,11 @@ export function sizeLine(preview) {
 }
 
 /** 大きさ（mm）が決まっていない形の、保存・書き出しの文（次の操作つき。大きさを決めても書き出せない形はあるので「場合があります」）。パネルとドックで共通。 */
-export const UNSIZED_TEXT = '保存はできません。大きさ（mm）を決めると、書き出せる場合があります';
+export const UNSIZED_TEXT = '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります';
 
 /** ドックの状態の行。保存・書き出しできないことを文字で伝える（押せない灰色のボタンは置かない）。 */
 export function dockStatusParts(preview) {
-  return [preview.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT];
+  return [preview.sized ? (preview.exportable ? '「大きさ・加工」で、作品への保存と書き出しを確かめられます' : 'この形は保存・書き出しできません') : UNSIZED_TEXT];
 }
 export function dockStatus(preview) {
   return dockStatusParts(preview).join(' · ');
@@ -325,7 +325,7 @@ export function resultDetail({ method, note, preview, job, sizing = null, stale 
     `方式: ${method}`,
     note ? `メモ: ${note}` : null,
     `大きさ: ${sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
-    `書き出し: ${stale ? 'できません（形の表示を更新できていません）' : exportable ? (sized ? '「大きさ・加工」から STL / GLB を書き出せます（保存はできません）' : 'この画面からは行いません') : `できません${blocked}`}`,
+    `書き出し: ${stale ? 'できません（形の表示を更新できていません）' : exportable ? (sized ? (sizing?.confirmed === true ? '「大きさ・加工」から作品への保存と STL / GLB の書き出しができます' : '「大きさ・加工」から STL / GLB を書き出せます') : 'この画面からは行いません') : `できません${blocked}`}`,
     preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
     `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
     '検査は基本的なもので、印刷できることを保証しません。',

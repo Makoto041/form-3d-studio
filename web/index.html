@@ -267,6 +267,16 @@
       <section class="ops-box" id="ops-unverified-box" hidden>
         <p class="fine ops-unverified" id="ops-unverified"></p>
       </section>
+      <!-- 作品に保存（C-3）。大きさ（mm）が決まった形だけ。保存先（どの作品の何版か）を押す前に示す。塗りのボタンにしない（link の様式）。結果の複写は見るためのもの（読み上げは #ops-result だけ） -->
+      <section class="ops-box" id="ops-work-box" aria-labelledby="ops-work-title" hidden>
+        <h3 id="ops-work-title" tabindex="-1">作品に保存 <span class="badge mock">模擬</span></h3>
+        <p class="fine" id="ops-work-text"></p>
+        <div class="ops-actions" id="ops-work-actions" hidden>
+          <button class="link" id="ops-work-save" type="button" hidden>作品に保存</button>
+          <button class="link" id="ops-work-recheck" type="button" hidden>もう一度確かめる</button>
+        </div>
+        <p class="fine ops-export-result" id="ops-work-result" aria-hidden="true" hidden></p>
+      </section>
       <!-- 書き出し（21-C）。大きさ（mm）が決まった形だけ。模擬の札と「保証しない」旨は、操作と同じ欄に置く。塗りのボタンにしない（link の様式） -->
       <section class="ops-box" id="ops-export-box" aria-labelledby="ops-export-title" hidden>
         <h3 id="ops-export-title">書き出し <span class="badge mock">模擬</span></h3>
@@ -287,7 +297,7 @@
         <p class="fine" id="ops-history-note" hidden></p>
         <ol class="ops-list ops-versions" id="ops-history-list"></ol>
       </details>
-      <p class="fine ops-foot" id="ops-foot">検査は印刷できることを保証しません。作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
+      <p class="fine ops-foot" id="ops-foot">検査は印刷できることを保証しません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
     </div>
   </section>
 </div>

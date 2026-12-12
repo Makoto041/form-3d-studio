@@ -1,6 +1,7 @@
 // 作品一覧の「メッシュ」の節（C-2b）。GET /api/gen/mesh-works の応答を厳格に読み、行を描く。読むだけ（書き込みの経路は持たない）。
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
 // 小さな絵は描かない（実メッシュを偽らない）。中立の枠に線のアイコンを置く。画面の文言に「確定」「下書き」「token」は使わない。
+import { ApiError } from './api-error.js';
 import { icon } from './icons.js';
 import { CONFLICT_TEXT, OPERATIONS_MAX, TASK_TEXT, operationLabel, readOperation, sizedDimensions } from './mesh-ops.js';
 
@@ -238,6 +239,23 @@ export function readSaved(raw) {
   if (!isUuid(work.id) || !isText(work.name, NAME_LIMIT) || !isSeq(work.versionCount) || !isSeq(version.seq) || version.seq > work.versionCount) return null;
   if (typeof version.token !== 'string' || !HEX64.test(version.token) || !isUuid(version.assetId)) return null;
   return { workId: work.id, name: work.name, seq: version.seq, token: version.token, assetId: version.assetId, versionCount: work.versionCount, created: raw.created };
+}
+
+/** 作品 1 件を読んで、パネルが持つ形（shown.work）にする。読めない・別の作品・最新の版の資産が違う（assetId を渡したとき）なら例外（呼び出し側は fail closed）。 */
+export async function loadWorkById(api, id, assetId, signal) {
+  const raw = await api.genMeshWork(id, signal);
+  const work = readMeshWork(raw, id);
+  const versions = work ? readMeshVersions(raw, id) : null;
+  if (!work || !work.head.mock || versions === null || (assetId && work.head.assetId !== assetId)) throw new ApiError('invalid_response', '作品の応答の形が想定と違います。');
+  return { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount, versions };
+}
+
+/** 資産の保存先を探す: その資産の作品があれば読んだ作品、無ければ { id: null }。複数・読めない行・通信の失敗は例外（どれも保存先を決めない）。 */
+export async function findWorkFor(api, assetId, signal) {
+  const list = readMeshWorkList(await api.genMeshWorks({ asset: assetId, limit: 1 }, signal));
+  if (list === null || list.rows.length > 1 || list.more || (list.rows.length === 1 && list.rows[0].broken)) throw new ApiError('invalid_response', '作品一覧の応答の形が想定と違います。');
+  if (list.rows.length === 0) return { id: null };
+  return loadWorkById(api, list.rows[0].id, assetId, signal);
 }
 
 /** 保存の結果の文（201 は「…として作品に保存しました」、200 の再送は「すでに…として保存されています」）。 */

@@ -167,7 +167,8 @@ export function readAssetView(raw, expectedId) {
  * 確定版の一覧がいまの一覧と違うのに確定版）があれば null（応答ごと表示しない）。
  */
 function readVersion(raw, { exportable, operations }) {
-  if (!exactKeys(raw, ['state', 'confirmed']) || !['confirmed', 'draft'].includes(raw.state)) return null;
+  if (!exactKeys(raw, ['state', 'confirmed', 'token']) || !['confirmed', 'draft'].includes(raw.state)) return null;
+  if (typeof raw.token !== 'string' || !/^[0-9a-f]{64}$/.test(raw.token)) return null; // 版の識別子（POST confirm にそのまま返す）
   let confirmed = null;
   if (raw.confirmed !== null) {
     if (!exactKeys(raw.confirmed, ['operations', 'savedAt']) || !Array.isArray(raw.confirmed.operations) || raw.confirmed.operations.length > OPERATIONS_MAX) return null;
@@ -177,7 +178,7 @@ function readVersion(raw, { exportable, operations }) {
     confirmed = { operations: list, savedAt: raw.confirmed.savedAt };
   }
   if (raw.state === 'confirmed' && (!exportable || !confirmed || JSON.stringify(confirmed.operations) !== JSON.stringify(operations))) return null;
-  return { state: raw.state, confirmed };
+  return { state: raw.state, confirmed, token: raw.token };
 }
 
 /** report.repair（いまの形に効きそうな修復の提案）。手順は知っているものだけ。形が違えば null（応答ごと表示しない）。 */
@@ -809,7 +810,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       // 失敗（別の画面の変更による 409・関門を通らない 422・通信断）は、下書きのまま表示する（確定版は書かれていない）。
       if (recheck && !expected && view.exportable && view.version.state !== 'confirmed' && typeof api.genConfirm === 'function') {
         try {
-          const confirmedView = readAssetView(await api.genConfirm(assetId, signal), assetId);
+          const confirmedView = readAssetView(await api.genConfirm(assetId, view.version.token, signal), assetId);
           if (!requests.isLatest(id)) return;
           if (confirmedView) view = confirmedView;
         } catch (error) {

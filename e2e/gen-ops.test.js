@@ -1567,10 +1567,12 @@ test('45. #50 指摘 2: GET は確定版を書かない。開き直しで関門�
     const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
     // 開き直し（?recheck=1）の応答だけ、確定版が書かれていない下書きに見せる（サーバーの GET は確定版を書かない状態の再現）
     let hideConfirmed = true;
+    let lastToken = null; // 直前の GET（?recheck=1）の応答の version.token
     await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
       const response = await route.fetch();
       const json = await response.json();
-      if (hideConfirmed) json.asset.version = { state: 'draft', confirmed: null };
+      lastToken = json.asset.version.token;
+      if (hideConfirmed) json.asset.version = { state: 'draft', confirmed: null, token: json.asset.version.token };
       await route.fulfill({ response, json });
     });
     await openPanel(page);
@@ -1584,7 +1586,8 @@ test('45. #50 指摘 2: GET は確定版を書かない。開き直しで関門�
     for (let i = 0; i < 100 && confirms().length === 0; i += 1) await page.waitForTimeout(50);
     await ready(page);
     assert.equal(confirms().length, 1, '関門を通ったのに下書きなら、確定の要求を 1 回だけ送る');
-    assert.equal(confirms()[0].body, '{}');
+    assert.match(lastToken, /^[0-9a-f]{64}$/);
+    assert.equal(confirms()[0].body, JSON.stringify({ token: lastToken }), '確定の要求の本文は、直前の GET の応答の識別子だけ');
     assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '確定の応答を表示する');
     // 自動の同期（結果の見せ直し）では確定の要求を送らない
     // 同じ結果（同じ資産）を見せ直す。素の GET は確定版を書かないので、確定版が書かれていない下書きに見える応答にして確かめる
@@ -1592,7 +1595,7 @@ test('45. #50 指摘 2: GET は確定版を書かない。開き直しで関門�
     await page.route(`**/api/gen/assets/${id}`, async (route) => {
       const response = await route.fetch();
       const json = await response.json();
-      json.asset.version = { state: 'draft', confirmed: null };
+      json.asset.version = { state: 'draft', confirmed: null, token: json.asset.version.token };
       await route.fulfill({ response, json });
     });
     await page.keyboard.press('Escape');
@@ -1954,10 +1957,12 @@ test('46. #50 指摘 2: 確定の要求が 409（別の画面や保存で変わ�
     await addScale(page, 100);
     await listCount(page, 1);
     await ready(page);
+    let lastToken = null;
     await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
       const response = await route.fetch();
       const json = await response.json();
-      json.asset.version = { state: 'draft', confirmed: null };
+      lastToken = json.asset.version.token;
+      json.asset.version = { state: 'draft', confirmed: null, token: json.asset.version.token };
       await route.fulfill({ response, json });
     });
     await page.route(`**/api/gen/assets/${id}/confirm`, (route) => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'conflict', message: '確定している間に、別の画面で変更されました。最新の状態を開き直してください。' } }) }));
@@ -1969,6 +1974,9 @@ test('46. #50 指摘 2: 確定の要求が 409（別の画面や保存で変わ�
     await page.waitForTimeout(500);
     const after = genRequests.slice(before).filter((r) => r.pathname.startsWith(`/api/gen/assets/${id}`)).map((r) => `${r.method} ${r.pathname.endsWith('/confirm') ? 'confirm' : 'asset'}${r.search}`);
     assert.deepEqual(after, ['GET asset?recheck=1', 'POST confirm', 'GET asset'], '409 のあと、recheck なしで読み直す。確定は再送しない');
+    assert.equal(confirms().length, 1, '確定の要求は 1 回だけ');
+    assert.match(lastToken, /^[0-9a-f]{64}$/);
+    assert.equal(confirms()[0].body, JSON.stringify({ token: lastToken }), '確定の要求の本文は、直前の GET の応答の識別子');
     // 409 は、この試験が意図して起こしたもの（ブラウザが資源の読み込み失敗として 1 件出す）。それ以外の問題は許さない
     assert.deepEqual(problems.filter((p) => p !== 'console: Failed to load resource: the server responded with a status of 409 (Conflict)'), []);
   } finally { await context.close(); }

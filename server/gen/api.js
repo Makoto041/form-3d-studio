@@ -7,7 +7,7 @@
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
 //   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
-//   POST /api/gen/assets/:id/confirm     確定版にする（本文 {}）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
+//   POST /api/gen/assets/:id/confirm     確定版にする（本文 { token }。token は GET の応答の version.token。確かめた版と違えば 409）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
 //   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）。DB は書かない（確定版も書かない）
@@ -87,9 +87,12 @@ export function createGenApi({ jobs }) {
       return { status: 200, json: { asset: await jobs.setOperations(m[1], body.operations) } };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/confirm$`).exec(pathname)) && method === 'POST') {
-      // 確定版にする明示的な変更リクエスト（app.js の書き込み保護〔同一オリジンの確認・JSON〕を受ける）。本文は空のオブジェクト。
-      onlyKeys(await readJson(MAX_BODY), []);
-      return { status: 200, json: { asset: await jobs.confirm(m[1]) } };
+      // 確定版にする明示的な変更リクエスト（app.js の書き込み保護〔同一オリジンの確認・JSON〕を受ける）。本文は { token }（GET の応答の
+      // version.token をそのまま入れる。確かめた版と違えば 409）。token の欠落・形式違い・未知の項目は 400（何も書かない）。
+      const body = await readJson(MAX_BODY);
+      onlyKeys(body, ['token']);
+      if (typeof body.token !== 'string' || !/^[0-9a-f]{64}$/.test(body.token)) throw new AppError(400, 'invalid_request', 'token は GET の応答の version.token です。');
+      return { status: 200, json: { asset: await jobs.confirm(m[1], body.token) } };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。

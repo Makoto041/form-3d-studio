@@ -494,7 +494,7 @@ export class GenJobs {
   // （確定版: {operations, shape（形の指紋）, savedAt}）。関門を通らない形（found / invalid / 例外 / 時間切れ / メモリ不足 /
   // 異常終了 / 混雑 / 形の不一致 / 閉じていない / 大きさ未指定 / 造形範囲の超過など）の保存は、未確定の下書きとして doc_json だけを
   // 書き換え、確定版は上書きしない。応答の version.state で、いまの形が確定版か下書きかを明示する。
-  // 確定版を書くのは変更メソッドだけ（PUT operations・POST assets/:id/confirm・POST jobs）。GET / HEAD（開き直す ?recheck=1・preview・
+  // 確定版を書くのは変更メソッドだけ（PUT operations・POST assets/:id/confirm）。POST jobs（再送を含む）は書かない。GET / HEAD（開き直す ?recheck=1・preview・
   // 書き出し STL / GLB を含む）は永続状態を変えない。確定にしたい画面は、関門を通ったあとに POST confirm を明示的に呼ぶ。
 
   /** いまの形が確定版か（state）と、保存されている確定版（無ければ null）。 */
@@ -502,7 +502,7 @@ export class GenJobs {
     const confirmed = readConfirmed(confirmedJson);
     const head = confirmed !== null && entry.report.exportable === true && typeof entry.digest === 'string'
       && confirmed.shape === entry.digest && JSON.stringify(confirmed.operations) === JSON.stringify(asset.operations);
-    return { state: head ? 'confirmed' : 'draft', confirmed: confirmed && { operations: confirmed.operations, savedAt: confirmed.savedAt } };
+    return { state: head ? 'confirmed' : 'draft', confirmed: confirmed && { operations: confirmed.operations, savedAt: confirmed.savedAt }, token: assetToken(asset) };
   }
 
   /**
@@ -571,9 +571,12 @@ export class GenJobs {
    * 確定版にする（POST /assets/:id/confirm。書き込み保護を受ける変更リクエスト）。検査をやり直し、関門を通らなければ 422 not_exportable で
    * 何も書かない。通れば、いまの形を確定版として書く（doc_json と updated_at の比較つきの更新）。待っている間に別の保存が入っていれば
    * 古い形では書かず 409 conflict（確定版も作業中の一覧も変えない）。すでに同じ確定版なら何も書かず、いまの状態を返す。
+   * token: 利用者が GET で確かめた版の識別子（応答の version.token）。POST の開始時点の行の識別子と違えば、組み立てもせず 409 conflict
+   * （GET と POST の間に別の画面が変えた版を、確かめていないまま確定しない）。処理中の別の保存は、上の比較つきの更新が防ぐ。
    */
-  async confirm(id) {
+  async confirm(id, token) {
     const { row, asset } = this.#assetRow(id);
+    if (typeof token !== 'string' || token !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
     const entry = await this.#built(asset, true);
     const refusal = exportRefusal(entry.report);
     if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
@@ -644,6 +647,15 @@ class BuildRefused extends Error {
     super(message);
     this.name = 'BuildRefused';
   }
+}
+
+/**
+ * 版の識別子（応答の version.token。POST confirm の本文に、そのまま入れて返す）。資産の内容（元のメッシュの sha256 と操作の一覧）の
+ * SHA-256（hex 64 文字）。時刻には依存しない。同じ内容に戻れば（A → B → A）同じ識別子になる（利用者が確かめた内容と同じ版）。
+ * 名前・色など操作の一覧以外は含めない（形を決めるものではなく、確定版の対象でもない）。
+ */
+export function assetToken(asset) {
+  return createHash('sha256').update(`form-asset-token-v1\n${asset.original.sha256}\n${JSON.stringify(asset.operations)}`).digest('hex');
 }
 
 /** 保存されている確定版（confirmed_json）を読む。形が違えば null（確定版が無いものとして扱う。fail closed）。 */

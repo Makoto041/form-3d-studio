@@ -57,7 +57,7 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.deepEqual(view.steps, []);
     assert.equal(view.mock, true);
     assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt', 'version']);
-    assert.deepEqual(view.version, { state: 'draft', confirmed: null }, '生成直後（大きさ未指定）は未確定の下書き。確定版は無い');
+    assert.deepEqual(view.version, { state: 'draft', confirmed: null, token: t.initial.asset.version.token }, '生成直後（大きさ未指定）は未確定の下書き。確定版は無い');
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
     assert.equal(blockedText(sizingOf(view)), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります', '未指定は、保存できない旨と次の操作（入口は出さない）');
     assert.equal(exportOffered(sizingOf(view)), false);
@@ -176,7 +176,12 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.equal(mutate((a) => { a.report.metrics = null; }), null);
     // version（確定版か下書きか）: 形が違う・矛盾は null
     assert.equal(sizedRaw.asset.version.state, 'confirmed', '前提: 関門を通った一覧');
-    assert.deepEqual(readAssetView(sizedRaw, t.id).version, { state: 'confirmed', confirmed: { operations: [{ op: 'orient', up: '+z' }, { op: 'scale', axis: 'x', to: 80 }], savedAt: sizedRaw.asset.version.confirmed.savedAt } });
+    assert.deepEqual(readAssetView(sizedRaw, t.id).version, { state: 'confirmed', confirmed: { operations: [{ op: 'orient', up: '+z' }, { op: 'scale', axis: 'x', to: 80 }], savedAt: sizedRaw.asset.version.confirmed.savedAt }, token: sizedRaw.asset.version.token });
+    assert.notEqual(sizedRaw.asset.version.token, t.initial.asset.version.token, '操作の一覧が違えば識別子も違う');
+    // 識別子（POST confirm にそのまま返す版の識別子）: 小文字 16 進 64 文字だけ。欠落・型違い・形式違いは応答ごと拒否
+    for (const bad of [undefined, null, 1, '', 'abc', 'A'.repeat(64), `${sizedRaw.asset.version.token}0`, sizedRaw.asset.version.token.slice(1), [sizedRaw.asset.version.token]]) {
+      assert.equal(mutate((a) => { if (bad === undefined) delete a.version.token; else a.version.token = bad; }), null, `token: ${JSON.stringify(bad)}`);
+    }
     assert.equal(mutate((a) => { a.version = null; }), null);
     assert.equal(mutate((a) => { a.version.state = 'final'; }), null, '知らない状態');
     assert.equal(mutate((a) => { a.version.extra = 1; }), null);
@@ -188,7 +193,7 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.equal(mutate((a) => { a.report.blocking = ['self_intersection']; a.report.exportable = false; }), null, '書き出せないのに確定版');
     const draft = mutate((a) => { a.report.blocking = ['self_intersection']; a.report.exportable = false; a.version.state = 'draft'; });
     assert.deepEqual([draft.version.state, draft.version.confirmed.operations.length], ['draft', 2], '書き出せない形は下書き（前の確定版は残る）');
-    assert.ok(mutate((a) => { a.version = { state: 'draft', confirmed: null }; }), '確定版の無い下書き');
+    assert.ok(mutate((a) => { a.version = { state: 'draft', confirmed: null, token: a.version.token }; }), '確定版の無い下書き');
     // 保存の後の結果の文: 下書きなら、未確定であることと、前の確定版を上書きしていないことを明示する
     assert.deepEqual(savedNote(readAssetView(sizedRaw, t.id), '大きさを反映しました。'), { text: '大きさを反映しました。', kind: 'info' });
     assert.deepEqual(savedNote(draft, '向きを反映しました。'), { text: '向きを反映しました。書き出せない理由は「問題・注意」にあります。前に書き出せた形の記録は残っています。', kind: 'warn' });

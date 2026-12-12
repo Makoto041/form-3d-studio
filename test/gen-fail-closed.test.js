@@ -431,7 +431,7 @@ test('決定 5: 確定版にするのは利用者の明示的な操作だけ: �
     assert.deepEqual([auto.data.asset.version.state, confirmedJson(app, id), check.state.calls], ['draft', stored, calls], '自動の GET は検査も書き込みもしない');
     const reopened = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
     assert.deepEqual([reopened.data.asset.version.state, reopened.data.asset.report.exportable, check.state.calls, confirmedJson(app, id)], ['draft', true, calls + 1, stored], '開き直す GET は検査をやり直すが、確定版は書かない');
-    const confirmedNow = await app.call('POST', `/api/gen/assets/${id}/confirm`, {});
+    const confirmedNow = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: reopened.data.asset.version.token });
     assert.deepEqual([confirmedNow.status, confirmedNow.data.asset.version.state], [200, 'confirmed']);
     assert.deepEqual(readConfirmed(confirmedJson(app, id)).operations, scale(95));
     assert.equal(reopened.data.asset.updatedAt, auto.data.asset.updatedAt, '確定版にしても、作業中の一覧の更新時刻は変えない');
@@ -441,13 +441,13 @@ test('決定 5: 確定版にするのは利用者の明示的な操作だけ: �
     assert.equal(confirmedJson(app, id), null);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.glb`)).status, 200);
     assert.equal(confirmedJson(app, id), null, '書き出し（GET）は確定版を書かない');
-    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, {})).status, 200);
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: reopened.data.asset.version.token })).status, 200);
     assert.deepEqual(readConfirmed(confirmedJson(app, id)).operations, scale(95));
     assert.equal((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.state, 'confirmed');
     // 壊れた確定版の列は、確定版が無いものとして扱う（下書き。例外にしない）
     app.db.prepare('UPDATE mesh_assets SET confirmed_json = ? WHERE id = ?').run('{"operations":[{"op":"exec"}],"shape":"x","savedAt":"y"}', id);
     const broken = await app.call('GET', `/api/gen/assets/${id}`);
-    assert.deepEqual([broken.status, broken.data.asset.version], [200, { state: 'draft', confirmed: null }]);
+    assert.deepEqual([broken.status, broken.data.asset.version], [200, { state: 'draft', confirmed: null, token: reopened.data.asset.version.token }]);
     for (const bad of [null, '', '{', '[]', '{"operations":[],"shape":"' + 'a'.repeat(64) + '","savedAt":"2026-12-12T00:00:00.000Z","x":1}']) assert.equal(readConfirmed(bad), null, String(bad));
   } finally { await app.close(); }
 });
@@ -483,9 +483,10 @@ test('決定 5: 生成で found の形（貫通する 2 つの立方体）は、
   try {
     const created = await app.call('POST', '/api/gen/jobs', { prompt: '偽の形', providerId: 'fake-free', idempotencyKey: key(53) });
     const id = created.data.job.assetId;
-    assert.deepEqual(created.data.asset.version, { state: 'draft', confirmed: null });
+    assert.deepEqual(created.data.asset.version, { state: 'draft', confirmed: null, token: created.data.asset.version.token });
+    assert.match(created.data.asset.version.token, /^[0-9a-f]{64}$/);
     const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(60) });
-    assert.deepEqual([sized.data.asset.report.blocking, sized.data.asset.version], [['self_intersection'], { state: 'draft', confirmed: null }]);
+    assert.deepEqual([sized.data.asset.report.blocking, sized.data.asset.version], [['self_intersection'], { state: 'draft', confirmed: null, token: sized.data.asset.version.token }]);
     assert.equal(confirmedJson(app, id), null);
     for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 422);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}?recheck=1`)).data.asset.version.state, 'draft');

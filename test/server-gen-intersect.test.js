@@ -336,7 +336,7 @@ test('失敗経路: 検査器の例外は持っておかない。直ったら次
     const got = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
     assert.equal(calls, before + 1, '開き直す GET で調べ直す');
     assert.equal(got.data.asset.version.state, 'draft', '関門を通っても、GET は確定版を書かない');
-    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, {})).data.asset.version.state, 'confirmed', '関門を通った形は、POST confirm で確定版になる');
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: got.data.asset.version.token })).data.asset.version.state, 'confirmed', '関門を通った形は、POST confirm で確定版になる');
     assert.deepEqual([got.data.asset.report.exportable, got.data.asset.report.blocking, got.data.asset.report.selfIntersection.status, got.data.asset.report.unverified], [true, [], 'clear', ALL_UNVERIFIED.slice(1)]);
     assert.equal(app.jobs.intersections.size, 1);
     for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 200, kind);

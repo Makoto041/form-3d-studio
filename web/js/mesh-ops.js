@@ -747,7 +747,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (!checked.ok) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（${checked.reason}）`);
     if (checked.preview.id !== assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（模擬の形ではありません）`);
     // 表示するメッシュは、期待する版（直前に読んだ asset の version.token）で組み立てたものだけ。欠落・不一致は、確かめられない表示として扱う
-    if (expectedToken !== undefined && (checked.preview.token === null || checked.preview.token !== expectedToken)) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（表示する形の版を確かめられませんでした）`);
+    if (typeof expectedToken !== 'string' || checked.preview.token === null || checked.preview.token !== expectedToken) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（表示する形の版を確かめられませんでした）`);
     return checked.preview;
   }
 

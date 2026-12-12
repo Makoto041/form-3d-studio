@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { startTestApp } from './helpers.js';
+import { startTestApp, inlineTasks } from './helpers.js';
 
 const scale = (to) => [{ op: 'scale', axis: 'z', to }];
 const rowOf = (app, id) => app.db.prepare('SELECT * FROM mesh_assets WHERE id = ?').get(id);
@@ -111,5 +111,31 @@ test('preview の応答の token は、メッシュを組み立てた snapshot �
     assert.equal(b, await tokenOf(app, id));
     await put(app, id, scale(90));
     assert.equal(await previewToken(), a, 'A に戻れば同じ版');
+  } finally { await app.close(); }
+});
+
+test('preview の組み立て中に資産が B へ変わっても、token は組み立てた snapshot（A）の版（読み直さない）', async () => {
+  const inner = inlineTasks();
+  let gate = null; let release; let entered;
+  const tasks = { run: async (name, input) => {
+    if (name === 'asset.build' && gate && JSON.stringify(input.asset.operations) === JSON.stringify(scale(77))) { const g = gate; gate = null; entered(); await g; }
+    return inner.run(name, input);
+  } };
+  const app = await startTestApp({ tasks });
+  try {
+    const id = (await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'etok-race-01' })).data.job.assetId;
+    await put(app, id, scale(77)); // A
+    const a = await tokenOf(app, id);
+    app.jobs.builds.clear(); // キャッシュを空にして、preview で組み立てを走らせる
+    gate = new Promise((r) => { release = r; });
+    const enteredP = new Promise((r) => { entered = r; });
+    const previewP = app.call('GET', `/api/gen/assets/${id}/preview`);
+    await enteredP;
+    assert.equal((await put(app, id, scale(95))).status, 200); // 組み立ての途中で B に変える
+    assert.notEqual(await tokenOf(app, id), a);
+    release();
+    const p = await previewP;
+    assert.equal(p.status, 200);
+    assert.equal(p.data.token, a, 'メッシュは A なので、token も A（いまの行を読み直した B ではない）');
   } finally { await app.close(); }
 });

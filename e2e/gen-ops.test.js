@@ -2267,7 +2267,7 @@ test('55. A → B → A: 画面が A を持つ間に preview だけ B になっ�
   } finally { await context.close(); }
 });
 
-test('56. 同じ updatedAt で版だけが違う preview（時刻の比較では見つからない）も stale。生成直後の表示でも同じで、パネルを開くと読み直して書き出せる', async () => {
+test('56. 生成直後の表示で preview の版が違えば stale（パネルを開くと読み直す）。適用のあとに版だけ違う preview も stale', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
     // 生成直後: 表示した preview の token が生成の応答の版と違う
@@ -2279,6 +2279,7 @@ test('56. 同じ updatedAt で版だけが違う preview（時刻の比較では
     });
     await enterResult(page);
     const files = countDownloads(page);
+    assert.equal(await page.locator('#gen-dims-text').innerText(), '形の表示が古いままです', '生成直後: 版の違う preview は表示済みと扱わない');
     assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /書き出せます/, '確かめられない表示は「書き出せます」と言わない');
     await page.unroute(PREVIEW_URL);
     await page.locator('#gen-ops').tap(); // 開くと、表示の版が違うので preview を取り直す（asset の updatedAt は変わっていない）
@@ -2287,7 +2288,7 @@ test('56. 同じ updatedAt で版だけが違う preview（時刻の比較では
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
     await ready(page);
-    // 適用のあと: 時刻は同じ（updatedAt 比較では変化なし）のまま、preview の版だけ違う
+    // 適用のあと: preview の版だけ違う（同じ時刻で版が違う場合は、サーバーの単体テストが固定時刻で確かめる）
     const id = assetIdOf(genRequests);
     const before = (await serverAsset(id)).updatedAt;
     await applyWithPreview(page, async (route) => {

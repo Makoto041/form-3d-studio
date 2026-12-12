@@ -8,14 +8,54 @@ import { createMockProvider } from '../server/providers/mock.js';
 import { createGenProviders } from '../server/gen/registry.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { createGenApi } from '../server/gen/api.js';
+import { AppError } from '../server/errors.js';
+import { findTask } from '../shared/tasks.js';
+import { unpackMesh } from '../shared/mesh/pack.js';
+import { packedMeshDigest } from '../shared/mesh/digest.js';
 
-export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], now } = {}) {
+/**
+ * 試験専用: タスクのプールの代わりに、同じプロセスで shared/tasks.js の一覧を実行する（jobs.js の子プロセスの経路のコードを通す）。
+ * GenJobs はプールを必須とし、同じプロセスで実行する経路を持たない。この代役は test/ の中だけにあり、製品のコードからは参照しない
+ * （test/gen-fail-closed.test.js がソースを走査して確かめる）。
+ * selfIntersect を渡すと、自己交差の検査（mesh.selfIntersections）だけを差し替える（小さな上限・例外の注入。製品のコードに継ぎ目は置かない）。
+ * 差し替えた結果にも、製品のタスクと同じく検査した形の指紋（shape）を付ける（selfIntersect が shape を返せば、そちらを使う）。
+ * 例外はプールと同じ task_failed（500。例外の文は出さない）にする。入力と結果は構造化複製する（子プロセスと同じく参照を共有しない）。
+ * calls に呼ばれたタスクの名前を順に残す。
+ */
+export function inlineTasks({ selfIntersect } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async run(name, input) {
+      calls.push(name);
+      const copy = structuredClone(input);
+      try {
+        if (name === 'mesh.selfIntersections' && selfIntersect) return structuredClone({ shape: packedMeshDigest(copy.mesh), ...selfIntersect(unpackMesh(copy.mesh)) });
+        const task = findTask(name);
+        if (!task) throw new AppError(400, 'unknown_task', '未対応のタスクです。');
+        return structuredClone(task(copy));
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw new AppError(500, 'task_failed', 'タスクの実行に失敗しました。');
+      }
+    },
+    close: async () => {},
+  };
+}
+
+/**
+ * tasks: タスクのプール（または試験の代役）。省くと、同じプロセスの代役 inlineTasks を使う。
+ * selfIntersect: 自己交差の検査を差し替える（tasks を省いたときだけ。inlineTasks に渡す）。
+ */
+export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], tasks = null, selfIntersect, now } = {}) {
+  if (selfIntersect && tasks) throw new Error('selfIntersect は tasks と同時に使えません。');
+  if (!tasks) tasks = inlineTasks({ selfIntersect });
   const config = loadConfig(env);
   const db = openDb(':memory:');
   const budget = new Budget(db, config.ai, now);
   const logs = [];
   // genProviders: 追加の生成方式（有料の方式の規則を確かめるための偽物。実際の通信はしない）。
-  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), now });
+  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), tasks, now });
   const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', genApi: createGenApi({ jobs }), log: (entry) => logs.push(entry) });
   const server = http.createServer(handler);
   // テスト中に同期の重い計算（形状カーネル）を挟むと、既定の 5 秒で閉じられた接続を fetch が再利用して ECONNRESET になる。待機中の接続を閉じない。

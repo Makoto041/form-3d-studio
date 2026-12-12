@@ -303,7 +303,7 @@ export async function createApp({ config, works, budget, provider, providerReaso
     }
     // 自由造形（外部で作られたメッシュ）の API は server/gen/ に分けてある。ここでは同一オリジンの確認と入出力だけを受け持つ。
     if (genApi && pathname.startsWith('/api/gen/')) {
-      const out = await genApi({ method, pathname, readJson: (limit) => readJson(req, limit) });
+      const out = await genApi({ method, pathname, searchParams: url.searchParams, readJson: (limit) => readJson(req, limit) });
       return out.data ? send(res, out.status, out.data, out.headers) : sendJson(res, out.status, out.json);
     }
     if (pathname === '/api/generate' && method === 'POST') return sendJson(res, 200, await generate(await readJson(req, MAX_BODY_WITH_IMAGE)));

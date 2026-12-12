@@ -4,14 +4,16 @@
 //   POST /api/gen/plan                   どの方式で作るかの提案（費用なし。外部へは何も送らない）
 //   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須）
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
-//   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果）
-//   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）
-//   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
-//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）
+//   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
+//                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
+//   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
+//   POST /api/gen/assets/:id/confirm     確定版にする（本文 {}）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
+//   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
+//   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
+//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）。DB は書かない（確定版も書かない）
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
-import { toGlb, toStl } from '../../shared/geometry/export.js';
 
 const ID = '([0-9a-f-]{36})';
 const TYPES = { stl: 'model/stl', glb: 'model/gltf-binary' };
@@ -23,6 +25,14 @@ const MAX_BODY = 64 * 1024;
 export const PREVIEW_MAX_TRIANGLES = 150_000;
 export const PREVIEW_MAX_VERTICES = 450_000;
 const MAX_BODY_WITH_IMAGE = 1_800_000;
+
+/** GET /assets/:id の recheck（利用者の明示的な操作）。無ければ false、`recheck=1` だけなら true、それ以外は 400。 */
+function readRecheck(searchParams) {
+  const values = searchParams ? searchParams.getAll('recheck') : [];
+  if (values.length === 0) return false;
+  if (values.length === 1 && values[0] === '1') return true;
+  throw new AppError(400, 'invalid_request', 'recheck は 1 だけを指定できます。');
+}
 
 function onlyKeys(body, keys) {
   for (const key of Object.keys(body)) if (!keys.includes(key)) throw new AppError(400, 'invalid_request', `未知の項目です: ${key}`);
@@ -41,10 +51,10 @@ function readApproval(input) {
 
 /**
  * @param {{jobs: import('./jobs.js').GenJobs}} deps
- * @returns {(request: {method: string, pathname: string, readJson: (limit?: number) => Promise<object>}) => Promise<{status: number, json?: object, data?: Buffer, headers?: object}>}
+ * @returns {(request: {method: string, pathname: string, searchParams?: URLSearchParams, readJson: (limit?: number) => Promise<object>}) => Promise<{status: number, json?: object, data?: Buffer, headers?: object}>}
  */
 export function createGenApi({ jobs }) {
-  return async function genApi({ method, pathname, readJson }) {
+  return async function genApi({ method, pathname, searchParams, readJson }) {
     let m;
     if (pathname === '/api/gen/providers' && method === 'GET') {
       return { status: 200, json: { tiers: TIER_IDS.map((id) => ({ id, ...TIERS[id] })), providers: jobs.descriptors().map(describeProvider), budget: jobs.budgetView() } };
@@ -62,22 +72,28 @@ export function createGenApi({ jobs }) {
       onlyKeys(body, ['prompt', 'image', 'providerId', 'approval', 'idempotencyKey']);
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
       const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
-      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? jobs.view(job.assetId) : null, budget: jobs.budgetView() } };
+      // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す
+      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true }) : null, budget: jobs.budgetView() } };
     }
     if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
       const job = jobs.get(m[1]);
       if (!job) throw new AppError(404, 'not_found', 'ジョブが見つかりません。');
       return { status: 200, json: { job } };
     }
-    if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: jobs.view(m[1]) } };
+    if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: await jobs.view(m[1], { recheck: readRecheck(searchParams) }) } };
     if ((m = new RegExp(`^/api/gen/assets/${ID}/operations$`).exec(pathname)) && method === 'PUT') {
       const body = await readJson(MAX_BODY);
       onlyKeys(body, ['operations']);
-      return { status: 200, json: { asset: jobs.setOperations(m[1], body.operations) } };
+      return { status: 200, json: { asset: await jobs.setOperations(m[1], body.operations) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/confirm$`).exec(pathname)) && method === 'POST') {
+      // 確定版にする明示的な変更リクエスト（app.js の書き込み保護〔同一オリジンの確認・JSON〕を受ける）。本文は空のオブジェクト。
+      onlyKeys(await readJson(MAX_BODY), []);
+      return { status: 200, json: { asset: await jobs.confirm(m[1]) } };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。
-      const { asset, mesh, report } = jobs.build(m[1]);
+      const { asset, mesh, report } = await jobs.build(m[1]);
       // 上限は表示専用（書き出しの関門は別。表示できない大きさでも model.stl|glb は検査結果で別に判定される）。
       if (mesh.f.length > PREVIEW_MAX_TRIANGLES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（面 ${mesh.f.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_TRIANGLES.toLocaleString('en-US')}）。`);
       if (mesh.v.length > PREVIEW_MAX_VERTICES) throw new AppError(422, 'preview_too_large', `形が大きいため、この画面では表示できません（頂点 ${mesh.v.length.toLocaleString('en-US')} / 上限 ${PREVIEW_MAX_VERTICES.toLocaleString('en-US')}）。`);
@@ -101,14 +117,10 @@ export function createGenApi({ jobs }) {
       };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
-      const { asset, mesh, report } = jobs.build(m[1]);
-      // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない。
-      if (!report.exportable) {
-        throw new AppError(422, 'not_exportable', `メッシュの検査に「問題」があるため、出力を中止しました（${report.issues.filter((issue) => issue.level === 'error').map((issue) => issue.text).join(' ')}）`, { blocking: report.blocking });
-      }
-      const data = m[2] === 'stl' ? toStl(mesh) : toGlb(mesh, { color: asset.color, name: asset.name });
+      // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない（422。判定は jobs.export の中）。
+      const { asset, data } = await jobs.export(m[1], m[2]);
       const filename = `${asset.name}-mesh.${m[2]}`.toWellFormed();
-      return { status: 200, data: Buffer.from(data), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
+      return { status: 200, data: Buffer.from(data.buffer, data.byteOffset, data.byteLength), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
     }
     throw new AppError(404, 'not_found', 'API が見つかりません。');
   };

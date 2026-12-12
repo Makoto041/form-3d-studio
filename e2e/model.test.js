@@ -400,7 +400,12 @@ test('参考画像: 端末内で縮小して添え、モックは解析してい
     assert.equal(sent.length, 2);
     assert.equal(sent[1].image, undefined);
     // 下書きには画像を残さない
-    assert.ok(!(await page.evaluate(() => localStorage.getItem('form-studio-draft-v2'))).includes('/9j/'));
+    // 下書きは少し遅れて書かれる。最後の指示まで入った下書きを待ってから確かめる（書かれる前に読むと null になる）
+    const draft = await (await page.waitForFunction(() => {
+      const text = localStorage.getItem('form-studio-draft-v2');
+      return text && text.includes('高さを 180mm に') ? text : null;
+    })).jsonValue();
+    assert.ok(!draft.includes('/9j/'));
     assert.deepEqual(problems.filter((line) => !/text\/plain|画像/.test(line)), []);
   } finally { await context.close(); }
 });

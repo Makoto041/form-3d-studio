@@ -7,6 +7,9 @@ import { inspectMesh } from '../shared/geometry/inspect.js';
 import { getSample } from '../shared/model/samples.js';
 import { setAt } from '../shared/model/schema.js';
 import { defaultSpec } from '../shared/spec.js';
+import { buildDesign, reportDesign } from '../shared/design.js';
+import { loadKernel } from '../shared/kernel.js';
+import { selfIntersections } from '../shared/mesh/intersect.js';
 import { MOCK_IMAGE_NOTE } from '../server/providers/mock.js';
 
 const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -114,6 +117,35 @@ test('API: 旧形式の作品は従来どおり保存・出力でき、3MF も�
     // 旧形式のまま版を重ねても、勝手に新形式へ変換されない
     const next = await app.call('POST', '/api/generate', { prompt: '高さを 150mm に', spec });
     assert.equal(next.data.spec.version, 1);
+  } finally { await app.close(); }
+});
+
+// 既知の制約（現状の仕様の固定）: 自己交差の検査は外部メッシュ（自由造形の資産）の品質レポートと書き出しの関門にだけ配線してある（docs/architecture.md）。
+// 設計モデル（version 2）と旧形式（version 1）の書き出しには、この関門がない。関門を設計へ広げる変更をしたら、この試験の期待を見直す。
+test('既知の制約: 設計モデル（version 2）と旧形式の書き出しには自己交差の関門がない（検査器が found の形でも書き出せる。レポートは「自己交差」を未検証に残す）', async () => {
+  await loadKernel();
+  const app = await startTestApp();
+  try {
+    // version 2: 受け皿の床に鉢を載せる作品。組み立てた姿勢（GLB の形）は面で接するので、検査器は found にする
+    const model = getSample('duo').model;
+    assert.equal(selfIntersections(buildDesign(model, 'preview').display).status, 'found', '前提: GLB に書き出す形（組み立てた姿勢）は、検査器では交差・接触');
+    const report = reportDesign(model, { name: 'test', build: [256, 256, 256] });
+    assert.deepEqual([report.exportable, report.blocking], [true, []]);
+    assert.ok(report.unverified.some((item) => item.startsWith('自己交差')), '未検証として明示している（検証済みとは言わない）');
+    assert.ok(!JSON.stringify(report).includes('self_intersection'));
+    const created = await app.call('POST', '/api/works', { spec: model, source: 'manual' });
+    assert.equal(created.status, 201);
+    const glb = await app.call('GET', `/api/works/${created.data.work.id}/model.glb`); // GLB は組み立てた姿勢（STL は並べた姿勢で、検査器でも clear）
+    assert.equal(glb.status, 200, 'version 2 glb');
+
+    // 旧形式（version 1）: 同じく関門がない。レポートは「自己交差」を未検証に残す
+    const spec = defaultSpec('planter');
+    const legacy = reportDesign(spec, { name: 'test', build: [256, 256, 256] }, buildDesign(spec, 'export'));
+    assert.deepEqual([legacy.exportable, legacy.blocking], [true, []]);
+    assert.ok(legacy.unverified.some((item) => item.startsWith('自己交差')));
+    assert.ok(!JSON.stringify(legacy).includes('self_intersection'));
+    const old = await app.call('POST', '/api/works', { spec, source: 'manual' });
+    assert.equal((await app.call('GET', `/api/works/${old.data.work.id}/model.stl`)).status, 200, 'version 1 stl');
   } finally { await app.close(); }
 });
 

@@ -30,8 +30,8 @@ async function openApp(viewport = null) {
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
   page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()}`); });
   page.on('request', (request) => {
-    const { pathname } = new URL(request.url());
-    if (pathname.startsWith('/api/gen/')) genRequests.push({ method: request.method(), pathname, body: request.postData() });
+    const { pathname, search } = new URL(request.url());
+    if (pathname.startsWith('/api/gen/')) genRequests.push({ method: request.method(), pathname, search, body: request.postData() });
   });
   await page.goto(server.url);
   await page.waitForFunction(() => window.__form?.state().online === true);
@@ -391,6 +391,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.waitForFunction(() => document.getElementById('ops-status').innerText.includes('適用されていませんでした'));
     await ready(page);
     assert.equal(gets(genRequests).length, getsBefore + 1, '通信が切れた後に GET して確かめた');
+    assert.equal(gets(genRequests).at(-1).search, '', '保存の失敗の後の自動の確認は、いまの状態を読むだけ（recheck を付けない）');
     assert.match(await page.locator('#ops-status').innerText(), /大きさは適用されていませんでした。もう一度試せます。/);
     assert.equal(await page.locator('#ops-list li').count(), 0);
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
@@ -418,6 +419,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.unroute('**/api/gen/assets/*/operations');
     await page.locator('#ops-retry').tap();
     await ready(page);
+    assert.equal(gets(genRequests).at(-1).search, '?recheck=1', '「もう一度確かめる」は利用者の明示的な操作（recheck=1）');
     assert.match(await page.locator('#ops-status').innerText(), /適用されていませんでした/);
     assert.equal(await page.locator('#ops-add-orient').getAttribute('aria-disabled'), null);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
@@ -1051,6 +1053,7 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
       } else assert.match(status2, new RegExp(`${text} 底面の平坦化は適用されていませんでした。もう一度試せます。`), code);
       assert.doesNotMatch(status2, /worker|internal/, 'サーバーの文は出さない');
       assert.equal(gets(genRequests).length, getsBefore + 1, `${code}: 適用されたか分からないので GET して確かめた`);
+      assert.equal(gets(genRequests).at(-1).search, '', `${code}: 自動の確認は recheck を付けない（失敗した重い処理を自動でやり直させない）`);
       assert.equal(await page.locator('#ops-list').innerText(), listBefore);
       await page.unroute('**/api/gen/assets/*/operations');
     }
@@ -1326,6 +1329,47 @@ test('28. 書き出せない形（500mm）: 入口は出さず、理由を出す
   } finally { await context.close(); }
 });
 
+test('44. PM の決定 1・5: パネルを開く・「もう一度確かめる」だけが recheck=1。見せ直しの同期は recheck なし。関門を通らない保存は「未確定の下書き」と明示し、前の確定版を上書きしない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    assert.ok(gets(genRequests).every((r) => r.search === ''), '結果の表示までに、recheck を付けた GET は送らない');
+    await openPanel(page);
+    assert.equal(gets(genRequests).at(-1).search, '?recheck=1', 'パネルを開く（開き直す）は利用者の明示的な操作');
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '関門を通った保存は確定版（下書きと言わない）');
+    const confirmed = (await serverAsset(id)).version;
+    assert.equal(confirmed.state, 'confirmed');
+    // 造形範囲を超える大きさ: 未確定の下書きとして保存し、前の確定版は上書きしない
+    await addScale(page, 500);
+    await page.waitForFunction(() => /未確定の下書きとして保存しました/.test(document.getElementById('ops-status').innerText));
+    await ready(page);
+    const status = await page.locator('#ops-status').innerText();
+    assert.match(status, /大きさを反映しました。書き出せません（造形範囲に収まりません）。 未確定の下書きとして保存しました（書き出せない理由は「問題・注意」にあります）。 前に確定した形は上書きしていません。/);
+    assert.match(status, /注意/, '書き出せない理由があるので注意の印');
+    const after = await serverAsset(id);
+    assert.deepEqual([after.version.state, after.version.confirmed], ['draft', confirmed.confirmed]);
+    assert.match(await page.locator('#ops-issues').innerText(), /造形範囲/);
+    await checkLayout(page, '下書きの文');
+    // 見せ直し（結果へ戻る）の同期 GET は recheck を付けない
+    await page.keyboard.press('Escape');
+    await page.locator('#gen-back').tap();
+    const before = gets(genRequests).length;
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    for (let i = 0; i < 100 && gets(genRequests).length <= before; i += 1) await page.waitForTimeout(50); // 見せ直しの同期 GET を待つ
+    assert.ok(gets(genRequests).length > before, '見せ直すと asset を GET する');
+    assert.ok(gets(genRequests).slice(before).every((r) => r.search === ''), '見せ直しの同期は、いまの状態を読むだけ');
+    assert.ok(genRequests.every((r) => !/model\.(stl|glb)$/.test(r.pathname)), 'この画面からは書き出さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 test('29. 422 not_exportable（応答を差し替え）: 応答には blocking が無いので asset を GET し直して理由を出す。ファイルは渡さない。入口は消える', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
@@ -1340,7 +1384,7 @@ test('29. 422 not_exportable（応答を差し替え）: 応答には blocking �
       reads += 1;
       const response = await route.fetch();
       const body = await response.json();
-      if (reads >= 2) { body.asset.report.exportable = false; body.asset.report.blocking = ['build']; } // 2 回目（422 のあとの GET）だけ、書き出せない形にする
+      if (reads >= 2) { body.asset.report.exportable = false; body.asset.report.blocking = ['build']; body.asset.version = { state: 'draft', confirmed: body.asset.version.confirmed }; } // 2 回目（422 のあとの GET）だけ、書き出せない形にする
       await route.fulfill({ response, json: body });
     });
     await page.route('**/model.stl', (route) => route.fulfill(json(422, { error: { code: 'not_exportable', message: 'SERVER-SECRET-TEXT' } })));
@@ -1499,6 +1543,60 @@ test('33. 書き出し中に別の結果に替わっても、遅れて届いた�
     assert.ok(modelRequests(genRequests).length <= 1);
     assert.equal(await page.locator('#ops-export-box').isVisible(), false);
     assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります', 'B は未指定のまま');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('45. #50 指摘 2: GET は確定版を書かない。開き直しで関門を通ったのに下書きのときだけ、POST /confirm を 1 回送る。自動の同期・再表示では送らない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
+    // 開き直し（?recheck=1）の応答だけ、確定版が書かれていない下書きに見せる（サーバーの GET は確定版を書かない状態の再現）
+    let hideConfirmed = true;
+    await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (hideConfirmed) json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
+    await openPanel(page);
+    assert.equal(confirms().length, 0, '大きさ未指定は関門を通らない: 確定を求めない');
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    assert.equal(confirms().length, 0, 'PUT（変更メソッド）が確定版を書く。確定の要求は送らない');
+    await page.locator('#close-ops').tap();
+    await openPanel(page); // 開き直す: 応答は下書き（関門は通る）
+    for (let i = 0; i < 100 && confirms().length === 0; i += 1) await page.waitForTimeout(50);
+    await ready(page);
+    assert.equal(confirms().length, 1, '関門を通ったのに下書きなら、確定の要求を 1 回だけ送る');
+    assert.equal(confirms()[0].body, '{}');
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '確定の応答を表示する');
+    // 自動の同期（結果の見せ直し）では確定の要求を送らない
+    // 同じ結果（同じ資産）を見せ直す。素の GET は確定版を書かないので、確定版が書かれていない下書きに見える応答にして確かめる
+    await page.unroute(`**/api/gen/assets/${id}?recheck=1`);
+    await page.route(`**/api/gen/assets/${id}`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
+    await page.keyboard.press('Escape');
+    await page.locator('#gen-back').tap();
+    const getsBefore = gets(genRequests).length;
+    const postsBefore = genRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/gen/jobs').length;
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-run').innerText(), 'もう一度表示', '同じ結果を見せ直す（生成をやり直さない）');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    for (let i = 0; i < 100 && gets(genRequests).length <= getsBefore; i += 1) await page.waitForTimeout(50);
+    assert.ok(gets(genRequests).slice(getsBefore).some((r) => r.pathname.endsWith(`/assets/${id}`) && r.search === ''), '同じ資産を recheck なしで GET した');
+    await page.waitForTimeout(500);
+    assert.equal(genRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/gen/jobs').length, postsBefore, '生成は送り直していない');
+    assert.equal(confirms().length, 1, '自動の同期・再表示は確定の要求を送らない');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -1833,3 +1931,96 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
     } finally { await context.close(); }
   });
 }
+
+test('46. #50 指摘 2: 確定の要求が 409（別の画面や保存で変わった）なら、古い内容のままにせず recheck なしで読み直す。確定は再送しない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
+    await openPanel(page);
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
+    await page.route(`**/api/gen/assets/${id}/confirm`, (route) => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'conflict', message: '確定している間に、別の画面で変更されました。最新の状態を開き直してください。' } }) }));
+    await page.locator('#close-ops').tap();
+    const before = genRequests.length;
+    await openPanel(page); // 開き直す: 関門を通るのに下書き → 確定の要求が 409
+    for (let i = 0; i < 100 && confirms().length === 0; i += 1) await page.waitForTimeout(50);
+    await ready(page);
+    await page.waitForTimeout(500);
+    const after = genRequests.slice(before).filter((r) => r.pathname.startsWith(`/api/gen/assets/${id}`)).map((r) => `${r.method} ${r.pathname.endsWith('/confirm') ? 'confirm' : 'asset'}${r.search}`);
+    assert.deepEqual(after, ['GET asset?recheck=1', 'POST confirm', 'GET asset'], '409 のあと、recheck なしで読み直す。確定は再送しない');
+    // 409 は、この試験が意図して起こしたもの（ブラウザが資源の読み込み失敗として 1 件出す）。それ以外の問題は許さない
+    assert.deepEqual(problems.filter((p) => p !== 'console: Failed to load resource: the server responded with a status of 409 (Conflict)'), []);
+  } finally { await context.close(); }
+});
+
+test('47. 21-C × 関門: 書き出し（GET）は確定版を書かない。前後の照合は recheck なしで、確定の要求も送らない。入口はサーバーが書き出せると言うときだけ（下書き・確定版の表示と矛盾しない）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
+    await openPanel(page);
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    // 確定版（サーバーの関門を通った）: 入口が出る
+    const confirmed = (await serverAsset(id)).version;
+    assert.equal(confirmed.state, 'confirmed');
+    assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
+    const confirmsBefore = confirms().length;
+    const getsBefore = gets(genRequests).length;
+    const modelsBefore = modelRequests(genRequests).length;
+    const mark = genRequests.length;
+    const [stl] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(stl)).length > 84);
+    await ready(page);
+    const around = genRequests.slice(mark);
+    assert.ok(gets(genRequests).length - getsBefore >= 2, '書き出しの前後に asset を GET して照合する');
+    assert.ok(gets(genRequests).slice(getsBefore).every((r) => r.search === ''), '前後の照合は recheck なし');
+    assert.equal(modelRequests(genRequests).length - modelsBefore, 1);
+    assert.equal(confirms().length, confirmsBefore, '書き出しは確定の要求を送らない');
+    assert.ok(around.every((r) => r.method !== 'PUT'), '書き出しは保存しない');
+    assert.deepEqual((await serverAsset(id)).version, confirmed, '書き出しのあとも確定版は変わらない（GET は書かない）');
+    // 書き出せない形（500mm）は下書き: 入口は出ない。前の確定版は残る
+    await addScale(page, 500);
+    await page.waitForFunction(() => /未確定の下書きとして保存しました/.test(document.getElementById('ops-status').innerText));
+    await ready(page);
+    assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], '書き出せないときは入口を出さない');
+    const draft = (await serverAsset(id)).version;
+    assert.equal(draft.state, 'draft');
+    assert.deepEqual(draft.confirmed, confirmed.confirmed, '前の確定版は上書きしない');
+    // 書き出せるが確定していない（確定の要求が失敗した開き直し）: 入口は出る。書き出しは確定を試みず、確定版は書かれない
+    await page.locator('#ops-undo').tap();
+    await listCount(page, 1);
+    await ready(page);
+    await page.locator('#close-ops').tap();
+    await page.route(`**/api/gen/assets/${id}/confirm`, (route) => route.fulfill(json(503, { error: { code: 'unavailable', message: 'x' } })));
+    await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json: body });
+    });
+    await openPanel(page);
+    for (let i = 0; i < 100 && confirms().length === confirmsBefore; i += 1) await page.waitForTimeout(50);
+    await ready(page);
+    const confirmsOpen = confirms().length;
+    assert.ok(confirmsOpen > confirmsBefore, '開き直しで確定の要求を 1 回送った（失敗した）');
+    assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true], 'サーバーが書き出せると言う形は、確定の要求が失敗しても入口を出す');
+    const [glb] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-glb').tap()]);
+    assert.ok((await readDownload(glb)).length > 20);
+    await ready(page);
+    assert.equal(confirms().length, confirmsOpen, '書き出しは確定の要求を送らない（再送もしない）');
+    assert.equal((await serverAsset(id)).version.state, 'confirmed', '実際の確定版は、書き出しでは変わらない');
+    assert.deepEqual(problems.filter((p) => !/status of 503/.test(p)), []);
+  } finally { await context.close(); }
+});

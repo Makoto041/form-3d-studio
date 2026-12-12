@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { AppError } from '../errors.js';
 import { validateAsset } from '../../shared/mesh/asset.js';
 import { assetToken } from './token.js';
+import { NAME_MAX } from '../../shared/spec.js';
 
 export const MESH_VERSION_SNAPSHOT_MAX = 32 * 1024;
 export const PRINTER_NAME_MAX = 80;
@@ -185,11 +186,15 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
 
 // ---- 読み取り（SELECT のみ。一覧・作品の応答に asset（資産の文書全体）と shape は含めない。版の 1 件だけが全体を返す）----
 
-/** 版の要約（asset と shape を除く）。 */
+/** works の列の型（改ざん・破損の検出）。名前は文字列で NAME_MAX 以内、日付は 40 文字以内の文字列。 */
+const workColumnsOk = (name, createdAt, updatedAt) => typeof name === 'string' && name.length <= NAME_MAX && time(createdAt) && time(updatedAt);
+
+/** 版の要約（asset と shape を除く。source は来歴の要点 tier / provider / mock だけ。prompt・jobId・費用は版の 1 件 GET だけ）。 */
 function versionSummary(v) {
   const rest = { ...v };
   delete rest.asset;
   delete rest.shape;
+  rest.source = { tier: v.source.tier, provider: v.source.provider, mock: v.source.mock };
   return rest;
 }
 
@@ -207,7 +212,7 @@ export function listMeshWorks(db, { limit, assetId = null }) {
   for (const r of rows.slice(0, shown)) {
     let v = null;
     try { v = readMeshVersion({ id: r.hid, seq: r.seq, asset_id: r.asset_id, original_sha256: r.original_sha256, token: r.token, shape: r.shape, snapshot_json: r.snapshot_json, created_at: r.hcreated }); } catch { /* 壊れた行は broken */ }
-    if (!v) { works.push({ id: r.id, broken: true }); continue; }
+    if (!v || !workColumnsOk(r.name, r.created_at, r.updated_at)) { works.push({ id: r.id, broken: true }); continue; }
     works.push({
       id: r.id, name: r.name, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.n,
       head: {
@@ -223,6 +228,7 @@ export function listMeshWorks(db, { limit, assetId = null }) {
 export function readMeshWork(db, workId) {
   const view = meshWorkView(db, workId);
   if (!view) return null;
+  if (!workColumnsOk(view.name, view.createdAt, view.updatedAt)) throw new AppError(500, 'version_broken', '保存された作品を読めません。');
   const versions = db.prepare(`SELECT ${VERSION_COLUMNS} FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT ?`).all(workId, MESH_VERSIONS_RETURNED).map((row) => {
     let v = null;
     try { v = readMeshVersion(row); } catch { /* 壊れた行は broken */ }

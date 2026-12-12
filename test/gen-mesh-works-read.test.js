@@ -145,8 +145,11 @@ test('8 asset と shape は一覧・作品に含めない。版の GET は asset
     const work = await app.call('GET', `/api/gen/mesh-works/${a.work.id}`);
     for (const text of [JSON.stringify(list.data), JSON.stringify(work.data)]) assert.ok(!/"asset":|"shape":|"snapshot|"original"/.test(text), text.slice(0, 200));
     assert.deepEqual(Object.keys(work.data.work.versions[0]).sort(), ['assetId', 'check', 'color', 'confirmedAt', 'id', 'material', 'name', 'operations', 'printer', 'savedAt', 'seq', 'source', 'token'].sort());
+    assert.deepEqual(work.data.work.versions[0].source, { tier: 'creative', provider: 'mock-creative', mock: true });
+    assert.ok(!/猫の置物".*prompt|"prompt"|"jobId"|"costUsd"/.test(JSON.stringify(work.data)));
     const v = await app.call('GET', `/api/gen/mesh-works/${a.work.id}/versions/${a.version.id}`);
     assert.equal(v.status, 200);
+    assert.ok(v.data.version.source.prompt && v.data.version.source.jobId);
     assert.deepEqual(v.data.version, a.version);
     assert.ok(v.data.version.asset && v.data.version.shape);
   } finally { await app.close(); }
@@ -230,5 +233,37 @@ test('13 K1 事前確認: work_exists は組み立ての前に断る（タスク
     const n = tasks.calls.length;
     err(await save(app, a.id, { token: token2, workId: null }), 409, 'work_exists');
     assert.equal(tasks.calls.length, n);
+    // v1=T → v2=T2 → T に戻す: T は最新の版ではないので、workId null は 409（最新の版の token の条件）
+    assert.equal((await save(app, a.id, { token: token2, workId: a.work.id, baseSeq: 1 })).status, 201);
+    await put(app, a.id, a.version.operations);
+    const tokenT = await tokenOf(app, a.id);
+    assert.equal(tokenT, a.version.token);
+    app.jobs.builds.clear();
+    const m = tasks.calls.length;
+    const before = dump(app);
+    err(await save(app, a.id, { token: tokenT, workId: null }), 409, 'work_exists');
+    assert.equal(tasks.calls.length, m);
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('14 works の列の改ざん: name が文字列でない・長すぎる・日付が文字列でない・長すぎる行は、一覧では broken、作品の GET は 500 version_broken（固定の文）', async () => {
+  const app = await app0();
+  try {
+    const a = await saved(app, 1); const b = await saved(app, 2, 70);
+    const set = (id, col, value) => app.db.prepare(`UPDATE works SET ${col} = ? WHERE id = ?`).run(value, id);
+    for (const [col, value] of [['name', Buffer.from('abc')], ['name', 'x'.repeat(61)], ['created_at', Buffer.from('t')], ['updated_at', 'y'.repeat(41)], ['updated_at', 5]]) {
+      const orig = app.db.prepare(`SELECT ${col} AS v FROM works WHERE id = ?`).get(a.work.id).v;
+      set(a.work.id, col, value);
+      const list = await app.call('GET', '/api/gen/mesh-works');
+      assert.equal(list.status, 200, col);
+      assert.deepEqual(list.data.works.find((w) => w.id === a.work.id), { id: a.work.id, broken: true }, col);
+      assert.equal(list.data.works.find((w) => w.id === b.work.id).head.seq, 1);
+      const r = await app.call('GET', `/api/gen/mesh-works/${a.work.id}`);
+      err(r, 500, 'version_broken');
+      assert.ok(!JSON.stringify(r.data).includes('xxxx'));
+      set(a.work.id, col, orig);
+    }
+    assert.equal((await app.call('GET', `/api/gen/mesh-works/${a.work.id}`)).status, 200);
   } finally { await app.close(); }
 });

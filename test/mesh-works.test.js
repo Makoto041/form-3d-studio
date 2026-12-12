@@ -1,0 +1,278 @@
+// 生成メッシュの確定版を作品・版として持つデータ層（server/gen/mesh-works.js、migration 6）。保存 API（C-1b）はまだ無い。
+// 資産の行は直接 DB に作る（生成・組み立てを通さない）。鍵・外部通信なし。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { openDb, WorkStore } from '../server/db.js';
+import { AppError } from '../server/errors.js';
+import { assetToken } from '../server/gen/token.js';
+import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
+import { MATERIAL_IDS, defaultSpec } from '../shared/spec.js';
+import { startTestApp } from './helpers.js';
+
+const SHA = 'a'.repeat(64);
+const SHAPE = 'b'.repeat(64);
+const AT = '2026-12-12T00:00:00.000Z';
+const ID = '11111111-1111-4111-8111-111111111111';
+
+const makeAsset = (to = 90, extra = {}) => ({
+  format: 'form-mesh-asset', version: 1, name: 'テスト像', material: MATERIAL_IDS[0], color: '#aabbcc',
+  source: { tier: 'creative', provider: 'mock-creative', model: 'mock', mock: true, prompt: '像', image: false, jobId: 'job-1', createdAt: AT, costUsd: 0, license: null },
+  original: { sha256: SHA, format: 'stl', bytes: 10, vertices: 8, triangles: 12, size: [1, 1, 1] },
+  operations: [{ op: 'scale', axis: 'longest', to }],
+  ...extra,
+});
+const report = () => ({
+  level: 'warn', issues: [{ id: 'filled_large', level: 'warn', text: 'ほぼ全面を塞ぎました（本文）' }, { id: 'e', level: 'ok', text: 'x' }], unverified: ['印刷できるかどうか'],
+  metrics: { dimensions: [90, 90, 90], triangles: 12, vertices: 8, volumeMm3: 1000, meanThicknessMm: 3 },
+  selfIntersection: { status: 'clear', count: 0, pairs: [[1, 2]], tested: 12, degenerate: 0 },
+});
+const printer = { name: 'X2D', build: [256, 256, 256] };
+
+function setup(assetId = ID, asset = makeAsset()) {
+  const db = openDb(':memory:');
+  db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES (?, 'stl', x'00', 't')").run(SHA);
+  putAsset(db, assetId, asset);
+  return db;
+}
+function putAsset(db, assetId, asset, updatedAt = 't1') {
+  db.prepare('INSERT OR REPLACE INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at, confirmed_json) VALUES (?, ?, ?, ?, ?, NULL)').run(assetId, SHA, JSON.stringify(asset), 't', updatedAt);
+}
+const expectOf = (db, assetId = ID) => { const r = db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(assetId); return { doc_json: r.doc_json, updated_at: r.updated_at, confirmed_json: r.confirmed_json }; };
+const snapshotOf = (asset, at = AT, assetId = ID) => meshSnapshot({ assetId, asset, token: assetToken(asset), shape: SHAPE, report: report(), printer, confirmedAt: AT, savedAt: at });
+function append(db, { asset = makeAsset(), workId = null, baseSeq, at = AT, assetId = ID, expect, name = asset.name } = {}) {
+  return appendMeshVersion(db, {
+    assetId, expect: expect ?? expectOf(db, assetId), workId, baseSeq, token: assetToken(asset), shape: SHAPE, originalSha256: SHA, snapshotJson: snapshotOf(asset, at, assetId), name, at,
+  });
+}
+const dump = (db) => JSON.stringify(['works', 'mesh_versions', 'mesh_assets', 'versions'].map((t) => db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()));
+const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof AppError, String(e)); return `${e.status} ${e.code}`; } return 'ok'; };
+
+test('追記: 新規作成（作品 1 件 content=mesh、版 seq 1）と、版の読み戻し', () => {
+  const db = setup();
+  const r = append(db);
+  assert.equal(r.created, true);
+  const work = meshWorkView(db, r.workId);
+  assert.deepEqual(work, { id: r.workId, name: 'テスト像', content: 'mesh', createdAt: AT, updatedAt: AT, versionCount: 1 });
+  const row = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ?').get(r.workId);
+  assert.equal(row.seq, 1);
+  const v = meshVersionView(row);
+  assert.equal(v.id, r.versionId);
+  assert.deepEqual(v.operations, [{ op: 'scale', axis: 'longest', to: 90 }]);
+  assert.equal(v.check.level, 'warn');
+  assert.equal(meshWorkView(db, 'nope'), null);
+});
+
+test('追記: 既存の作品へ seq+1。updated_at は更新され、名前は変わらない。冪等（同じ token の再送）で版は増えない', () => {
+  const db = setup();
+  const first = append(db);
+  const asset2 = makeAsset(70);
+  putAsset(db, ID, asset2, 't2');
+  const second = append(db, { asset: asset2, workId: first.workId, baseSeq: 1, at: '2026-12-13T00:00:00.000Z', name: '別の名前' });
+  assert.deepEqual([second.created, second.workId], [true, first.workId]);
+  const work = meshWorkView(db, first.workId);
+  assert.deepEqual([work.versionCount, work.name, work.updatedAt, work.createdAt], [2, 'テスト像', '2026-12-13T00:00:00.000Z', AT]);
+  // 再送: 同じ token・古い baseSeq でも、最新の版が同じ token なら既存の版を返す（何も書かない）
+  const before = dump(db);
+  const again = append(db, { asset: asset2, workId: first.workId, baseSeq: 1 });
+  assert.deepEqual([again.created, again.versionId], [false, second.versionId]);
+  assert.equal(dump(db), before);
+  // 新規作成の再送（workId null）も同じ作品の最新の版を返す
+  const dup = append(db, { asset: asset2 });
+  assert.deepEqual([dup.created, dup.workId, dup.versionId], [false, first.workId, second.versionId]);
+  assert.equal(dump(db), before);
+  // 最新の版でなくなった token を保存し直すと、新しい版になる（前の形に戻す）
+  putAsset(db, ID, makeAsset(), 't3');
+  const back = append(db, { workId: first.workId, baseSeq: 2 });
+  assert.equal(back.created, true);
+  assert.equal(meshWorkView(db, first.workId).versionCount, 3);
+});
+
+test('追記: 古い baseSeq は 409 conflict、資産の行が変わっていたら 409 conflict。どちらも何も書かない', () => {
+  const db = setup();
+  const first = append(db);
+  const asset2 = makeAsset(70);
+  putAsset(db, ID, asset2, 't2');
+  append(db, { asset: asset2, workId: first.workId, baseSeq: 1 });
+  const asset3 = makeAsset(60);
+  putAsset(db, ID, asset3, 't3');
+  let before = dump(db);
+  assert.equal(code(() => append(db, { asset: asset3, workId: first.workId, baseSeq: 1 })), '409 conflict');
+  assert.equal(dump(db), before);
+  // 組み立てを待つ間に別の書き込みが入った: expect と行が違う（3 つの値のどれでも）
+  for (const change of [
+    (d) => d.prepare("UPDATE mesh_assets SET updated_at = 'zz'").run(),
+    (d) => d.prepare("UPDATE mesh_assets SET doc_json = doc_json || ' '").run(),
+    (d) => d.prepare("UPDATE mesh_assets SET confirmed_json = '{}'").run(),
+  ]) {
+    const d = setup();
+    const w = append(d);
+    const stale = expectOf(d);
+    change(d);
+    before = dump(d);
+    assert.equal(code(() => append(d, { asset: makeAsset(50), workId: w.workId, baseSeq: 1, expect: stale })), '409 conflict');
+    assert.equal(code(() => append(d, { asset: makeAsset(50), expect: stale })), '409 conflict');
+    assert.equal(dump(d), before);
+  }
+});
+
+test('追記: 別の資産の作品は 409 asset_mismatch、作品が無い・設計の作品は 404、資産が無いのも 404。何も書かない', () => {
+  const db = setup();
+  const first = append(db);
+  const OTHER = '22222222-2222-4222-8222-222222222222';
+  const other = makeAsset(50, { name: '別の像' });
+  putAsset(db, OTHER, other);
+  let before = dump(db);
+  assert.equal(code(() => append(db, { asset: other, assetId: OTHER, workId: first.workId, baseSeq: 1 })), '409 asset_mismatch');
+  assert.equal(code(() => append(db, { workId: '33333333-3333-4333-8333-333333333333', baseSeq: 1 })), '404 not_found');
+  assert.equal(code(() => append(db, { workId: 'not-a-uuid', baseSeq: 1 })), '404 not_found');
+  assert.equal(code(() => append(db, { assetId: '44444444-4444-4444-8444-444444444444', expect: expectOf(db), workId: null })), '404 not_found');
+  const design = new WorkStore(db).create({ spec: defaultSpec(), source: 'manual' });
+  before = dump(db);
+  assert.equal(code(() => append(db, { workId: design.id, baseSeq: 1 })), '404 not_found');
+  assert.equal(dump(db), before);
+});
+
+test('追記: 失敗したら何も書かれない（版の挿入で失敗 → 作品の行も残らない。トランザクションも閉じている）', () => {
+  const db = setup();
+  const before = dump(db);
+  assert.throws(() => appendMeshVersion(db, { assetId: ID, expect: expectOf(db), workId: null, token: 'short', shape: SHAPE, originalSha256: SHA, snapshotJson: '{}', name: 'x', at: AT }));
+  assert.equal(dump(db), before);
+  assert.throws(() => appendMeshVersion(db, { assetId: ID, expect: expectOf(db), workId: null, token: assetToken(makeAsset()), shape: SHAPE, originalSha256: 'f'.repeat(64), snapshotJson: '{}', name: 'x', at: AT }));
+  assert.equal(dump(db), before);
+  assert.equal(append(db).created, true);
+});
+
+test('壊れた行: 余計なキー・token が列と違う・不正な asset・JSON でない・上限超えは readMeshVersion が null、meshVersionView は 500 version_broken', () => {
+  const db = setup();
+  const r = append(db);
+  const row = db.prepare('SELECT * FROM mesh_versions WHERE id = ?').get(r.versionId);
+  assert.ok(readMeshVersion(row));
+  const snap = JSON.parse(row.snapshot_json);
+  const bad = (changes) => ({ ...row, ...changes });
+  const withSnap = (mutate) => { const s = structuredClone(snap); mutate(s); return bad({ snapshot_json: JSON.stringify(s) }); };
+  const cases = [
+    withSnap((s) => { s.extra = 1; }),
+    withSnap((s) => { s.check.pairs = []; }),
+    withSnap((s) => { delete s.printer.build; }),
+    withSnap((s) => { s.format = 'x'; }),
+    withSnap((s) => { s.token = 'c'.repeat(64); }),
+    withSnap((s) => { s.asset.color = 'red'; }),
+    withSnap((s) => { s.asset.operations[0].to = 70; }),
+    withSnap((s) => { s.check.triangles = Infinity; }),
+    withSnap((s) => { s.check.warnings = new Array(17).fill('a'); }),
+    withSnap((s) => { s.confirmedAt = 'x'.repeat(41); }),
+    bad({ token: 'c'.repeat(64) }),
+    bad({ shape: 'c'.repeat(64) }),
+    bad({ original_sha256: 'c'.repeat(64) }),
+    bad({ created_at: 'later' }),
+    bad({ snapshot_json: '{' }),
+    bad({ snapshot_json: null }),
+    bad({ snapshot_json: ' '.repeat(MESH_VERSION_SNAPSHOT_MAX + 1) }),
+    bad({ seq: 0 }),
+    null,
+  ];
+  cases.forEach((c, i) => assert.equal(readMeshVersion(c), null, `case ${i}`));
+  assert.throws(() => meshVersionView(cases[0]), (e) => e.status === 500 && e.code === 'version_broken');
+  db.prepare('UPDATE mesh_versions SET snapshot_json = ? WHERE id = ?').run('{', r.versionId);
+  assert.equal(code(() => meshVersionView(db.prepare('SELECT * FROM mesh_versions').get())), '500 version_broken');
+});
+
+test('snapshot: pairs と issue の文を含まず、来歴・printer・check を持ち、上限未満。上限超え・読み戻せないものは書かない', () => {
+  const asset = makeAsset();
+  const json = snapshotOf(asset);
+  assert.ok(json.length < MESH_VERSION_SNAPSHOT_MAX);
+  assert.ok(!json.includes('pairs') && !json.includes('塞ぎました'));
+  const s = JSON.parse(json);
+  assert.deepEqual(s.check.warnings, ['filled_large']);
+  assert.deepEqual(s.check.selfIntersection, { status: 'clear', tested: 12, degenerate: 0 });
+  assert.deepEqual(s.printer, printer);
+  assert.deepEqual([s.asset.source.mock, s.asset.source.provider, s.asset.source.tier, s.asset.source.jobId], [true, 'mock-creative', 'creative', 'job-1']);
+  assert.equal(s.savedAt, AT);
+  const huge = { ...makeAsset(), source: { ...makeAsset().source, prompt: 'あ'.repeat(500) } };
+  assert.ok(snapshotOf(huge).length < MESH_VERSION_SNAPSHOT_MAX);
+  const many = report();
+  many.unverified = new Array(40).fill('x'.repeat(200));
+  assert.ok(JSON.parse(meshSnapshot({ assetId: ID, asset, token: assetToken(asset), shape: SHAPE, report: many, printer, confirmedAt: AT, savedAt: AT })).check.unverified.length <= 16);
+  const long = report();
+  long.unverified = ['x'.repeat(40000)];
+  assert.throws(() => meshSnapshot({ assetId: ID, asset, token: assetToken(asset), shape: SHAPE, report: long, printer, confirmedAt: AT, savedAt: AT }));
+  const errorReport = { ...report(), level: 'error' };
+  assert.throws(() => meshSnapshot({ assetId: ID, asset, token: assetToken(asset), shape: SHAPE, report: errorReport, printer, confirmedAt: AT, savedAt: AT }));
+});
+
+test('既存の作品 API は変わらない: メッシュ作品は一覧に出ず、個別の操作は 404 で行も変わらない。設計の作品の応答に content は無い', async () => {
+  const app = await startTestApp();
+  try {
+    const spec = defaultSpec();
+    const created = await app.call('POST', '/api/works', { spec, source: 'manual' });
+    assert.equal(created.status, 201);
+    assert.ok(!('content' in created.data.work));
+    const listBefore = await app.call('GET', '/api/works');
+    const getBefore = await app.call('GET', `/api/works/${created.data.work.id}`);
+    assert.ok(!('content' in getBefore.data.work));
+    // メッシュ作品を直接作る
+    app.db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES (?, 'stl', x'00', 't')").run(SHA);
+    putAsset(app.db, ID, makeAsset());
+    const mesh = append(app.db);
+    const list = await app.call('GET', '/api/works');
+    assert.deepEqual([list.status, list.data], [200, listBefore.data]);
+    assert.deepEqual((await app.call('GET', `/api/works/${created.data.work.id}`)).data, getBefore.data);
+    const before = dump(app.db);
+    const base = `/api/works/${mesh.workId}`;
+    const results = [
+      await app.call('GET', base),
+      await app.call('PATCH', base, { name: 'x' }),
+      await app.call('DELETE', base),
+      await app.call('POST', `${base}/versions`, { spec, source: 'manual' }),
+      await app.call('GET', `${base}/model.stl`),
+    ];
+    assert.deepEqual(results.map((r) => [r.status, r.data.error?.code ?? r.data.code]), results.map(() => [404, 'not_found']));
+    assert.equal(dump(app.db), before);
+    // 設計の作品の操作は従来どおり
+    assert.equal((await app.call('PATCH', `/api/works/${created.data.work.id}`, { name: '改名' })).status, 200);
+    assert.equal((await app.call('DELETE', `/api/works/${created.data.work.id}`)).status, 200);
+  } finally { await app.close(); }
+});
+
+test('移行: user_version 5 相当の DB を開くと 6 になり、既存の作品は content=design・一覧は同じ。開き直しても何もしない', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-migrate-'));
+  const file = path.join(dir, 'old.sqlite');
+  try {
+    const db = openDb(file);
+    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
+    db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '古い作品', 't', 't')").run();
+    db.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
+    db.close();
+    let listed;
+    for (let i = 0; i < 2; i += 1) {
+      const reopened = openDb(file);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
+      assert.equal(reopened.prepare("SELECT content FROM works WHERE id = 'w'").get().content, 'design');
+      assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_versions').get().n, 0);
+      const list = new WorkStore(reopened).list();
+      assert.equal(list.length, 1);
+      if (listed) assert.deepEqual(list, listed);
+      listed = list;
+      reopened.close();
+    }
+    // DEFAULT が効いている: content を書かない INSERT は design になる
+    const again = openDb(file);
+    again.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('x', 'n', 't', 't')").run();
+    assert.equal(again.prepare("SELECT content FROM works WHERE id = 'x'").get().content, 'design');
+    again.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('移行: DB の版がコードより新しければ開かない（古いコードで新しい DB を壊さない）', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-migrate-'));
+  const file = path.join(dir, 'new.sqlite');
+  try {
+    const db = openDb(file);
+    db.exec('PRAGMA user_version = 7');
+    db.close();
+    assert.throws(() => openDb(file), /新しい/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

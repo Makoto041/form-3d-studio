@@ -489,6 +489,10 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
     書き出し（`/model.stl|glb`）は、いまの形を関門に通し、通らなければ 422（確定版を代わりに書き出すことはしない）。画面（`web/js/mesh-ops.js`）は、下書きとして保存した
     ときに結果の文へ、書き出せないこと（理由、または「問題・注意」への案内）と「前に書き出せた形の記録は残っています。」を添える（`savedNote`。「保存」「下書き」「確定」の語は画面に出さない。#41 の追従での表示の是正）。確定版へ戻す操作・確定版の書き出しの入口は無い。
     資産を設計の作品（works）として保存する経路（Issue #21 の 21-C）はまだ無い。足すときは、確定版だけを対象にし、書き出しと同じ判定（`exportRefusal`）で止めること。
+  - **作品・版のデータ層（C-1a。DB の移行 6。保存 API と画面はまだ無い）**: `works.content`（`'design'` / `'mesh'`。CHECK なし）と、追記だけの `mesh_versions`（`snapshot_json` に検証済みの資産の文書・検査結果の要約〔issue は id だけ、`pairs` なし〕・プリンターを持つ。原本は `original_sha256` で参照し、写さない。`asset_id` に外部キーは無い）。
+    `WorkStore` は `content = 'design'` の行だけを扱う（メッシュ作品は一覧に出ず、個別の操作は 404。設計の作品の応答の形は変わらない）。`server/gen/mesh-works.js` の `appendMeshVersion` は同期のトランザクションで、資産の行（`doc_json`・`updated_at`・`confirmed_json`）の比較、同じ token の再送（冪等）、`baseSeq`、別の資産の作品（`asset_mismatch`）を判定する。
+    確定版かどうか・書き出しの関門を通すのは呼び出し側（C-1b の `GenJobs.save`）の仕事で、データ層は行わない。`openDb` は、DB の版がコードより新しいと起動しない。
+    **古いコードへ戻すときの注意**: メッシュ作品を保存した後に版 5 以前のコードへ戻すと、`GET /api/works` が失敗し、メッシュ作品に設計の版を足せてしまう。戻すときは、保存前のバックアップから DB を復元すること。
   - 上限（40 万面・計算量 6,400 万）と既定値は変えていない。タスクの制限時間・ヒープ・同時数・待ち行列の既定も変えていない。
   - issue は `id` / `level` / `text` の 3 項目だけ（画面がこの 3 項目で受ける）。詳しい結果は `report.selfIntersection`
     （`status`・`count`・`pairs`（最大 100 組）・`truncated`・`limited`・調べた面の数など）。preview の応答の `report` は従来の 3 項目（`level` / `blocking` / `unverified`）のまま。

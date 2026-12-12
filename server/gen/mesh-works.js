@@ -1,0 +1,159 @@
+// 生成メッシュの確定版を「作品・版」として持つデータ層（works.content = 'mesh' と mesh_versions。追記のみ）。
+// 重い形状処理（組み立て・検査・書き出しの符号化）の関数は取り込まない。ここは検証済みの値の写しを DB に書く・読むだけ。
+// 保存 API・関門は GenJobs.save（C-1b）。ここでは「比較つきの追記」と「壊れた行を読まない」ことだけを受け持つ。
+import { randomUUID } from 'node:crypto';
+import { AppError } from '../errors.js';
+import { validateAsset } from '../../shared/mesh/asset.js';
+import { assetToken } from './token.js';
+
+export const MESH_VERSION_SNAPSHOT_MAX = 32 * 1024;
+const FORMAT = 'form-mesh-version';
+const LIST_MAX = 16;
+const HEX64 = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f-]{36}$/;
+const TOP_KEYS = ['format', 'v', 'assetId', 'token', 'shape', 'asset', 'check', 'printer', 'confirmedAt', 'savedAt'];
+const CHECK_KEYS = ['level', 'warnings', 'unverified', 'dimensions', 'triangles', 'vertices', 'volumeMm3', 'meanThicknessMm', 'selfIntersection'];
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const exactKeys = (v, keys) => isObject(v) && Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
+const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+const count = (v) => Number.isSafeInteger(v) && v >= 0;
+const time = (v) => typeof v === 'string' && v.length <= 40 && !Number.isNaN(Date.parse(v));
+const strings = (v) => Array.isArray(v) && v.length <= LIST_MAX && v.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 200);
+const triple = (v) => Array.isArray(v) && v.length === 3 && v.every(finite);
+
+function validCheck(c) {
+  if (!exactKeys(c, CHECK_KEYS)) return false;
+  if (!['ok', 'warn'].includes(c.level) || !strings(c.warnings) || !strings(c.unverified) || !triple(c.dimensions)) return false;
+  if (!count(c.triangles) || !count(c.vertices)) return false;
+  for (const k of ['volumeMm3', 'meanThicknessMm']) if (c[k] !== null && !finite(c[k])) return false;
+  const s = c.selfIntersection;
+  return s === null || (exactKeys(s, ['status', 'tested', 'degenerate']) && ['clear', 'limited'].includes(s.status) && count(s.tested) && count(s.degenerate));
+}
+
+/**
+ * 確定版の写し（snapshot_json の文字列）を作る。pairs と issue の文は入れない（文言は版によって変わる。issue は id だけ）。
+ * 上限を超える・書き出せない（level が ok / warn でない）ときは throw（何も書かない側で止める）。
+ */
+export function meshSnapshot({ assetId, asset, token, shape, report, printer, confirmedAt, savedAt }) {
+  const si = report.selfIntersection;
+  const snapshot = {
+    format: FORMAT,
+    v: 1,
+    assetId,
+    token,
+    shape,
+    asset,
+    check: {
+      level: report.level,
+      warnings: report.issues.filter((issue) => issue.level === 'warn').map((issue) => issue.id).slice(0, LIST_MAX),
+      unverified: [...report.unverified].slice(0, LIST_MAX),
+      dimensions: [...report.metrics.dimensions],
+      triangles: report.metrics.triangles,
+      vertices: report.metrics.vertices,
+      volumeMm3: report.metrics.volumeMm3,
+      meanThicknessMm: report.metrics.meanThicknessMm,
+      selfIntersection: si ? { status: si.status, tested: si.tested, degenerate: si.degenerate } : null,
+    },
+    printer: { name: printer.name, build: [...printer.build] },
+    confirmedAt,
+    savedAt,
+  };
+  const json = JSON.stringify(snapshot);
+  if (json.length > MESH_VERSION_SNAPSHOT_MAX) throw new Error('確定版の写しが大きすぎます。');
+  // 読み戻せない写しは書かない（書く側と読む側の食い違いをここで止める）
+  if (!parseSnapshot(json, { asset_id: assetId, token, shape, original_sha256: asset.original.sha256, created_at: savedAt })) throw new Error('確定版の写しが不正です。');
+  return json;
+}
+
+function parseSnapshot(json, row) {
+  if (typeof json !== 'string' || json.length > MESH_VERSION_SNAPSHOT_MAX) return null;
+  let s;
+  try { s = JSON.parse(json); } catch { return null; }
+  if (!exactKeys(s, TOP_KEYS) || s.format !== FORMAT || s.v !== 1) return null;
+  if (s.assetId !== row.asset_id || s.token !== row.token || s.shape !== row.shape || s.savedAt !== row.created_at) return null;
+  if (!HEX64.test(s.token) || !HEX64.test(s.shape) || !time(s.confirmedAt) || !time(s.savedAt)) return null;
+  if (!validCheck(s.check)) return null;
+  const p = s.printer;
+  if (!exactKeys(p, ['name', 'build']) || typeof p.name !== 'string' || p.name.length > 80 || !triple(p.build)) return null;
+  const valid = validateAsset(s.asset);
+  if (!valid.ok || valid.asset.original.sha256 !== row.original_sha256 || assetToken(valid.asset) !== row.token) return null;
+  return { ...s, asset: valid.asset };
+}
+
+/** mesh_versions の行を読み、正規化した版を返す。1 つでも検証に外れれば null（壊れた行。例外は外へ出さない）。 */
+export function readMeshVersion(row) {
+  if (!isObject(row)) return null;
+  const s = parseSnapshot(row.snapshot_json, row);
+  if (!s || typeof row.id !== 'string' || !Number.isSafeInteger(row.seq) || row.seq < 1) return null;
+  const { asset } = s;
+  return {
+    id: row.id, seq: row.seq, savedAt: s.savedAt, confirmedAt: s.confirmedAt, assetId: s.assetId, token: s.token, shape: s.shape,
+    name: asset.name, color: asset.color, material: asset.material, operations: asset.operations, source: asset.source, check: s.check,
+    asset, printer: s.printer,
+  };
+}
+
+/** 読めない行は 500 version_broken（固定の文。中身は出さない）。 */
+export function meshVersionView(row) {
+  const version = readMeshVersion(row);
+  if (!version) throw new AppError(500, 'version_broken', '保存された版を読めません。');
+  return version;
+}
+
+export function meshWorkView(db, workId) {
+  const w = db.prepare("SELECT id, name, created_at, updated_at, (SELECT COUNT(*) FROM mesh_versions v WHERE v.work_id = works.id) AS n FROM works WHERE id = ? AND content = 'mesh'").get(workId);
+  return w ? { id: w.id, name: w.name, content: 'mesh', createdAt: w.created_at, updatedAt: w.updated_at, versionCount: w.n } : null;
+}
+
+/**
+ * 確定版を 1 つ追記する（同期。BEGIN IMMEDIATE から COMMIT までの間に await を入れない。例外は ROLLBACK して投げる）。
+ * 呼び出し側が組み立てを待つ間に資産が変わっていないことを、トランザクションの中で 3 つの値（expect）で確かめる。
+ * workId が null なら新しい作品（同じ資産・token が最新の版の作品があれば、それを返す＝冪等）、uuid なら既存のメッシュ作品へ追記する。
+ * @returns {{created: boolean, workId: string, versionId: string}}
+ */
+export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token, shape, originalSha256, snapshotJson, name, at }) {
+  if (workId !== null && (typeof workId !== 'string' || !UUID.test(workId))) throw new AppError(404, 'not_found', '作品が見つかりません。');
+  const stale = () => new AppError(409, 'conflict', '保存している間に、別の画面で変更されました。開き直してください。');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(assetId);
+    if (!row) throw new AppError(404, 'not_found', '資産が見つかりません。');
+    if (row.doc_json !== expect.doc_json || row.updated_at !== expect.updated_at || row.confirmed_json !== expect.confirmed_json) throw stale();
+    const insert = (wid, seq) => {
+      const versionId = randomUUID();
+      db.prepare('INSERT INTO mesh_versions (id, work_id, seq, asset_id, original_sha256, token, shape, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(versionId, wid, seq, assetId, originalSha256, token, shape, snapshotJson, at);
+      return versionId;
+    };
+    let result;
+    if (workId === null) {
+      const same = db.prepare(`SELECT v.id, v.work_id FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh'
+        WHERE v.asset_id = ? AND v.token = ? AND v.seq = (SELECT MAX(seq) FROM mesh_versions WHERE work_id = v.work_id) ORDER BY w.rowid LIMIT 1`).get(assetId, token);
+      if (same) {
+        result = { created: false, workId: same.work_id, versionId: same.id };
+      } else {
+        const id = randomUUID();
+        db.prepare("INSERT INTO works (id, name, created_at, updated_at, content) VALUES (?, ?, ?, ?, 'mesh')").run(id, name, at, at);
+        result = { created: true, workId: id, versionId: insert(id, 1) };
+      }
+    } else {
+      if (!db.prepare("SELECT 1 FROM works WHERE id = ? AND content = 'mesh'").get(workId)) throw new AppError(404, 'not_found', '作品が見つかりません。');
+      const head = db.prepare('SELECT id, seq, asset_id, token FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
+      if (!head) throw new AppError(500, 'version_broken', '保存された版を読めません。');
+      if (head.asset_id !== assetId) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
+      if (head.token === token) {
+        result = { created: false, workId, versionId: head.id };
+      } else {
+        if (head.seq !== baseSeq) throw new AppError(409, 'conflict', '作品が別の画面で更新されています。開き直してください。');
+        result = { created: true, workId, versionId: insert(workId, head.seq + 1) };
+        db.prepare('UPDATE works SET updated_at = ? WHERE id = ?').run(at, workId);
+      }
+    }
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

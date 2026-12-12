@@ -125,14 +125,14 @@ test('移行: 索引が無かった DB（user_version 4）を開くと索引が�
   const index = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'mesh_assets_updated'").all().length;
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; DROP INDEX mesh_assets_updated; PRAGMA user_version = 4;');
+    db.exec('DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; DROP INDEX mesh_assets_updated; PRAGMA user_version = 4;');
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('s', 'stl', x'00', 't')").run();
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     assert.equal(index(db), 0);
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 7);
       assert.equal(index(reopened), 1);
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 1);
       reopened.close();

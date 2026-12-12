@@ -460,12 +460,12 @@ test('決定 5: DB の移行: 確定版の列が無かった DB（user_version 3
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; ALTER TABLE mesh_assets DROP COLUMN confirmed_json; PRAGMA user_version = 3;');
+    db.exec('DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; ALTER TABLE mesh_assets DROP COLUMN confirmed_json; PRAGMA user_version = 3;');
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('s', 'stl', x'00', 't')").run();
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     db.close();
     const reopened = openDb(file);
-    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 7);
     assert.equal(reopened.prepare("SELECT confirmed_json FROM mesh_assets WHERE id = 'a'").get().confirmed_json, null);
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

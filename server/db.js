@@ -98,6 +98,20 @@ const MIGRATIONS = [
      UNIQUE (work_id, seq)
    );
    CREATE INDEX mesh_versions_asset ON mesh_versions(asset_id, token);`,
+  // 模擬の有料方式（mock-ultra）専用の帳簿。列は usage と同じだが、別の表で、実際の AI 予算・日次回数・停止の判定には入らない
+  // （server/budget.js の Budget は表を取り違えない。ここの金額は仮想で、実際の支出ではない）。既存の表・行は変えない。
+  `CREATE TABLE sim_usage (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     at TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     model TEXT NOT NULL,
+     input_tokens INTEGER NOT NULL,
+     output_tokens INTEGER NOT NULL,
+     cost_usd REAL NOT NULL,
+     estimated INTEGER NOT NULL DEFAULT 0,
+     status TEXT NOT NULL
+   );
+   CREATE INDEX sim_usage_at ON sim_usage(at);`,
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;

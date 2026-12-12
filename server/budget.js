@@ -9,19 +9,43 @@ export function costUsd(usage, price) {
   return (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1e6;
 }
 
+/** 帳簿の表。表の名前は SQL に埋め込むので、許可した 2 つからしか選べない（利用者・AI の入力は通さない）。 */
+export const LEDGER_TABLES = Object.freeze({ real: 'usage', simulated: 'sim_usage' });
+
 export class Budget {
-  constructor(db, ai, now = () => new Date()) {
+  /**
+   * @param {{table?: 'usage'|'sim_usage'}} [options] table: 帳簿の表。既定は実際の AI 予算の usage。
+   *   sim_usage は「模擬の有料方式」専用の帳簿（実際の支出ではない。実予算・実の日次回数・停止の判定には一切入らない）。
+   *   模擬の帳簿は、上限の値が不正（負・NaN・無限）、または行が読めない形（費用が負・数でない、日時が ISO 形式でない）なら、使わずに止める（fail closed）。
+   */
+  constructor(db, ai, now = () => new Date(), { table = LEDGER_TABLES.real } = {}) {
+    if (table !== LEDGER_TABLES.real && table !== LEDGER_TABLES.simulated) throw new TypeError(`帳簿の表が不正です: ${String(table)}`);
     this.db = db;
     this.ai = ai;
     this.now = now;
+    this.table = table;
+    this.simulated = table === LEDGER_TABLES.simulated;
+    if (this.simulated) this.#assertLimits();
+  }
+
+  #assertLimits() {
+    const { monthlyBudgetUsd: m, dailyRequestLimit: d } = this.ai ?? {};
+    if (!Number.isFinite(m) || m < 0 || !Number.isInteger(d) || d < 0) throw new AppError(500, 'ledger_invalid', '模擬の帳簿の上限の設定が不正なため、使えません。');
+  }
+
+  /** 模擬の帳簿だけ: 行が読めない形なら止める（合計から漏れて上限を超えて通ることがないように）。 */
+  #assertRows() {
+    const bad = this.db.prepare(`SELECT COUNT(*) AS n FROM ${this.table} WHERE typeof(cost_usd) NOT IN ('real', 'integer') OR cost_usd < 0 OR cost_usd != cost_usd OR typeof(at) != 'text' OR at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`).get().n;
+    if (bad > 0) throw new AppError(500, 'ledger_invalid', '模擬の帳簿に読めない行があるため、使えません。');
   }
 
   status() {
+    if (this.simulated) { this.#assertLimits(); this.#assertRows(); }
     const now = this.now();
     const month = now.toISOString().slice(0, 7);
     const day = now.toISOString().slice(0, 10);
-    const spent = this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM usage WHERE provider != 'mock' AND substr(at, 1, 7) = ?").get(month).total;
-    const today = this.db.prepare("SELECT COUNT(*) AS n FROM usage WHERE provider != 'mock' AND substr(at, 1, 10) = ?").get(day).n;
+    const spent = this.db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.table} WHERE provider != 'mock' AND substr(at, 1, 7) = ?`).get(month).total;
+    const today = this.db.prepare(`SELECT COUNT(*) AS n FROM ${this.table} WHERE provider != 'mock' AND substr(at, 1, 10) = ?`).get(day).n;
     return {
       month,
       monthlyBudgetUsd: this.ai.monthlyBudgetUsd,
@@ -35,7 +59,7 @@ export class Budget {
   /** この方式が今月使った額（未精算の予約を含む）。方式ごとの上限の判定に使う。 */
   providerSpentUsd(provider) {
     const month = this.now().toISOString().slice(0, 7);
-    return this.db.prepare('SELECT COALESCE(SUM(cost_usd), 0) AS total FROM usage WHERE provider = ? AND substr(at, 1, 7) = ?').get(provider, month).total;
+    return this.db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.table} WHERE provider = ? AND substr(at, 1, 7) = ?`).get(provider, month).total;
   }
 
   /** @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む） */
@@ -53,7 +77,10 @@ export class Budget {
    * 実 API を呼ぶ前の予約。上限の確認と、最大コストの書き込みを 1 つのトランザクションで行う。
    * @returns {number} 予約の ID（settle に渡す）
    */
-  reserve({ provider, model, worstCaseUsd, providerCapUsd }) {
+  reserve({ provider, model, worstCaseUsd, providerCapUsd, within }) {
+    // 最大コストが数でない・負なら、上限の比較（NaN は常に偽）をすり抜けて通ってしまうので、書き込む前に止める。
+    if (typeof worstCaseUsd !== 'number' || !Number.isFinite(worstCaseUsd) || worstCaseUsd < 0) throw new AppError(500, 'ledger_invalid', '予約する最大コストが不正です。');
+    if (providerCapUsd !== undefined && (typeof providerCapUsd !== 'number' || Number.isNaN(providerCapUsd) || providerCapUsd < 0)) throw new AppError(500, 'ledger_invalid', '方式ごとの上限が不正です。');
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.check(worstCaseUsd);
@@ -61,8 +88,10 @@ export class Budget {
       if (providerCapUsd !== undefined && this.providerSpentUsd(provider) + worstCaseUsd > providerCapUsd) {
         throw new AppError(402, 'provider_cap_exceeded', `この生成方式の今月の上限（$${providerCapUsd}）に達するため、実行しませんでした。`);
       }
-      const { lastInsertRowid } = this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)')
+      const { lastInsertRowid } = this.db.prepare(`INSERT INTO ${this.table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)`)
         .run(this.now().toISOString(), provider, model, worstCaseUsd, 'reserved');
+      // 予約と同じトランザクションで行う書き込み（例: 生成ジョブの行）。例外なら予約も残さない。
+      if (within !== undefined) within(Number(lastInsertRowid));
       this.db.exec('COMMIT');
       return Number(lastInsertRowid);
     } catch (error) {
@@ -73,13 +102,18 @@ export class Budget {
 
   /** 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。 */
   settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
-    this.db.prepare('UPDATE usage SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?')
+    this.db.prepare(`UPDATE ${this.table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
       .run(inputTokens, outputTokens, cost, estimated ? 1 : 0, status, id);
+  }
+
+  /** 精算した行のモデル名を直す（この帳簿の表の行だけ）。 */
+  setModel(id, model) {
+    this.db.prepare(`UPDATE ${this.table} SET model = ? WHERE id = ?`).run(model, id);
   }
 
   /** 予約を伴わない記録（課金されないモックの利用）。 */
   record({ provider, model, inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
-    this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    this.db.prepare(`INSERT INTO ${this.table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(this.now().toISOString(), provider, model, inputTokens, outputTokens, cost, estimated ? 1 : 0, status);
   }
 }

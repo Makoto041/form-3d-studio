@@ -76,11 +76,11 @@ export class GenJobs {
    *   inlineTasks）を注入する。プールが無い・run を持たないときは構築しない（TypeError。fail closed）。
    *   プールが使えないとき（task_unlimited など）は、エラーか書き出せないレポートを返す（同じプロセスへ切り替える先が無い）。
    */
-  constructor({ db, budget, gen, printer, providers, tasks, now = () => new Date() }) {
+  constructor({ db, budget, simBudget = null, gen, printer, providers, tasks, now = () => new Date() }) {
     if (tasks === null || typeof tasks !== 'object' || typeof tasks.run !== 'function') {
       throw new TypeError('GenJobs にはタスクのプール（run を持つもの）が必要です。重い形状処理を同じプロセスで実行する経路はありません。');
     }
-    Object.assign(this, { db, budget, gen, printer, providers, tasks, now });
+    Object.assign(this, { db, budget, simBudget, gen, printer, providers, tasks, now });
     this.pending = new Map(); // 実行中の組み立て・書き出し（キー → Promise）。同じキーは同時に 1 回だけ実行する
     this.recheckWanted = new Set(); // 実行中の組み立てに、やり直しを求める要求（recheck）が合流した組み立てのキー
     this.serial = new Map(); // 資産ごとの操作の置き換えの直列化（id → 最後の Promise）
@@ -100,14 +100,30 @@ export class GenJobs {
     return this.providers.map((provider) => provider.descriptor);
   }
 
-  /** ルーターに渡す予算の残り（全体と、有料の方式ごと）。 */
+  /**
+   * 有料の方式が使う帳簿。模擬の有料方式（mock && paid）は模擬の帳簿、それ以外は実際の予算。
+   * 模擬の帳簿が渡されていないのに模擬の有料方式を使おうとしたら、実際の予算へ回さずに止める（fail closed）。
+   */
+  ledger(descriptor) {
+    if (!(descriptor.mock === true && descriptor.paid === true)) return this.budget;
+    if (!this.simBudget) throw new AppError(500, 'ledger_invalid', '模擬の帳簿が設定されていないため、模擬の有料方式は使えません。');
+    return this.simBudget;
+  }
+
+  /** ルーターに渡す予算の残り（全体と、有料の方式ごと）。模擬の有料方式があるときだけ、模擬の帳簿の残りを別の項目で足す。 */
   budgetView() {
     const status = this.budget.status();
     const providerRemainingUsd = {};
+    let simulated = null;
     for (const descriptor of this.descriptors()) {
-      if (descriptor.paid) providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - this.budget.providerSpentUsd(descriptor.id));
+      if (!descriptor.paid) continue;
+      const ledger = this.ledger(descriptor);
+      providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
+      if (ledger !== this.budget) simulated = ledger.status();
     }
-    return { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    const view = { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    if (simulated) Object.assign(view, { simulatedRemainingUsd: simulated.remainingUsd, simulatedRequestsToday: simulated.requestsToday, simulatedDailyLimit: simulated.dailyRequestLimit });
+    return view;
   }
 
   /** どの方式で作るかの提案。費用は発生せず、外部へも何も送らない。 */
@@ -186,8 +202,9 @@ export class GenJobs {
     this.running = true;
     try {
       // 呼ぶ前に、最大の費用を予約として書き込む（上限を超えるなら、ここで止まって何も呼ばない）。
+      const ledger = descriptor.paid ? this.ledger(descriptor) : this.budget;
       const reservation = descriptor.paid
-        ? this.budget.reserve({ provider: descriptor.id, model: 'pending', worstCaseUsd: estimate, providerCapUsd: this.gen.providerCapUsd })
+        ? ledger.reserve({ provider: descriptor.id, model: 'pending', worstCaseUsd: estimate, providerCapUsd: this.gen.providerCapUsd })
         : null;
       const id = randomUUID();
       const createdAt = this.now().toISOString();
@@ -200,7 +217,7 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
-        if (reservation !== null) this.budget.settle(reservation, entry);
+        if (reservation !== null) ledger.settle(reservation, entry);
         else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
       };
 
@@ -228,7 +245,7 @@ export class GenJobs {
       const costEstimated = descriptor.paid && actual === estimate && !(typeof result?.costUsd === 'number');
       const model = typeof result?.model === 'string' && result.model ? result.model.slice(0, 80) : 'unknown';
       settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
-      if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
+      if (reservation !== null) ledger.setModel(reservation, model);
 
       // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
       // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。

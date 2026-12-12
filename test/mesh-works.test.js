@@ -70,7 +70,7 @@ test('追記: 既存の作品へ seq+1。updated_at は更新され、名前は�
   const first = append(db);
   const asset2 = makeAsset(70);
   putAsset(db, ID, asset2, 't2');
-  const second = append(db, { asset: asset2, workId: first.workId, baseSeq: 1, at: '2026-12-13T00:00:00.000Z', name: '別の名前' });
+  const second = append(db, { asset: asset2, workId: first.workId, baseSeq: 1, at: '2026-12-13T00:00:00.000Z' });
   assert.deepEqual([second.created, second.workId], [true, first.workId]);
   const work = meshWorkView(db, first.workId);
   assert.deepEqual([work.versionCount, work.name, work.updatedAt, work.createdAt], [2, 'テスト像', '2026-12-13T00:00:00.000Z', AT]);
@@ -143,6 +143,43 @@ test('追記: 失敗したら何も書かれない（版の挿入で失敗 → �
   assert.throws(() => appendMeshVersion(db, { assetId: ID, expect: expectOf(db), workId: null, token: assetToken(makeAsset()), shape: SHAPE, originalSha256: 'f'.repeat(64), snapshotJson: '{}', name: 'x', at: AT }));
   assert.equal(dump(db), before);
   assert.equal(append(db).created, true);
+});
+
+test('追記: 書く写しが列・名前と食い違えば、何も書かずに 500（読めない版を残さない）', () => {
+  const db = setup();
+  const asset = makeAsset();
+  const good = { assetId: ID, expect: expectOf(db), workId: null, token: assetToken(asset), shape: SHAPE, originalSha256: SHA, snapshotJson: snapshotOf(asset), name: asset.name, at: AT };
+  const before = dump(db);
+  for (const bad of [{ snapshotJson: '{}' }, { name: '' }, { name: '別の名前' }, { at: 'not-a-time' }, { at: '2026-12-13T00:00:00.000Z' }, { shape: 'c'.repeat(64) }, { token: 'c'.repeat(64) }, { assetId: '22222222-2222-4222-8222-222222222222' }]) {
+    assert.throws(() => appendMeshVersion(db, { ...good, ...bad }), (e) => e instanceof AppError && e.status === 500, JSON.stringify(bad));
+    assert.equal(dump(db), before);
+  }
+  assert.equal(appendMeshVersion(db, good).created, true);
+});
+
+test('追記: workId が null の再送は「最新の版が同じ token の作品」だけに一致する（v1=T, v2=T2 のあとの T は新しい作品）', () => {
+  const db = setup();
+  const T = makeAsset();
+  const first = append(db);
+  const T2 = makeAsset(70);
+  putAsset(db, ID, T2, 't2');
+  append(db, { asset: T2, workId: first.workId, baseSeq: 1 });
+  putAsset(db, ID, T, 't3');
+  const again = append(db, { asset: T });
+  assert.equal(again.created, true);
+  assert.notEqual(again.workId, first.workId);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'").get().n, 2);
+});
+
+test('壊れた行（数値）: 負の値は読まない', () => {
+  const db = setup();
+  const row = db.prepare('SELECT * FROM mesh_versions WHERE id = ?').get(append(db).versionId);
+  const snap = JSON.parse(row.snapshot_json);
+  for (const mutate of [(s) => { s.check.dimensions[0] = -1; }, (s) => { s.printer.build[2] = -5; }, (s) => { s.check.volumeMm3 = -1; }, (s) => { s.check.meanThicknessMm = -0.1; }, (s) => { s.check.triangles = -1; }]) {
+    const s = structuredClone(snap);
+    mutate(s);
+    assert.equal(readMeshVersion({ ...row, snapshot_json: JSON.stringify(s) }), null);
+  }
 });
 
 test('壊れた行: 余計なキー・token が列と違う・不正な asset・JSON でない・上限超えは readMeshVersion が null、meshVersionView は 500 version_broken', () => {

@@ -20,13 +20,14 @@ const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const time = (v) => typeof v === 'string' && v.length <= 40 && !Number.isNaN(Date.parse(v));
 const strings = (v) => Array.isArray(v) && v.length <= LIST_MAX && v.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 200);
-const triple = (v) => Array.isArray(v) && v.length === 3 && v.every(finite);
+const triple = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => finite(n) && n >= 0);
+const nonNeg = (v) => v === null || (finite(v) && v >= 0);
 
 function validCheck(c) {
   if (!exactKeys(c, CHECK_KEYS)) return false;
   if (!['ok', 'warn'].includes(c.level) || !strings(c.warnings) || !strings(c.unverified) || !triple(c.dimensions)) return false;
   if (!count(c.triangles) || !count(c.vertices)) return false;
-  for (const k of ['volumeMm3', 'meanThicknessMm']) if (c[k] !== null && !finite(c[k])) return false;
+  if (!nonNeg(c.volumeMm3) || !nonNeg(c.meanThicknessMm)) return false;
   const s = c.selfIntersection;
   return s === null || (exactKeys(s, ['status', 'tested', 'degenerate']) && ['clear', 'limited'].includes(s.status) && count(s.tested) && count(s.degenerate));
 }
@@ -114,6 +115,9 @@ export function meshWorkView(db, workId) {
  */
 export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token, shape, originalSha256, snapshotJson, name, at }) {
   if (workId !== null && (typeof workId !== 'string' || !UUID.test(workId))) throw new AppError(404, 'not_found', '作品が見つかりません。');
+  // 書く写しが、列と同じ検証（読む側と同じ）を通ること。通らない版は書かない（読めない版を残さない）
+  const written = readMeshVersion({ id: 'x', seq: 1, asset_id: assetId, original_sha256: originalSha256, token, shape, snapshot_json: snapshotJson, created_at: at });
+  if (!written || written.name !== name) throw new AppError(500, 'internal', '保存する内容が不正です。');
   const stale = () => new AppError(409, 'conflict', '保存している間に、別の画面で変更されました。開き直してください。');
   db.exec('BEGIN IMMEDIATE');
   try {

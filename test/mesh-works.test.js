@@ -1,4 +1,4 @@
-// 生成メッシュの確定版を作品・版として持つデータ層（server/gen/mesh-works.js、migration 6）。保存 API（C-1b）はまだ無い。
+// 生成メッシュの確定版を作品・版として持つデータ層（server/gen/mesh-works.js、migration 6）。保存 API の試験は gen-save.test.js。
 // 資産の行は直接 DB に作る（生成・組み立てを通さない）。鍵・外部通信なし。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

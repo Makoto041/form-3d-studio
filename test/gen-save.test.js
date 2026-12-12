@@ -184,7 +184,7 @@ test('7 冪等: 同じ要求の 2 回目は 200・created:false・同じ版・�
 });
 
 test('8 入力: 400（token・workId・baseSeq・未知のキー）、415、403、404、asset_mismatch', async () => {
-  const { app } = await ctl();
+  const { app, calls } = await ctl();
   try {
     const id = await made(app, 9);
     await put(app, id, scale(90));
@@ -203,15 +203,22 @@ test('8 入力: 400（token・workId・baseSeq・未知のキー）、415、403�
     assert.equal((await app.call('POST', `/api/gen/assets/${id}/save`, 'token=x', { 'Content-Type': 'text/plain' })).status, 415);
     assert.equal((await app.call('POST', `/api/gen/assets/${id}/save`, { token, workId: null }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
     err(await save(app, '55555555-5555-4555-8555-555555555555', { token, workId: null }), 404, 'not_found');
+    app.jobs.builds.clear(); // 保存先の事前確認は組み立ての前: 以降の 404 / asset_mismatch では、タスクが 1 回も呼ばれない
+    const n = calls.length;
     err(await save(app, id, { token, workId: '33333333-3333-4333-8333-333333333333', baseSeq: 1 }), 404, 'not_found');
     const design = (await app.call('POST', '/api/works', { spec: defaultSpec(), source: 'manual' })).data.work;
     const beforeDesign = dump(app);
     err(await save(app, id, { token, workId: design.id, baseSeq: 1 }), 404, 'not_found');
     assert.equal(dump(app), beforeDesign);
+    assert.equal(calls.length, n, '404 でタスクは呼ばれない');
     const other = await made(app, 10);
     await put(app, other, scale(80));
     const beforeOther = dump(app);
-    err(await save(app, other, { token: await tokenOf(app, other), workId, baseSeq: 1 }), 409, 'asset_mismatch');
+    const otherToken = await tokenOf(app, other);
+    app.jobs.builds.clear();
+    const m = calls.length;
+    err(await save(app, other, { token: otherToken, workId, baseSeq: 1 }), 409, 'asset_mismatch');
+    assert.equal(calls.length, m, 'asset_mismatch でタスクは呼ばれない');
     assert.equal(dump(app), beforeOther);
   } finally { await app.close(); }
 });
@@ -226,6 +233,21 @@ test('10 GET は書かない: 保存の後の GET・recheck・preview・書き�
     for (const p of ['', '?recheck=1', '/preview', '/model.stl', '/model.glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}${p}`)).status, 200, p);
     assert.equal((await app.call('GET', '/api/gen/assets')).status, 200);
     assert.deepEqual((await app.call('GET', '/api/works')).data.works, []);
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('9 確定版の形の指紋（confirmed_json の shape）がいまの形と違えば 422 not_confirmed。行は変わらない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 12);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const row = app.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id);
+    const forged = JSON.stringify({ ...JSON.parse(row.confirmed_json), shape: 'f'.repeat(64) });
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = ? WHERE id = ?').run(forged, id);
+    const before = dump(app);
+    err(await save(app, id, { token, workId: null }), 422, 'not_confirmed');
     assert.equal(dump(app), before);
   } finally { await app.close(); }
 });

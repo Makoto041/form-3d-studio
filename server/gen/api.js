@@ -4,6 +4,7 @@
 //   POST /api/gen/plan                   どの方式で作るかの提案（費用なし。外部へは何も送らない）
 //   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須）
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
+//   GET  /api/gen/assets?limit=N         アセットの一覧（{ assets, more }。limit は 1〜100 の整数で既定 50。更新の新しい順）。読むだけ（組み立て・検査・タスク・書き込みをしない）。読めない行は { id, broken: true }
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
 //   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
@@ -32,6 +33,14 @@ function readRecheck(searchParams) {
   if (values.length === 0) return false;
   if (values.length === 1 && values[0] === '1') return true;
   throw new AppError(400, 'invalid_request', 'recheck は 1 だけを指定できます。');
+}
+
+/** GET /assets の limit。無ければ 50、1〜100 の整数だけ（重複・小数・文字列は 400）。ほかのクエリは、既存の GET と同じく読まない。 */
+function readLimit(searchParams) {
+  const values = searchParams ? searchParams.getAll('limit') : [];
+  if (values.length === 0) return 50;
+  if (values.length !== 1 || !/^[0-9]{1,3}$/.test(values[0]) || Number(values[0]) < 1 || Number(values[0]) > 100) throw new AppError(400, 'invalid_request', 'limit は 1〜100 の整数です。');
+  return Number(values[0]);
 }
 
 function onlyKeys(body, keys) {
@@ -80,6 +89,7 @@ export function createGenApi({ jobs }) {
       if (!job) throw new AppError(404, 'not_found', 'ジョブが見つかりません。');
       return { status: 200, json: { job } };
     }
+    if (pathname === '/api/gen/assets' && method === 'GET') return { status: 200, json: jobs.listAssets(readLimit(searchParams)) };
     if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: await jobs.view(m[1], { recheck: readRecheck(searchParams) }) } };
     if ((m = new RegExp(`^/api/gen/assets/${ID}/operations$`).exec(pathname)) && method === 'PUT') {
       const body = await readJson(MAX_BODY);

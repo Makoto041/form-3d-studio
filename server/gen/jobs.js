@@ -12,7 +12,7 @@ import { AppError } from '../errors.js';
 import { classifyIntent } from '../../shared/gen/intent.js';
 import { describeProvider } from '../../shared/gen/providers.js';
 import { paidBlocker, providerFits, routeGeneration, validApproval } from '../../shared/gen/router.js';
-import { ASSET_FORMAT, ASSET_VERSION, mergeSelfIntersection, summarizeSelfIntersection, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
+import { ASSET_FORMAT, ASSET_VERSION, hasSizing, mergeSelfIntersection, summarizeSelfIntersection, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
 import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
@@ -287,6 +287,27 @@ export class GenJobs {
     const validated = validateAsset(JSON.parse(row.doc_json));
     if (!validated.ok) throw new AppError(500, 'asset_broken', '保存されているアセットが不正です。');
     return { row, asset: validated.asset };
+  }
+
+  /**
+   * 資産の一覧（読むだけ）。SELECT だけで、組み立て・検査・タスク・キャッシュの更新・DB への書き込み・元のメッシュ（mesh_originals）の読み取りはしない。
+   * limit + 1 件を読んで more を決める。読めない行（JSON の破損・検証を通らない）は { id, broken: true }、id が不正な行は出さない。
+   */
+  listAssets(limit) {
+    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
+    const assets = [];
+    for (const row of rows.slice(0, limit)) {
+      if (typeof row.id !== 'string' || !/^[0-9a-f-]{36}$/.test(row.id)) continue;
+      let validated = { ok: false };
+      try { validated = validateAsset(JSON.parse(row.doc_json)); } catch { /* 壊れた行は broken */ }
+      if (!validated.ok) { assets.push({ id: row.id, broken: true }); continue; }
+      const { asset } = validated;
+      assets.push({
+        id: row.id, name: asset.name, color: asset.color, material: asset.material, mock: asset.source.mock, tier: asset.source.tier, provider: asset.source.provider,
+        createdAt: row.created_at, updatedAt: row.updated_at, triangles: asset.original.triangles, sized: hasSizing(asset.operations), hasConfirmed: readConfirmed(row.confirmed_json) !== null,
+      });
+    }
+    return { assets, more: rows.length > limit };
   }
 
   static #buildKey(asset) {

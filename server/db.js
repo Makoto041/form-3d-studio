@@ -78,6 +78,8 @@ const MIGRATIONS = [
   // （未確定の下書きのこともある）。関門を通らない保存は doc_json だけを書き換え、この列は上書きしない（server/gen/jobs.js）。
   // 既存の行は NULL（確定版なし）。利用者が開き直して関門を通ったときに書き込まれる。
   'ALTER TABLE mesh_assets ADD COLUMN confirmed_json TEXT;',
+  // 資産の一覧（更新の新しい順）用の索引。読むだけの GET /api/gen/assets が使う。
+  'CREATE INDEX IF NOT EXISTS mesh_assets_updated ON mesh_assets(updated_at, id);',
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;

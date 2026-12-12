@@ -1,5 +1,5 @@
 // PM の決定（#50 REVISE 指摘 2）の回帰試験: GET / HEAD は永続状態を変えない。確定版は、書き込み保護を受ける明示的な変更リクエスト
-// （POST /api/gen/assets/:id/confirm、PUT operations、POST jobs）だけが書く。鍵・外部通信なし。
+// （POST /api/gen/assets/:id/confirm、PUT operations）だけが書く（POST jobs の再送は書き換えない）。鍵・外部通信なし。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inlineTasks, startTestApp } from './helpers.js';
@@ -18,8 +18,9 @@ const confirmOf = async (app, id, token = undefined) => app.call('POST', `/api/g
 /** 検査の失敗を切り替えられる app（失敗中の PUT は下書きになる。直したあとは関門を通る形のまま、確定版だけが古い）。 */
 async function draftApp() {
   let fail = false;
-  const app = await startTestApp({ selfIntersect: (mesh) => { if (fail) throw new AppError(504, 'task_timeout', 'x'); return selfIntersections(mesh); } });
-  return { app, setFail: (v) => { fail = v; } };
+  let inspected = 0;
+  const app = await startTestApp({ selfIntersect: (mesh) => { inspected += 1; if (fail) throw new AppError(504, 'task_timeout', 'x'); return selfIntersections(mesh); } });
+  return { app, setFail: (v) => { fail = v; }, inspections: () => inspected };
 }
 
 test('(a)(b) GET / HEAD（素の GET・?recheck=1・preview・STL / GLB・HEAD）の前後で mesh_assets の行は変わらない。同じ GET の再送でも確定版は書き換わらない', async () => {
@@ -197,7 +198,7 @@ test('(a) GET → 別の画面の PUT（関門を通る別の大きさ）→ 古
 });
 
 test('(b) GET → 別の画面の PUT で下書き（検査失敗）→ 古い識別子で confirm: 409 で、前の確定版が残る', async () => {
-  const { app, setFail } = await draftApp();
+  const { app, setFail, inspections } = await draftApp();
   try {
     const id = await made(app, 8);
     await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(90) });
@@ -206,8 +207,10 @@ test('(b) GET → 別の画面の PUT で下書き（検査失敗）→ 古い�
     assert.equal((await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(95) })).data.asset.version.state, 'draft');
     setFail(false);
     const mid = rowOf(app, id);
+    const before = inspections();
     const r = await confirmOf(app, id, got.version.token);
     assert.deepEqual([r.status, r.data.error.code], [409, 'conflict']);
+    assert.equal(inspections(), before, '識別子が違えば、組み立て・検査を始める前に断る（検査は 1 回も増えない）');
     assert.deepEqual(rowOf(app, id), mid);
     assert.deepEqual(readConfirmed(mid.confirmed_json).operations, scale(90), '前の確定版（90）が残る');
   } finally { await app.close(); }

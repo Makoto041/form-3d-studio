@@ -61,7 +61,7 @@ test('1. 入口は作品一覧の末尾に 1 行。一覧が出て、行から�
     assert.equal(await page.locator('#collection > :last-child').getAttribute('id'), 'open-assets', '作品一覧の末尾');
     await page.locator('#open-assets').tap();
     await page.waitForSelector('#assets .asset-row button.open');
-    assert.deepEqual(genRequests.map((r) => `${r.method} ${r.pathname}${r.search}`), ['GET /api/gen/assets?limit=50']);
+    assert.deepEqual(genRequests.map((r) => `${r.method} ${r.pathname}${r.search}`), ['GET /api/gen/mesh-works?limit=50', 'GET /api/gen/assets?limit=50'], '作品一覧を開いたときのメッシュの作品の読み取り（C-2b）と、一覧の読み取りだけ');
     const text = await page.locator('#assets').innerText();
     assert.match(text, /生成したメッシュ/);
     assert.match(text, /猫の置物/);
@@ -76,7 +76,7 @@ test('1. 入口は作品一覧の末尾に 1 行。一覧が出て、行から�
 
     assert.equal(await page.locator('#assets').evaluate((el) => el.open), false);
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
-    const after = genRequests.slice(1).map((r) => `${r.method} ${r.pathname.replace(id, ':id')}${r.search}`);
+    const after = genRequests.slice(2).map((r) => `${r.method} ${r.pathname.replace(id, ':id')}${r.search}`);
     assert.deepEqual(after, ['GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], '書き込み（POST・PUT）は 1 つも送らない（大きさ未指定の形は確定の対象ではない）');
     assert.ok(after.every((r) => !r.startsWith('PUT') && !r.includes('model.')), '操作の PUT・書き出しはしない');
     assert.deepEqual(problems, []);

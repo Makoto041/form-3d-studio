@@ -394,6 +394,10 @@
   <h2 class="display" id="collection-title" tabindex="-1">作品一覧</h2>
   <p class="subtitle" id="collection-count"></p>
   <div class="work-list" id="work-list"></div>
+  <!-- メッシュの作品（サーバー版だけ。0 件なら節ごと隠す。番号は付けない） -->
+  <p class="label" id="mesh-works-label" hidden>Mesh</p>
+  <p class="notice asset-status" id="mesh-works-status" role="alert" hidden></p>
+  <div class="work-list mesh-works" id="mesh-work-list" aria-labelledby="mesh-works-label" hidden></div>
   <!-- サンプル作品: 設計データから毎回作る。開いて保存するまではコレクションに入らない。 -->
   <p class="label" id="samples-label">Samples</p>
   <div class="work-list samples" id="sample-list" aria-labelledby="samples-label"></div>

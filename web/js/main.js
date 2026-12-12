@@ -32,6 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
+import { TEXT as MESH_WORKS_TEXT, readMeshWork, readMeshWorkList, renderMeshWorkRows } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1710,6 +1711,10 @@ async function openCollection() {
   $('open-assets').hidden = !assetListOffered();
   $('work-list').replaceChildren(h('p', {}, '読み込み中…'));
   if (!dialog.open) dialog.showModal();
+  // メッシュの作品は設計の作品と並行に読み、独立に描く（どちらの失敗も、もう片方を止めない）
+  const mesh = { count: 0, emptyText: null };
+  const meshLoaded = loadMeshWorks().then((count) => { mesh.count = count; syncEmptyText(); });
+  const syncEmptyText = () => { if (mesh.emptyText?.isConnected && mesh.count > 0) mesh.emptyText.textContent = '設計した作品はまだありません。'; };
   try {
     const { works } = await api.listWorks();
     reachable();
@@ -1726,7 +1731,7 @@ async function openCollection() {
       : '';
     if (!works.length) {
       $('work-list').replaceChildren(draft, h('div', { class: 'empty-state' },
-        h('p', {}, '保存した作品はまだありません。'),
+        (mesh.emptyText = h('p', {}, '保存した作品はまだありません。')),
         h('p', { class: 'fine' }, '形をつくって「保存・書き出し」から保存すると、ここに並びます。'),
         h('button', { type: 'button', class: 'primary', id: 'empty-create', onclick: () => { dialog.close(); $('prompt').focus(); } }, '作品をつくる')));
     } else {
@@ -1746,6 +1751,7 @@ async function openCollection() {
           h('button', { type: 'button', class: 'icon-button more', 'aria-label': `${work.name} の操作`, 'aria-haspopup': 'dialog', onclick: () => openWorkActions(work, number) }, icon('more')));
       }));
     }
+    syncEmptyText();
   } catch (error) {
     const offline = error instanceof ApiError && error.code === 'offline';
     if (offline) state.online = false;
@@ -1754,7 +1760,55 @@ async function openCollection() {
       h('p', { class: 'fine' }, 'いま編集中の形は、この端末に下書きとして残っています。'),
       h('button', { type: 'button', class: 'link', onclick: openCollection }, 'もう一度読み込む')));
   }
+  await meshLoaded;
   renderHeader();
+}
+
+/** メッシュの作品を使える版か（サーバー版で、読み取りの API がある）。 */
+const meshWorksOffered = () => typeof api.genMeshWorks === 'function' && !isDeviceStorage();
+let meshLoad = 0;
+
+/** 作品一覧の「メッシュ」の節を読んで描く。0 件なら節ごと隠す。失敗は節の中だけに出す。戻り値は描いた行数（読み込みの失敗・古い呼び出しは 0）。 */
+async function loadMeshWorks() {
+  const label = $('mesh-works-label');
+  const list = $('mesh-work-list');
+  const status = $('mesh-works-status');
+  const mine = ++meshLoad;
+  status.hidden = true;
+  const hide = () => { label.hidden = true; list.hidden = true; list.replaceChildren(); };
+  if (!meshWorksOffered()) { hide(); return 0; }
+  try {
+    const parsed = readMeshWorkList(await api.genMeshWorks({ limit: 50 }));
+    if (mine !== meshLoad) return 0;
+    if (!parsed) throw new Error('invalid');
+    if (!parsed.rows.length) { hide(); return 0; }
+    label.textContent = `Mesh · ${parsed.rows.length}${parsed.more ? '+' : ''}`;
+    list.replaceChildren(renderMeshWorkRows(parsed.rows, openMeshWork, status));
+    label.hidden = false;
+    list.hidden = false;
+    return parsed.rows.length;
+  } catch {
+    if (mine !== meshLoad) return 0;
+    label.textContent = 'Mesh';
+    list.replaceChildren(h('div', { class: 'empty-state', role: 'alert' },
+      h('p', {}, MESH_WORKS_TEXT.failed),
+      h('button', { type: 'button', class: 'link', id: 'mesh-works-retry', onclick: loadMeshWorks }, MESH_WORKS_TEXT.retry)));
+    label.hidden = false;
+    list.hidden = false;
+    return 0;
+  }
+}
+
+/** メッシュの作品の行から開く: 作品の GET → 最新の版の資産 → 既存の開き直し → 「大きさ・加工」（再検査・確定は既存の流れ。ここでは何も書かない）。 */
+async function openMeshWork(id) {
+  let work;
+  try { work = readMeshWork(await api.genMeshWork(id), id); } catch (error) { return { ok: false, message: error instanceof ApiError && error.code !== 'http_error' ? error.message : MESH_WORKS_TEXT.openFailed }; }
+  if (!work || !work.head.mock) return { ok: false, message: '作品を開けません。データが想定と違います。' };
+  const result = await gen.openAsset(work.head.assetId, { work: { id: work.id, name: work.name, seq: work.head.seq, versionCount: work.versionCount } });
+  if (!result.ok) return result;
+  if ($('collection').open) $('collection').close();
+  $('gen-ops').click();
+  return result;
 }
 
 async function openWork(id) {
@@ -1870,7 +1924,7 @@ function enterGenResult(shown) {
     drawn: null,
   };
   // ドックの高さは CSS が設計のドックと同じ規則でそろえる（向き・高さが変わっても追従する）
-  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt, shown.preview?.name)), h('span', { class: 'sub-short' }, shown.prompt ? STAGE_SUBTITLE_SHORT : stageSubtitle(shown.prompt, shown.preview?.name)));
+  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt, shown.preview?.name, shown.work)), h('span', { class: 'sub-short' }, shown.prompt ? STAGE_SUBTITLE_SHORT : stageSubtitle(shown.prompt, shown.preview?.name, shown.work)));
   paintGenText();
   $('gen-dock').hidden = false;
   $('app').dataset.gen = 'result';

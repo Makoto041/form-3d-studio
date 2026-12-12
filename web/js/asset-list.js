@@ -15,7 +15,7 @@ export const TEXT = Object.freeze({
   brokenName: '読み込めない項目',
   brokenNote: 'データが壊れているため開けません',
   more: `新しい ${LIST_LIMIT} 件を表示しています。それより古いものはここには出ません。`,
-  mockNote: 'ここに並ぶのは模擬の形です。',
+  mockNote: '生成した模擬の形をすべて並べます。作品に入っているものは、作品一覧の「メッシュ」にも並びます。',
   notShown: '表示できない形式です',
   opening: '開いています…',
 });

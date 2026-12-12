@@ -50,6 +50,8 @@ async function request(method, path, body, timeoutMs = 20000, cancel = null, bin
   return data;
 }
 
+const isUuid = (v) => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
+
 const server = {
   health: () => request('GET', '/api/health', undefined, 6000),
   // AI 呼び出しはサーバー側のタイムアウト × 再試行より長く待つ。
@@ -75,6 +77,16 @@ const server = {
   // token: 画面が確かめた版（asset の GET の version.token）。サーバーは、ファイルの元にした版と違えば 409 でファイルを返さない。
   // 成功の応答の token は、サーバーが実際にファイルを作った版（X-Form-Asset-Token）。
   genModel: (assetId, ext, token, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/model.${ext === 'glb' ? 'glb' : 'stl'}?token=${encodeURIComponent(token)}`, undefined, 60000, cancel, true),
+  // メッシュ作品の読み取り（GET のみ。id・asset は UUID 形式だけを URL へ入れる）。書く操作（保存）はここには置かない。
+  genMeshWorks: ({ limit = 50, asset = null } = {}, cancel) => {
+    const query = [`limit=${Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : 50}`];
+    if (asset !== null) {
+      if (!isUuid(asset)) return Promise.reject(new ApiError('invalid_request', '資産の指定が正しくありません。'));
+      query.push(`asset=${asset}`);
+    }
+    return request('GET', `/api/gen/mesh-works?${query.join('&')}`, undefined, 15000, cancel);
+  },
+  genMeshWork: (id, cancel) => (isUuid(id) ? request('GET', `/api/gen/mesh-works/${id}`, undefined, 15000, cancel) : Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'))),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

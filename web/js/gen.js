@@ -260,7 +260,11 @@ export function validatePreview(raw) {
 }
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
-export function stageSubtitle(prompt, name = '') {
+export function stageSubtitle(prompt, name = '', work = null) {
+  if (!String(prompt ?? '').trim() && work && typeof work.name === 'string' && Number.isInteger(work.seq)) { // 作品から開いた形: 作品名と版を添える
+    const chars = Array.from(work.name.replace(/\s+/g, ' ').trim());
+    return `作品: ${chars.slice(0, 20).join('')}${chars.length > 20 ? '…' : ''} ・ v${work.seq}`;
+  }
   if (!String(prompt ?? '').trim()) { // 一覧から開き直した形: 指示は無い。どの形かを名前で示す（長ければ省略）
     const chars = Array.from(String(name ?? '').replace(/\s+/g, ' ').trim());
     return chars.length ? `生成したメッシュ: ${chars.slice(0, 20).join('')}${chars.length > 20 ? '…' : ''}` : STAGE_SUBTITLE_SHORT;
@@ -553,7 +557,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
    * 一覧から資産を開き直す（結果の表示へ入る。そのあと main.js が「大きさ・加工」を開き、再検査と確定の既存の流れに乗せる）。
    * 書き込みはしない（表示用の GET だけ）。id は UUID の形だけ通す。返すのは { ok } か { ok: false, message }。
    */
-  async function openAsset(assetId) {
+  async function openAsset(assetId, { work = null } = {}) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(assetId)) || typeof api.genPreview !== 'function') return { ok: false, message: '開けません' };
     if (isBusy()) return { ok: false, message: BUSY_AI_TEXT };
     const id = requests.begin();
@@ -564,7 +568,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       const checked = validatePreview(await api.genPreview(assetId, abort.signal));
       if (!requests.isLatest(id)) return { ok: false, message: '' };
       if (!checked.ok || checked.preview.id !== assetId || checked.preview.mock !== true) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
-      shown = { prompt: '', providerId: null, source: null, method: '生成したメッシュ', note: null, preview: checked.preview, job: null, opener: null };
+      shown = { prompt: '', providerId: null, source: null, method: '生成したメッシュ', note: null, preview: checked.preview, job: null, opener: null, work };
       showResult(shown);
       return { ok: true };
     } catch (error) {

@@ -18,7 +18,7 @@ import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
-import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView } from './mesh-works.js';
+import { appendMeshVersion, assertNoOtherMeshWork, listMeshWorks, meshSnapshot, meshVersionView, meshWorkView, readMeshWork, readMeshWorkVersion } from './mesh-works.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -312,6 +312,11 @@ export class GenJobs {
     }
     return { assets, more: rows.length > limit };
   }
+
+  /** メッシュ作品の読み取り（SELECT のみ。組み立て・検査・タスクは呼ばない）。 */
+  listMeshWorks(limit, assetId = null) { return listMeshWorks(this.db, { limit, assetId }); }
+  meshWork(id) { return readMeshWork(this.db, id); }
+  meshWorkVersion(workId, versionId) { return readMeshWorkVersion(this.db, workId, versionId); }
 
   static #buildKey(asset) {
     return `${asset.original.sha256}\n${JSON.stringify(asset.operations)}`;
@@ -628,6 +633,7 @@ export class GenJobs {
     if (confirmed === null || JSON.stringify(confirmed.operations) !== JSON.stringify(asset.operations)) {
       throw new AppError(422, 'not_confirmed', 'いまの形は確定版ではないため、保存できません。先に書き出せることを確かめてください。');
     }
+    if (workId === null) assertNoOtherMeshWork(this.db, id, token); // 1 資産 = 1 作品。重い処理の前に断る
     if (workId !== null) {
       if (!this.db.prepare("SELECT 1 FROM works WHERE id = ? AND content = 'mesh'").get(workId)) throw new AppError(404, 'not_found', '作品が見つかりません。');
       const head = this.db.prepare('SELECT asset_id FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);

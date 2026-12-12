@@ -9,7 +9,10 @@
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
 //   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
 //   POST /api/gen/assets/:id/confirm     確定版にする（本文 { token }。token は GET の応答の version.token。確かめた版と違えば 409）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
-//   POST /api/gen/assets/:id/save        確定版を作品の版として保存する（本文 { token, workId: null|uuid, baseSeq? }。新規 201・同じ内容の再送 200。確定版でなければ 422 not_confirmed、関門で拒否なら 422 not_exportable、token・baseSeq が古ければ 409）。画面はまだ無い
+//   POST /api/gen/assets/:id/save        確定版を作品の版として保存する（本文 { token, workId: null|uuid, baseSeq? }。新規 201・同じ内容の再送 200。確定版でなければ 422 not_confirmed、関門で拒否なら 422 not_exportable、token・baseSeq が古ければ 409）。1 資産 = 1 作品（その資産の作品が別の token で既にあれば、workId: null は 409 work_exists）
+//   GET  /api/gen/mesh-works?limit=N[&asset=<uuid>]  メッシュ作品の一覧（{ works, more }。limit は assets と同じ。asset は 0〜1 個の uuid）。読むだけ。asset（資産の文書）・shape は含めない。読めない行は { id, broken: true }
+//   GET  /api/gen/mesh-works/:id         メッシュ作品 1 件（版は seq の降順で最大 100 件の要約。読めない版は { id, seq, broken: true }）。設計の作品の id は 404
+//   GET  /api/gen/mesh-works/:id/versions/:vid  版 1 件（asset を含む。save の応答の version と同じ形）。別の作品の版は 404、読めなければ 500 version_broken
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
 //   GET  /api/gen/assets/:id/model.stl|glb[?token=<version.token>]  書き出し（検査で止めるべきものは 422）。token（任意・画面は必ず付ける）がファイルの元にした版と違えば 409。応答ヘッダー X-Form-Asset-Token に実際に使った版。DB は書かない（確定版も書かない）
@@ -43,6 +46,14 @@ function readLimit(searchParams) {
   if (values.length === 0) return 50;
   if (values.length !== 1 || !/^[0-9]{1,3}$/.test(values[0]) || Number(values[0]) < 1 || Number(values[0]) > 100) throw new AppError(400, 'invalid_request', 'limit は 1〜100 の整数です。');
   return Number(values[0]);
+}
+
+/** GET /mesh-works の asset。0 個なら null、1 個の uuid 形式だけ（重複・形式違いは 400）。 */
+function readAssetFilter(searchParams) {
+  const values = searchParams ? searchParams.getAll('asset') : [];
+  if (values.length === 0) return null;
+  if (values.length !== 1 || !/^[0-9a-f-]{36}$/.test(values[0])) throw new AppError(400, 'invalid_request', 'asset は資産の id（1 つ）です。');
+  return values[0];
 }
 
 /** model.stl|glb の token（期待する版。応答の version.token）。無ければ null（互換）。複数・形式違いは 400。 */
@@ -100,6 +111,17 @@ export function createGenApi({ jobs }) {
       return { status: 200, json: { job } };
     }
     if (pathname === '/api/gen/assets' && method === 'GET') return { status: 200, json: jobs.listAssets(readLimit(searchParams)) };
+    if (pathname === '/api/gen/mesh-works' && method === 'GET') return { status: 200, json: jobs.listMeshWorks(readLimit(searchParams), readAssetFilter(searchParams)) };
+    if ((m = new RegExp(`^/api/gen/mesh-works/${ID}$`).exec(pathname)) && method === 'GET') {
+      const work = jobs.meshWork(m[1]);
+      if (!work) throw new AppError(404, 'not_found', '作品が見つかりません。');
+      return { status: 200, json: { work } };
+    }
+    if ((m = new RegExp(`^/api/gen/mesh-works/${ID}/versions/${ID}$`).exec(pathname)) && method === 'GET') {
+      const version = jobs.meshWorkVersion(m[1], m[2]);
+      if (!version) throw new AppError(404, 'not_found', '版が見つかりません。');
+      return { status: 200, json: { version } };
+    }
     if ((m = new RegExp(`^/api/gen/assets/${ID}$`).exec(pathname)) && method === 'GET') return { status: 200, json: { asset: await jobs.view(m[1], { recheck: readRecheck(searchParams) }) } };
     if ((m = new RegExp(`^/api/gen/assets/${ID}/operations$`).exec(pathname)) && method === 'PUT') {
       const body = await readJson(MAX_BODY);

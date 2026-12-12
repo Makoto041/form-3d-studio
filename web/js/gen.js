@@ -213,7 +213,9 @@ export function readJob(raw) {
   const components = Number.isInteger(report?.metrics?.components) ? report.metrics.components : null;
   // 加工の画面（mesh-ops.js）が「別の画面で変更されたか」を見るための基準。足りなければ null（比べない）。
   const updatedAt = isObject(raw.asset) && isText(raw.asset.updatedAt) && raw.asset.updatedAt.length <= 40 ? raw.asset.updatedAt : null;
-  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components, updatedAt };
+  // 版の識別子（応答の version.token）。書き出しの直前に、表示済みの版と読み直した版を比べる基準。足りなければ null（比べない）。
+  const token = isObject(raw.asset) && isObject(raw.asset.version) && typeof raw.asset.version.token === 'string' && /^[0-9a-f]{64}$/.test(raw.asset.version.token) ? raw.asset.version.token : null;
+  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components, updatedAt, token };
 }
 
 /** 表示専用のメッシュの上限（server/gen/api.js の PREVIEW_MAX_* と同じ。応答側が守るが、画面側でも確かめる）。 */

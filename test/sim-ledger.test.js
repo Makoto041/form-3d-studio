@@ -256,9 +256,14 @@ test('無効な設定は fail closed: 負・NaN・上限超え・非整数は起
   }
   assert.throws(() => ledger.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.1, providerCapUsd: NaN }), (e) => e.code === 'ledger_invalid');
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, 0);
-  // 上限の値が実行中に壊れても（予約時）、通さない
-  ledger.ai = { monthlyBudgetUsd: NaN, dailyRequestLimit: 5 };
-  assert.throws(() => ledger.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.1 }), (e) => e.code === 'ledger_invalid');
+  // 上限の値は作ったときに凍結される: 後から書き換えて（壊して・広げて）通すことはできない。表・種類も外から書き換えられない。
+  assert.throws(() => { ledger.ai = { monthlyBudgetUsd: NaN, dailyRequestLimit: 5 }; }, TypeError);
+  assert.ok(Object.isFrozen(ledger.ai));
+  assert.throws(() => { ledger.ai.monthlyBudgetUsd = 1e9; }, TypeError);
+  assert.equal(ledger.status().monthlyBudgetUsd, 1);
+  assert.throws(() => { ledger.table = 'usage'; }, TypeError);
+  assert.throws(() => { ledger.simulated = false; }, TypeError);
+  assert.deepEqual([ledger.table, ledger.simulated], ['sim_usage', true]);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, 0);
   db.close();
 });
@@ -270,7 +275,7 @@ test('読めない行（旧形式・壊れた行）が模擬の帳簿にあれ�
       app.db.prepare("INSERT INTO sim_usage (at, provider, model, input_tokens, output_tokens, cost_usd, status) VALUES (?, 'mock-ultra', 'm', 0, 0, ?, 'ok')").run(at, cost);
       assert.throws(() => app.simBudget.status(), (e) => e.code === 'ledger_invalid', at);
       const r = await app.call('POST', '/api/gen/jobs', body(1));
-      assert.ok(r.status >= 400, String(r.status));
+      assert.deepEqual([r.status, r.data.error.code], [402, 'over_budget'], at);
       assert.equal(rows(app, 'sim_usage').length, 1, '新しい予約は書かれない');
       assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 0);
     } finally { await app.close(); }
@@ -319,4 +324,62 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
     newer.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('壊れた模擬の帳簿でも、無料の方式（providers・plan・mock-creative のジョブ）は 500 にならず動く。模擬の有料方式だけが止まる', async () => {
+  const app = await startTestApp({ env: SIM });
+  try {
+    app.db.prepare("INSERT INTO sim_usage (at, provider, model, input_tokens, output_tokens, cost_usd, status) VALUES ('not-a-date', 'mock-ultra', 'm', 0, 0, 0.1, 'ok')").run();
+    assert.throws(() => app.simBudget.status(), (e) => e.code === 'ledger_invalid');
+    const list = await app.call('GET', '/api/gen/providers');
+    assert.equal(list.status, 200);
+    assert.deepEqual([list.data.budget.simulatedRemainingUsd, list.data.budget.simulatedRequestsToday, list.data.budget.simulatedDailyLimit, list.data.budget.providerRemainingUsd['mock-ultra']], [null, null, null, 0]);
+    assert.equal(list.data.budget.remainingUsd, 20);
+    const plan = await app.call('POST', '/api/gen/plan', { prompt: '猫の置物を細部まで' });
+    assert.equal(plan.status, 200);
+    assert.equal(plan.data.route.decision.providerId, 'mock-creative');
+    assert.equal(plan.data.route.offers.find((o) => o.providerId === 'mock-ultra').blocked.code, 'over_budget');
+    const free = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) });
+    assert.deepEqual([free.status, free.data.job.status, free.data.budget.simulatedRemainingUsd], [201, 'succeeded', null]);
+    // 模擬の有料方式は止まり、予約も呼び出しも無い。予約の側（reserve）は今までどおり例外で止まる
+    const paid = await app.call('POST', '/api/gen/jobs', body(2));
+    assert.deepEqual([paid.status, paid.data.error.code], [402, 'over_budget']);
+    assert.throws(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.4 }), (e) => e.code === 'ledger_invalid');
+    assert.equal(rows(app, 'sim_usage').length, 1);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 1, '無料のジョブだけ');
+  } finally { await app.close(); }
+});
+
+test('mock は外部へ送らない方式だけ: mock && sendsDataOut は宣言で拒否され、帳簿の選択も sendsDataOut === false を要る', async () => {
+  const base = { tier: 'ultra', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.4, available: true };
+  assert.throws(() => defineProvider({ ...base, id: 'liar-mock', mock: true, sendsDataOut: true }), /mock の方式は外部へ送信できません/);
+  assert.doesNotThrow(() => defineProvider({ ...base, id: 'ok-mock', mock: true, sendsDataOut: false }));
+  assert.doesNotThrow(() => defineProvider({ ...base, id: 'ok-real', mock: false, sendsDataOut: true }));
+  const app = await startTestApp({ env: SIM });
+  try {
+    const ledgerOf = (d) => app.jobs.ledger(d);
+    assert.equal(ledgerOf({ mock: true, paid: true, sendsDataOut: false }), app.simBudget);
+    // 検証をすり抜けた記述（直接作った・自己申告）は、模擬の帳簿へ回さない（実の帳簿＝実の上限・停止の判定に回る）
+    assert.equal(ledgerOf({ mock: true, paid: true, sendsDataOut: true }), app.budget);
+    assert.equal(ledgerOf({ mock: true, paid: true }), app.budget);
+    assert.equal(ledgerOf({ mock: 'true', paid: true, sendsDataOut: false }), app.budget);
+    assert.equal(ledgerOf({ mock: false, paid: true, sendsDataOut: false }), app.budget);
+  } finally { await app.close(); }
+  // 判定側も === true（truthy な自己申告で模擬の残りを使わない）
+  const truthy = { ...defineProvider({ ...base, id: 'real-y', mock: false, sendsDataOut: true }), mock: 'yes' };
+  assert.equal(paidBlocker(truthy, { budget: { remainingUsd: 0, simulatedRemainingUsd: 100 } }).code, 'over_budget');
+});
+
+test('方式ごとの上限（providerCapUsd）は模擬の帳簿にも効く: 上限を小さくすると 2 回目が止まる（月の予算には余裕がある）', async () => {
+  const app = await startTestApp({ env: { ...SIM, FORM_GEN_PROVIDER_MONTHLY_CAP_USD: '0.5', FORM_GEN_SIM_MONTHLY_BUDGET_USD: '10' } });
+  try {
+    assert.equal((await app.call('POST', '/api/gen/jobs', body(1))).status, 201);
+    const second = await app.call('POST', '/api/gen/jobs', body(2));
+    assert.deepEqual([second.status, second.data.error.code], [402, 'over_provider_cap']);
+    assert.equal(rows(app, 'sim_usage').length, 1);
+    assert.equal(app.simBudget.status().remainingUsd, 9.6);
+    // 帳簿の層でも同じ（予約は provider_cap_exceeded で拒まれ、行を残さない）
+    assert.throws(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.4, providerCapUsd: 0.5 }), (e) => e.code === 'provider_cap_exceeded');
+    assert.equal(rows(app, 'sim_usage').length, 1);
+  } finally { await app.close(); }
 });

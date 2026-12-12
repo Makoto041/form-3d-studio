@@ -103,9 +103,10 @@ export class GenJobs {
   /**
    * 有料の方式が使う帳簿。模擬の有料方式（mock && paid）は模擬の帳簿、それ以外は実際の予算。
    * 模擬の帳簿が渡されていないのに模擬の有料方式を使おうとしたら、実際の予算へ回さずに止める（fail closed）。
+   * 方式の自己申告 mock だけでは模擬の帳簿へ回さない: 外部へ送信しない（sendsDataOut === false）ことも要る（宣言の検証も mock && sendsDataOut を拒否する）。
    */
   ledger(descriptor) {
-    if (!(descriptor.mock === true && descriptor.paid === true)) return this.budget;
+    if (!(descriptor.mock === true && descriptor.paid === true && descriptor.sendsDataOut === false)) return this.budget;
     if (!this.simBudget) throw new AppError(500, 'ledger_invalid', '模擬の帳簿が設定されていないため、模擬の有料方式は使えません。');
     return this.simBudget;
   }
@@ -115,14 +116,27 @@ export class GenJobs {
     const status = this.budget.status();
     const providerRemainingUsd = {};
     let simulated = null;
+    let hasSimulated = false;
     for (const descriptor of this.descriptors()) {
       if (!descriptor.paid) continue;
       const ledger = this.ledger(descriptor);
-      providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
-      if (ledger !== this.budget) simulated = ledger.status();
+      if (ledger === this.budget) {
+        providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
+        continue;
+      }
+      // 模擬の帳簿が読めない（壊れた行・不正な上限）ときは、例外にせず残りを null にする（paidBlocker が over_budget で止める）。
+      // 例外のままだと、無料の方式（providers・plan・mock-creative のジョブ）まで 500 になる。予約の側（reserve）は今までどおり例外で止まる。
+      hasSimulated = true;
+      try {
+        simulated = ledger.status();
+        providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
+      } catch {
+        simulated = null;
+        providerRemainingUsd[descriptor.id] = 0;
+      }
     }
     const view = { remainingUsd: status.remainingUsd, providerRemainingUsd };
-    if (simulated) Object.assign(view, { simulatedRemainingUsd: simulated.remainingUsd, simulatedRequestsToday: simulated.requestsToday, simulatedDailyLimit: simulated.dailyRequestLimit });
+    if (hasSimulated) Object.assign(view, { simulatedRemainingUsd: simulated?.remainingUsd ?? null, simulatedRequestsToday: simulated?.requestsToday ?? null, simulatedDailyLimit: simulated?.dailyRequestLimit ?? null });
     return view;
   }
 

@@ -407,7 +407,7 @@ test('表示専用の取得（preview）: 大きさ未指定でも形を返し�
     assert.deepEqual(p.counts, { triangles: p.mesh.f.length, vertices: p.mesh.v.length });
     assert.equal(p.color, created.data.asset.asset.color);
     // 大きさ未指定のとき、mm の寸法や内部の値は返さない
-    assert.deepEqual(Object.keys(p).sort(), ['color', 'counts', 'displayOnly', 'exportable', 'id', 'mesh', 'mock', 'name', 'report', 'sized', 'unit']);
+    assert.deepEqual(Object.keys(p).sort(), ['color', 'counts', 'displayOnly', 'exportable', 'id', 'mesh', 'mock', 'name', 'report', 'sized', 'token', 'unit']);
     assert.deepEqual(Object.keys(p.report).sort(), ['blocking', 'level', 'unverified']);
     // 応答の項目名に prompt は無い（name は指示の先頭から作られ、指示の一部を含みうるが、GET /api/gen/assets/:id がすでに返している値で、新しく出る情報ではない）
     const text = JSON.stringify({ ...p, mesh: null });

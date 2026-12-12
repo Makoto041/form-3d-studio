@@ -92,3 +92,24 @@ test('(e) 形式違い・重複の token は 400。関門（422）は token が�
     assert.equal(r.data.error.code, 'not_exportable');
   } finally { await app.close(); }
 });
+
+test('preview の応答の token は、メッシュを組み立てた snapshot の版（asset の GET の version.token と同じ）。資産の変更で変わり、同じ内容に戻れば戻る。GET は書かない', async () => {
+  const app = await startTestApp();
+  try {
+    const id = await made(app, 20);
+    await put(app, id, scale(90));
+    const previewToken = async () => { const r = await app.call('GET', `/api/gen/assets/${id}/preview`); assert.equal(r.status, 200); return r.data.token; };
+    const a = await previewToken();
+    assert.match(a, /^[0-9a-f]{64}$/);
+    assert.equal(a, await tokenOf(app, id));
+    const before = JSON.stringify(rowOf(app, id));
+    await app.call('GET', `/api/gen/assets/${id}/preview`);
+    assert.equal(JSON.stringify(rowOf(app, id)), before, 'GET は永続データを書かない');
+    await put(app, id, scale(95));
+    const b = await previewToken();
+    assert.notEqual(a, b);
+    assert.equal(b, await tokenOf(app, id));
+    await put(app, id, scale(90));
+    assert.equal(await previewToken(), a, 'A に戻れば同じ版');
+  } finally { await app.close(); }
+});

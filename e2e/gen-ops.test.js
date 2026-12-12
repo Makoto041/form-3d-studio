@@ -1396,7 +1396,7 @@ test('29. 422 not_exportable（応答を差し替え）: 応答には blocking �
       reads += 1;
       const response = await route.fetch();
       const body = await response.json();
-      if (reads >= 2) { body.asset.report.exportable = false; body.asset.report.blocking = ['build']; body.asset.version = { state: 'draft', confirmed: body.asset.version.confirmed }; } // 2 回目（422 のあとの GET）だけ、書き出せない形にする
+      if (reads >= 2) { body.asset.report.exportable = false; body.asset.report.blocking = ['build']; body.asset.version = { state: 'draft', confirmed: body.asset.version.confirmed, token: body.asset.version.token }; } // 2 回目（422 のあとの GET）だけ、書き出せない形にする
       await route.fulfill({ response, json: body });
     });
     await page.route('**/model.stl', (route) => route.fulfill(json(422, { error: { code: 'not_exportable', message: 'SERVER-SECRET-TEXT' } })));
@@ -2027,7 +2027,7 @@ test('47. 21-C × 関門: 書き出し（GET）は確定版を書かない。前
     await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
       const response = await route.fetch();
       const body = await response.json();
-      body.asset.version = { state: 'draft', confirmed: null };
+      body.asset.version = { state: 'draft', confirmed: null, token: body.asset.version.token };
       await route.fulfill({ response, json: body });
     });
     await openPanel(page);

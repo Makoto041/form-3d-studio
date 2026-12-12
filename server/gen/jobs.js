@@ -291,11 +291,12 @@ export class GenJobs {
 
   /**
    * 資産の一覧（読むだけ）。SELECT だけで、組み立て・検査・タスク・キャッシュの更新・DB への書き込み・元のメッシュ（mesh_originals）の読み取りはしない。
-   * limit + 1 件を読んで more を決める。読めない行（JSON の破損・検証を通らない）は { id, broken: true }、id が不正な行は出さない。
+   * limit + 1 件を読んで more を決める。読めない行（JSON の破損・検証を通らない）は { id, broken: true }、id が不正な行は SQL で除く（limit を消費しない。JS 側でも形を確かめる）。
    */
   listAssets(limit) {
-    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
+    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets WHERE typeof(id) = \'text\' AND length(id) = 36 ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
     const assets = [];
+    const stamp = (v) => (typeof v === 'string' && v.length <= 40 ? v : null);
     for (const row of rows.slice(0, limit)) {
       if (typeof row.id !== 'string' || !/^[0-9a-f-]{36}$/.test(row.id)) continue;
       let validated = { ok: false };
@@ -304,7 +305,7 @@ export class GenJobs {
       const { asset } = validated;
       assets.push({
         id: row.id, name: asset.name, color: asset.color, material: asset.material, mock: asset.source.mock, tier: asset.source.tier, provider: asset.source.provider,
-        createdAt: row.created_at, updatedAt: row.updated_at, triangles: asset.original.triangles, sized: hasSizing(asset.operations), hasConfirmed: readConfirmed(row.confirmed_json) !== null,
+        createdAt: stamp(row.created_at), updatedAt: stamp(row.updated_at), triangles: asset.original.triangles, sized: hasSizing(asset.operations), hasConfirmed: readConfirmed(row.confirmed_json) !== null,
       });
     }
     return { assets, more: rows.length > limit };

@@ -139,3 +139,53 @@ test('移行: 索引が無かった DB（user_version 4）を開くと索引が�
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('一覧: キャッシュが空の状態でも、タスクは 0 回・実行される SQL は SELECT だけ（mesh_originals は読まず、行も変わらない）', async () => {
+  const tasks = inlineTasks();
+  const app = await startTestApp({ tasks });
+  try {
+    const id = await made(app, 1);
+    await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(90) });
+    app.jobs.builds.clear();
+    const before = rows(app);
+    const calls = tasks.calls.length;
+    const changes = app.db.prepare('SELECT total_changes() AS n').get().n;
+    const sqls = [];
+    const prepare = app.db.prepare.bind(app.db);
+    app.db.prepare = (sql) => { sqls.push(sql); return prepare(sql); };
+    try { assert.equal((await app.call('GET', '/api/gen/assets')).status, 200); } finally { delete app.db.prepare; }
+    assert.ok(sqls.length > 0);
+    for (const sql of sqls) { assert.match(sql, /^\s*SELECT\b/i); assert.doesNotMatch(sql, /mesh_originals/); }
+    assert.equal(tasks.calls.length, calls);
+    assert.equal(app.db.prepare('SELECT total_changes() AS n').get().n, changes);
+    assert.deepEqual(rows(app), before);
+  } finally { await app.close(); }
+});
+
+test('一覧: 日付の列が文字列でない・40 文字を超えるときは null', async () => {
+  const app = await startTestApp();
+  try {
+    const a = await made(app, 1);
+    const b = await made(app, 2);
+    app.db.prepare("UPDATE mesh_assets SET created_at = x'00', updated_at = ? WHERE id = ?").run('x'.repeat(41), a);
+    const byId = Object.fromEntries((await app.call('GET', '/api/gen/assets')).data.assets.map((r) => [r.id, r]));
+    assert.deepEqual([byId[a].createdAt, byId[a].updatedAt], [null, null]);
+    assert.equal(typeof byId[b].createdAt, 'string');
+  } finally { await app.close(); }
+});
+
+test('一覧: id が不正な行は limit を消費しない（件数と more が食い違わない）。索引を使う', async () => {
+  const app = await startTestApp();
+  try {
+    const ids = [];
+    for (let n = 1; n <= 3; n += 1) { ids.push(await made(app, n)); await wait(); }
+    app.db.exec('PRAGMA foreign_keys = OFF');
+    app.db.prepare("UPDATE mesh_assets SET id = 'short', updated_at = '9999' WHERE id = ?").run(ids[2]); // 最も新しい行の id を不正にする
+    const r = (await app.call('GET', '/api/gen/assets?limit=2')).data;
+    assert.deepEqual([r.assets.map((x) => x.id), r.more], [[ids[1], ids[0]], false]);
+    const one = (await app.call('GET', '/api/gen/assets?limit=1')).data;
+    assert.deepEqual([one.assets.length, one.more], [1, true]);
+    const plan = app.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM mesh_assets WHERE typeof(id) = 'text' AND length(id) = 36 ORDER BY updated_at DESC, id DESC LIMIT 3").all().map((x) => x.detail).join('\n');
+    assert.match(plan, /mesh_assets_updated/);
+  } finally { await app.close(); }
+});

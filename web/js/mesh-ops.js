@@ -607,6 +607,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
+  const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
   const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null;
 
   function begin() {
@@ -759,7 +760,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (!live()) return { stale: true };
     confirmed = view;
     const baseline = baselineOf(captured);
-    const changed = baseline !== null && baseline !== view.updatedAt;
+    const knownToken = captured.token ?? captured.job?.token ?? null; // 同じ時刻で内容が変わった（A → B）場合も、版の識別子で見つける
+    const changed = (baseline !== null && baseline !== view.updatedAt) || (knownToken !== null && knownToken !== view.version.token);
     const own = sent.get(captured) === JSON.stringify(view.operations);
     const conflict = !force && changed && !own;
     const mismatch = captured.preview.sized !== view.sized || verdictDiffers(captured.preview, view);
@@ -772,6 +774,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           captured.previewStale = true;
           captured.sizing = sizingOf(view);
           captured.updatedAt = view.updatedAt;
+          captured.token = view.version.token;
           onShown(captured);
         }
         throw error;
@@ -781,6 +784,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       captured.previewStale = false;
     }
     captured.updatedAt = view.updatedAt;
+    captured.token = view.version.token;
     captured.sizing = sizingOf(view);
     sent.delete(captured);
     onShown(captured);
@@ -950,20 +954,23 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     try {
       const view = await readAsset();
       if (!live()) return;
-      if (view.updatedAt === baselineOf(captured)) {
+      const shownToken = shownTokenOf(captured);
+      if (view.updatedAt === baselineOf(captured) && (shownToken === null || view.version.token === shownToken)) {
         confirmed = view;
       } else {
         const out = await refreshOrConflict(view);
         if (out) return;
       }
       if (!exportOffered(sizingOf(view)) || shownOf().previewStale) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
-      const file = await api.genModel(assetId, ext, signal);
+      const file = await api.genModel(assetId, ext, view.version.token, signal);
       if (!live()) return;
       if (!file || !checkModelFile(file.bytes, ext)) throw new ApiError('invalid_file', 'ファイルの形が想定と違います。');
-      // 受け取る間に別の画面が変更していないか、渡す前に確かめる
+      // サーバーが実際にファイルを作った版が、確かめた版と違えば渡さない（応答に版が無い・形式違いも同じ。確かめられないものは渡さない）
+      if (file.token !== view.version.token) throw new ApiError('invalid_file', 'ファイルの版を確かめられませんでした。');
+      // 受け取る間に別の画面が変更していないか、渡す前に確かめる（版の token で。時刻・操作の一覧も併用）
       const after = await readAsset();
       if (!live()) return;
-      if (after.updatedAt !== view.updatedAt || JSON.stringify(after.operations) !== JSON.stringify(view.operations)) {
+      if (after.version.token !== view.version.token || after.updatedAt !== view.updatedAt || JSON.stringify(after.operations) !== JSON.stringify(view.operations)) {
         if (await refreshOrConflict(after)) return;
         if (!live()) return;
         say(`${CONFLICT_TEXT}${EXPORT_NO_FILE}`, 'warn');
@@ -980,6 +987,24 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!(error instanceof ApiError)) console.error(error);
       const failed = exportFailure(error);
       if (failed.kind === 'gone') { state = 'unavailable'; failure = { text: failed.text, retry: false }; return; }
+      if (error instanceof ApiError && error.code === 'conflict' && error.status === 409) {
+        // サーバーが、確かめた版と違う（ファイルを作らなかった）と答えた。最新を取り込み、渡さずに知らせる
+        let refreshed = true;
+        let latest = null;
+        try {
+          latest = await readAsset();
+          if (!live()) return;
+          await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) });
+        } catch (e) {
+          if (!live() || (e instanceof ApiError && e.code === 'cancelled')) return;
+          if (!(e instanceof ApiError)) console.error(e);
+          refreshed = false;
+        }
+        if (!live()) return;
+        const again = refreshed && latest && exportOffered(sizingOf(latest)) && !shownOf().previewStale;
+        say(`${CONFLICT_TEXT}${refreshed ? '' : PREVIEW_FAILED}${EXPORT_NO_FILE}${again ? EXPORT_AGAIN : ''}`, 'warn');
+        return;
+      }
       if (failed.kind === 'blocked') {
         // 422 の応答には理由（blocking）が入っていない。asset を取り直して、report.blocking から出す
         let reason = null;

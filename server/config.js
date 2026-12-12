@@ -86,6 +86,8 @@ export function loadConfig(env = process.env) {
       ultraMockCostUsd: number(env, 'FORM_GEN_ULTRA_MOCK_COST_USD', 0.4, { min: 0.01, max: 10 }),
       simMonthlyBudgetUsd: number(env, 'FORM_GEN_SIM_MONTHLY_BUDGET_USD', 2, { min: 0, max: 100 }),
       simDailyLimit: number(env, 'FORM_GEN_SIM_DAILY_LIMIT', 10, { min: 0, max: 1000, integer: true }),
+      // 有料の生成の見積もり（承認の根拠）の有効秒数。短すぎると承認の前に切れ、長すぎると古い見積もりで実行できてしまう。
+      quoteTtlSec: number(env, 'FORM_GEN_QUOTE_TTL_SEC', 600, { min: 30, max: 3600, integer: true }),
     },
   };
 }

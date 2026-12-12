@@ -284,19 +284,19 @@ test('既存の作品 API は変わらない: メッシュ作品は一覧に出�
   } finally { await app.close(); }
 });
 
-test('移行: user_version 5 相当の DB を開くと 7 になり、既存の作品は content=design・一覧は同じ。開き直しても何もしない', () => {
+test('移行: user_version 5 相当の DB を開くと 8 になり、既存の作品は content=design・一覧は同じ。開き直しても何もしない', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-migrate-'));
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
+    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
     db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '古い作品', 't', 't')").run();
     db.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
     db.close();
     let listed;
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 7);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 8);
       assert.equal(reopened.prepare("SELECT content FROM works WHERE id = 'w'").get().content, 'design');
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_versions').get().n, 0);
       const list = new WorkStore(reopened).list();
@@ -318,7 +318,7 @@ test('移行: DB の版がコードより新しければ開かない（古いコ
   const file = path.join(dir, 'new.sqlite');
   try {
     const db = openDb(file);
-    db.exec('PRAGMA user_version = 8');
+    db.exec('PRAGMA user_version = 9');
     db.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

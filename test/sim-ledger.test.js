@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { startTestApp } from './helpers.js';
+import { startTestApp, approve, runPaid } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { openDb } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
@@ -20,7 +20,8 @@ import { blobMesh } from '../server/gen/mock.js';
 
 const key = (n) => `sim-key-${String(n).padStart(4, '0')}`;
 const SIM = { FORM_GEN_ULTRA: 'mock' };
-const body = (n, extra = {}) => ({ prompt: '猫の置物', providerId: 'mock-ultra', idempotencyKey: key(n), approval: { providerId: 'mock-ultra', maxUsd: 0.4 }, ...extra });
+const body = (n, extra = {}) => ({ prompt: '猫の置物', providerId: 'mock-ultra', idempotencyKey: key(n), ...extra }); // 見積もりの承認は go が付ける
+const go = (app, n, { overrides, ...opts } = {}) => runPaid(app, { prompt: '猫の置物', providerId: 'mock-ultra', idempotencyKey: key(n), overrides, ...opts });
 const rows = (app, table) => app.db.prepare(`SELECT provider, model, cost_usd, estimated, status FROM ${table} ORDER BY id`).all().map((r) => ({ ...r }));
 const snapshotReal = (app) => JSON.stringify({ usage: app.db.prepare('SELECT * FROM usage ORDER BY id').all().map((r) => ({ ...r })), status: app.budget.status() });
 
@@ -52,7 +53,7 @@ test('既定: mock-ultra は一覧に出ず、選べない（404）。模擬の�
     const list = await app.call('GET', '/api/gen/providers');
     assert.ok(!list.data.providers.some((p) => p.id === 'mock-ultra'));
     assert.deepEqual(list.data.budget, { remainingUsd: 20, providerRemainingUsd: {} }); // 模擬の項目も出ない
-    const run = await app.call('POST', '/api/gen/jobs', body(1));
+    const run = await go(app, 1);
     assert.deepEqual([run.status, run.data.error.code], [404, 'unknown_provider']);
     assert.deepEqual([rows(app, 'usage').length, rows(app, 'sim_usage').length], [0, 0]);
   } finally { await app.close(); }
@@ -65,7 +66,7 @@ test('有効時だけ使える: 一覧に出て（模擬・有料・外部送信
     const p = list.data.providers.find((x) => x.id === 'mock-ultra');
     assert.deepEqual([p.tier, p.paid, p.mock, p.estimatedUsd, p.sendsDataOut, p.available], ['ultra', true, true, 0.4, false, true]);
     const before = snapshotReal(app);
-    const run = await app.call('POST', '/api/gen/jobs', body(1));
+    const run = await go(app, 1);
     assert.equal(run.status, 201);
     assert.deepEqual([run.data.job.status, run.data.job.mock, run.data.job.costUsd, run.data.job.costEstimated], ['succeeded', true, 0.4, true]);
     assert.deepEqual(rows(app, 'sim_usage'), [{ provider: 'mock-ultra', model: 'mock-ultra-v1', cost_usd: 0.4, estimated: 1, status: 'ok' }]);
@@ -78,22 +79,34 @@ test('有効時だけ使える: 一覧に出て（模擬・有料・外部送信
   } finally { await app.close(); }
 });
 
-test('承認が無い・別の方式あて・額が足りない: 予約も呼び出しも無い', async () => {
+test('承認が無い・別の方式あて・見積もりと違う額・古い形: 予約も呼び出しも無い', async () => {
   const app = await startTestApp({ env: SIM });
   try {
-    for (const [approval, status, code] of [[undefined, 403, 'approval_required'], [{ providerId: 'precision', maxUsd: 5 }, 403, 'approval_required'], [{ providerId: 'mock-ultra', maxUsd: 0.3 }, 403, 'over_approved']]) {
+    const a = await approve(app, { providerId: 'mock-ultra' });
+    assert.ok(a.ok);
+    const q = a.approval.quoteId;
+    for (const [approval, status, code] of [
+      [undefined, 403, 'approval_required'],
+      [{ ...a.approval, providerId: 'precision' }, 403, 'approval_required'],
+      [{ ...a.approval, maxUsd: 0.3 }, 403, 'quote_mismatch'],
+      [{ ...a.approval, maxUsd: 5 }, 403, 'quote_mismatch'],
+      [{ providerId: 'mock-ultra', maxUsd: 0.4 }, 400, 'invalid_request'], // 見積もり ID の無い旧い形
+      [{ quoteId: q, providerId: 'mock-ultra', maxUsd: 0.4, always: true }, 400, 'invalid_request'],
+    ]) {
       const r = await app.call('POST', '/api/gen/jobs', body(1, { approval }));
-      assert.deepEqual([r.status, r.data.error.code], [status, code]);
+      assert.deepEqual([r.status, r.data.error.code], [status, code], JSON.stringify(approval));
     }
     assert.equal(rows(app, 'sim_usage').length, 0);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 0);
   } finally { await app.close(); }
 });
 
 test('1 回の額: 模擬の 1 回の費用が模擬の月の残りを超えるなら、その 1 回で止まる', async () => {
   const app = await startTestApp({ env: { ...SIM, FORM_GEN_ULTRA_MOCK_COST_USD: '1', FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.5' } });
   try {
-    const r = await app.call('POST', '/api/gen/jobs', body(1, { approval: { providerId: 'mock-ultra', maxUsd: 1 } }));
+    const r = await go(app, 1); // 見積もりの発行の段階で止まる（模擬の残り $0.5 < 1 回 $1）
     assert.deepEqual([r.status, r.data.error.code], [402, 'over_budget']);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
     assert.equal(rows(app, 'sim_usage').length, 0);
     assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 0);
   } finally { await app.close(); }
@@ -102,8 +115,8 @@ test('1 回の額: 模擬の 1 回の費用が模擬の月の残りを超える�
 test('月の上限: 模擬の月 $0.80・1 回 $0.40 なら 2 回で止まり、3 回目は 402 で何も増えない', async () => {
   const app = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    for (const n of [1, 2]) assert.equal((await app.call('POST', '/api/gen/jobs', body(n))).status, 201);
-    const third = await app.call('POST', '/api/gen/jobs', body(3));
+    for (const n of [1, 2]) assert.equal((await go(app, n)).status, 201);
+    const third = await go(app, 3);
     assert.deepEqual([third.status, third.data.error.code], [402, 'over_budget']);
     assert.equal(rows(app, 'sim_usage').length, 2);
     assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 2);
@@ -117,12 +130,12 @@ test('日の回数: 模擬の日次 2 回なら 3 回目は 429 daily_limit（�
   let at = new Date('2026-12-12T10:00:00Z');
   const app = await startTestApp({ env: { ...SIM, FORM_GEN_ULTRA_MOCK_COST_USD: '0.01', FORM_GEN_SIM_DAILY_LIMIT: '2' }, now: () => at });
   try {
-    for (const n of [1, 2]) assert.equal((await app.call('POST', '/api/gen/jobs', body(n, { approval: { providerId: 'mock-ultra', maxUsd: 0.01 } }))).status, 201);
-    const third = await app.call('POST', '/api/gen/jobs', body(3, { approval: { providerId: 'mock-ultra', maxUsd: 0.01 } }));
+    for (const n of [1, 2]) assert.equal((await go(app, n)).status, 201);
+    const third = await go(app, 3);
     assert.deepEqual([third.status, third.data.error.code], [429, 'daily_limit']);
     assert.equal(rows(app, 'sim_usage').length, 2);
     at = new Date('2026-12-13T00:00:01Z');
-    assert.equal((await app.call('POST', '/api/gen/jobs', body(4, { approval: { providerId: 'mock-ultra', maxUsd: 0.01 } }))).status, 201);
+    assert.equal((await go(app, 4)).status, 201);
   } finally { await app.close(); }
 });
 
@@ -137,7 +150,7 @@ test('同時の予約: 上限を超えて予約されない（Budget の層・HT
   } finally { await app.close(); }
   const http = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    const rs = await Promise.all([1, 2, 3, 4, 5].map((n) => http.call('POST', '/api/gen/jobs', body(n))));
+    const rs = await Promise.all([1, 2, 3, 4, 5].map((n) => go(http, n)));
     assert.ok(rs.filter((r) => r.status === 201).length <= 2);
     assert.ok(rs.every((r) => [201, 429, 402].includes(r.status)));
     assert.ok(http.simBudget.status().spentUsd <= 0.8);
@@ -155,7 +168,7 @@ test('失敗・取消: 課金なしと明示された失敗は予約が戻る。
     const app = await startTestApp({ genProviders: [p] });
     try {
       const before = snapshotReal(app);
-      const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1), approval: { providerId: 'fake-sim', maxUsd: 0.5 } });
+      const r = await runPaid(app, { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1) });
       assert.equal(r.data.job.status, 'failed');
       assert.equal(r.data.job.costUsd, cost);
       assert.equal(app.simBudget.status().remainingUsd, remaining);
@@ -167,7 +180,7 @@ test('失敗・取消: 課金なしと明示された失敗は予約が戻る。
   const slow = fakeSim({ generate: () => new Promise(() => {}) });
   const app = await startTestApp({ env: { FORM_GEN_TIMEOUT_MS: '1000' }, genProviders: [slow] });
   try {
-    const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1), approval: { providerId: 'fake-sim', maxUsd: 0.5 } });
+    const r = await runPaid(app, { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1) });
     assert.deepEqual([r.data.job.error.code, r.data.job.costUsd], ['gen_timeout', 0.5]);
     assert.equal(app.simBudget.status().remainingUsd, 1.5);
   } finally { await app.close(); }
@@ -188,7 +201,8 @@ test('同じ冪等キーの再送: 二重に予約・呼び出し・記録をし
   const p = fakeSim();
   const app = await startTestApp({ genProviders: [p] });
   try {
-    const b = { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1), approval: { providerId: 'fake-sim', maxUsd: 0.5 } };
+    const { approval } = await approve(app, { prompt: '猫', providerId: 'fake-sim' });
+    const b = { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1), approval };
     const first = await app.call('POST', '/api/gen/jobs', b);
     const again = await app.call('POST', '/api/gen/jobs', b);
     assert.deepEqual([first.status, again.status, again.data.replayed, again.data.job.id], [201, 200, true, first.data.job.id]);
@@ -203,12 +217,12 @@ test('帳簿の分離: 実の有料方式は usage にだけ、模擬は sim_usa
   const sim = fakeSim();
   const app = await startTestApp({ genProviders: [real, sim] });
   try {
-    const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-real', idempotencyKey: key(1), approval: { providerId: 'fake-real', maxUsd: 0.5 } });
+    const r = await runPaid(app, { prompt: '猫', providerId: 'fake-real', idempotencyKey: key(1) });
     assert.equal(r.status, 201);
     assert.deepEqual([rows(app, 'usage').map((x) => x.provider), rows(app, 'sim_usage').length], [['fake-real'], 0]);
     assert.equal(app.simBudget.status().spentUsd, 0, '実方式の使用量は模擬の帳簿に入らない');
     const realBefore = snapshotReal(app);
-    const s = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(2), approval: { providerId: 'fake-sim', maxUsd: 0.5 } });
+    const s = await runPaid(app, { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(2) });
     assert.equal(s.status, 201);
     assert.equal(snapshotReal(app), realBefore, '模擬の使用量は実予算の集計に入らない');
     assert.deepEqual(rows(app, 'sim_usage').map((x) => x.provider), ['fake-sim']);
@@ -216,22 +230,23 @@ test('帳簿の分離: 実の有料方式は usage にだけ、模擬は sim_usa
   } finally { await app.close(); }
   // 実予算が尽きても模擬は止まらず、模擬が尽きても実方式は止まらない
   const exhaustedReal = await startTestApp({ env: { ...SIM, FORM_AI_MONTHLY_BUDGET_USD: '0' } });
-  try { assert.equal((await exhaustedReal.call('POST', '/api/gen/jobs', body(1))).status, 201); } finally { await exhaustedReal.close(); }
+  try { assert.equal((await go(exhaustedReal, 1)).status, 201); } finally { await exhaustedReal.close(); }
   const exhaustedSim = await startTestApp({ env: { FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0' }, genProviders: [fakeReal(), fakeSim()] });
   try {
-    const s = await exhaustedSim.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1), approval: { providerId: 'fake-sim', maxUsd: 0.5 } });
+    const s = await runPaid(exhaustedSim, { prompt: '猫', providerId: 'fake-sim', idempotencyKey: key(1) });
     assert.deepEqual([s.status, s.data.error.code], [402, 'over_budget']);
-    const r = await exhaustedSim.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-real', idempotencyKey: key(2), approval: { providerId: 'fake-real', maxUsd: 0.5 } });
+    const r = await runPaid(exhaustedSim, { prompt: '猫', providerId: 'fake-real', idempotencyKey: key(2) });
     assert.equal(r.status, 201);
   } finally { await exhaustedSim.close(); }
 });
 
 test('模擬の帳簿が渡されていなければ、模擬の有料方式は実予算へ回さず止まる（予約も呼び出しも無い）', async () => {
-  const app = await startTestApp();
+  const sim = fakeSim();
+  const app = await startTestApp({ genProviders: [sim] });
   try {
-    const sim = fakeSim();
+    const { approval } = await approve(app, { prompt: '猫', providerId: 'fake-sim' }); // 帳簿のある側で見積もりを取り、帳簿の無い側で承認する
     const jobs = new GenJobs({ db: app.db, budget: app.budget, gen: app.config.gen, printer: app.config.printer, providers: createGenProviders(app.config.gen, [sim]), tasks: app.jobs.tasks });
-    await assert.rejects(jobs.start({ prompt: '猫', image: null, providerId: 'fake-sim', approval: { providerId: 'fake-sim', maxUsd: 0.5 }, idempotencyKey: key(1) }), (e) => e.code === 'ledger_invalid');
+    await assert.rejects(jobs.start({ prompt: '猫', image: null, providerId: 'fake-sim', approval, idempotencyKey: key(1), approver: 'owner' }), (e) => e.code === 'ledger_invalid');
     assert.deepEqual([sim.calls, rows(app, 'usage').length, rows(app, 'sim_usage').length], [0, 0, 0]);
   } finally { await app.close(); }
 });
@@ -274,7 +289,7 @@ test('読めない行（旧形式・壊れた行）が模擬の帳簿にあれ�
     try {
       app.db.prepare("INSERT INTO sim_usage (at, provider, model, input_tokens, output_tokens, cost_usd, status) VALUES (?, 'mock-ultra', 'm', 0, 0, ?, 'ok')").run(at, cost);
       assert.throws(() => app.simBudget.status(), (e) => e.code === 'ledger_invalid', at);
-      const r = await app.call('POST', '/api/gen/jobs', body(1));
+      const r = await go(app, 1);
       assert.deepEqual([r.status, r.data.error.code], [402, 'over_budget'], at);
       assert.equal(rows(app, 'sim_usage').length, 1, '新しい予約は書かれない');
       assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 0);
@@ -309,18 +324,19 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE sim_usage; PRAGMA user_version = 6;');
+    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; PRAGMA user_version = 6;');
     db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'anthropic', 'm', 1, 2, 0.5, 0, 'ok')").run();
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 7);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(re.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, 0);
       assert.deepEqual(re.prepare('SELECT provider, cost_usd FROM usage').all().map((r) => ({ ...r })), [{ provider: 'anthropic', cost_usd: 0.5 }]);
       re.close();
     }
     const newer = openDb(file);
-    newer.exec('PRAGMA user_version = 8');
+    newer.exec('PRAGMA user_version = 9');
     newer.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -342,7 +358,7 @@ test('壊れた模擬の帳簿でも、無料の方式（providers・plan・mock
     const free = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) });
     assert.deepEqual([free.status, free.data.job.status, free.data.budget.simulatedRemainingUsd], [201, 'succeeded', null]);
     // 模擬の有料方式は止まり、予約も呼び出しも無い。予約の側（reserve）は今までどおり例外で止まる
-    const paid = await app.call('POST', '/api/gen/jobs', body(2));
+    const paid = await go(app, 2);
     assert.deepEqual([paid.status, paid.data.error.code], [402, 'over_budget']);
     assert.throws(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.4 }), (e) => e.code === 'ledger_invalid');
     assert.equal(rows(app, 'sim_usage').length, 1);
@@ -373,8 +389,8 @@ test('mock は外部へ送らない方式だけ: mock && sendsDataOut は宣言�
 test('方式ごとの上限（providerCapUsd）は模擬の帳簿にも効く: 上限を小さくすると 2 回目が止まる（月の予算には余裕がある）', async () => {
   const app = await startTestApp({ env: { ...SIM, FORM_GEN_PROVIDER_MONTHLY_CAP_USD: '0.5', FORM_GEN_SIM_MONTHLY_BUDGET_USD: '10' } });
   try {
-    assert.equal((await app.call('POST', '/api/gen/jobs', body(1))).status, 201);
-    const second = await app.call('POST', '/api/gen/jobs', body(2));
+    assert.equal((await go(app, 1)).status, 201);
+    const second = await go(app, 2);
     assert.deepEqual([second.status, second.data.error.code], [402, 'over_provider_cap']);
     assert.equal(rows(app, 'sim_usage').length, 1);
     assert.equal(app.simBudget.status().remainingUsd, 9.6);

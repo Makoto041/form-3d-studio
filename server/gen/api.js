@@ -2,7 +2,10 @@
 //
 //   GET  /api/gen/providers              使える生成方式と、予算の残り
 //   POST /api/gen/plan                   どの方式で作るかの提案（費用なし。外部へは何も送らない）
-//   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須）
+//   POST /api/gen/quotes                 有料の方式の見積もりを発行する（本文 { prompt, providerId, imageSha256?: null|64桁16進 }。201 { quote }。期限つき・一回限り・指示と参考画像の識別・方式・上限額に結び付く。
+//                                        費用は発生せず、外部へも送らない。エラー: 400 invalid_request / 404 unknown_provider / 409 not_paid・provider_unavailable / 403 not_needed / 402 over_budget・over_provider_cap・cost_unknown / 429 daily_limit・too_many_quotes）
+//   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須。承認は { quoteId, providerId, maxUsd }。
+//                                        エラー: 403 approval_required・quote_invalid・quote_expired・quote_mismatch / 409 quote_used / 402 over_budget・over_provider_cap・cost_unknown / 403 over_approved / 429 daily_limit・busy）
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
 //   GET  /api/gen/assets?limit=N         アセットの一覧（{ assets, more }。limit は 1〜100 の整数で既定 50。更新の新しい順）。読むだけ（組み立て・検査・タスク・書き込みをしない）。読めない行は { id, broken: true }
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
@@ -16,7 +19,7 @@
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
 //   GET  /api/gen/assets/:id/model.stl|glb[?token=<version.token>]  書き出し（検査で止めるべきものは 422）。token（任意・画面は必ず付ける）がファイルの元にした版と違えば 409。応答ヘッダー X-Form-Asset-Token に実際に使った版。DB は書かない（確定版も書かない）
-import { assetToken } from './jobs.js';
+import { assetToken, QUOTE_ID } from './jobs.js';
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
@@ -31,6 +34,8 @@ const MAX_BODY = 64 * 1024;
 export const PREVIEW_MAX_TRIANGLES = 150_000;
 export const PREVIEW_MAX_VERTICES = 450_000;
 const MAX_BODY_WITH_IMAGE = 1_800_000;
+/** 承認した主体。個人用で認証を持たないので、固定の 'owner'（見積もりの発行と承認が同じ主体でなければ使えない）。認証を足すときは、ここをその識別子にする。 */
+export const OWNER = 'owner';
 
 /** GET /assets/:id の recheck（利用者の明示的な操作）。無ければ false、`recheck=1` だけなら true、それ以外は 400。 */
 function readRecheck(searchParams) {
@@ -80,6 +85,18 @@ function readApproval(input) {
 }
 
 /**
+ * 生成ジョブの承認は { quoteId, providerId, maxUsd } だけ（サーバーが発行した見積もりへの承認）。見積もり ID の無い旧い形・未知の項目・形式違いは、承認なしとは扱わずに 400 で拒否する。
+ */
+function readJobApproval(input) {
+  if (input === undefined || input === null) return null;
+  const bad = () => new AppError(400, 'invalid_request', 'approval は { quoteId, providerId, maxUsd }（quoteId は見積もりの ID）です。');
+  if (typeof input !== 'object' || Array.isArray(input)) throw bad();
+  onlyKeys(input, ['quoteId', 'providerId', 'maxUsd']);
+  if (typeof input.quoteId !== 'string' || !QUOTE_ID.test(input.quoteId) || typeof input.providerId !== 'string' || typeof input.maxUsd !== 'number' || !Number.isFinite(input.maxUsd) || input.maxUsd <= 0) throw bad();
+  return { quoteId: input.quoteId, providerId: input.providerId, maxUsd: input.maxUsd };
+}
+
+/**
  * @param {{jobs: import('./jobs.js').GenJobs}} deps
  * @returns {(request: {method: string, pathname: string, searchParams?: URLSearchParams, readJson: (limit?: number) => Promise<object>}) => Promise<{status: number, json?: object, data?: Buffer, headers?: object}>}
  */
@@ -97,11 +114,17 @@ export function createGenApi({ jobs }) {
       if (body.preference !== undefined && body.preference !== null && !TIER_IDS.includes(body.preference)) throw new AppError(400, 'invalid_request', `preference は ${TIER_IDS.join(' / ')} のいずれかです。`);
       return { status: 200, json: jobs.plan({ prompt: body.prompt, hasImage: body.hasImage === true, preference: body.preference ?? null, approval: readApproval(body.approval) }) };
     }
+    if (pathname === '/api/gen/quotes' && method === 'POST') {
+      const body = await readJson(MAX_BODY);
+      onlyKeys(body, ['prompt', 'providerId', 'imageSha256']);
+      if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
+      return { status: 201, json: { quote: jobs.quote({ prompt: body.prompt, providerId: body.providerId, imageSha256: body.imageSha256 ?? null, approver: OWNER }) } };
+    }
     if (pathname === '/api/gen/jobs' && method === 'POST') {
       const body = await readJson(MAX_BODY_WITH_IMAGE);
       onlyKeys(body, ['prompt', 'image', 'providerId', 'approval', 'idempotencyKey']);
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
-      const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
+      const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readJobApproval(body.approval), idempotencyKey: body.idempotencyKey, approver: OWNER });
       // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す
       return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true }) : null, budget: jobs.budgetView() } };
     }

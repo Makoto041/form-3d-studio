@@ -5,7 +5,11 @@ import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openDb, WorkStore } from '../server/db.js';
+import { openDb, SCHEMA_VERSION, WorkStore } from '../server/db.js';
+
+// 版 5 相当へ戻す SQL（後の移行が増えたら、その分の取り消しをここへ足す）。版の数は SCHEMA_VERSION から取り、試験に数字を埋め込まない
+const BACK_TO_V5 = 'DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;';
+const NEWER = SCHEMA_VERSION + 1;
 import { AppError } from '../server/errors.js';
 import { assetToken } from '../server/gen/token.js';
 import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, PRINTER_NAME_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
@@ -287,14 +291,14 @@ test('移行: user_version 5 相当の DB を開くと 6 になり、既存の�
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
+    db.exec(BACK_TO_V5);
     db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '古い作品', 't', 't')").run();
     db.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
     db.close();
     let listed;
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(reopened.prepare("SELECT content FROM works WHERE id = 'w'").get().content, 'design');
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_versions').get().n, 0);
       const list = new WorkStore(reopened).list();
@@ -316,7 +320,7 @@ test('移行: DB の版がコードより新しければ開かない（古いコ
   const file = path.join(dir, 'new.sqlite');
   try {
     const db = openDb(file);
-    db.exec('PRAGMA user_version = 7');
+    db.exec(`PRAGMA user_version = ${NEWER}`);
     db.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -330,21 +334,21 @@ test('移行: 新しい版の DB は開かず、中身も版も変えず、接�
   try {
     const db = openDb(file);
     db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '作品', 't', 't')").run();
-    db.exec('PRAGMA user_version = 7');
+    db.exec(`PRAGMA user_version = ${NEWER}`);
     const before = dump(db);
     db.close();
     const bytes = readFileSync(file);
-    assert.throws(() => openDb(file), /DB の版（7）.*新しい/);
+    assert.throws(() => openDb(file), new RegExp(`DB の版（${NEWER}）.*新しい`));
     // 接続が閉じられている: 最後の接続が閉じれば WAL の補助ファイルは消える
     assert.equal(existsSync(`${file}-wal`), false);
     assert.equal(existsSync(`${file}-shm`), false);
     assert.deepEqual(readFileSync(file), bytes);
     const check = new (await import('node:sqlite')).DatabaseSync(file);
-    assert.equal(check.prepare('PRAGMA user_version').get().user_version, 7);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, NEWER);
     assert.equal(JSON.stringify(['works', 'mesh_versions', 'mesh_assets', 'versions'].map((t) => check.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all())), before);
     check.close();
     // 起動経路: openDb の例外はそのまま startServer の失敗になる
-    await assert.rejects(startServer({ FORM_PORT: '0', FORM_DB_FILE: file }, { log: () => {} }), /DB の版（7）/);
+    await assert.rejects(startServer({ FORM_PORT: '0', FORM_DB_FILE: file }, { log: () => {} }), new RegExp(`DB の版（${NEWER}）`));
     assert.deepEqual(readFileSync(file), bytes);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -355,7 +359,7 @@ test('復元: 版 5 相当の DB をコピーしてバックアップ → 移行
   const backup = path.join(dir, 'backup.sqlite');
   try {
     const old = openDb(file);
-    old.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
+    old.exec(BACK_TO_V5);
     old.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '設計作品', 't', 't')").run();
     old.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
     old.close(); // 閉じてから（WAL を本体へ書き戻して）コピーする = サーバー停止中のバックアップ
@@ -364,7 +368,7 @@ test('復元: 版 5 相当の DB をコピーしてバックアップ → 移行
 
     // 現行コードで移行し、メッシュ作品を保存する
     const db = openDb(file);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES (?, 'stl', x'00', 't')").run(SHA);
     putAsset(db, ID, makeAsset());
     const saved = append(db);
@@ -377,7 +381,7 @@ test('復元: 版 5 相当の DB をコピーしてバックアップ → 移行
     copyFileSync(backup, file);
 
     const restored = openDb(file);
-    assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 6); // 移行が再び当たった
+    assert.equal(restored.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION); // 移行が再び当たった
     assert.equal(countOf(restored, "SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'"), 0);
     assert.equal(countOf(restored, 'SELECT COUNT(*) AS n FROM mesh_versions'), 0);
     assert.equal(countOf(restored, 'SELECT COUNT(*) AS n FROM mesh_assets'), 0);

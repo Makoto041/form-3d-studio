@@ -21,7 +21,11 @@ const DESC = {
   creative: '自由な形を作ります。大きさ（mm）は決まっていません。',
 };
 const NEXT_TEXT = 'いまは精密設計で作れます。寸法や形を言葉で指定してください（例: 直径120mmの鉢）。';
-const usd = (value) => `$${value.toFixed(2)}`;
+// 金額の表示。利用者が負担する側（上限・見積もり・費用）は 1 セント単位で切り上げ、残りは切り捨てる（多く見せない）。
+// 1e-6 ドル単位に丸めてから切り上げ・切り捨てるので、浮動小数の誤差（0.4 が 0.41 になる等）は出ない。
+const cents = (value) => Math.round(value * 1e6) / 1e4;
+export const usdUp = (value) => `$${(Math.ceil(cents(value)) / 100).toFixed(2)}`;
+export const usdDown = (value) => `$${(Math.floor(cents(value)) / 100).toFixed(2)}`;
 
 // ---------------------------------------------------------------- 純粋な関数
 
@@ -88,6 +92,8 @@ export function planView(plan) {
   // 費用の行は値から作る（固定の文言にしない）。形を返す方式（mesh）で、費用がかからず、外部へ送らないときだけ。
   // 精密設計の実体（/api/generate）は、実 API を有効にすると費用がかかり外部へ送るため、出さない。
   const cost = decision.output === 'mesh' && decision.paid === false && provider?.sendsDataOut === false ? '費用はかかりません。外部へは送りません。' : null;
+  const asks = quoteOffers(plan);
+  const askable = new Set(asks.map((a) => a.providerId));
   return {
     state,
     method: decision.label,
@@ -99,13 +105,14 @@ export function planView(plan) {
     offers: route.offers.map((offer) => ({
       label: offer.label,
       sendsDataOut: offer.sendsDataOut,
-      estimate: typeof offer.estimatedUsd === 'number' ? `見積もり ${usd(offer.estimatedUsd)}` : '見積もり不明',
+      estimate: typeof offer.estimatedUsd === 'number' ? `見積もり ${usdUp(offer.estimatedUsd)}` : '見積もり不明',
       note: offer.blocked ? `利用不可: ${offer.blocked.message}` : '毎回の承認が必要なため、この画面からは使えません。',
     })),
-    asks: quoteOffers(plan),
+    asks,
     methods: plan.providers.map((p) => ({
       label: p.label,
-      status: p.paid ? '有料・この画面からは使えません' : !p.available ? `利用不可: ${p.unavailableReason ?? '設定されていません。'}` : p.mock ? '使える・模擬' : '使える',
+      ask: askable.has(p.id),
+      status: askable.has(p.id) ? '有料（模擬）・費用を確かめてから使えます' : p.paid ? '有料・この画面からは使えません' : !p.available ? `利用不可: ${p.unavailableReason ?? '設定されていません。'}` : p.mock ? '使える・模擬' : '使える',
     })),
     foot: plan.intentBy === 'mock-rules' ? '方式の判定は、決まった規則による模擬です（AI は使っていません）。' : null,
     // 模擬（降格して模擬に決まった場合を含む）と、降格して精密設計に倒れた場合は、次にできることを 1 行で示す。
@@ -164,11 +171,12 @@ const UNAVAILABLE = new Set(['provider_unavailable', 'approval_required', 'not_f
  * @param {{fromJob?: boolean, paid?: boolean}} [origin] fromJob: 失敗した job（job.status === 'failed'）の code。同じキーでは前回の失敗が返るので、知らない code は新しいキー。
  *   paid: 費用の承認を伴う要求。知らない code を「同じキーで再試行」に倒さない（課金の経路を繰り返さない）
  * @returns {'same' | 'new' | 'none' | 'unavailable' | 'requote' | 'stop' | 'wait' | 'precision'} 知らない code は、HTTP エラー由来なら 'same'（同じキーなら、サーバーに届いていても結果をそのまま返すだけで、二重には作らない）、失敗した job 由来なら 'new'。
- *   paid のときは、HTTP エラー由来なら 'none'、job 由来なら 'new'
+ *   paid のときは、HTTP エラー由来なら 'none'、job 由来なら 'new'。
+ *   paid && fromJob は SAME_KEY の code（timeout・busy・running など）でも 'new'（同じ承認では受け取れない。HTTP 由来の SAME_KEY は従来どおり 'same'）
  */
 export function retryKind(code, { fromJob = false, paid = false } = {}) {
   if (typeof code === 'string') {
-    if (SAME_KEY.has(code)) return 'same';
+    if (SAME_KEY.has(code)) return paid && fromJob ? 'new' : 'same'; // 承認つきで job 由来の失敗は、同じ承認では受け取れない（記録された費用を見せて見積もり直す）。HTTP 由来は届いたか不明なので同じ承認で受け取り直す
     if (NEW_KEY.has(code)) return 'new';
     if (NO_RETRY.has(code)) return 'none';
     if (REQUOTE.has(code)) return 'requote';
@@ -221,7 +229,7 @@ export function quoteOffers(plan) {
     if (offer.blocked !== null && offer.blocked !== undefined) return;
     if (typeof offer.estimatedUsd !== 'number' || !Number.isFinite(offer.estimatedUsd) || offer.estimatedUsd <= 0) return;
     const provider = plan.providers.find((p) => p.id === offer.providerId);
-    if (provider?.mock === true && provider.paid === true && provider.available === true && provider.sendsDataOut !== true) asks.push({ index, providerId: offer.providerId, label: offer.label });
+    if (provider?.mock === true && provider.paid === true && provider.available === true && provider.sendsDataOut === false) asks.push({ index, providerId: offer.providerId, label: offer.label });
   });
   return asks;
 }
@@ -246,33 +254,51 @@ export function readQuote(raw, providerId = null) {
   return { id: q.id, providerId: q.providerId, label: q.label, estimatedUsd: q.estimatedUsd, maxUsd: q.maxUsd, simulated: true, sendsDataOut: false, expiresAt: q.expiresAt, ledger: { kind: 'simulated', monthRemainingUsd: l.monthRemainingUsd, providerRemainingUsd: l.providerRemainingUsd, requestsToday: l.requestsToday, dailyLimit: l.dailyLimit } };
 }
 
-/** 期限の言い方（端末の時計での目安。送れるかの最終判断はサーバー）。 */
+/** 期限を過ぎたか（端末の時計での目安。送れるかの最終判断はサーバー）。読めない期限は過ぎたものとして扱う。 */
+export function quoteExpired(expiresAt, now = Date.now()) {
+  return !(Date.parse(expiresAt) > now);
+}
+
+/** 期限の言い方（端末の時計での目安）。 */
 export function expiryText(expiresAt, now = Date.now()) {
+  if (quoteExpired(expiresAt, now)) return '期限切れ';
   const left = Date.parse(expiresAt) - now;
-  if (!Number.isFinite(left) || left <= 0) return '期限切れの可能性があります（見積もり直してください）';
   return left < 60_000 ? 'あと 1 分未満' : `あと約 ${Math.ceil(left / 60_000)} 分`;
 }
 
+export const QUOTE_SIM_LINE = '模擬の金額です。実際には支払いません。';
 export const QUOTE_NOTE = '模擬の実行です。実際の課金・外部送信はありません。費用は模擬の記録として、AI の月間予算とは別に数えます。失敗しても、課金なしと分かる場合を除き最大額を記録します。承認はこの 1 回だけ有効です。';
 export const QUOTE_FREE_HINT = '無料の模擬の形と精密設計は、そのまま使えます。';
+export const STOP_TEXT = '上限に達したため、いまは有料の方式を使えません。';
+export const UNRECEIVED_TEXT = '承認した実行の結果をまだ受け取っていません。';
+export const REQUOTE_LABEL = '見積もり直す';
+export const RECEIVE_LABEL = '結果を受け取り直す';
 
-/** 承認のカードの内容。 */
-export function quoteView(quote, now = Date.now()) {
+/**
+ * 承認のカードの内容。
+ * approved: 承認したあと。残額・回数・期限は承認の時点の値で古くなるので出さず、「承認済み」を示す。
+ * 承認の前は、期限を過ぎたら（端末の時計の目安）主ボタンを承認ではなく「見積もり直す」にする（最終の判定はサーバー）。
+ */
+export function quoteView(quote, now = Date.now(), { approved = false } = {}) {
   const { ledger } = quote;
+  const expired = !approved && quoteExpired(quote.expiresAt, now);
+  const limit = { label: '上限', value: `${usdUp(quote.maxUsd)}（見積もりどおり・固定）` };
   return {
     title: '費用の承認',
     badge: '模擬',
+    sim: QUOTE_SIM_LINE,
     method: quote.label,
-    rows: [
-      { label: '見積もり（最大）', value: usd(quote.estimatedUsd) },
-      { label: '承認する上限', value: `${usd(quote.maxUsd)}（固定）` },
-      { label: '模擬の予算の残り（今月）', value: usd(ledger.monthRemainingUsd) },
-      { label: 'この方式の残り（今月・模擬）', value: usd(ledger.providerRemainingUsd) },
+    approved,
+    expired,
+    rows: approved ? [limit, { label: '状態', value: '承認済み' }] : [
+      limit,
+      { label: '模擬の予算の残り（今月）', value: usdDown(ledger.monthRemainingUsd) },
+      { label: 'この方式の残り（今月・模擬）', value: usdDown(ledger.providerRemainingUsd) },
       { label: '本日の残り回数', value: `あと ${Math.max(0, ledger.dailyLimit - ledger.requestsToday)} 回` },
       { label: '期限', value: expiryText(quote.expiresAt, now) },
     ],
-    note: QUOTE_NOTE,
-    run: `${usd(quote.maxUsd)} までで模擬実行`,
+    note: approved ? null : QUOTE_NOTE, // 承認したあとは出さない（承認の前に読んだ文。受け取り直しのボタンを画面の外へ押し出さない）
+    run: expired ? REQUOTE_LABEL : `${usdUp(quote.maxUsd)} までで模擬実行`,
   };
 }
 
@@ -288,31 +314,45 @@ export function readJobCost(raw) {
   return { usd: job.costUsd, estimated: job.costEstimated === true };
 }
 
-const costText = (cost) => `費用（模擬）: ${usd(cost.usd)}（${cost.estimated ? '見積もり額で記録' : '実費'}）`;
+const costText = (cost) => `費用（模擬）: ${usdUp(cost.usd)}（${cost.estimated ? '見積もり額で記録' : '報告された額で記録'}）`;
+
+/** 結果の画面の 1 行。承認つきの実行の結果（応答に記録額があるとき）だけ。無料の形・一覧から開いた形では null。 */
+export function resultCostLine(job) {
+  return job?.cost ? `模擬の費用 ${usdUp(job.cost.usd)} を記録しました。` : null;
+}
+
+/** 承認した実行の結果を受け取れていない（シートを閉じた・開き直した）。失敗とは言わず、同じ承認で受け取り直せる。 */
+export function unreceivedView() {
+  return { state: 'unreceived', badge: '未受信', solid: false, text: `${UNRECEIVED_TEXT}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, run: { kind: 'approve', label: RECEIVE_LABEL }, stop: false, stopLine: null };
+}
 
 /**
  * 承認つきの要求（見積もりの取得・実行）の失敗の表示。
- * run: 押せる操作（kind 'approve' = 同じ承認・同じ冪等キーでもう一度 / 'quote' = 新しい見積もりだけ取る。どちらも利用者が押したときだけ）。無ければ出さない。
- * 知らない code は、同じキーでの再試行にしない（HTTP 由来は再試行なし、失敗した job 由来は新しく見積もる）。
+ * run: 押せる操作（kind 'approve' = 同じ承認・同じ冪等キーで結果を受け取り直す / 'quote' = 新しい見積もりだけ取る。どちらも利用者が押したときだけ）。無ければ出さない。
+ * stopLine: 停止（上限・回数）のとき、入口の行に出す短い文。
+ * 知らない code は、同じキーでの再試行にしない（HTTP 由来は再試行なし、失敗した job 由来は見積もり直す）。
  */
 export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job' } = {}) {
   const kind = retryKind(code, { fromJob, paid: true });
   const detail = String(message ?? '').trim();
-  const recorded = cost ? `記録された費用（模擬）: ${usd(cost.usd)}。` : '';
+  const recorded = cost ? `記録された費用（模擬）: ${usdUp(cost.usd)}。` : '';
   const quoting = step === 'quote';
-  const failed = (text, run = null) => ({ state: 'failed', badge: '失敗', solid: true, text, run, stop: false });
+  const failed = (text, run = null) => ({ state: 'failed', badge: '失敗', solid: true, text, run, stop: false, stopLine: null });
   if (kind === 'same') {
+    if (quoting) {
+      const text = code === 'offline' ? 'サーバーに接続できないため、費用を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届かず、費用を確かめられませんでした。' : code === 'busy_db' ? 'サーバーが混み合っているため、費用を確かめられませんでした。' : 'いまは費用を確かめられません。';
+      return { ...failed(text, { kind: 'quote', label: REQUOTE_LABEL }), state: 'failed-retry' };
+    }
     const text = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : code === 'busy_db' ? 'サーバーが混み合っています。' : 'まだ処理中です。';
-    return quoting ? { ...failed(`費用を確かめられませんでした。${text}`, { kind: 'quote', label: 'もう一度確かめる' }), state: 'failed-retry' }
-      : { ...failed(`${text}\n同じ承認でもう一度受け取れます（二重には実行・記録されません）。`, { kind: 'approve', label: 'もう一度' }), state: 'failed-retry' };
+    return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry' };
   }
-  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}`.trim(), { kind: 'quote', label: '見積もり直す' });
-  if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `費用または回数の上限のため、有料の方式は止まっています。${detail ? `${detail}\n` : ''}${QUOTE_FREE_HINT}`, run: null, stop: true };
-  if (kind === 'wait') return failed('使っていない見積もりが多すぎます。しばらく時間を置いてから、もう一度確かめてください。');
+  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
+  if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || STOP_TEXT}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${STOP_TEXT}${detail}` };
+  if (kind === 'wait') return failed('使っていない見積もりが多すぎます。しばらく時間を置いてから、見積もり直してください。');
   if (kind === 'precision') return failed('寸法や機能で決まる依頼なので、有料の方式は使いません。精密設計で作れます。入力欄で寸法を指定してください。');
-  if (kind === 'unavailable') return { state: 'unavailable', badge: '利用不可', solid: false, text: `この方式は使えません。${detail}`.trim(), run: null, stop: false };
-  if (kind === 'new') return failed(`${quoting ? '費用を確かめられませんでした。' : '生成に失敗しました。'}${detail}\n${recorded}${quoting ? '' : '同じ承認では再試行できません。'}`.trim(), { kind: 'quote', label: '新しく見積もる' });
-  return failed(`${quoting ? '費用を確かめられませんでした。' : '結果を確かめられませんでした。'}${detail}\n方式の提案からやり直してください。`.trim());
+  if (kind === 'unavailable') return { state: 'unavailable', badge: '利用不可', solid: false, text: `この方式は使えません。${detail}`.trim(), run: null, stop: false, stopLine: null };
+  if (kind === 'new') return failed(`${detail || (quoting ? '費用を確かめられませんでした。' : '生成に失敗しました。')}\n${recorded}${quoting ? '' : '同じ承認では再試行できません。'}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
+  return failed(`${detail || (quoting ? '費用を確かめられませんでした。' : '結果を確かめられませんでした。')}\n方式の提案からやり直してください。`);
 }
 
 /** #gen-run の文字。待機中は経過が 3 秒を過ぎたら「（n 秒）」を足す。 */
@@ -508,7 +548,11 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   let timer = 0;
   // 費用の承認の流れ（模擬の有料方式だけ。保存しない）。phase: 'quoting'（見積もりを取っている）| 'card'（承認の待ち。既定は未承認）| 'running'（承認して実行中）| 'failed'（失敗。failure.run があればその操作だけ出す）
   // key: 承認のボタンを押した時点で作る冪等キー。同じ承認の再送（通信断など）の間だけ引き継ぎ、新しい見積もりを取るときは捨てる。
-  let flow = null; // { prompt, providerId, label, quote, key, phase, failure, source }
+  let flow = null; // { prompt, providerId, label, quote, key, phase, failure, source, approved }（approved: 承認のボタンを押した。以後は承認時の残額・期限を見せない）
+  let stopped = null; // { plan, line }: 上限・回数で停止した。同じ plan のあいだは入口を出さない（plan を取り直せばサーバーの判定に従う）
+  let cardTimer = 0; // 承認のカードの期限の表示を描き直すタイマー（表示だけ。通信はしない）
+  let expiryKey = ''; // いまカードに出している期限の表示（変わったときだけ描き直す）
+  let expiredShown = false; // いまカードの主ボタンが「見積もり直す」か
 
   const elapsed = () => (Date.now() - startedAt) / 1000;
 
@@ -546,22 +590,27 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     $('gen-cost').textContent = shownView?.cost ?? '';
     $('gen-offers').hidden = !shownView?.offers.length;
     // 「費用を確かめる」は、模擬の有料方式の行にだけ（AI の返答待ちの間は出さない）。押したときだけ見積もりを取る。
-    const asks = lastBusy ? [] : shownView?.asks ?? [];
+    // 上限・回数で停止したあと（同じ plan のあいだ）は、入口の代わりに短い文を出す（同じ要求を繰り返させない）。
+    const halted = stopped !== null && stopped.plan === plan;
+    const asks = lastBusy || halted ? [] : shownView?.asks ?? [];
     $('gen-offer-list').replaceChildren(...(shownView?.offers ?? []).map((offer, index) => {
       const ask = asks.find((a) => a.index === index);
+      const stoppedRow = halted && shownView.asks.some((a) => a.index === index);
       return el('li', {},
-        el('p', {}, el('b', {}, offer.label), el('span', { class: 'badge' }, '有料'), offer.sendsDataOut ? el('span', {}, '外部へ送信') : '', el('span', {}, offer.estimate)),
-        el('p', { class: 'fine' }, ask ? '模擬の実行です。見積もりを取るだけでは、何も実行・記録されません。' : offer.note),
+        el('p', {}, el('b', {}, offer.label), el('span', { class: 'badge' }, '有料'), ask || stoppedRow ? el('span', { class: 'badge mock' }, '模擬') : '', offer.sendsDataOut ? el('span', {}, '外部へ送信') : '', el('span', {}, offer.estimate)),
+        el('p', { class: 'fine' }, ask ? '模擬の実行です。見積もりを取るだけでは、何も実行・記録されません。' : stoppedRow ? stopped.line : offer.note),
         ask ? el('button', { class: 'gen-ask', type: 'button', 'data-provider': ask.providerId }, '費用を確かめる') : null);
     }));
     $('gen-methods').hidden = !shownView?.methods.length;
-    $('gen-method-list').replaceChildren(...(shownView?.methods ?? []).map((m) => el('li', {}, el('b', {}, m.label), el('span', {}, m.status))));
+    $('gen-method-list').replaceChildren(...(shownView?.methods ?? []).map((m) => el('li', {}, el('b', {}, m.label), el('span', {}, halted && m.ask ? '有料（模擬）・いまは使えません' : m.status))));
     $('gen-quote').hidden = !card;
     if (card) {
       $('gen-quote-heading').textContent = card.title;
+      $('gen-quote-sim').textContent = card.sim;
       $('gen-quote-method').textContent = card.method;
       $('gen-quote-list').replaceChildren(...card.rows.map((row) => el('li', {}, el('p', {}, el('b', {}, row.label), el('span', {}, row.value)))));
-      $('gen-quote-note').textContent = card.note;
+      $('gen-quote-note').hidden = !card.note;
+      $('gen-quote-note').textContent = card.note ?? '';
     }
     $('gen-detail-box').hidden = !detail;
     $('gen-detail-list').replaceChildren(...(detail ?? []).map((line) => el('li', {}, line)));
@@ -588,6 +637,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (!plan || !view) return;
     lastBusy = isBusy();
     if (flow) { paintFlow(); return; }
+    stopCardTimer();
     const decision = plan.route.decision;
     const runnable = canRun(decision);
     if (phase === 'running') {
@@ -611,10 +661,23 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     }
   }
 
+  /** 見積もり中・停止・見積もりの失敗では、押していたボタンが消える。読み上げの通知へフォーカスを移す（body に落とさない）。 */
+  function focusStatus() {
+    if (root.open && !$('gen-status').hidden) $('gen-status').focus({ preventScroll: true });
+  }
+
+  const cardKey = (card) => `${card.expired}|${card.rows.at(-1).value}`;
+
   /** 費用の承認の流れを描く。承認のカード（card）は見積もりがあるあいだ出し続ける（実行中・失敗のときも、何を承認したかが見える）。 */
-  function paintFlow() {
-    const card = flow.quote ? quoteView(flow.quote) : null;
-    if (flow.phase === 'quoting') { paint({ state: 'quoting', notice: { badge: null, text: '費用を確かめています…（見積もりを取るだけで、実行・記録はしません）' }, action: null }); return; }
+  function paintFlow({ focus = true } = {}) {
+    drawFlow(focus);
+    syncCardTimer();
+  }
+
+  function drawFlow(focus) {
+    const card = flow.quote ? quoteView(flow.quote, Date.now(), { approved: flow.approved === true }) : null;
+    expiredShown = false;
+    if (flow.phase === 'quoting') { paint({ state: 'quoting', notice: { badge: null, text: '費用を確かめています…（見積もりを取るだけで、実行・記録はしません）' }, action: null }); focusStatus(); return; }
     if (flow.phase === 'running') { paint({ state: 'paid-running', card, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
     if (lastBusy && flow.quote && (flow.phase === 'card' || flow.failure?.run?.kind === 'approve')) { // AI の返答を待っている間は、承認を押させない（押せない灰色のボタンは置かず、理由を言う）
       paint({ state: 'busy-ai', card, notice: { badge: null, text: BUSY_AI_TEXT }, action: { kind: 'flow-back', label: 'やめる' } });
@@ -625,8 +688,25 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       paint({ state: f.state, card: f.run?.kind === 'approve' ? card : null, notice: f, run: f.run ? { label: f.run.label } : null, action: { kind: 'flow-back', label: '提案に戻る' } });
       return;
     }
+    expiredShown = card.expired;
+    expiryKey = cardKey(card);
     paint({ state: 'quote', card, run: { label: card.run }, action: { kind: 'flow-back', label: 'やめる' } });
-    $('gen-quote-title').focus({ preventScroll: true });
+    if (focus) $('gen-quote-title').focus({ preventScroll: true });
+  }
+
+  const CARD_TICK_MS = 15_000;
+  function stopCardTimer() {
+    clearInterval(cardTimer);
+    cardTimer = 0;
+  }
+  /** 承認の前のカードを出しているあいだだけ、期限の表示を描き直す（表示の更新だけ。通信はしない）。 */
+  function syncCardTimer() {
+    if (!(root.open && flow?.phase === 'card' && flow.quote && !flow.approved)) { stopCardTimer(); return; }
+    if (cardTimer) return;
+    cardTimer = setInterval(() => {
+      if (!(root.open && flow?.phase === 'card' && flow.quote && !flow.approved)) { stopCardTimer(); return; }
+      if (cardKey(quoteView(flow.quote, Date.now())) !== expiryKey) paintFlow({ focus: false });
+    }, CARD_TICK_MS);
   }
 
   /** 費用の承認の流れを捨てて、提案に戻る（見積もりは捨てる。何も送らない）。 */
@@ -634,16 +714,22 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (flow?.phase === 'quoting' || flow?.phase === 'running') requests.invalidate(); // 進行中の応答は捨てる
     abort?.abort();
     stopTimer();
+    stopCardTimer();
     flow = null;
     show();
   }
 
-  /** 利用者が「費用を確かめる」を押したとき: 見積もりだけを取る（実行しない・自動では進めない）。 */
+  /** 停止（上限・回数）を覚える。同じ plan のあいだは入口を出さない。 */
+  function noteStop(failure) {
+    if (failure.stop) stopped = { plan, line: failure.stopLine };
+  }
+
+  /** 利用者が「費用を確かめる」「見積もり直す」を押したとき: 見積もりだけを取る（実行しない・自動では進めない）。 */
   async function askQuote(providerId, label) {
     if (flow?.phase === 'quoting' || flow?.phase === 'running' || phase === 'running' || !plan || !view || !target || typeof api.genQuote !== 'function' || isBusy()) return;
-    if (!view.asks.some((a) => a.providerId === providerId)) return;
+    if (!view.asks.some((a) => a.providerId === providerId) || (stopped !== null && stopped.plan === plan)) return;
     const { prompt, source } = target;
-    flow = { prompt, providerId, label: label ?? providerId, quote: null, key: null, phase: 'quoting', failure: null, source };
+    flow = { prompt, providerId, label: label ?? providerId, quote: null, key: null, phase: 'quoting', failure: null, source, approved: false };
     const id = requests.begin();
     abort?.abort();
     abort = new AbortController();
@@ -656,7 +742,12 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
-      flow = { ...flow, quote: null, phase: 'failed', failure: paidFailureView(error instanceof ApiError ? error.code : 'unknown', error instanceof ApiError ? error.message : '', { step: 'quote' }) };
+      const failure = paidFailureView(error instanceof ApiError ? error.code : 'unknown', error instanceof ApiError ? error.message : '', { step: 'quote' });
+      noteStop(failure);
+      flow = { ...flow, quote: null, phase: 'failed', failure };
+      paintFlow();
+      focusStatus();
+      return;
     }
     paintFlow();
   }
@@ -667,6 +758,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (!ready || isBusy() || typeof api.genPaidJob !== 'function' || typeof api.genPreview !== 'function') return;
     const current = flow;
     current.phase = 'running'; // await の前に切り替える（押し直しは、ここで止まる）
+    current.approved = true; // 以後、カードに承認時の残額・回数・期限は出さない（古い値を今の値のように見せない）
     if (!current.key) current.key = newKey();
     const id = requests.begin();
     abort?.abort();
@@ -698,14 +790,24 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       const failure = paidFailureView(code, error instanceof ApiError ? error.message : '', { fromJob, cost, step: 'job' });
       // 同じ承認でやり直せる失敗だけ、見積もりと冪等キーを引き継ぐ。それ以外は捨てる（次は新しい見積もり・新しいキー）。
       if (failure.run?.kind !== 'approve') { current.key = null; current.quote = null; }
+      noteStop(failure);
       flow = { ...current, phase: 'failed', failure };
+      paintFlow();
+      if (failure.stop) focusStatus();
+      return;
     }
-    paintFlow();
   }
 
-  /** #gen-run: 費用の承認の流れの中では、承認 / 見積もり直しだけ。 */
+  /** #gen-run: 費用の承認の流れの中では、承認 / 見積もり直し / 結果の受け取り直しだけ。 */
   function flowRun() {
-    if (flow.phase === 'card') { approve(); return; }
+    if (flow.phase === 'card') {
+      if (quoteExpired(flow.quote.expiresAt)) { // 表示が遅れていたとき（描き直しの間隔のあいだ）: 承認は送らず、表示を直す。押したあとの操作は表示と食い違わせない
+        if (expiredShown) askQuote(flow.providerId, flow.label); else paintFlow({ focus: false });
+        return;
+      }
+      approve();
+      return;
+    }
     if (flow.phase !== 'failed' || !flow.failure?.run) return;
     if (flow.failure.run.kind === 'approve') approve(); else askQuote(flow.providerId, flow.label);
   }
@@ -862,6 +964,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (flow && !(flow.phase === 'failed' && flow.failure?.run?.kind === 'approve' && flow.quote && target?.prompt === flow.prompt)) flow = null;
     plan = null;
     view = null;
+    stopped = null;
+    stopCardTimer();
     fromNote = source?.from === 'note';
     if (target) {
       paint({ state: 'loading' });
@@ -875,9 +979,9 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   $('close-gen').addEventListener('click', () => root.close());
   root.addEventListener('close', () => {
-    requests.invalidate(); abort?.abort(); stopTimer(); phase = 'idle';
+    requests.invalidate(); abort?.abort(); stopTimer(); stopCardTimer(); phase = 'idle';
     if (flow?.phase === 'quoting') flow = null; // 見積もりの取得は捨てる（何も記録されていない）
-    else if (flow?.phase === 'running') flow = { ...flow, phase: 'failed', failure: paidFailureView('running', '', { step: 'job' }) }; // 承認済みの実行は、同じ承認・同じキーで受け取り直せるよう残す
+    else if (flow?.phase === 'running') flow = { ...flow, phase: 'failed', failure: unreceivedView() }; // 承認済みの実行は、同じ承認・同じキーで受け取り直せるよう残す（結果は未受信。失敗とは言わない）
   });
   $('gen-run').addEventListener('click', () => { if ($('gen-run').getAttribute('aria-disabled') !== 'true') { if (flow) flowRun(); else run(); } });
   $('gen-offer-list').addEventListener('click', (event) => {

@@ -46,7 +46,8 @@ async function serve(env = {}) {
 }
 
 async function openApp(url, viewport = null) {
-  const context = await browser.newContext(viewport ? { ...iphone, viewport, screen: viewport } : iphone);
+  const base = SHOTS ? { ...iphone, deviceScaleFactor: 2 } : iphone; // 画像を撮るときは 2 倍
+  const context = await browser.newContext(viewport ? { ...base, viewport, screen: viewport } : base);
   const page = await context.newPage();
   const problems = [];
   const reqs = [];
@@ -135,8 +136,12 @@ test('2. 入口: 模擬の有料方式の行に「費用を確かめる」。主
       assert.equal(await ask(page).count(), 1);
       assert.equal(await ask(page).innerText(), '費用を確かめる');
       assert.match(await sheetText(page, '#gen-offer-list li'), /自由造形（有料・模擬）[\s\S]*有料[\s\S]*見積もり \$0\.40[\s\S]*見積もりを取るだけでは、何も実行・記録されません/);
+      assert.equal(await page.locator('#gen-offer-list li .badge.mock').innerText(), '模擬', '入口の行に模擬の札');
       assert.equal(await sheetText(page, '#gen-run'), '模擬の形を表示');
       assert.equal(await page.locator('#gen .primary:visible').count(), 1, '塗りの主操作は 1 つ');
+      await page.locator('#gen-methods summary').tap();
+      assert.match(await sheetText(page, '#gen-method-list'), /自由造形（有料・模擬）\s*有料（模擬）・費用を確かめてから使えます/, '入口のある行に「使えません」と言わない');
+      assert.doesNotMatch(await sheetText(page, '#gen-method-list'), /この画面からは使えません/);
       assert.equal(await ask(page).evaluate((el) => el.classList.contains('primary')), false, '有料の入口は控えめ');
       assert.equal(await page.locator('#gen-alt').isVisible(), false);
       assert.equal(quotesOf(reqs).length + jobsOf(reqs).length, 0, '押すまで見積もりも実行も 0 件');
@@ -159,9 +164,11 @@ test('3. カード: 模擬の札・金額・残額・期限・注意文。既定
       assert.equal(await page.locator('#gen-quote').isVisible(), true);
       assert.match(await sheetText(page, '#gen-quote h3'), /費用の承認\s*模擬/);
       assert.equal(await page.locator('#gen-quote .badge.mock').innerText(), '模擬');
+      assert.equal(await sheetText(page, '#gen-quote-sim'), '模擬の金額です。実際には支払いません。');
+      assert.equal(await page.evaluate(() => document.getElementById('gen-quote-title').nextElementSibling.id), 'gen-quote-sim', '見出しの直下');
       const rows = Object.fromEntries((await page.locator('#gen-quote-list li').evaluateAll((els) => els.map((el) => [el.querySelector('b').textContent, el.querySelector('span').textContent]))));
       assert.deepEqual(rows, {
-        '見積もり（最大）': '$0.40', '承認する上限': '$0.40（固定）', '模擬の予算の残り（今月）': '$2.00', 'この方式の残り（今月・模擬）': '$5.00', '本日の残り回数': 'あと 10 回', '期限': 'あと約 10 分',
+        '上限': '$0.40（見積もりどおり・固定）', '模擬の予算の残り（今月）': '$2.00', 'この方式の残り（今月・模擬）': '$5.00', '本日の残り回数': 'あと 10 回', '期限': 'あと約 10 分',
       });
       assert.match(await sheetText(page, '#gen-quote-note'), /模擬の実行です。実際の課金・外部送信はありません。.*AI の月間予算とは別.*最大額を記録.*この 1 回だけ有効です。/);
       assert.equal(await sheetText(page, '#gen-run'), '$0.40 までで模擬実行');
@@ -203,6 +210,7 @@ test('4. 承認 → 模擬の実行 → 結果。要求は承認つきで 1 件�
       assert.match(body.idempotencyKey, /^g-[0-9a-f]{32}$/);
       await shot(page, '3-result', viewport);
       assert.equal(await page.locator('#gen-badge').innerText(), '模擬');
+      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。', '結果の画面に記録額を 1 行');
       await page.locator('#gen-detail').tap();
       await page.waitForSelector('#gen[data-state=result]');
       const lines = await page.locator('#gen-detail-list li').allInnerTexts();
@@ -269,8 +277,10 @@ test('6. 通信断（要求は届き、応答だけ失う）: 同じ冪等キー
       await toCard(page);
       await approveButton(page).tap();
       await waitState(page, 'failed-retry');
-      assert.match(await sheetText(page, '#gen-status'), /サーバーに接続できないため、結果を確かめられませんでした。\s*同じ承認でもう一度受け取れます/);
-      assert.equal(await sheetText(page, '#gen-run'), 'もう一度');
+      assert.match(await sheetText(page, '#gen-status'), /サーバーに接続できないため、結果を確かめられませんでした。\s*同じ承認で受け取り直せます/);
+      assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
+      assert.match(await sheetText(page, '#gen-quote-list'), /承認済み/);
+      assert.doesNotMatch(await sheetText(page, '#gen-quote-list'), /残り|期限/, '承認したあとは古い残額・期限を出さない');
       assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
       assert.equal(await page.locator('#gen-quote').isVisible(), true, '何を承認したかが見え続ける');
       await page.waitForTimeout(700);
@@ -341,7 +351,9 @@ test('8. 上限・回数で停止（over_budget・over_provider_cap・cost_unkno
       await toCard(page);
       await approveButton(page).tap();
       await waitState(page, 'unavailable-stop');
-      assert.match(await sheetText(page, '#gen-status'), /費用または回数の上限のため、有料の方式は止まっています。[\s\S]*模擬の上限です。[\s\S]*無料の模擬の形と精密設計は、そのまま使えます。/, code);
+      assert.match(await sheetText(page, '#gen-status'), /模擬の上限です。[\s\S]*無料の模擬の形と精密設計は、そのまま使えます。/, code);
+      assert.doesNotMatch(await sheetText(page, '#gen-status'), /費用または回数の上限のため/, `${code}: 具体的な理由を先に。一般論は重ねない`);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status', `${code}: フォーカスは通知へ`);
       assert.equal(await page.locator('#gen-status').getAttribute('role'), 'alert');
       assert.equal(await page.locator('#gen-run').isVisible(), false, `${code}: 再試行を出さない`);
       assert.equal(await page.locator('#gen-quote').isVisible(), false);
@@ -350,9 +362,16 @@ test('8. 上限・回数で停止（over_budget・over_provider_cap・cost_unkno
       assert.equal(jobsOf(reqs).length, 1, `${code}: 自動で再試行しない`);
       if (code === 'over_budget') await shot(page, '5-stop', null);
       if (code === 'daily_limit') { await shot(page, '5-stop', SMALL); await checkSheet(page, '8 stop 320'); }
-      // 無料の模擬は使える
+      // 無料の模擬は使える。停止のあと、提案に戻っても入口は出ず、同じ要求を繰り返させない
       await page.locator('#gen-alt').tap();
       await waitState(page, 'mock');
+      assert.equal(await ask(page).count(), 0, `${code}: 停止のあとは入口を出さない`);
+      assert.match(await sheetText(page, '#gen-offer-list li'), /上限に達したため、いまは有料の方式を使えません。模擬の上限です。/, code);
+      assert.doesNotMatch(await sheetText(page, '#gen-offer-list'), /明日|あした|翌/, 'サーバーが言っていない時期は書かない');
+      assert.equal(quotesOf(reqs).length, 1, `${code}: 見積もりの要求は増えない`);
+      await page.locator('#gen-offers').scrollIntoViewIfNeeded();
+      if (code === 'over_budget') await shot(page, '5-stop-back', null);
+      if (code === 'daily_limit') { await shot(page, '5-stop-back', SMALL); await checkSheet(page, '8 stop-back 320'); }
       assert.equal(await sheetText(page, '#gen-run'), '模擬の形を表示');
       assert.equal(await page.locator('#prompt').getAttribute('placeholder'), placeholder, `${code}: AI の停止にしない`);
       await page.route('**/api/gen/jobs', (route) => route.continue());
@@ -409,12 +428,12 @@ test('9. 実際のサーバーの停止: 模擬の予算が尽きると、見積
 test('10. 見積もりの取得の失敗: 通信断・混雑は取り直せる / 予算・回数は停止 / 時間を置く / 精密設計へ。どれも自動では進まない', async () => {
   const server = await serve(ULTRA);
   const cases = [
-    ['offline', null, 'もう一度確かめる', /費用を確かめられませんでした。サーバーに接続できないため/],
-    ['busy_db', 503, 'もう一度確かめる', /費用を確かめられませんでした。サーバーが混み合っています。/],
+    ['offline', null, '見積もり直す', /サーバーに接続できないため、費用を確かめられませんでした。/],
+    ['busy_db', 503, '見積もり直す', /サーバーが混み合っているため、費用を確かめられませんでした。/],
     ['too_many_quotes', 429, null, /使っていない見積もりが多すぎます。しばらく時間を置いてから/],
     ['not_needed', 403, null, /寸法や機能で決まる依頼なので、有料の方式は使いません。精密設計で作れます。/],
-    ['over_budget', 402, null, /費用または回数の上限のため、有料の方式は止まっています。/],
-    ['daily_limit', 429, null, /費用または回数の上限のため/],
+    ['over_budget', 402, null, /x[\s\S]*無料の模擬の形と精密設計は、そのまま使えます。/],
+    ['daily_limit', 429, null, /x[\s\S]*無料の模擬の形と精密設計は、そのまま使えます。/],
   ];
   for (const [code, status, retry, text] of cases) {
     const { context, page, reqs } = await openApp(server.url);
@@ -424,6 +443,9 @@ test('10. 見積もりの取得の失敗: 通信断・混雑は取り直せる /
       await ask(page).first().tap();
       await page.waitForFunction(() => /^(failed|unavailable)/.test(document.getElementById('gen').dataset.state));
       assert.match(await sheetText(page, '#gen-status'), text, code);
+      assert.doesNotMatch(await sheetText(page, '#gen-status'), /確かめられませんでした。[\s\S]*確かめられませんでした。|費用または回数の上限のため/, `${code}: 同じ意味を重ねない`);
+      assert.notEqual(await page.evaluate(() => document.activeElement.tagName), 'BODY', `${code}: フォーカスを body に落とさない`);
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status', code);
       if (retry) assert.equal(await sheetText(page, '#gen-run'), retry, code); else assert.equal(await page.locator('#gen-run').isVisible(), false, `${code}: 再試行を出さない`);
       assert.equal(await page.locator('#gen-quote').isVisible(), false);
       await page.waitForTimeout(300);
@@ -463,7 +485,7 @@ test('11. 不正な見積もりの応答ではカードを出さない（形・�
       await waitState(page, 'failed');
       assert.equal(await page.locator('#gen-quote').isVisible(), false, `${label}: カードを出さない`);
       assert.equal(await page.locator('#gen-run').isVisible(), false, `${label}: 承認の操作を出さない`);
-      assert.match(await sheetText(page, '#gen-status'), /費用を確かめられませんでした。/, label);
+      assert.match(await sheetText(page, '#gen-status'), /承認のカードを出せません。/, label);
       assert.equal(jobsOf(reqs).length, 0, label);
     } finally { await context.close(); }
   }
@@ -482,9 +504,9 @@ test('11. 不正な見積もりの応答ではカードを出さない（形・�
   } finally { await context.close(); }
 });
 
-test('12. ジョブの失敗（gen_failed・未知の code）: 記録された費用（模擬）を出し、同じ承認での再試行は出さない。「新しく見積もる」で新しい見積もりだけ', async () => {
+test('12. ジョブの失敗（gen_failed・未知の code）: 記録された費用（模擬）を出し、同じ承認での再試行は出さない。「見積もり直す」で新しい見積もりだけ', async () => {
   const server = await serve(ULTRA);
-  for (const code of ['gen_failed', '知らない失敗']) {
+  for (const code of ['gen_failed', '知らない失敗', 'timeout']) {
     const { context, page, reqs } = await openApp(server.url);
     try {
       await page.route('**/api/gen/jobs', (route) => route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ job: { id: 'x', status: 'failed', mock: true, costUsd: 0.4, costEstimated: true, error: { code, message: '生成できませんでした。' } } }) }));
@@ -493,7 +515,7 @@ test('12. ジョブの失敗（gen_failed・未知の code）: 記録された�
       await waitState(page, 'failed');
       const text = await sheetText(page, '#gen-status');
       assert.match(text, /生成できませんでした。[\s\S]*記録された費用（模擬）: \$0\.40。[\s\S]*同じ承認では再試行できません。/, code);
-      assert.equal(await sheetText(page, '#gen-run'), '新しく見積もる', code);
+      assert.equal(await sheetText(page, '#gen-run'), '見積もり直す', code);
       assert.equal(await page.locator('#gen-quote').isVisible(), false);
       await page.waitForTimeout(300);
       assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length], [1, 1]);
@@ -513,7 +535,7 @@ test('13. 知らない code（HTTP）は、同じ冪等キーでの再試行に�
     await approveButton(page).tap();
     await waitState(page, 'failed');
     assert.equal(await page.locator('#gen-run').isVisible(), false);
-    assert.match(await sheetText(page, '#gen-status'), /結果を確かめられませんでした。想定外[\s\S]*方式の提案からやり直してください。/);
+    assert.match(await sheetText(page, '#gen-status'), /想定外\s*方式の提案からやり直してください。/);
     assert.equal(await sheetText(page, '#gen-alt'), '提案に戻る');
     await page.waitForTimeout(300);
     assert.equal(jobsOf(reqs).length, 1);
@@ -560,7 +582,7 @@ test('15. 静的版（サーバーなし）: 生成の入口も見積もりも�
   } finally { await context.close(); }
 });
 
-test('16. 承認済みの実行の途中でシートを閉じても、開き直せば同じ冪等キー・同じ見積もりで受け取り直せる（新しい見積もりにならない）', async () => {
+test('16. 承認済みの実行の途中でシートを閉じても、開き直せば同じ冪等キー・同じ見積もりで受け取り直せる（新しい見積もりにならない）。表示は「未受信」で、失敗とは言わない', async () => {
   const server = await serve(ULTRA);
   const { context, page, reqs } = await openApp(server.url);
   try {
@@ -571,8 +593,8 @@ test('16. 承認済みの実行の途中でシートを閉じても、開き直�
     await page.waitForSelector('#gen[data-state=paid-running]');
     await page.evaluate(() => document.getElementById('close-gen').click());
     await page.waitForFunction(() => !document.getElementById('gen').open);
-    await openPlan(page, 'failed-retry');
-    assert.equal(await sheetText(page, '#gen-run'), 'もう一度');
+    await openPlan(page, 'unreceived');
+    assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
     assert.equal(await page.locator('#gen-quote').isVisible(), true);
     await page.locator('#gen-run').tap();
     await waitResult(page);
@@ -583,5 +605,150 @@ test('16. 承認済みの実行の途中でシートを閉じても、開き直�
     assert.equal(quotesOf(reqs).length, 1);
     const assets = await (await fetch(`${server.url}/api/gen/assets`)).json();
     assert.equal(assets.assets.length, 1);
+  } finally { await context.close(); }
+});
+
+test('16b. 承認して実行中に閉じ、サーバーが完了してから開き直す: 「失敗」「まだ処理中」とは言わず、古い残額・期限も出さない。受け取り直すと結果が出て、実行・記録は 1 回', async () => {
+  for (const viewport of [null, SMALL]) {
+    const server = await serve(ULTRA);
+    const { context, page, reqs, problems } = await openApp(server.url, viewport);
+    try {
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      let hold = true;
+      await page.route('**/api/gen/jobs', async (route) => { if (hold) { hold = false; await route.fetch(); await gate; await route.abort('connectionreset').catch(() => {}); return; } await route.continue(); });
+      await toCard(page);
+      await approveButton(page).tap();
+      await page.waitForSelector('#gen[data-state=paid-running]');
+      assert.doesNotMatch(await sheetText(page, '#gen-quote-list'), /残り|期限/, '実行中も古い値は出さない');
+      assert.match(await sheetText(page, '#gen-quote-list'), /承認済み/);
+      await page.evaluate(() => document.getElementById('close-gen').click());
+      await page.waitForFunction(() => !document.getElementById('gen').open);
+      // サーバーは完了している（記録は 1 件）。画面はまだ結果を受け取っていない
+      await page.waitForFunction(async () => (await (await fetch('/api/gen/assets')).json()).assets.length === 1);
+      await openPlan(page, 'unreceived');
+      const status = await sheetText(page, '#gen-status');
+      assert.match(status, /未受信/);
+      assert.match(status, /承認した実行の結果をまだ受け取っていません。/);
+      assert.match(status, /二重には実行・記録されません/);
+      assert.doesNotMatch(status, /失敗|処理中/);
+      assert.doesNotMatch(await page.locator('#gen-badge').innerText(), /失敗/);
+      assert.doesNotMatch(await sheetText(page, '#gen-quote-list'), /残り|期限|回/, '古い残額・回数・期限の行を出さない');
+      assert.match(await sheetText(page, '#gen-quote-list'), /上限[\s\S]*承認済み/);
+      assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
+      assert.equal(await page.locator('#gen-status').getAttribute('role'), 'status', '失敗ではないので alert にしない');
+      await shot(page, '6-unreceived', viewport);
+      await checkSheet(page, `16b unreceived ${viewport ? '320' : '390'}`);
+      assert.equal(jobsOf(reqs).length, 1, '開き直しただけでは何も送らない');
+      await page.locator('#gen-run').tap();
+      await waitResult(page);
+      release();
+      assert.equal(jobsOf(reqs).length, 2);
+      const jobs = jobsOf(reqs).map((r) => JSON.parse(r.body));
+      assert.equal(jobs[1].idempotencyKey, jobs[0].idempotencyKey);
+      assert.equal(quotesOf(reqs).length, 1);
+      assert.equal((await (await fetch(`${server.url}/api/gen/assets`)).json()).assets.length, 1, '記録は 1 件');
+      assert.equal((await (await fetch(`${server.url}/api/gen/providers`)).json()).budget.simulatedRemainingUsd, 1.6, '模擬の費用は 1 回分だけ');
+      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。');
+      assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+    } finally { await context.close(); }
+  }
+});
+
+test('17. 実行中に閉じたあと、別の指示で開き直したら、その承認の流れは捨てる: 承認のカードも「結果を受け取り直す」も出ず、jobs の要求も増えない', async () => {
+  const server = await serve(ULTRA);
+  const { context, page, reqs } = await openApp(server.url);
+  try {
+    let hold = true;
+    await page.route('**/api/gen/jobs', async (route) => { if (hold) { hold = false; await route.fetch(); await new Promise((r) => setTimeout(r, 1500)); await route.abort('connectionreset').catch(() => {}); return; } await route.continue(); });
+    await toCard(page);
+    await approveButton(page).tap();
+    await page.waitForSelector('#gen[data-state=paid-running]');
+    await page.evaluate(() => document.getElementById('close-gen').click());
+    await page.waitForFunction(() => !document.getElementById('gen').open);
+    await page.fill('#prompt', '犬の置物を作って');
+    await page.locator('#open-menu').tap();
+    await page.locator('#menu-gen').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-quote').isVisible(), false, '承認のカードは出さない');
+    assert.equal(await page.locator('#gen-status').isVisible(), false);
+    assert.equal(await sheetText(page, '#gen-run'), '模擬の形を表示');
+    assert.doesNotMatch(await page.locator('#gen').innerText(), /結果を受け取り直す|未受信/);
+    await page.waitForTimeout(500);
+    assert.equal(jobsOf(reqs).length, 1, '要求は増えない');
+    assert.equal(only(reqs, '/api/gen/plan').length, 2);
+  } finally { await context.close(); }
+});
+
+test('18. 期限: カードを出している間に期限が来ると「期限切れ」になり、主ボタンは「見積もり直す」。押すと新しい見積もりだけ取る（自動では取らない・承認も送らない）', async () => {
+  const server = await serve({ ...ULTRA, FORM_GEN_QUOTE_TTL_SEC: '30' });
+  const { context, page, reqs, problems } = await openApp(server.url);
+  try {
+    await toCard(page);
+    assert.match(await sheetText(page, '#gen-quote-list'), /期限\s*あと 1 分未満/);
+    assert.equal(await sheetText(page, '#gen-run'), '$0.40 までで模擬実行');
+    await page.waitForFunction(() => document.getElementById('gen-run').textContent === '見積もり直す', null, { timeout: 45_000 });
+    assert.match(await sheetText(page, '#gen-quote-list'), /期限\s*期限切れ/);
+    await shot(page, '7-expired', null);
+    await checkSheet(page, '18 expired 390');
+    await page.waitForTimeout(500);
+    assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length], [1, 0], '自動では見積もらない・承認は送らない');
+    await page.locator('#gen-run').tap();
+    await page.waitForFunction(() => document.getElementById('gen-run').textContent === '$0.40 までで模擬実行');
+    assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length], [2, 0], '押したときだけ新しい見積もり。実行はしない');
+    assert.match(await sheetText(page, '#gen-quote-list'), /期限\s*あと 1 分未満/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('18b. 期限の描き直しのタイマーは、承認の前のカードを出している間だけ動く（やめる・閉じる・承認・指示の変更で止まる）。タイマーは通信しない', async () => {
+  const server = await serve(ULTRA);
+  const { context, page, reqs } = await openApp(server.url);
+  try {
+    await page.addInitScript(() => {
+      const live = new Set();
+      const set = window.setInterval.bind(window);
+      const clear = window.clearInterval.bind(window);
+      window.setInterval = (fn, ms, ...rest) => { const id = set(fn, ms, ...rest); if (ms >= 10_000) live.add(id); return id; };
+      window.clearInterval = (id) => { live.delete(id); clear(id); };
+      window.__slowTimers = () => live.size;
+    });
+    await page.reload();
+    await page.waitForFunction(() => window.__form?.state().online === true);
+    const timers = () => page.evaluate(() => window.__slowTimers());
+    assert.equal(await timers(), 0);
+    await toCard(page);
+    assert.equal(await timers(), 1, 'カードの間は 1 つ');
+    await page.locator('#gen-alt').tap(); // やめる
+    await waitState(page, 'mock');
+    assert.equal(await timers(), 0, 'やめるで止まる');
+    await ask(page).first().tap();
+    await waitState(page, 'quote');
+    assert.equal(await timers(), 1);
+    await page.evaluate(() => document.getElementById('close-gen').click());
+    await page.waitForFunction(() => !document.getElementById('gen').open);
+    await page.waitForFunction(() => window.__slowTimers() === 0, null, { timeout: 3000 }); // close イベントは非同期に届く
+    assert.equal(await timers(), 0, '閉じると止まる');
+    await toCard(page);
+    assert.equal(await timers(), 1);
+    await approveButton(page).tap();
+    await waitResult(page);
+    assert.equal(await timers(), 0, '承認したあと・結果の画面では止まっている');
+    assert.equal(only(reqs, '/api/gen/plan').length + quotesOf(reqs).length + jobsOf(reqs).length, 2 + 3 + 1, 'タイマーだけでは通信しない');
+  } finally { await context.close(); }
+});
+
+test('19. 見積もり中のフォーカス: 押したボタンが消えても、フォーカスは body に落ちず通知（#gen-status）へ移る', async () => {
+  const server = await serve(ULTRA);
+  const { context, page } = await openApp(server.url);
+  try {
+    await page.route('**/api/gen/quotes', async (route) => { await new Promise((r) => setTimeout(r, 700)); await route.continue(); });
+    await openPlan(page);
+    await ask(page).first().tap();
+    await waitState(page, 'quoting');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-status');
+    assert.match(await sheetText(page, '#gen-status'), /費用を確かめています/);
+    await waitState(page, 'quote');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-quote-title', 'カードではカードの見出し（既存）');
   } finally { await context.close(); }
 });

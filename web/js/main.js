@@ -33,7 +33,7 @@ import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
 import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, findWorkFor, historyView, loadWorkById, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workNote } from './mesh-works.js';
-import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
+import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, resultCostLine, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
 const PREFS_KEY = 'form-studio-prefs-v1';
@@ -1955,6 +1955,10 @@ function paintGenText() {
   const stale = shown.previewStale === true; // サーバーの状態に合う形を取り直せていない: 古い mm の寸法は、確定した値のようには出さない
   const save = meshOps?.saveStanding() ?? { kind: 'other' }; // 保存の欄の状態（保存できる・保存済み・それ以外）に合う文を出す
   $('stage').setAttribute('aria-label', stageLabel(sizing, { stale, save }));
+  const costLine = resultCostLine(shown.job); // 承認つきの実行の結果のときだけ、記録された模擬の費用を 1 行
+  $('gen-note-cost').hidden = !costLine;
+  $('gen-note-text').hidden = Boolean(costLine); // 記録額があるときは 1 文に（この注記の欄は 2 行まで。方式の説明は副題にもある）
+  $('gen-note-cost').textContent = costLine ?? '';
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
   const parts = dockParts(sizing, { stale, save }) ?? dockStatusParts(shown.preview);
   // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「作品に保存・STL / GLB の書き出しができます」）は、文の切れ目（。と、）では折り返してよい

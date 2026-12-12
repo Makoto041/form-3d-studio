@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
-import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteView, paidJobRequest, readJobCost, paidFailureView, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_FREE_HINT } from '../web/js/gen.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
 
 const PROMPT = '猫の置物を作って';
 const AT = new Date('2026-12-12T10:00:00.000Z');
@@ -36,6 +36,14 @@ test('入口: 模擬の有料方式の行だけに「費用を確かめる」。
   assert.equal(asks({}, { paid: false }), 0);
   assert.equal(asks({ providerId: 'other' }, {}), 0, '一覧に無い方式');
   assert.equal(asks({ providerId: undefined }, {}), 0);
+  assert.equal(asks({}, { sendsDataOut: 'true' }), 0, '型違いの外部送信は閉じる');
+  assert.equal(asks({}, { sendsDataOut: 'false' }), 0, '文字の false も通さない');
+  assert.equal(asks({}, { sendsDataOut: undefined }), 0, '外部送信の申告が無い方式は閉じる');
+  assert.equal(asks({}, { sendsDataOut: true }), 0);
+  // 方式の一覧の文: 入口のある行は「費用を確かめてから使えます」。模擬でない有料の行は従来どおり
+  const mixed = planView(readPlan({ ...plan, providers: [...plan.providers, { ...plan.providers.find((p) => p.id === 'mock-ultra'), id: 'real-paid', label: '実の有料', mock: false }] }));
+  assert.equal(mixed.methods.find((m) => m.label === plan.route.offers[0].label).status, '有料（模擬）・費用を確かめてから使えます');
+  assert.equal(mixed.methods.find((m) => m.label === '実の有料').status, '有料・この画面からは使えません');
   assert.deepEqual(quoteOffers(null), []);
   assert.deepEqual(quoteOffers({ route: {}, providers: [] }), []);
 });
@@ -79,9 +87,9 @@ test('金額と期限の表示: 値から作る。期限は目安（端末の時
   const view = quoteView(q, AT.getTime());
   assert.equal(view.title, '費用の承認');
   assert.equal(view.badge, '模擬');
+  assert.equal(view.sim, QUOTE_SIM_LINE);
   assert.deepEqual(view.rows, [
-    { label: '見積もり（最大）', value: '$0.40' },
-    { label: '承認する上限', value: '$0.40（固定）' },
+    { label: '上限', value: '$0.40（見積もりどおり・固定）' },
     { label: '模擬の予算の残り（今月）', value: '$2.00' },
     { label: 'この方式の残り（今月・模擬）', value: '$5.00' },
     { label: '本日の残り回数', value: 'あと 10 回' },
@@ -93,13 +101,25 @@ test('金額と期限の表示: 値から作る。期限は目安（端末の時
   const t = AT.getTime();
   assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 9 * 60_000), 'あと約 1 分');
   assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 9 * 60_000 + 30_000), 'あと 1 分未満');
-  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 600_000), '期限切れの可能性があります（見積もり直してください）');
-  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 700_000), '期限切れの可能性があります（見積もり直してください）');
-  assert.match(expiryText('壊れた', t), /期限切れの可能性/);
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 600_000), '期限切れ');
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 700_000), '期限切れ');
+  assert.equal(expiryText('壊れた', t), '期限切れ');
+  // 期限を過ぎたら、主ボタンは承認ではなく「見積もり直す」。時刻は引数で渡す
+  assert.deepEqual([view.expired, view.run], [false, '$0.40 までで模擬実行']);
+  assert.equal(quoteExpired(q.expiresAt, t + 599_999), false);
+  assert.equal(quoteExpired(q.expiresAt, t + 600_000), true, '期限ちょうどは切れ（サーバーの判定と同じ）');
+  const late = quoteView(q, t + 600_001);
+  assert.deepEqual([late.expired, late.run, late.rows.at(-1)], [true, '見積もり直す', { label: '期限', value: '期限切れ' }]);
+  // 承認したあと: 残額・回数・期限の行は出さない（古い値を今の値のように見せない）。期限が過ぎても「見積もり直す」にはならない
+  for (const at of [t, t + 700_000]) {
+    const done = quoteView(q, at, { approved: true });
+    assert.deepEqual(done.rows, [{ label: '上限', value: '$0.40（見積もりどおり・固定）' }, { label: '状態', value: '承認済み' }]);
+    assert.deepEqual([done.expired, done.run, done.note], [false, '$0.40 までで模擬実行', null]);
+  }
   const low = readQuote({ quote: { ...raw.quote, ledger: { ...raw.quote.ledger, requestsToday: 10 } } });
-  assert.equal(quoteView(low, t).rows[4].value, 'あと 0 回');
+  assert.equal(quoteView(low, t).rows[3].value, 'あと 0 回');
   const spent = readQuote({ quote: { ...raw.quote, ledger: { ...raw.quote.ledger, requestsToday: 12 } } });
-  assert.equal(quoteView(spent, t).rows[4].value, 'あと 0 回', '負にしない');
+  assert.equal(quoteView(spent, t).rows[3].value, 'あと 0 回', '負にしない');
 });
 
 test('承認の本体: 4 項目だけ。承認は quoteId・providerId・maxUsd の 3 項目で、上限額は見積もりの値のまま（画像・方式の指定は載せない）', async () => {
@@ -124,7 +144,10 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
     const view = paidFailureView(code, '予算を超えます。');
     assert.equal(view.run, null, `${code}: 再試行を出さない`);
     assert.equal(view.stop, true);
-    assert.ok(view.text.includes(QUOTE_FREE_HINT) && view.text.includes('予算を超えます。'), code);
+    assert.equal(view.text, `予算を超えます。\n${QUOTE_FREE_HINT}`, `${code}: 具体的な理由が先、一般論は無料の案内だけ`);
+    assert.equal(view.stopLine, `${STOP_TEXT}予算を超えます。`);
+    assert.equal(paidFailureView(code, '').text, `${STOP_TEXT}\n${QUOTE_FREE_HINT}`, 'サーバーの文が無いときだけ一般の文');
+    assert.equal(/明日|あした|翌/.test(view.stopLine + STOP_TEXT), false, 'サーバーが言っていない時期は書かない');
     assert.match(view.state, /^unavailable/, '読み上げは alert');
     // 無料の経路（既存）でも、停止は再試行を出さない
     assert.equal(runFailureView(code, 'x').retry, null, `${code}: 無料の画面でも再試行なし`);
@@ -138,15 +161,36 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
   for (const code of ['offline', 'timeout', 'busy', 'busy_db', 'running']) {
     assert.equal(retryKind(code), 'same', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), 'g-key12345', `${code}: 同じキー`);
-    assert.deepEqual(paidFailureView(code).run, { kind: 'approve', label: 'もう一度' }, code);
-    assert.deepEqual(paidFailureView(code, '', { step: 'quote' }).run, { kind: 'quote', label: 'もう一度確かめる' }, `${code}: 見積もりの取得は、取り直すだけ`);
+    assert.deepEqual(paidFailureView(code).run, { kind: 'approve', label: '結果を受け取り直す' }, code);
+    assert.deepEqual(paidFailureView(code, '', { step: 'quote' }).run, { kind: 'quote', label: '見積もり直す' }, `${code}: 見積もりの取得は、取り直すだけ`);
+    assert.doesNotMatch(paidFailureView(code, '', { step: 'quote' }).text, /費用を確かめられませんでした。.*確かめられませんでした。/s, `${code}: 同じ意味を二重に言わない`);
   }
   // ジョブの失敗: 記録された費用と、新しく見積もる（同じ承認での再試行は出さない）
   for (const code of ['gen_failed', 'gen_timeout', 'interrupted', 'なにか新しい code']) {
     const view = paidFailureView(code, '作れませんでした。', { fromJob: true, cost: { usd: 0.4, estimated: true } });
-    assert.deepEqual(view.run, { kind: 'quote', label: '新しく見積もる' }, code);
+    assert.deepEqual(view.run, { kind: 'quote', label: '見積もり直す' }, code);
     assert.ok(view.text.includes('記録された費用（模擬）: $0.40。') && view.text.includes('同じ承認では再試行できません。'), code);
+    assert.equal(view.text.startsWith('作れませんでした。\n'), true, 'サーバーの文が主（「生成に失敗しました。」を重ねない）');
   }
+  assert.ok(paidFailureView('gen_failed', '', { fromJob: true }).text.startsWith('生成に失敗しました。'), 'サーバーの文が無いときだけ一般の文');
+  // 承認つきで job 由来の失敗は、SAME_KEY の code でも見積もり直す（同じ承認では受け取れない）。HTTP 由来は従来どおり同じ承認で受け取り直す
+  for (const code of ['timeout', 'busy', 'busy_db', 'running', 'offline']) {
+    assert.equal(retryKind(code, { paid: true, fromJob: true }), 'new', `${code}: job 由来`);
+    assert.equal(keyAfterFailure(code, 'g-key12345', { paid: true, fromJob: true }), null, `${code}: キーを引き継がない`);
+    const view = paidFailureView(code, 'サーバーの文', { fromJob: true, cost: { usd: 0.4, estimated: true } });
+    assert.deepEqual(view.run, { kind: 'quote', label: '見積もり直す' }, code);
+    assert.ok(view.text.includes('記録された費用（模擬）: $0.40。'), code);
+    assert.equal(retryKind(code, { paid: true }), 'same', `${code}: HTTP 由来は同じ承認で受け取り直す`);
+    assert.equal(retryKind(code, { fromJob: true }), 'same', `${code}: 無料の経路は変えない`);
+    assert.equal(retryKind(code), 'same');
+  }
+  assert.equal(retryKind('over_budget', { paid: true, fromJob: true }), 'stop', '停止・承認の失敗は job 由来でも種類を保つ');
+  assert.equal(retryKind('quote_expired', { paid: true, fromJob: true }), 'requote');
+  // 結果を受け取れていない（閉じた・開き直した）: 失敗とは言わない
+  const un = unreceivedView();
+  assert.deepEqual([un.badge, un.state, un.run], ['未受信', 'unreceived', { kind: 'approve', label: '結果を受け取り直す' }]);
+  assert.match(un.text, /^承認した実行の結果をまだ受け取っていません。\n同じ承認で受け取り直せます（二重には実行・記録されません）。$/);
+  assert.doesNotMatch(un.text + un.badge + un.state, /失敗|もう一度/);
   assert.ok(!paidFailureView('gen_failed', '', { fromJob: true }).text.includes('記録された費用'), '費用が分からなければ書かない');
   // 未知の code は、同じキーでの再試行に倒さない
   for (const code of ['なにか', 'http_error', 'internal', undefined, 42]) {
@@ -171,7 +215,17 @@ test('結果の詳細: 模擬の費用の行（記録の仕方つき）。無料
   const preview = { sized: false, exportable: false, report: { blocking: [], unverified: [] }, counts: { triangles: 12 } };
   const base = { method: '自由造形（有料・模擬）', note: null, preview };
   assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.4, estimated: true } } }).includes('費用（模擬）: $0.40（見積もり額で記録）'));
-  assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.25, estimated: false } } }).includes('費用（模擬）: $0.25（実費）'));
+  assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.25, estimated: false } } }).includes('費用（模擬）: $0.25（報告された額で記録）'));
+  assert.equal(resultCostLine({ cost: { usd: 0.4, estimated: true } }), '模擬の費用 $0.40 を記録しました。');
+  assert.equal(resultCostLine({ components: 1 }), null, '承認つきでない形には出さない');
+  assert.equal(resultCostLine(null), null);
   assert.ok(!resultDetail({ ...base, job: { components: 1 } }).some((line) => line.includes('費用')), '無料の形に費用の行は出さない');
   assert.ok(!resultDetail({ ...base, job: null }).some((line) => line.includes('費用')));
+});
+
+test('金額の丸め: 負担する側（上限・見積もり・費用）は 1 セント単位で切り上げ、残りは切り捨て。浮動小数の誤差で 1 セント増えない', () => {
+  const up = [[0.4, '$0.40'], [0.29, '$0.29'], [0.57, '$0.57'], [0.1 + 0.2, '$0.30'], [1.1, '$1.10'], [0.404, '$0.41'], [0.401, '$0.41'], [1.005, '$1.01'], [0.001, '$0.01'], [0, '$0.00'], [2, '$2.00']];
+  for (const [value, text] of up) assert.equal(usdUp(value), text, `切り上げ ${value}`);
+  const down = [[0.4, '$0.40'], [0.29, '$0.29'], [0.57, '$0.57'], [0.399, '$0.39'], [0.409, '$0.40'], [1.005, '$1.00'], [0.1 + 0.2, '$0.30'], [1.6, '$1.60'], [0.009, '$0.00'], [0, '$0.00']];
+  for (const [value, text] of down) assert.equal(usdDown(value), text, `切り捨て ${value}`);
 });

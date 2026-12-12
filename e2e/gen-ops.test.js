@@ -937,7 +937,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       await page.locator('#ops-add-drill').tap();
       await page.waitForSelector('#mesh-ops[data-state=rejected]');
       const status = await page.locator('#ops-status').innerText();
-      assert.match(status, /適用できません[\s\S]*この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。 一覧は変わっていません。/);
+      assert.match(status, /適用できません[\s\S]*この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。一覧は変わっていません。/);
       assert.doesNotMatch(status, /mm³|体積|operations|0\.000/, 'サーバーの文はそのまま出さない');
       assert.equal(puts(genRequests).at(-1).body.includes('400'), true, 'サーバーに送って断られた');
       assert.equal(await page.locator('#ops-list').innerText(), listBefore);
@@ -1048,9 +1048,9 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
       await page.waitForFunction((t) => document.getElementById('ops-status').innerText.includes(t) && document.getElementById('mesh-ops').dataset.state === 'ready', text);
       const status2 = await page.locator('#ops-status').innerText();
       if (code === 'task_out_of_memory') {
-        assert.match(status2, new RegExp(`${text} 底面の平坦化は適用されていませんでした。`), code);
+        assert.match(status2, new RegExp(`${text}底面の平坦化は適用されていませんでした。`), code);
         assert.doesNotMatch(status2, /もう一度試/, '大きすぎるときは、再試行を勧めない');
-      } else assert.match(status2, new RegExp(`${text} 底面の平坦化は適用されていませんでした。もう一度試せます。`), code);
+      } else assert.match(status2, new RegExp(`${text}底面の平坦化は適用されていませんでした。もう一度試せます。`), code);
       assert.doesNotMatch(status2, /worker|internal/, 'サーバーの文は出さない');
       assert.equal(gets(genRequests).length, getsBefore + 1, `${code}: 適用されたか分からないので GET して確かめた`);
       assert.equal(gets(genRequests).at(-1).search, '', `${code}: 自動の確認は recheck を付けない（失敗した重い処理を自動でやり直させない）`);
@@ -1071,7 +1071,7 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
     await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.fulfill(json(504, { error: { code: 'task_timeout', message: 'x' } })) : route.fallback()));
     await page.locator('#gen-ops').tap();
     await page.waitForSelector('#mesh-ops[data-state=checking]');
-    assert.match(await page.locator('#ops-status').innerText(), /時間内に終わりませんでした。少し待ってからもう一度試すか、操作を減らしてください。 実際の状態を確かめられませんでした。/);
+    assert.match(await page.locator('#ops-status').innerText(), /時間内に終わりませんでした。少し待ってからもう一度試すか、操作を減らしてください。実際の状態を確かめられませんでした。/);
     assert.equal(await page.locator('#ops-retry').isVisible(), true);
     await page.unroute('**/api/gen/assets/*');
     await page.route('**/api/gen/assets/*', (route) => (route.request().method() === 'GET' && !route.request().url().endsWith('/preview') ? route.fulfill(json(503, { error: { code: 'task_unlimited', message: 'x' } })) : route.fallback()));
@@ -1089,8 +1089,19 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
     await page.locator('#ops-add-flatten').tap();
     await page.waitForFunction(() => /保存されましたが/.test(document.getElementById('ops-status').innerText));
     assert.match(await page.locator('#ops-status').innerText(), /底面の平坦化は保存されましたが、形の表示を更新できませんでした。/);
+    // 表示を更新できなかった状態: 上部のやり直しも出る。押すと明示的な開き直し（recheck=1）
+    assert.equal(await page.locator('#ops-retry').isVisible(), true, '表示を更新できなかったら、上部にもやり直しを出す');
+    assert.equal(await page.locator('#ops-retry').evaluate((el) => el.className), await page.locator('#ops-export-retry').evaluate((el) => el.className), '二つの「もう一度確かめる」は同じ様式');
+    const retryGets = gets(genRequests).length;
+    await page.locator('#ops-retry').tap();
+    for (let i = 0; i < 100 && gets(genRequests).length <= retryGets; i += 1) await page.waitForTimeout(50);
+    assert.equal(gets(genRequests).at(-1).search, '?recheck=1', '押すと recheck=1 の GET（明示的な開き直し）');
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state !== 'loading');
     await page.keyboard.press('Escape');
     assert.doesNotMatch(await page.locator('#gen-dims-text').innerText(), /mm/, '古い寸法を出さない');
+    await page.unroute('**/api/gen/assets/*/preview');
+    await openPanel(page);
+    assert.equal(await page.locator('#ops-retry').isVisible(), false, '取り直せたらやり直しは消える');
     assert.deepEqual(problems.filter((p) => !/50[034]|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });
@@ -1178,7 +1189,7 @@ test('25. 穴が形より大きく形が残らないときは、「当たらな�
     await page.locator('#ops-add-drill').tap();
     await page.waitForSelector('#mesh-ops[data-state=rejected]');
     const status = await page.locator('#ops-status').innerText();
-    assert.match(status, /適用できません[\s\S]*穴が形より大きく、形が残りません。直径を小さくしてください。 一覧は変わっていません。/);
+    assert.match(status, /適用できません[\s\S]*穴が形より大きく、形が残りません。直径を小さくしてください。一覧は変わっていません。/);
     assert.doesNotMatch(status, /当たりません|位置か直径/, '「当たらない」の文にしない');
     assert.equal(await page.locator('#ops-list li').count(), 1);
     // 空欄のずれは 0（真ん中）として読む
@@ -1343,12 +1354,13 @@ test('44. PM の決定 1・5: パネルを開く・「もう一度確かめる�
     assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '関門を通った保存は確定版（下書きと言わない）');
     const confirmed = (await serverAsset(id)).version;
     assert.equal(confirmed.state, 'confirmed');
-    // 造形範囲を超える大きさ: 未確定の下書きとして保存し、前の確定版は上書きしない
+    // 造形範囲を超える大きさ: 未確定として扱い、前の確定版は上書きしない
     await addScale(page, 500);
-    await page.waitForFunction(() => /未確定の下書きとして保存しました/.test(document.getElementById('ops-status').innerText));
+    await page.waitForFunction(() => /前に書き出せた形の記録は残っています/.test(document.getElementById('ops-status').innerText));
     await ready(page);
     const status = await page.locator('#ops-status').innerText();
-    assert.match(status, /大きさを反映しました。書き出せません（造形範囲に収まりません）。 未確定の下書きとして保存しました（書き出せない理由は「問題・注意」にあります）。 前に確定した形は上書きしていません。/);
+    assert.match(status, /大きさを反映しました。書き出せません（造形範囲に収まりません）。前に書き出せた形の記録は残っています。/);
+    assert.doesNotMatch(await page.locator('#ops-result').innerText(), /保存|下書き|確定|書き出せない理由は/, '結果の文に「保存」「下書き」「確定」の語を使わず、理由を重ねない');
     assert.match(status, /注意/, '書き出せない理由があるので注意の印');
     const after = await serverAsset(id);
     assert.deepEqual([after.version.state, after.version.confirmed], ['draft', confirmed.confirmed]);
@@ -1992,7 +2004,7 @@ test('47. 21-C × 関門: 書き出し（GET）は確定版を書かない。前
     assert.deepEqual((await serverAsset(id)).version, confirmed, '書き出しのあとも確定版は変わらない（GET は書かない）');
     // 書き出せない形（500mm）は下書き: 入口は出ない。前の確定版は残る
     await addScale(page, 500);
-    await page.waitForFunction(() => /未確定の下書きとして保存しました/.test(document.getElementById('ops-status').innerText));
+    await page.waitForFunction(() => /前に書き出せた形の記録は残っています/.test(document.getElementById('ops-status').innerText));
     await ready(page);
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], '書き出せないときは入口を出さない');
     const draft = (await serverAsset(id)).version;
@@ -2024,3 +2036,28 @@ test('47. 21-C × 関門: 書き出し（GET）は確定版を書かない。前
     assert.deepEqual(problems.filter((p) => !/status of 503/.test(p)), []);
   } finally { await context.close(); }
 });
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`45. 造形範囲を超える大きさ（500 mm）の直後: 結果の文は重複せず、ボタンのそばの複写は 1 文目だけ。「大きさを合わせる」が画面内に収まる（${label}）`, async () => {
+    const { context, page, problems } = await openApp(viewport);
+    try {
+      await enterResult(page);
+      await openPanel(page);
+      await addScale(page, 100);
+      await listCount(page, 1);
+      await ready(page);
+      await addScale(page, 500);
+      await page.waitForFunction(() => /前に書き出せた形の記録は残っています/.test(document.getElementById('ops-status').innerText));
+      await ready(page);
+      assert.equal(await page.locator('#ops-result').innerText(), '注意大きさを反映しました。書き出せません（造形範囲に収まりません）。前に書き出せた形の記録は残っています。');
+      assert.equal(await page.locator('#ops-result-near').innerText(), '注意大きさを反映しました。', 'ボタンのそばは 1 文目だけ');
+      assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き|確定|書き出せない理由は/);
+      const box = await page.locator('#ops-add-scale').boundingBox();
+      const height = await page.evaluate(() => window.innerHeight);
+      assert.ok(box.y >= 0 && box.y + box.height <= height + 0.5, `「大きさを合わせる」が画面内（${Math.round(box.y)}〜${Math.round(box.y + box.height)} / ${height}）`);
+      await checkLayout(page, `500mm のあと（${label}）`);
+      assert.equal(await page.locator('#ops-retry').isVisible(), false, '表示は更新できているので、やり直しは出さない');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}

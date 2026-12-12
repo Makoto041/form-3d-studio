@@ -9,7 +9,7 @@ import { drillHole, flattenBase } from '../shared/mesh/solid.js';
 import { loadKernel } from '../shared/kernel.js';
 import { ApiError } from '../web/js/api-error.js';
 import {
-  ADD_KINDS, AXIS_LABEL, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRAFT_SAVED_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
+  ADD_KINDS, AXIS_LABEL, BLOCKED_SEE_TEXT, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   EXPORT_ABORTED, EXPORT_AGAIN, EXPORT_BAD_ASSET, EXPORT_NOTE, EXPORT_STALE_NEXT, EXPORT_TYPES, addBlockedReason, blockedText, checkModelFile, cleared, dockParts, exportAfterScale, exportBlockedNext, exportBlockedText, exportFailure, exportFileName, exportOffered, stageLabel,
   failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
   FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
@@ -191,9 +191,15 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.ok(mutate((a) => { a.version = { state: 'draft', confirmed: null }; }), '確定版の無い下書き');
     // 保存の後の結果の文: 下書きなら、未確定であることと、前の確定版を上書きしていないことを明示する
     assert.deepEqual(savedNote(readAssetView(sizedRaw, t.id), '大きさを反映しました。'), { text: '大きさを反映しました。', kind: 'info' });
-    assert.deepEqual(savedNote(draft, '大きさを反映しました。'), { text: `大きさを反映しました。 ${DRAFT_SAVED_TEXT} ${CONFIRMED_KEPT_TEXT}`, kind: 'warn' });
-    const unsizedDraft = { blocking: ['unsized'], version: { state: 'draft', confirmed: null } };
-    assert.deepEqual(savedNote(unsizedDraft, '向きを反映しました。'), { text: `向きを反映しました。 ${DRAFT_SAVED_TEXT}`, kind: 'info' }, '大きさ未指定だけの下書きは注意にしない');
+    assert.deepEqual(savedNote(draft, '向きを反映しました。'), { text: '向きを反映しました。書き出せない理由は「問題・注意」にあります。前に書き出せた形の記録は残っています。', kind: 'warn' });
+    assert.deepEqual(savedNote(draft, '大きさを反映しました。書き出せません（造形範囲に収まりません）。', { explained: true }), { text: '大きさを反映しました。書き出せません（造形範囲に収まりません）。前に書き出せた形の記録は残っています。', kind: 'warn' }, '理由が文に入っているときは、案内を重ねない');
+    const exportableDraft = { exportable: true, blocking: [], version: { state: 'draft', confirmed: draft.version.confirmed } };
+    assert.deepEqual(savedNote(exportableDraft, '大きさを反映しました。'), { text: '大きさを反映しました。前に書き出せた形の記録は残っています。', kind: 'info' });
+    assert.ok(!savedNote(exportableDraft, 'x').text.includes('書き出せない理由は'), '書き出せる未確定には「書き出せない理由は」の案内を出さない');
+    assert.equal(savedNote({ exportable: true, blocking: [], version: { state: 'draft', confirmed: null } }, '大きさを反映しました。').text, '大きさを反映しました。', '前の形が無ければ記録の文も出さない');
+    const unsizedDraft = { exportable: false, blocking: ['unsized'], version: { state: 'draft', confirmed: null } };
+    assert.deepEqual(savedNote(unsizedDraft, '向きを反映しました。'), { text: `向きを反映しました。${BLOCKED_SEE_TEXT}`, kind: 'info' }, '大きさ未指定だけの下書きは注意にしない');
+    for (const note of [savedNote(draft, 'x'), savedNote(unsizedDraft, 'x')]) assert.doesNotMatch(note.text, /保存|下書き|確定|。 /, '結果の文に「保存」「下書き」「確定」の語と、句点のあとの空白を使わない');
     // 知らないキーの detail は、拒否せず捨てる（表示しない）。知っているキーだけ拾う
     const withDetail = structuredClone(sizedRaw);
     withDetail.asset.steps[0].detail = { removedVolume: 12.5, throughHoles: 2, secret: '<img src=x onerror=alert(1)>', removedFaces: 'x', flippedFaces: -1 };
@@ -576,7 +582,7 @@ test('400 の理由の区分: サーバーの実際の文から決まった文�
     assert.equal(rejectionKind(vanished), 'vanished');
     assert.notEqual(rejectionKind(vanished), rejectionKind(reasons.miss.message), '「当たらない」と同じ区分にしない');
     reasons.vanished = new ApiError('invalid_request', vanished, 400);
-    assert.equal(failureState(reasons.vanished, 'drill').text, '穴が形より大きく、形が残りません。直径を小さくしてください。 一覧は変わっていません。');
+    assert.equal(failureState(reasons.vanished, 'drill').text, '穴が形より大きく、形が残りません。直径を小さくしてください。一覧は変わっていません。');
     assert.equal(failureState(reasons.vanished, 'drill').kind, 'vanished');
     // 区分とサーバーの文を結び付ける: shared/mesh/solid.js が出すすべての文（ソースの Error の文）から、区分を確かめる。文が変われば落ちる
     const source = readFileSync(new URL('../shared/mesh/solid.js', import.meta.url), 'utf8');
@@ -603,16 +609,16 @@ test('400 の理由の区分: サーバーの実際の文から決まった文�
     const miss = failureState(reasons.miss, 'drill');
     assert.equal(miss.state, 'rejected');
     assert.equal(miss.kind, 'no_effect');
-    assert.equal(miss.text, 'この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。 一覧は変わっていません。');
+    assert.equal(miss.text, 'この位置には穴が当たりません（形から外れているか、かすめるだけです）。位置か直径を見直してください。一覧は変わっていません。');
     assert.doesNotMatch(miss.text, /mm³|体積|operations/);
     assert.match(failureState(reasons.deep, 'flatten').text, /^切り落とす深さが、形の高さに対して大きすぎます。/);
-    assert.match(failureState(new ApiError('invalid_request', '閉じた立体にしか使えません', 400), 'drill').text, /操作を取り消してから、先に修復を足してください。 一覧は変わっていません。$/);
-    assert.equal(failureState(new ApiError('invalid_request', '平坦化の結果、形が残りませんでした。', 400), 'flatten').text, '形が残りません。深さを小さくしてください。 一覧は変わっていません。');
-    assert.equal(failureState(new ApiError('invalid_request', '平坦化の結果、形が残りませんでした。', 400)).text, 'この操作では形が残りません。値を見直してください。 一覧は変わっていません。', '操作の指定が無くても決まった文');
+    assert.match(failureState(new ApiError('invalid_request', '閉じた立体にしか使えません', 400), 'drill').text, /操作を取り消してから、先に修復を足してください。一覧は変わっていません。$/);
+    assert.equal(failureState(new ApiError('invalid_request', '平坦化の結果、形が残りませんでした。', 400), 'flatten').text, '形が残りません。深さを小さくしてください。一覧は変わっていません。');
+    assert.equal(failureState(new ApiError('invalid_request', '平坦化の結果、形が残りませんでした。', 400)).text, 'この操作では形が残りません。値を見直してください。一覧は変わっていません。', '操作の指定が無くても決まった文');
     assert.match(failureState(new ApiError('invalid_request', '切り落とす部分の体積がほぼ 0 です（0.0000 mm³）。', 400), 'flatten').text, /^平坦化で削れる部分がありません。/);
     assert.match(failureState(new ApiError('invalid_request', '切り落とす部分の体積がほぼ 0 です（0.0000 mm³）。', 400), 'drill').text, /^この位置には穴が当たりません/, '区分は同じでも、操作に合わせた文');
     assert.equal(failureState(reasons.order, 'flatten').text, REJECTED_TEXT);
-    assert.equal(failureState(reasons.miss).text, 'この操作では形が変わりません。値を見直してください。 一覧は変わっていません。', '操作の指定が無くても決まった文');
+    assert.equal(failureState(reasons.miss).text, 'この操作では形が変わりません。値を見直してください。一覧は変わっていません。', '操作の指定が無くても決まった文');
   } finally { await t.app.close(); }
 });
 

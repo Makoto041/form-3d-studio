@@ -217,17 +217,20 @@ export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exporta
 export const SAVE_TEXT = 'この形は保存・書き出しできません';
 export const EXPORT_NOTE = '保存はできません。STL / GLB を書き出せます';
 export const EXPORT_TYPES = Object.freeze({ stl: 'model/stl', glb: 'model/gltf-binary' });
-export const DRAFT_SAVED_TEXT = '未確定の下書きとして保存しました（書き出せない理由は「問題・注意」にあります）。';
-export const CONFIRMED_KEPT_TEXT = '前に確定した形は上書きしていません。';
+export const BLOCKED_SEE_TEXT = '書き出せない理由は「問題・注意」にあります。';
+export const CONFIRMED_KEPT_TEXT = '前に書き出せた形の記録は残っています。';
 
 /**
- * 操作を保存した後の結果の文。関門を通った（確定版）ならそのまま。通らなければ（下書き）、未確定の下書きとして保存したことと、
- * 前の確定版を上書きしていないことを添える。大きさ未指定だけが理由のときは注意にしない（大きさを決める途中のふつうの状態）。
+ * 操作を保存した後の結果の文。理由 → 結果 → 前の形の記録、の順で重複なく出す（「保存」「下書き」「確定」の語は使わない）。
+ * done に書き出せない理由がすでに入っているとき（explained: 大きさを合わせた直後）は、「問題・注意」への案内は足さない。
+ * 書き出せるとき（exportable）は案内を出さない。前に関門を通った形（view.version.confirmed）があれば、その記録が残っていることを添える。
+ * 大きさ未指定だけが理由のときは注意にしない（大きさを決める途中のふつうの状態）。near: 足す欄のそばの複写に使う 1 文目。
  */
-export function savedNote(view, done) {
+export function savedNote(view, done, { explained = false } = {}) {
   if (view.version.state === 'confirmed') return { text: done, kind: 'info' };
-  const kept = view.version.confirmed ? ` ${CONFIRMED_KEPT_TEXT}` : '';
-  return { text: `${done} ${DRAFT_SAVED_TEXT}${kept}`, kind: view.blocking.every((code) => code === 'unsized') ? 'info' : 'warn' };
+  const see = !view.exportable && !explained ? BLOCKED_SEE_TEXT : '';
+  const kept = view.version.confirmed ? CONFIRMED_KEPT_TEXT : '';
+  return { text: `${done}${see}${kept}`, kind: view.blocking.every((code) => code === 'unsized') ? 'info' : 'warn' };
 }
 export const STALE_TEXT = '形の表示を更新できませんでした';
 export const STALE_DIMS_TEXT = '形の表示が古いままです';
@@ -539,7 +542,7 @@ export function failureState(error, adding = null) {
   if (code === 'invalid_request') {
     const kind = rejectionKind(error.message);
     const text = kind ? (REJECT_TEXT[kind][adding] ?? REJECT_TEXT[kind].all) : null;
-    return { state: 'rejected', text: text ? `${text} ${UNCHANGED}` : REJECTED_TEXT, ...(kind ? { kind } : {}) };
+    return { state: 'rejected', text: text ? `${text}${UNCHANGED}` : REJECTED_TEXT, ...(kind ? { kind } : {}) };
   }
   if (code === 'task_unlimited') return { state: 'rejected', text: TASK_TEXT.task_unlimited, retry: false, task: true };
   if (Object.hasOwn(TASK_TEXT, code)) return { state: 'checking', text: TASK_TEXT[code], task: true, ...(code === 'task_out_of_memory' ? { noRetry: true } : {}) };
@@ -626,7 +629,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''} ${pending ? '実際の状態を確かめています…' : '実際の状態を確かめられませんでした。'}`.trim()));
+    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : '実際の状態を確かめられませんでした。'}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
     if (state === 'rejected') result.push(el('span', { class: 'badge solid' }, '適用できません'), el('span', {}, note?.text ?? ''));
@@ -638,14 +641,16 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const near = Boolean(view?.sized) && state !== 'unavailable' && state !== 'loading';
     // 書き出しの結果は、書き出しの欄の中に複写する（renderExport）。足す欄の上には出さない
     const nearResult = note?.scope === 'export' ? [] : result;
-    $('ops-result-near').replaceChildren(...(near ? nearResult.map((node) => node.cloneNode(true)) : []));
+    const nearNodes = nearResult.map((node) => node.cloneNode(true));
+    if (note?.near && state === 'ready' && nearNodes.length) nearNodes.at(-1).textContent = note.near; // 理由・次の操作は上の結果の文に。ボタンのそばには 1 文目だけ
+    $('ops-result-near').replaceChildren(...(near ? nearNodes : []));
     $('ops-result-near').hidden = !(near && nearResult.length);
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
     $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true }) : '';
     const keepForm = !$('ops-result-near').hidden;
     if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
-    $('ops-retry').hidden = pending || !((state === 'checking' || state === 'unavailable') && failure?.retry);
+    $('ops-retry').hidden = pending || !(((state === 'checking' || state === 'unavailable') && failure?.retry) || (state === 'ready' && shownOf()?.previewStale === true));
     setBusy($('close-ops'), state === 'applying'); // 本文を出さない状態（開けません）でも必ず戻す。残すと、タップでは閉じられなくなる
     const showBody = Boolean(view) && state !== 'unavailable' && state !== 'loading';
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
@@ -828,8 +833,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (expected) {
         // 通信が切れた後の確認: 送った一覧と同じなら適用されていた
         note = applied
-          ? { text: `${expected.reason ? `${expected.reason} ` : ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
-          : { text: `${expected.reason ? `${expected.reason} ` : ''}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
+          ? { text: `${expected.reason ?? ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
+          : { text: `${expected.reason ?? ''}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
       } else {
         note = result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
       }
@@ -871,7 +876,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       pending = false;
       failure = null;
       // 大きさを合わせた直後は、書き出せるようになったか（できないなら理由）も、同じ結果の文に添える。下書きなら、そのあとに下書きの注記が付く
-      note = savedNote(view, adding === 'scale' && confirmed ? `${done}${exportAfterScale(sizingOf(confirmed))}` : done);
+      const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed)) : '';
+      note = { ...savedNote(view, `${done}${after}`, { explained: after !== '' }), near: done };
       render();
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;

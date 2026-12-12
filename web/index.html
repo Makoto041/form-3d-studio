@@ -386,6 +386,13 @@
     <h3>この形について</h3>
     <ul class="gen-list" id="gen-detail-list"></ul>
   </section>
+  <!-- 費用の承認（模擬の有料方式だけ。見積もりを取ったあと）。既定は未承認で、上限額は固定。主操作は下の #gen-run -->
+  <section class="gen-section gen-quote" id="gen-quote" hidden>
+    <h3 id="gen-quote-title" tabindex="-1"><span id="gen-quote-heading">費用の承認</span><span class="badge mock">模擬</span></h3>
+    <p class="gen-quote-method" id="gen-quote-method"></p>
+    <ul class="gen-list" id="gen-quote-list"></ul>
+    <p class="fine" id="gen-quote-note"></p>
+  </section>
   <p class="sheet-result" id="gen-status" role="status" tabindex="-1" hidden></p>
   <button class="link" id="gen-cancel" type="button" hidden>待つのをやめる</button>
   <button class="primary wide" id="gen-run" type="button" hidden></button>

@@ -682,6 +682,15 @@ dialog.sheet {
 #gen-cancel { display: block; margin-top: 4px; font-size: 13px; }
 #gen[data-state=busy-ai] #gen-status { padding-left: 0; border-left: 0; }
 #gen-detail-list li { line-height: 1.6; }
+/* 費用の承認（模擬の有料方式）: 入口は控えめな枠のボタン（44px 以上）、主操作は #gen-run のまま 1 つ */
+.gen-ask { display: flex; align-items: center; justify-content: center; min-height: 44px; margin-top: 6px; padding: 0 16px; border: 1.5px solid var(--line-strong); border-radius: 22px; font-size: 13px; }
+.gen-quote h3 { display: flex; align-items: baseline; gap: 10px; }
+.gen-quote h3:focus { outline: none; }
+.gen-quote-method { margin-top: 2px; font-size: 14px; color: var(--ink-soft); overflow-wrap: anywhere; }
+#gen-quote-list li { display: block; }
+#gen-quote-list p { justify-content: space-between; }
+#gen-quote-list p span { text-align: right; font-variant-numeric: tabular-nums; }
+#gen-quote-note { margin-top: 10px; }
 
 /* ---------- 模擬の形の結果（#app[data-gen]）: 同じステージを使い、設計の操作はすべて隠す ---------- */
 .gen-only { display: none; }
@@ -713,7 +722,7 @@ dialog.sheet {
 @media (max-height: 620px) {
   #gen[open] { display: flex; flex-direction: column; }
   #gen > * { flex: none; order: 1; }
-  #gen > .sheet-head, #gen > #gen-target, #gen > #gen-decision, #gen > #gen-status, #gen > #gen-cancel, #gen > #gen-run, #gen > #gen-alt, #gen > #gen-cost { order: 0; }
+  #gen > .sheet-head, #gen > #gen-target, #gen > #gen-decision, #gen > #gen-quote, #gen > #gen-status, #gen > #gen-cancel, #gen > #gen-run, #gen > #gen-alt, #gen > #gen-cost { order: 0; }
   #gen-run { margin-top: 12px; }
 }
 @media (max-height: 620px) {

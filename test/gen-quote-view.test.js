@@ -1,0 +1,177 @@
+// 有料（模擬）の方式の承認の画面（D3）: web/js/gen.js の純粋な関数。サーバーの実際の応答（FORM_GEN_ULTRA=mock・鍵・外部通信なし）と、壊した応答から確かめる。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { startTestApp } from './helpers.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteView, paidJobRequest, readJobCost, paidFailureView, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_FREE_HINT } from '../web/js/gen.js';
+
+const PROMPT = '猫の置物を作って';
+const AT = new Date('2026-12-12T10:00:00.000Z');
+
+async function real() {
+  const app = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' }, now: () => AT });
+  try {
+    const plan = (await app.call('POST', '/api/gen/plan', { prompt: PROMPT })).data;
+    const quote = (await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' })).data;
+    const job = (await app.call('POST', '/api/gen/jobs', { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: 'g-testkey-0001', approval: { quoteId: quote.quote.id, providerId: 'mock-ultra', maxUsd: quote.quote.maxUsd } })).data;
+    return { plan, quote, job };
+  } finally { await app.close(); }
+}
+
+test('入口: 模擬の有料方式の行だけに「費用を確かめる」。模擬でない有料・使えない・外部へ送る行・形が違う行には出さない', async () => {
+  const { plan } = await real();
+  const view = planView(readPlan(plan));
+  assert.deepEqual(view.asks, [{ index: 0, providerId: 'mock-ultra', label: plan.route.offers[0].label }]);
+  assert.equal(view.offers.length, 1);
+  assert.deepEqual(Object.keys(view.offers[0]).sort(), ['estimate', 'label', 'note', 'sendsDataOut'], '行の項目は変えない');
+  const offer = (extra) => ({ providerId: 'p', tier: 'ultra', label: '有料', estimatedUsd: 0.4, sendsDataOut: false, requires: 'approval', blocked: null, ...extra });
+  const prov = (extra) => ({ id: 'p', label: '有料', available: true, paid: true, mock: true, sendsDataOut: false, ...extra });
+  const asks = (o, p) => quoteOffers({ route: { offers: [offer(o)] }, providers: [prov(p)] }).length;
+  assert.equal(asks({}, {}), 1);
+  assert.equal(asks({}, { mock: false }), 0, '模擬でない有料の行は押せないまま');
+  assert.equal(asks({ sendsDataOut: true }, {}), 0);
+  assert.equal(asks({ blocked: { code: 'over_budget', message: 'x' } }, {}), 0);
+  assert.equal(asks({ estimatedUsd: null }, {}), 0);
+  assert.equal(asks({ estimatedUsd: 0 }, {}), 0);
+  assert.equal(asks({}, { available: false }), 0);
+  assert.equal(asks({}, { paid: false }), 0);
+  assert.equal(asks({ providerId: 'other' }, {}), 0, '一覧に無い方式');
+  assert.equal(asks({ providerId: undefined }, {}), 0);
+  assert.deepEqual(quoteOffers(null), []);
+  assert.deepEqual(quoteOffers({ route: {}, providers: [] }), []);
+});
+
+test('見積もりの検証: サーバーの実際の応答は通り、形が違う・未知の項目・範囲外・別の方式・模擬でないものは null（カードを出さない）', async () => {
+  const { quote: raw } = await real();
+  const q = readQuote(raw, 'mock-ultra');
+  assert.deepEqual([q.providerId, q.estimatedUsd, q.maxUsd, q.simulated, q.sendsDataOut, q.ledger.kind], ['mock-ultra', 0.4, 0.4, true, false, 'simulated']);
+  assert.notEqual(q, raw.quote, '写しを返す（応答の参照を使わない）');
+  const bad = (mutate, label) => { const copy = structuredClone(raw); mutate(copy.quote); assert.equal(readQuote(copy, 'mock-ultra'), null, label); };
+  bad((x) => { x.extra = 1; }, '未知の項目');
+  bad((x) => { delete x.expiresAt; }, '足りない項目');
+  bad((x) => { x.id = 'qt_short'; }, 'ID の形');
+  bad((x) => { x.id = 5; }, 'ID の型');
+  bad((x) => { x.providerId = 'other'; }, '別の方式');
+  bad((x) => { x.label = ''; }, '名前が空');
+  bad((x) => { x.estimatedUsd = '0.4'; }, '文字の金額');
+  bad((x) => { x.estimatedUsd = 0; x.maxUsd = 0; }, '0 円');
+  bad((x) => { x.estimatedUsd = -1; x.maxUsd = -1; }, '負の金額');
+  bad((x) => { x.estimatedUsd = null; }, 'null');
+  bad((x) => { x.maxUsd = 0.5; }, '上限が見積もりと違う');
+  bad((x) => { x.estimatedUsd = Infinity; x.maxUsd = Infinity; }, '有限でない');
+  bad((x) => { x.simulated = false; }, '模擬でない');
+  bad((x) => { x.sendsDataOut = true; }, '外部へ送る');
+  bad((x) => { x.expiresAt = 'あした'; }, '期限の形');
+  bad((x) => { x.expiresAt = 5; }, '期限の型');
+  bad((x) => { x.ledger = null; }, '帳簿なし');
+  bad((x) => { x.ledger.kind = 'real'; }, '実の帳簿');
+  bad((x) => { x.ledger.extra = 1; }, '帳簿の未知の項目');
+  bad((x) => { x.ledger.monthRemainingUsd = -1; }, '負の残り');
+  bad((x) => { x.ledger.requestsToday = 1.5; }, '小数の回数');
+  bad((x) => { x.ledger.dailyLimit = '10'; }, '文字の回数');
+  for (const value of [null, undefined, [], 'x', 5, {}, { quote: null }, { quote: [] }, { quote: raw.quote, extra: 1 }]) assert.equal(readQuote(value, 'mock-ultra'), null, JSON.stringify(value));
+  assert.equal(readQuote(raw, 'mock-creative'), null, '要求した方式と違う');
+  assert.ok(readQuote(raw), '方式を指定しなければ形だけ確かめる');
+});
+
+test('金額と期限の表示: 値から作る。期限は目安（端末の時計）で、過ぎていれば見積もり直しを促す', async () => {
+  const { quote: raw } = await real();
+  const q = readQuote(raw, 'mock-ultra');
+  const view = quoteView(q, AT.getTime());
+  assert.equal(view.title, '費用の承認');
+  assert.equal(view.badge, '模擬');
+  assert.deepEqual(view.rows, [
+    { label: '見積もり（最大）', value: '$0.40' },
+    { label: '承認する上限', value: '$0.40（固定）' },
+    { label: '模擬の予算の残り（今月）', value: '$2.00' },
+    { label: 'この方式の残り（今月・模擬）', value: '$5.00' },
+    { label: '本日の残り回数', value: 'あと 10 回' },
+    { label: '期限', value: 'あと約 10 分' },
+  ]);
+  assert.equal(view.run, '$0.40 までで模擬実行');
+  assert.equal(view.note, QUOTE_NOTE);
+  for (const word of ['模擬の実行です', '実際の課金・外部送信はありません', '月間予算とは別', '最大額を記録', 'この 1 回だけ有効']) assert.ok(QUOTE_NOTE.includes(word), word);
+  const t = AT.getTime();
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 9 * 60_000), 'あと約 1 分');
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 9 * 60_000 + 30_000), 'あと 1 分未満');
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 600_000), '期限切れの可能性があります（見積もり直してください）');
+  assert.equal(expiryText('2026-12-12T10:10:00.000Z', t + 700_000), '期限切れの可能性があります（見積もり直してください）');
+  assert.match(expiryText('壊れた', t), /期限切れの可能性/);
+  const low = readQuote({ quote: { ...raw.quote, ledger: { ...raw.quote.ledger, requestsToday: 10 } } });
+  assert.equal(quoteView(low, t).rows[4].value, 'あと 0 回');
+  const spent = readQuote({ quote: { ...raw.quote, ledger: { ...raw.quote.ledger, requestsToday: 12 } } });
+  assert.equal(quoteView(spent, t).rows[4].value, 'あと 0 回', '負にしない');
+});
+
+test('承認の本体: 4 項目だけ。承認は quoteId・providerId・maxUsd の 3 項目で、上限額は見積もりの値のまま（画像・方式の指定は載せない）', async () => {
+  const { quote: raw } = await real();
+  const q = readQuote(raw, 'mock-ultra');
+  const body = paidJobRequest({ prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: 'g-abc12345', quote: q });
+  assert.deepEqual(Object.keys(body).sort(), ['approval', 'idempotencyKey', 'prompt', 'providerId']);
+  assert.deepEqual(body.approval, { quoteId: q.id, providerId: 'mock-ultra', maxUsd: 0.4 });
+});
+
+test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
+  for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
+    assert.equal(retryKind(code), 'requote', code);
+    assert.equal(keyAfterFailure(code, 'g-key12345'), null, `${code}: キーを引き継がない`);
+    const view = paidFailureView(code, 'サーバーの文');
+    assert.match(view.text, /^承認が使えなくなりました。サーバーの文$/);
+    assert.deepEqual(view.run, { kind: 'quote', label: '見積もり直す' }, code);
+  }
+  for (const code of ['over_budget', 'over_provider_cap', 'cost_unknown', 'daily_limit', 'budget_exceeded', 'provider_cap_exceeded']) {
+    assert.equal(retryKind(code), 'stop', code);
+    assert.equal(keyAfterFailure(code, 'g-key12345'), null);
+    const view = paidFailureView(code, '予算を超えます。');
+    assert.equal(view.run, null, `${code}: 再試行を出さない`);
+    assert.equal(view.stop, true);
+    assert.ok(view.text.includes(QUOTE_FREE_HINT) && view.text.includes('予算を超えます。'), code);
+    assert.match(view.state, /^unavailable/, '読み上げは alert');
+    // 無料の経路（既存）でも、停止は再試行を出さない
+    assert.equal(runFailureView(code, 'x').retry, null, `${code}: 無料の画面でも再試行なし`);
+    assert.equal(runFailureView(code, 'x').state, 'unavailable');
+  }
+  assert.equal(retryKind('too_many_quotes'), 'wait');
+  assert.deepEqual([paidFailureView('too_many_quotes').run, /時間を置いて/.test(paidFailureView('too_many_quotes').text)], [null, true]);
+  assert.equal(retryKind('not_needed'), 'precision');
+  assert.deepEqual([paidFailureView('not_needed').run, /精密設計/.test(paidFailureView('not_needed').text)], [null, true]);
+  // 同じ冪等キー・同じ承認で「もう一度」
+  for (const code of ['offline', 'timeout', 'busy', 'busy_db', 'running']) {
+    assert.equal(retryKind(code), 'same', code);
+    assert.equal(keyAfterFailure(code, 'g-key12345'), 'g-key12345', `${code}: 同じキー`);
+    assert.deepEqual(paidFailureView(code).run, { kind: 'approve', label: 'もう一度' }, code);
+    assert.deepEqual(paidFailureView(code, '', { step: 'quote' }).run, { kind: 'quote', label: 'もう一度確かめる' }, `${code}: 見積もりの取得は、取り直すだけ`);
+  }
+  // ジョブの失敗: 記録された費用と、新しく見積もる（同じ承認での再試行は出さない）
+  for (const code of ['gen_failed', 'gen_timeout', 'interrupted', 'なにか新しい code']) {
+    const view = paidFailureView(code, '作れませんでした。', { fromJob: true, cost: { usd: 0.4, estimated: true } });
+    assert.deepEqual(view.run, { kind: 'quote', label: '新しく見積もる' }, code);
+    assert.ok(view.text.includes('記録された費用（模擬）: $0.40。') && view.text.includes('同じ承認では再試行できません。'), code);
+  }
+  assert.ok(!paidFailureView('gen_failed', '', { fromJob: true }).text.includes('記録された費用'), '費用が分からなければ書かない');
+  // 未知の code は、同じキーでの再試行に倒さない
+  for (const code of ['なにか', 'http_error', 'internal', undefined, 42]) {
+    assert.equal(retryKind(code, { paid: true }), 'none', String(code));
+    assert.equal(paidFailureView(code, 'x').run, null, `${String(code)}: 再試行なし`);
+    assert.equal(paidFailureView(code, 'x', { step: 'quote' }).run, null);
+  }
+  assert.equal(retryKind('なにか'), 'same', '無料の既存の経路は変えない');
+  assert.equal(retryKind('invalid_response', { paid: true }), 'none');
+  assert.equal(retryKind('busy_db', { paid: true }), 'same');
+  assert.deepEqual([paidFailureView('provider_unavailable', 'x').state, paidFailureView('provider_unavailable', 'x').run], ['unavailable', null]);
+  assert.equal(paidFailureView('not_paid', 'x').run, null);
+});
+
+test('結果の詳細: 模擬の費用の行（記録の仕方つき）。無料の形には出さない。費用の読み取りは形を確かめる', async () => {
+  const { job } = await real();
+  assert.deepEqual(readJobCost(job), { usd: 0.4, estimated: true });
+  const failed = { job: { status: 'failed', mock: true, costUsd: 0.4, costEstimated: true, error: { code: 'gen_failed', message: 'x' } } };
+  assert.deepEqual(readJobCost(failed), { usd: 0.4, estimated: true }, '失敗した job の記録された費用');
+  for (const bad of [null, {}, { job: null }, { job: { mock: false, costUsd: 0.4 } }, { job: { mock: true, costUsd: '0.4' } }, { job: { mock: true, costUsd: -1 } }, { job: { mock: true, costUsd: NaN } }, { job: { mock: true } }]) assert.equal(readJobCost(bad), null, JSON.stringify(bad));
+  assert.deepEqual(readJobCost({ job: { mock: true, costUsd: 0.25, costEstimated: false } }), { usd: 0.25, estimated: false });
+  const preview = { sized: false, exportable: false, report: { blocking: [], unverified: [] }, counts: { triangles: 12 } };
+  const base = { method: '自由造形（有料・模擬）', note: null, preview };
+  assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.4, estimated: true } } }).includes('費用（模擬）: $0.40（見積もり額で記録）'));
+  assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.25, estimated: false } } }).includes('費用（模擬）: $0.25（実費）'));
+  assert.ok(!resultDetail({ ...base, job: { components: 1 } }).some((line) => line.includes('費用')), '無料の形に費用の行は出さない');
+  assert.ok(!resultDetail({ ...base, job: null }).some((line) => line.includes('費用')));
+});

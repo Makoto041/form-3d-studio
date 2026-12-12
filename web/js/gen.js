@@ -213,12 +213,14 @@ export function readJob(raw) {
   const components = Number.isInteger(report?.metrics?.components) ? report.metrics.components : null;
   // 加工の画面（mesh-ops.js）が「別の画面で変更されたか」を見るための基準。足りなければ null（比べない）。
   const updatedAt = isObject(raw.asset) && isText(raw.asset.updatedAt) && raw.asset.updatedAt.length <= 40 ? raw.asset.updatedAt : null;
-  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components, updatedAt };
+  // 版の識別子（応答の version.token）。書き出しの直前に、表示済みの版と読み直した版を比べる基準。足りなければ null（比べない）。
+  const token = isObject(raw.asset) && isObject(raw.asset.version) && typeof raw.asset.version.token === 'string' && /^[0-9a-f]{64}$/.test(raw.asset.version.token) ? raw.asset.version.token : null;
+  return { status: 'succeeded', assetId: job.assetId, note: job.note ?? null, components, updatedAt, token };
 }
 
 /** 表示専用のメッシュの上限（server/gen/api.js の PREVIEW_MAX_* と同じ。応答側が守るが、画面側でも確かめる）。 */
 export const PREVIEW_LIMITS = { triangles: 150_000, vertices: 450_000, coordinate: 1e6 };
-const PREVIEW_KEYS = ['id', 'displayOnly', 'exportable', 'sized', 'unit', 'name', 'color', 'mock', 'mesh', 'counts', 'report'];
+const PREVIEW_KEYS = ['id', 'displayOnly', 'token', 'exportable', 'sized', 'unit', 'name', 'color', 'mock', 'mesh', 'counts', 'report'];
 const onlyKeys = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
 const isTextList = (value) => Array.isArray(value) && value.every(isText);
 
@@ -254,7 +256,9 @@ export function validatePreview(raw) {
     if (!Array.isArray(face) || face.length !== 3) return bad('面が 3 つの添字ではありません');
     for (const i of face) if (!Number.isInteger(i) || i < 0 || i >= v.length) return bad('面の添字が範囲外です');
   }
-  return { ok: true, preview: { id: raw.id, name: raw.name, color: raw.color, mock: raw.mock, sized: raw.sized, unit: raw.unit, exportable: raw.exportable, mesh: { v, f }, counts: { triangles: f.length, vertices: v.length }, report: { level: raw.report.level, blocking: raw.report.blocking.slice(), unverified: raw.report.unverified.slice() } } };
+  // token: このメッシュを組み立てた版（欠落・形式違いは null。呼び出し側が「確かめられない」として扱う）
+  const token = typeof raw.token === 'string' && /^[0-9a-f]{64}$/.test(raw.token) ? raw.token : null;
+  return { ok: true, preview: { id: raw.id, token, name: raw.name, color: raw.color, mock: raw.mock, sized: raw.sized, unit: raw.unit, exportable: raw.exportable, mesh: { v, f }, counts: { triangles: f.length, vertices: v.length }, report: { level: raw.report.level, blocking: raw.report.blocking.slice(), unverified: raw.report.unverified.slice() } } };
 }
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
@@ -271,9 +275,12 @@ export function sizeLine(preview) {
   return preview.sized ? '大きさ指定済み（mm）' : '大きさ未指定（単位なし）';
 }
 
+/** 大きさ（mm）が決まっていない形の、保存・書き出しの文（次の操作つき。大きさを決めても書き出せない形はあるので「場合があります」）。パネルとドックで共通。 */
+export const UNSIZED_TEXT = '保存はできません。大きさ（mm）を決めると、書き出せる場合があります';
+
 /** ドックの状態の行。保存・書き出しできないことを文字で伝える（押せない灰色のボタンは置かない）。 */
 export function dockStatusParts(preview) {
-  return ['この形は保存・書き出しできません', preview.sized ? null : '大きさ未指定'].filter(Boolean);
+  return [preview.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT];
 }
 export function dockStatus(preview) {
   return dockStatusParts(preview).join(' · ');
@@ -305,13 +312,17 @@ export function blockingText(codes) {
 }
 
 /** 詳細（#gen の result の状態）に出す行。 */
-export function resultDetail({ method, note, preview, job }) {
-  const blocked = preview.report.blocking.length ? `（${blockingText(preview.report.blocking)}）` : '';
+export function resultDetail({ method, note, preview, job, sizing = null, stale = false }) {
+  // 大きさ・書き出せるかは、サーバーの最新の状態（sizing）を優先する。表示が古い（stale）ときは、書き出せるとは言わない
+  const sized = sizing ? sizing.sized : preview.sized;
+  const exportable = sizing ? sizing.exportable : preview.exportable;
+  const codes = sizing ? sizing.blocking : preview.report.blocking;
+  const blocked = codes.length ? `（${blockingText(codes)}）` : '';
   return [
     `方式: ${method}`,
     note ? `メモ: ${note}` : null,
-    `大きさ: ${preview.sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
-    `書き出し: ${preview.exportable ? 'この画面からは行いません' : `できません${blocked}`}`,
+    `大きさ: ${sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
+    `書き出し: ${stale ? 'できません（形の表示を更新できていません）' : exportable ? (sized ? '「大きさ・加工」から STL / GLB を書き出せます（保存はできません）' : 'この画面からは行いません') : `できません${blocked}`}`,
     preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
     `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
     '検査は基本的なもので、印刷できることを保証しません。',
@@ -518,7 +529,9 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
       stopTimer();
       phase = 'idle';
-      shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy };
+      // 表示するメッシュの版が、生成の応答の版と同じと確かめられなければ、表示は「古い」扱い（書き出しは止まる。パネルの「もう一度確かめる」で読み直す）
+      const verified = checked.preview.token !== null && checked.preview.token === job.token;
+      shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy, ...(verified ? {} : { previewStale: true }) };
       root.close();
       showResult(shown);
     } catch (error) {
@@ -559,7 +572,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (!shown) return;
       target = { prompt: shown.prompt, source: shown.source, hasImage: false };
       fromNote = false;
-      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job }), action: { kind: 'back', label: '設計に戻る' } });
+      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true }), action: { kind: 'back', label: '設計に戻る' } });
       if (!root.open) root.showModal();
       $('gen-title').focus({ preventScroll: true });
       return;

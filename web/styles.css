@@ -699,6 +699,7 @@ dialog.sheet {
 .gen-foot { display: flex; align-items: center; gap: 8px; margin-top: 19.5px; min-height: 44px; }
 .gen-status-line { flex: 1 1 0; display: flex; align-items: center; min-width: 0; min-height: 44px; font-size: 12px; line-height: 1.35; color: var(--muted); letter-spacing: .02em; overflow-wrap: anywhere; }
 .gen-status-line .part { white-space: nowrap; } /* 「 · 」で区切った各部分は、語の途中で折り返さない（部分の間では折り返してよい） */
+.gen-status-line:has(.part:nth-child(3)) { line-height: 1.2; } /* 3 つ以上の部分（大きさ未指定の文）は、3 行になっても入口のボタンの行（44px）の高さに収める */
 #gen-ops { padding: 0 4px; margin-right: -4px; min-width: 44px; text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 5px; }
 .gen-dock #gen-detail { margin-left: 0; }
 .gen-h1 .title { display: block; cursor: default; }
@@ -765,6 +766,13 @@ dialog.sheet {
 .ops-unverified { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .ops-issues .badge { margin-right: .6em; }
 .ops-foot { margin-top: 18px; }
+#ops-export-text, .ops-export-result { margin: 0 0 4px; overflow-wrap: anywhere; }
+.ops-export-result { margin-top: 6px; line-height: 1.6; }
+.ops-export-result .badge { margin-right: .6em; }
+/* 結果の文は、設計の画面の書き出しの結果（.sheet-result）と同じ様式: 左の線・ink の色 */
+.ops-export-result { padding-left: 12px; border-left: 3px solid var(--ink); color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
+.ops-export-result[hidden] { display: none; }
+#ops-export-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
 /* 背の低い画面（320×568）: 大きさ未指定の文が 2 行になっても、最初の画面に「大きさを合わせる」が入るよう、上の余白を詰める */

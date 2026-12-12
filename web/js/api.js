@@ -8,7 +8,7 @@ import { deliverFile, safeFileName } from './deliver.js';
 export { ApiError };
 
 /** @param {AbortSignal} [cancel] 利用者が待つのをやめたときに中断するための信号（中断は code: 'cancelled'） */
-async function request(method, path, body, timeoutMs = 20000, cancel = null) {
+async function request(method, path, body, timeoutMs = 20000, cancel = null, binary = false) {
   const cancelled = () => new ApiError('cancelled', '取り消しました。');
   if (cancel?.aborted) throw cancelled();
   // 時間切れと利用者の中断を 1 つの信号にまとめる（AbortSignal.any に頼らない）。
@@ -26,7 +26,10 @@ async function request(method, path, body, timeoutMs = 20000, cancel = null) {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
-    try { data = await response.json(); } catch { /* JSON でない応答は下でエラーにする */ }
+    try {
+      // binary: 成功した応答はファイルそのもの（失敗は JSON の { error }）
+      data = binary && response.ok ? { bytes: await response.arrayBuffer(), type: response.headers.get('Content-Type') ?? '', token: response.headers.get('X-Form-Asset-Token') } : await response.json();
+    } catch { /* JSON でない応答は下でエラーにする */ }
   } catch (error) {
     if (cancel?.aborted) throw cancelled();
     if (timedOut) throw new ApiError('timeout', 'サーバーの応答がタイムアウトしました。');
@@ -58,7 +61,7 @@ const server = {
   // 模擬の形の生成（費用なし）。送るのは 3 項目だけ（画像・approval は、ここで取り除く）。表示専用のメッシュ取得は GET のみ。
   genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
   genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),
-  // 外部メッシュの加工（Issue #21）。読むのと、操作の一覧を丸ごと置き換えるのだけ（書き出し model.stl|glb は、この画面からは呼ばない）。
+  // 外部メッシュの加工（Issue #21）。読むのと、操作の一覧を丸ごと置き換えるのだけ（書き出し model.stl|glb は genModel（21-C））。
   // recheck: 利用者の明示的な操作（パネルを開く・「もう一度確かめる」）。前に失敗した組み立て・検査をサーバーがやり直す。
   // 既定（再表示のときの同期・保存の失敗の後の確認）は、いまの状態を読むだけ（失敗した重い処理を自動でやり直させない）。
   genAsset: (assetId, cancel, { recheck = false } = {}) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}${recheck ? '?recheck=1' : ''}`, undefined, 30000, cancel),
@@ -66,6 +69,10 @@ const server = {
   // 自動の同期・再表示・再送からは呼ばない。
   genConfirm: (assetId, token, cancel) => request('POST', `/api/gen/assets/${encodeURIComponent(assetId)}/confirm`, { token }, 60000, cancel),
   genSetOperations: (assetId, operations, cancel) => request('PUT', `/api/gen/assets/${encodeURIComponent(assetId)}/operations`, { operations }, 60000, cancel),
+  // 書き出し（21-C）: 模擬の形のファイル。成功は { bytes: ArrayBuffer, type, token }。失敗は ApiError（422 not_exportable は { code, message } だけで、理由は asset の GET の report.blocking から読む）。
+  // token: 画面が確かめた版（asset の GET の version.token）。サーバーは、ファイルの元にした版と違えば 409 でファイルを返さない。
+  // 成功の応答の token は、サーバーが実際にファイルを作った版（X-Form-Asset-Token）。
+  genModel: (assetId, ext, token, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/model.${ext === 'glb' ? 'glb' : 'stl'}?token=${encodeURIComponent(token)}`, undefined, 60000, cancel, true),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),
   createWork: (version) => request('POST', '/api/works', version),

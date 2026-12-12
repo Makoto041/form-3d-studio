@@ -396,6 +396,9 @@ test('8. 静的版（サーバーなし）: メニューの入口は出ず、説
     await say(page, '猫の置物を作って');
     assert.equal(await page.locator('#note .badge').innerText(), '変更なし');
     assert.notEqual(await page.locator('#note-action').innerText(), '方式を見る');
+    // 書き出し（21-C）の入口も、静的版では出ない（模擬の形の画面に入れないため）
+    assert.equal(await page.locator('#gen-ops, #ops-export-box, #ops-export-stl, #ops-export-glb').evaluateAll((els) => els.filter((el) => el.getClientRects().length).length), 0);
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), false);
     assert.deepEqual(genRequests, []);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
@@ -438,7 +441,7 @@ test('3. 結果を表示して設計に戻る: 設計・下書き・undo は不�
       // 背の低い画面（既定の 390×664）は短い副題、320×568 は副題なし。長い副題は 3h で確かめる
       if (viewport) assert.equal(await page.locator('#gen-subtitle').isVisible(), false);
       else assert.match(await page.locator('#gen-subtitle').innerText(), /^指示は形に反映されていません$/);
-      assert.equal(await page.locator('#gen-dock-status').innerText(), 'この形は保存・書き出しできません · 大きさ未指定');
+      assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
       assert.match(await page.locator('#gen-note').innerText(), /模擬[\s\S]*指示は形に反映されません/);
       assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。保存・書き出しはできません）');
       assert.match(await page.locator('#view').getAttribute('aria-label'), /^模擬の形です。/);

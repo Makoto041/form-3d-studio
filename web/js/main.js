@@ -30,7 +30,7 @@ import { FEATURES, FEATURE_KINDS, ROLES, SURFACE_FIELDS, SURFACE_KINDS, fieldAt,
 import { numberEntry } from './numeric.js';
 import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
-import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText } from './mesh-ops.js';
+import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1855,7 +1855,6 @@ function enterGenResult(shown) {
   paintGenText();
   $('gen-dock').hidden = false;
   $('app').dataset.gen = 'result';
-  $('stage').setAttribute('aria-label', '3D プレビュー（模擬の形。保存・書き出しはできません）');
   $('view').setAttribute('aria-label', `模擬の形です。${genShown.labels.view}`);
   const note = $('stage-note');
   if (viewer?.available) {
@@ -1878,9 +1877,11 @@ function paintGenText() {
   const { shown } = genShown;
   const sizing = shown.sizing ?? null;
   const stale = shown.previewStale === true; // サーバーの状態に合う形を取り直せていない: 古い mm の寸法は、確定した値のようには出さない
+  $('stage').setAttribute('aria-label', stageLabel(sizing, { stale }));
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
   const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
-  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', h('span', { class: 'part' }, text)]).filter(Boolean)));
+  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「保存はできません。STL / GLB を書き出せます」）は、文の切れ目（。と、）では折り返してよい
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
 }
 
 /** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */

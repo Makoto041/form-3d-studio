@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { ApiError } from '../web/js/api-error.js';
-import { genLinkOffered, pickTarget, planView, readPlan, failureView, latestOnly, canRun, jobRequest, newKey, retryKind, keyAfterFailure, runFailureView, runLabel, readJob, validatePreview, PREVIEW_LIMITS, stageSubtitle, STAGE_SUBTITLE_SHORT, sizeLine, dockStatus, dockStatusParts, blockingText, resultDetail } from '../web/js/gen.js';
+import { genLinkOffered, pickTarget, planView, readPlan, failureView, latestOnly, canRun, jobRequest, newKey, retryKind, keyAfterFailure, runFailureView, runLabel, readJob, validatePreview, PREVIEW_LIMITS, stageSubtitle, STAGE_SUBTITLE_SHORT, sizeLine, dockStatus, dockStatusParts, blockingText, resultDetail, UNSIZED_TEXT } from '../web/js/gen.js';
 
 const paid = defineProvider({ id: 'fake-paid', tier: 'ultra', label: '有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.5, available: true, sendsDataOut: true });
 const fake = { descriptor: paid, async generate() { throw new Error('呼ばれてはいけない'); } };
@@ -381,7 +381,8 @@ test('結果の表示: 大きさ未指定の形に mm を出さず、寸法を�
   const { preview } = validatePreview(tetra());
   assert.equal(sizeLine(preview), '大きさ未指定（単位なし）');
   assert.ok(!/mm/.test(sizeLine(preview)));
-  assert.equal(dockStatus(preview), 'この形は保存・書き出しできません · 大きさ未指定');
+  assert.equal(dockStatus(preview), UNSIZED_TEXT, '大きさ未指定の文は、次の操作つき（大きさを決めても書き出せない形はあるので断定しない）');
+  assert.equal(UNSIZED_TEXT, '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
   assert.equal(dockStatus({ ...preview, sized: true }), 'この形は保存・書き出しできません');
   const lines = resultDetail({ method: '自由造形（模擬）', note: 'メモの全文', preview, job: { components: 2 } });
   assert.ok(lines.includes('大きさ: 未指定（単位なし）'));
@@ -400,5 +401,16 @@ test('結果の表示: 大きさ未指定の形に mm を出さず、寸法を�
   assert.equal(sub, `指示: ${'あ'.repeat(24)}…・内容は形に反映されていません`);
   assert.equal(stageSubtitle('猫'), '指示: 猫・内容は形に反映されていません');
   assert.equal(STAGE_SUBTITLE_SHORT, '指示は形に反映されていません');
-  assert.deepEqual(dockStatusParts(preview), ['この形は保存・書き出しできません', '大きさ未指定']);
+  assert.deepEqual(dockStatusParts(preview), [UNSIZED_TEXT]);
+});
+
+test('詳細: 表示が古い（stale）ときは「書き出せます」と言わない。サーバーの最新の状態（sizing）を優先する', () => {
+  const { preview } = validatePreview(tetra());
+  const sized = { ...preview, sized: true, unit: 'mm', exportable: true, report: { ...preview.report, blocking: [] } };
+  const sizing = { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] };
+  assert.ok(resultDetail({ method: 'm', preview: sized, sizing }).includes('書き出し: 「大きさ・加工」から STL / GLB を書き出せます（保存はできません）'));
+  assert.ok(resultDetail({ method: 'm', preview: sized, sizing, stale: true }).includes('書き出し: できません（形の表示を更新できていません）'));
+  // 古い preview は未指定のままでも、最新の sizing が書き出せるなら、そちらに従う（stale でなければ）
+  assert.ok(resultDetail({ method: 'm', preview, sizing }).includes('書き出し: 「大きさ・加工」から STL / GLB を書き出せます（保存はできません）'));
+  assert.ok(resultDetail({ method: 'm', preview: sized, sizing: { ...sizing, exportable: false, blocking: ['build'] } }).includes('書き出し: できません（造形範囲に収まりません）'));
 });

@@ -10,7 +10,8 @@
 //   POST /api/gen/assets/:id/confirm     確定版にする（本文 { token }。token は GET の応答の version.token。確かめた版と違えば 409）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
-//   GET  /api/gen/assets/:id/model.stl|glb  書き出し（検査で止めるべきものは 422）。DB は書かない（確定版も書かない）
+//   GET  /api/gen/assets/:id/model.stl|glb[?token=<version.token>]  書き出し（検査で止めるべきものは 422）。token（任意・画面は必ず付ける）がファイルの元にした版と違えば 409。応答ヘッダー X-Form-Asset-Token に実際に使った版。DB は書かない（確定版も書かない）
+import { assetToken } from './jobs.js';
 import { AppError } from '../errors.js';
 import { readImage } from '../image.js';
 import { TIERS, TIER_IDS, describeProvider } from '../../shared/gen/providers.js';
@@ -32,6 +33,14 @@ function readRecheck(searchParams) {
   if (values.length === 0) return false;
   if (values.length === 1 && values[0] === '1') return true;
   throw new AppError(400, 'invalid_request', 'recheck は 1 だけを指定できます。');
+}
+
+/** model.stl|glb の token（期待する版。応答の version.token）。無ければ null（互換）。複数・形式違いは 400。 */
+function readExportToken(searchParams) {
+  const values = searchParams ? searchParams.getAll('token') : [];
+  if (values.length === 0) return null;
+  if (values.length !== 1 || !/^[0-9a-f]{64}$/.test(values[0])) throw new AppError(400, 'invalid_request', 'token は GET の応答の version.token（64 桁の 16 進）です。');
+  return values[0];
 }
 
 function onlyKeys(body, keys) {
@@ -106,6 +115,9 @@ export function createGenApi({ jobs }) {
         json: {
           id: m[1],
           displayOnly: true,
+          // このメッシュを組み立てた snapshot（上の build が読んだ asset。読み直さない）の版。画面は、表示メッシュをこの版と一体で持ち、
+          // 期待する版（asset の GET の version.token）と違えば表示済みにしない（書き出しの X-Form-Asset-Token と同じ考え方）。
+          token: assetToken(asset),
           exportable: report.exportable,
           sized,
           // 大きさ未指定のメッシュの数値には単位が無い。mm と名乗れるのは、大きさ（scale）を指定済みのときだけ。
@@ -121,9 +133,10 @@ export function createGenApi({ jobs }) {
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/model\\.(stl|glb)$`).exec(pathname)) && method === 'GET') {
       // 設計データの書き出しと同じ考え方: 検査で「問題」があるものは、API を直接呼んでも書き出せない（422。判定は jobs.export の中）。
-      const { asset, data } = await jobs.export(m[1], m[2]);
+      // token（任意。画面は必ず付ける）: 期待する版。ファイルの元にした snapshot の版と違えば 409（jobs.export の中。ファイルは返さない）。
+      const { asset, data } = await jobs.export(m[1], m[2], { token: readExportToken(searchParams) });
       const filename = `${asset.name}-mesh.${m[2]}`.toWellFormed();
-      return { status: 200, data: Buffer.from(data.buffer, data.byteOffset, data.byteLength), headers: { 'Content-Type': TYPES[m[2]], 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
+      return { status: 200, data: Buffer.from(data.buffer, data.byteOffset, data.byteLength), headers: { 'Content-Type': TYPES[m[2]], 'X-Form-Asset-Token': assetToken(asset), 'Content-Disposition': `attachment; filename="form-mesh.${m[2]}"; filename*=UTF-8''${encodeURIComponent(filename)}` } };
     }
     throw new AppError(404, 'not_found', 'API が見つかりません。');
   };

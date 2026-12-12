@@ -716,6 +716,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         } catch (error) {
           if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
           if (!(error instanceof ApiError)) console.error(error);
+          if (error instanceof ApiError && error.code === 'conflict') {
+            // 別の画面や保存で変わっていた: 古い内容を見せず、最新を読み直す（recheck なし。確定の再送はしない）
+            const latest = readAssetView(await api.genAsset(assetId, signal), assetId);
+            if (!requests.isLatest(id)) return;
+            if (latest) view = latest;
+          }
         }
       }
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);

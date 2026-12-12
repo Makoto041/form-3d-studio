@@ -416,7 +416,7 @@ test('決定 5: 再編集: 下書きから関門を通る一覧に戻せば、�
   } finally { await app.close(); }
 });
 
-test('決定 5: 確定版にするのは利用者の明示的な操作だけ: 一時的な失敗の下書きは、自動の GET では書き込まず、開き直す ?recheck=1・書き出しで関門を通ったら確定版になる', async () => {
+test('決定 5: 確定版にするのは利用者の明示的な操作だけ: 一時的な失敗の下書きは、自動の GET では書き込まず、開き直す ?recheck=1・書き出しも確定版を書かない。確定は POST confirm だけ', async () => {
   const check = controlledCheck();
   const app = await startTestApp({ selfIntersect: check.fn });
   try {
@@ -435,7 +435,7 @@ test('決定 5: 確定版にするのは利用者の明示的な操作だけ: �
     assert.deepEqual([confirmedNow.status, confirmedNow.data.asset.version.state], [200, 'confirmed']);
     assert.deepEqual(readConfirmed(confirmedJson(app, id)).operations, scale(95));
     assert.equal(reopened.data.asset.updatedAt, auto.data.asset.updatedAt, '確定版にしても、作業中の一覧の更新時刻は変えない');
-    // 確定版の列が無い（移行前の行など）関門を通る形: 自動の GET は下書きのまま書き込まず、書き出しで確定版になる
+    // 確定版の列が無い（移行前の行など）関門を通る形: 自動の GET・書き出しは下書きのまま書き込まず、確定は POST confirm だけ
     app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.state, 'draft');
     assert.equal(confirmedJson(app, id), null);

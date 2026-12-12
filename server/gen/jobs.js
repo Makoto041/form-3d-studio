@@ -532,13 +532,12 @@ export class GenJobs {
   /**
    * 資産を開く（GET /assets/:id）。recheck: 利用者が開き直す・もう一度確かめる明示的な操作（?recheck=1）。前に失敗した組み立て・
    * 検査をやり直す（プロセス内のメモリだけを更新する。DB は書かない）。既定（画面が自動で送る同期・保存の失敗の後の確認）は、いまの状態を読むだけ。
-   * promote: 関門を通ったら確定版を書く。変更メソッド（POST /jobs）の内部だけが true にする。GET の経路は渡さない。
+   * 確定版は書かない（確定は confirm と PUT だけ。POST /jobs の再送でも書き換えない）。
    */
-  async view(id, { recheck = false, promote = false } = {}) {
+  async view(id, { recheck = false } = {}) {
     const { row, asset } = this.#assetRow(id);
     const entry = await this.#built(asset, recheck);
-    const confirmedJson = (promote ? this.#promote(row, asset, entry).json : null) ?? row.confirmed_json;
-    return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(confirmedJson, asset, entry) };
+        return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(row.confirmed_json, asset, entry) };
   }
 
   /**

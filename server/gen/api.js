@@ -73,7 +73,7 @@ export function createGenApi({ jobs }) {
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
       const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readApproval(body.approval), idempotencyKey: body.idempotencyKey });
       // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す
-      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true, promote: true }) : null, budget: jobs.budgetView() } };
+      return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true }) : null, budget: jobs.budgetView() } };
     }
     if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
       const job = jobs.get(m[1]);

@@ -150,3 +150,22 @@ test('決定 3: 書き出し（GET）の可否の判定は維持: 関門を通�
     assert.deepEqual(rowOf(app, id), sized);
   } finally { await app.close(); }
 });
+
+test('POST /jobs の再送（replayed）は確定版を書き換えない: 下書き（95）があっても、確定版は 90 のまま・行は変わらない', async () => {
+  const { app, setFail } = await draftApp();
+  try {
+    const body = { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'confirm-replay-1' };
+    const first = await app.call('POST', '/api/gen/jobs', body);
+    const id = first.data.job.assetId;
+    await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(90) });
+    setFail(true);
+    await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: scale(95) }); // 下書き
+    setFail(false);
+    const before = rowOf(app, id);
+    assert.deepEqual(readConfirmed(before.confirmed_json).operations, scale(90));
+    const again = await app.call('POST', '/api/gen/jobs', body);
+    assert.deepEqual([again.status, again.data.replayed, again.data.asset.version.state], [200, true, 'draft']);
+    assert.deepEqual(rowOf(app, id), before, '再送で行（doc_json・updated_at・confirmed_json）は変わらない');
+    assert.deepEqual(readConfirmed(rowOf(app, id).confirmed_json).operations, scale(90));
+  } finally { await app.close(); }
+});

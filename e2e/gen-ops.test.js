@@ -1296,15 +1296,58 @@ test('28. #50 指摘 2: GET は確定版を書かない。開き直しで関門�
     assert.equal(confirms()[0].body, '{}');
     assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '確定の応答を表示する');
     // 自動の同期（結果の見せ直し）では確定の要求を送らない
-    hideConfirmed = true;
+    // 同じ結果（同じ資産）を見せ直す。素の GET は確定版を書かないので、確定版が書かれていない下書きに見える応答にして確かめる
+    await page.unroute(`**/api/gen/assets/${id}?recheck=1`);
+    await page.route(`**/api/gen/assets/${id}`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
     await page.keyboard.press('Escape');
     await page.locator('#gen-back').tap();
+    const getsBefore = gets(genRequests).length;
+    const postsBefore = genRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/gen/jobs').length;
     await page.locator('#note-action').tap();
     await page.waitForSelector('#gen[data-state=mock]');
+    assert.equal(await page.locator('#gen-run').innerText(), 'もう一度表示', '同じ結果を見せ直す（生成をやり直さない）');
     await page.locator('#gen-run').tap();
     await page.waitForSelector('#app[data-gen=result]');
+    for (let i = 0; i < 100 && gets(genRequests).length <= getsBefore; i += 1) await page.waitForTimeout(50);
+    assert.ok(gets(genRequests).slice(getsBefore).some((r) => r.pathname.endsWith(`/assets/${id}`) && r.search === ''), '同じ資産を recheck なしで GET した');
     await page.waitForTimeout(500);
+    assert.equal(genRequests.filter((r) => r.method === 'POST' && r.pathname === '/api/gen/jobs').length, postsBefore, '生成は送り直していない');
     assert.equal(confirms().length, 1, '自動の同期・再表示は確定の要求を送らない');
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('29. #50 指摘 2: 確定の要求が 409（別の画面や保存で変わった）なら、古い内容のままにせず recheck なしで読み直す。確定は再送しない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    const confirms = () => genRequests.filter((r) => r.method === 'POST' && r.pathname.endsWith('/confirm'));
+    await openPanel(page);
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    await page.route(`**/api/gen/assets/${id}?recheck=1`, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.asset.version = { state: 'draft', confirmed: null };
+      await route.fulfill({ response, json });
+    });
+    await page.route(`**/api/gen/assets/${id}/confirm`, (route) => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'conflict', message: '確定している間に、別の画面で変更されました。最新の状態を開き直してください。' } }) }));
+    await page.locator('#close-ops').tap();
+    const before = genRequests.length;
+    await openPanel(page); // 開き直す: 関門を通るのに下書き → 確定の要求が 409
+    for (let i = 0; i < 100 && confirms().length === 0; i += 1) await page.waitForTimeout(50);
+    await ready(page);
+    await page.waitForTimeout(500);
+    const after = genRequests.slice(before).filter((r) => r.pathname.startsWith(`/api/gen/assets/${id}`)).map((r) => `${r.method} ${r.pathname.endsWith('/confirm') ? 'confirm' : 'asset'}${r.search}`);
+    assert.deepEqual(after, ['GET asset?recheck=1', 'POST confirm', 'GET asset'], '409 のあと、recheck なしで読み直す。確定は再送しない');
+    // 409 は、この試験が意図して起こしたもの（ブラウザが資源の読み込み失敗として 1 件出す）。それ以外の問題は許さない
+    assert.deepEqual(problems.filter((p) => p !== 'console: Failed to load resource: the server responded with a status of 409 (Conflict)'), []);
   } finally { await context.close(); }
 });

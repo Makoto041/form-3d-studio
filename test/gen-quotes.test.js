@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { startTestApp, approve, runPaid, imageSha256Of } from './helpers.js';
+import { DatabaseSync } from 'node:sqlite';
+import { startTestApp, approve, runPaid, imageSha256Of, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { openDb } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
@@ -16,6 +17,7 @@ import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';
 import { blobMesh } from '../server/gen/mock.js';
+import { createGenProviders } from '../server/gen/registry.js';
 
 const key = (n) => `quote-key-${String(n).padStart(4, '0')}`;
 const SIM = { FORM_GEN_ULTRA: 'mock' };
@@ -196,8 +198,8 @@ test('使用済みと内容の食い違いが重なるときは、使用済み�
     assert.equal((await tryB(6)).status, 201, '元に戻せば通る（書き換えた間は何も書かれていない）');
     assert.equal(count(app, 'gen_jobs'), 2);
     // DB の制約: 上限が見積もりより小さい・0 以下の行は作れない
-    assert.throws(() => app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, created_at, expires_at) VALUES (?, 'p', 'owner', ?, 0.5, 0.4, 1, 't', 't')").run(`qt_${'B'.repeat(43)}`, 'a'.repeat(64)));
-    assert.throws(() => app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, created_at, expires_at) VALUES (?, 'p', 'owner', ?, 0, 0, 1, 't', 't')").run(`qt_${'B'.repeat(43)}`, 'a'.repeat(64)));
+    assert.throws(() => app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'p', 'owner', ?, 0.5, 0.4, 1, 0, 't', 't')").run(`qt_${'B'.repeat(43)}`, 'a'.repeat(64)));
+    assert.throws(() => app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'p', 'owner', ?, 0, 0, 1, 0, 't', 't')").run(`qt_${'B'.repeat(43)}`, 'a'.repeat(64)));
   } finally { await app.close(); }
 });
 
@@ -556,7 +558,7 @@ test('掃除と上限: 期限切れの見積もりは発行のたびに消える
     assert.equal((await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' })).status, 201);
     assert.equal(count(app, 'gen_quotes'), 1);
     // 起動時の掃除
-    app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 't', '2000-01-01T00:00:00.000Z')").run(`qt_${'C'.repeat(43)}`, 'a'.repeat(64));
+    app.db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2000-01-01T00:00:00.000Z')").run(`qt_${'C'.repeat(43)}`, 'a'.repeat(64));
     assert.equal(count(app, 'gen_quotes'), 2);
     new GenJobs({ db: app.db, budget: app.budget, simBudget: app.simBudget, gen: app.config.gen, printer: app.config.printer, providers: app.jobs.providers, tasks: app.jobs.tasks, now: () => at });
     assert.equal(count(app, 'gen_quotes'), 1);
@@ -593,7 +595,7 @@ test('模擬の帳簿が壊れていても、見積もりの発行は書かず�
   } finally { await app.close(); }
 });
 
-test('Budget は外から書き換えられない: 帳簿の表・種類・上限・DB の差し替えで、模擬の帳簿が実の帳簿を指すことはない', async () => {
+test('Budget は外から書き換えられない: 帳簿の表・種類・上限・DB・時計の差し替えで、模擬の帳簿が実の帳簿を指すことはない', async () => {
   const app = await startTestApp({ env: SIM });
   try {
     for (const prop of ['table', 'simulated', 'ai']) assert.throws(() => { app.simBudget[prop] = prop === 'ai' ? { monthlyBudgetUsd: 1e9, dailyRequestLimit: 1e9 } : 'usage'; }, TypeError, prop);
@@ -603,3 +605,83 @@ test('Budget は外から書き換えられない: 帳簿の表・種類・上�
     new Budget(app.db, app.config.ai); // 実の帳簿は従来どおり作れる
   } finally { await app.close(); }
 });
+
+const quoteState = (app) => ({ quotes: count(app, 'gen_quotes'), jobs: count(app, 'gen_jobs'), usage: count(app, 'usage'), sim: count(app, 'sim_usage') });
+const ROW = "INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, created_at, quote_id) VALUES ('other-process', 'other-key-0001', 'fake-sim', 'ultra', 'running', 'p', 't', ?)";
+
+for (const withUnique of [true, false]) {
+  test(`予約のトランザクションの中での見積もりの再確認${withUnique ? '' : '（UNIQUE 索引なし。再確認だけが止める）'}: 外側の確認と BEGIN の間に他が消費した見積もりは quote_used。呼ばない・予約 0`, async () => {
+    const sim = fake({ id: 'fake-sim' });
+    const app = await startTestApp({ genProviders: [sim] });
+    try {
+      if (!withUnique) app.db.exec('DROP INDEX gen_jobs_quote');
+      const a = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
+      const original = app.simBudget.reserve.bind(app.simBudget);
+      let injected = 0;
+      app.simBudget.reserve = (args) => { // 外側の確認を通った後、BEGIN の前に、他のプロセスが同じ見積もりを使い切った状況
+        injected += 1;
+        app.db.prepare(ROW).run(a.approval.quoteId);
+        return original(args);
+      };
+      const r = await post(app, { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(1), approval: a.approval });
+      assert.deepEqual([injected, r.status, r.data.error.code], [1, 409, 'quote_used']);
+      assert.equal(sim.calls, 0);
+      assert.equal(count(app, 'sim_usage'), 0, '予約は残らない');
+      assert.equal(count(app, 'gen_jobs'), 1, '残るのは他のプロセスが書いた行だけ');
+    } finally { await app.close(); }
+  });
+}
+
+test('見積もりは sendsDataOut に結び付く: 発行後に方式の宣言が変わったら quote_mismatch（何も書かない・呼ばない）。宣言が同じなら通る', async () => {
+  const quiet = fake({ id: 'fake-real', mock: false, sendsDataOut: false });
+  const loud = fake({ id: 'fake-real', mock: false, sendsDataOut: true });
+  const app = await startTestApp({ genProviders: [quiet] });
+  try {
+    const a = await approve(app, { prompt: PROMPT, providerId: 'fake-real' });
+    assert.equal(a.quote.sendsDataOut, false);
+    assert.equal(app.db.prepare('SELECT sends_data_out FROM gen_quotes').get().sends_data_out, 0);
+    const changed = new GenJobs({ db: app.db, budget: app.budget, simBudget: app.simBudget, gen: app.config.gen, printer: app.config.printer, providers: createGenProvidersFor(app, loud), tasks: app.jobs.tasks });
+    const before = quoteState(app);
+    await assert.rejects(changed.start({ prompt: PROMPT, image: null, providerId: 'fake-real', approval: a.approval, idempotencyKey: key(1), approver: 'owner' }), (e) => [e.status, e.code] .join() === '403,quote_mismatch');
+    assert.deepEqual(quoteState(app), before);
+    assert.equal(loud.calls, 0);
+    const same = await post(app, { prompt: PROMPT, providerId: 'fake-real', idempotencyKey: key(2), approval: a.approval });
+    assert.equal(same.status, 201, '同じ宣言の方式なら通る');
+  } finally { await app.close(); }
+});
+
+function createGenProvidersFor(app, provider) {
+  return app.jobs.providers.map((entry) => (entry.descriptor.id === provider.descriptor.id ? provider : entry));
+}
+
+test('複数プロセスの同時要求: BEGIN IMMEDIATE が database is locked で失敗したら 503 busy_db（再試行できる）。見積もりは未使用のまま、何も書かれず、後で同じ見積もりが通る。発行も同じ', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-locked-'));
+  const file = path.join(dir, 'locked.sqlite');
+  const db = openDb(file);
+  const other = new DatabaseSync(file);
+  try {
+    const config = loadConfig({});
+    const real = fake({ id: 'fake-real', mock: false, sendsDataOut: false });
+    const jobs = new GenJobs({ db, budget: new Budget(db, config.ai), gen: config.gen, printer: config.printer, providers: [...jobsProviders(config), real], tasks: inlineTasks({}) });
+    const quote = jobs.quote({ prompt: PROMPT, providerId: 'fake-real', approver: 'owner' });
+    const approval = { quoteId: quote.id, providerId: 'fake-real', maxUsd: quote.maxUsd };
+    const state = () => ({ quotes: db.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, jobs: db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, usage: db.prepare('SELECT COUNT(*) AS n FROM usage').get().n });
+    const before = state();
+    other.exec('BEGIN IMMEDIATE'); // 別の接続（別プロセスの代わり）が書き込みトランザクションを持ったまま
+    try {
+      await assert.rejects(jobs.start({ prompt: PROMPT, image: null, providerId: 'fake-real', approval, idempotencyKey: key(1), approver: 'owner' }),
+        (e) => e instanceof AppError && [e.status, e.code].join() === '503,busy_db' && /もう一度/.test(e.message));
+      assert.throws(() => jobs.quote({ prompt: PROMPT, providerId: 'fake-real', approver: 'owner' }), (e) => e instanceof AppError && e.code === 'busy_db' && e.status === 503);
+      assert.deepEqual(state(), before, '何も書かれない');
+      assert.equal(real.calls, 0);
+      assert.equal(jobs.running, false, '混雑の印を残さない');
+    } finally { other.exec('ROLLBACK'); }
+    const done = await jobs.start({ prompt: PROMPT, image: null, providerId: 'fake-real', approval, idempotencyKey: key(2), approver: 'owner' });
+    assert.equal(done.job.status, 'succeeded', '見積もりは使われておらず、同じ見積もりで再試行できる');
+    assert.equal(real.calls, 1);
+  } finally { other.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+function jobsProviders(config) {
+  return createGenProviders(config.gen);
+}

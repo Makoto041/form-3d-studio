@@ -127,6 +127,7 @@ const MIGRATIONS = [
      estimated_usd REAL NOT NULL CHECK (estimated_usd > 0),
      max_usd REAL NOT NULL CHECK (max_usd >= estimated_usd),
      simulated INTEGER NOT NULL CHECK (simulated IN (0, 1)),
+     sends_data_out INTEGER NOT NULL CHECK (sends_data_out IN (0, 1)),
      created_at TEXT NOT NULL,
      expires_at TEXT NOT NULL
    );

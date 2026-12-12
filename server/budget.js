@@ -15,6 +15,8 @@ export const LEDGER_TABLES = Object.freeze({ real: 'usage', simulated: 'sim_usag
 export class Budget {
   // 表の名前・帳簿の種類は外から書き換えられない（私的フィールド）。書き換えられると、模擬の帳簿が実際の usage を指す・その逆が起こり得る。
   #table;
+  #db;
+  #now;
   #ai;
 
   /**
@@ -24,8 +26,8 @@ export class Budget {
    */
   constructor(db, ai, now = () => new Date(), { table = LEDGER_TABLES.real } = {}) {
     if (table !== LEDGER_TABLES.real && table !== LEDGER_TABLES.simulated) throw new TypeError(`帳簿の表が不正です: ${String(table)}`);
-    this.db = db;
-    this.now = now;
+    this.#db = db;
+    this.#now = now;
     this.#table = table;
     // 模擬の帳簿の上限は、作ったときの値を凍結して持つ（後から上限を書き換えて通すことはできない）。実際の予算の ai は、従来どおり設定の参照。
     this.#ai = table === LEDGER_TABLES.simulated && ai !== null && typeof ai === 'object' ? Object.freeze({ ...ai }) : ai;
@@ -45,17 +47,17 @@ export class Budget {
 
   /** 模擬の帳簿だけ: 行が読めない形なら止める（合計から漏れて上限を超えて通ることがないように）。 */
   #assertRows() {
-    const bad = this.db.prepare(`SELECT COUNT(*) AS n FROM ${this.#table} WHERE typeof(cost_usd) NOT IN ('real', 'integer') OR cost_usd < 0 OR cost_usd != cost_usd OR typeof(at) != 'text' OR at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`).get().n;
+    const bad = this.#db.prepare(`SELECT COUNT(*) AS n FROM ${this.#table} WHERE typeof(cost_usd) NOT IN ('real', 'integer') OR cost_usd < 0 OR cost_usd != cost_usd OR typeof(at) != 'text' OR at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*'`).get().n;
     if (bad > 0) throw new AppError(500, 'ledger_invalid', '模擬の帳簿に読めない行があるため、使えません。');
   }
 
   status() {
     if (this.simulated) { this.#assertLimits(); this.#assertRows(); }
-    const now = this.now();
+    const now = this.#now();
     const month = now.toISOString().slice(0, 7);
     const day = now.toISOString().slice(0, 10);
-    const spent = this.db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.#table} WHERE provider != 'mock' AND substr(at, 1, 7) = ?`).get(month).total;
-    const today = this.db.prepare(`SELECT COUNT(*) AS n FROM ${this.#table} WHERE provider != 'mock' AND substr(at, 1, 10) = ?`).get(day).n;
+    const spent = this.#db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.#table} WHERE provider != 'mock' AND substr(at, 1, 7) = ?`).get(month).total;
+    const today = this.#db.prepare(`SELECT COUNT(*) AS n FROM ${this.#table} WHERE provider != 'mock' AND substr(at, 1, 10) = ?`).get(day).n;
     return {
       month,
       monthlyBudgetUsd: this.ai.monthlyBudgetUsd,
@@ -68,8 +70,8 @@ export class Budget {
 
   /** この方式が今月使った額（未精算の予約を含む）。方式ごとの上限の判定に使う。 */
   providerSpentUsd(provider) {
-    const month = this.now().toISOString().slice(0, 7);
-    return this.db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.#table} WHERE provider = ? AND substr(at, 1, 7) = ?`).get(provider, month).total;
+    const month = this.#now().toISOString().slice(0, 7);
+    return this.#db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.#table} WHERE provider = ? AND substr(at, 1, 7) = ?`).get(provider, month).total;
   }
 
   /** @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む） */
@@ -93,42 +95,42 @@ export class Budget {
     // within は同期の関数だけ。非同期（待つ関数・Promise を返すもの）は、トランザクションの外で書き込みが続くので受け付けない。
     if (within !== undefined && (typeof within !== 'function' || /^\[object (Async|AsyncGenerator|Generator)Function\]$/.test(Object.prototype.toString.call(within)))) throw new AppError(500, 'ledger_invalid', 'within は同期の関数だけです。');
     if (providerCapUsd !== undefined && (typeof providerCapUsd !== 'number' || Number.isNaN(providerCapUsd) || providerCapUsd < 0)) throw new AppError(500, 'ledger_invalid', '方式ごとの上限が不正です。');
-    this.db.exec('BEGIN IMMEDIATE');
+    this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.check(worstCaseUsd);
       // 方式ごとの上限（指定されたときだけ）。全体の予算に余裕があっても、1 つの有料の方式が使いすぎないようにする。
       if (providerCapUsd !== undefined && this.providerSpentUsd(provider) + worstCaseUsd > providerCapUsd) {
         throw new AppError(402, 'provider_cap_exceeded', `この生成方式の今月の上限（$${providerCapUsd}）に達するため、実行しませんでした。`);
       }
-      const { lastInsertRowid } = this.db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)`)
-        .run(this.now().toISOString(), provider, model, worstCaseUsd, 'reserved');
+      const { lastInsertRowid } = this.#db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)`)
+        .run(this.#now().toISOString(), provider, model, worstCaseUsd, 'reserved');
       // 予約と同じトランザクションで行う書き込み（例: 生成ジョブの行）。例外なら予約も残さない。
       if (within !== undefined) {
         const returned = within(Number(lastInsertRowid));
         if (returned !== null && (typeof returned === 'object' || typeof returned === 'function') && typeof returned.then === 'function') throw new AppError(500, 'ledger_invalid', 'within は Promise を返せません（同期の書き込みだけ）。');
       }
-      this.db.exec('COMMIT');
+      this.#db.exec('COMMIT');
       return Number(lastInsertRowid);
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.#db.exec('ROLLBACK');
       throw error;
     }
   }
 
   /** 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。 */
   settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
-    this.db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
+    this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
       .run(inputTokens, outputTokens, cost, estimated ? 1 : 0, status, id);
   }
 
   /** 精算した行のモデル名を直す（この帳簿の表の行だけ）。 */
   setModel(id, model) {
-    this.db.prepare(`UPDATE ${this.#table} SET model = ? WHERE id = ?`).run(model, id);
+    this.#db.prepare(`UPDATE ${this.#table} SET model = ? WHERE id = ?`).run(model, id);
   }
 
   /** 予約を伴わない記録（課金されないモックの利用）。 */
   record({ provider, model, inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
-    this.db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(this.now().toISOString(), provider, model, inputTokens, outputTokens, cost, estimated ? 1 : 0, status);
+    this.#db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(this.#now().toISOString(), provider, model, inputTokens, outputTokens, cost, estimated ? 1 : 0, status);
   }
 }

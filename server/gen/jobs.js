@@ -77,6 +77,15 @@ const INGEST_RETRY_WAIT_MS = 200;
  */
 export const FAILURE_MEMORY_ENTRIES = 256;
 
+/**
+ * 別の接続・プロセスが書き込みトランザクションを持っていて BEGIN IMMEDIATE が取れなかった（database is locked）ときだけ、再試行できる 503 にする。
+ * 書き込みの前に失敗するので、予約・見積もりは何も変わらない（見積もりは未使用のまま）。busy_timeout は足さない（待たずに断る）。
+ */
+function busyDb(error) {
+  if (error instanceof AppError || !/database is (locked|busy)/i.test(String(error?.message))) return error;
+  return new AppError(503, 'busy_db', 'データベースが別の処理で使われています。少し待ってから、同じ見積もりでもう一度お試しください（見積もりは使われていません）。');
+}
+
 export class GenJobs {
   /**
    * @param {object} deps
@@ -228,13 +237,13 @@ export class GenJobs {
     const createdAt = now.toISOString();
     const expiresAt = new Date(now.getTime() + this.gen.quoteTtlSec * 1000).toISOString();
     const id = `qt_${randomBytes(32).toString('base64url')}`;
-    this.db.exec('BEGIN IMMEDIATE');
+    try { this.db.exec('BEGIN IMMEDIATE'); } catch (error) { throw busyDb(error); }
     try {
       this.db.prepare('DELETE FROM gen_quotes WHERE expires_at <= ?').run(createdAt);
       const open = this.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes q WHERE NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = q.id)').get().n;
       if (open >= MAX_OPEN_QUOTES) throw new AppError(429, 'too_many_quotes', '使っていない見積もりが多すぎます。しばらくしてからやり直してください。');
-      this.db.prepare('INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, image_sha256, estimated_usd, max_usd, simulated, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(descriptor) ? 1 : 0, createdAt, expiresAt);
+      this.db.prepare('INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, image_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(descriptor) ? 1 : 0, descriptor.sendsDataOut ? 1 : 0, createdAt, expiresAt);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -273,7 +282,7 @@ export class GenJobs {
     if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE quote_id = ?').get(row.id)) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
     const sound = Number.isFinite(row.estimated_usd) && row.estimated_usd > 0 && Number.isFinite(row.max_usd) && row.max_usd >= row.estimated_usd;
     if (!sound || row.provider !== descriptor.id || row.approver !== approver || row.prompt_sha256 !== sha256Hex(text) || (row.image_sha256 ?? null) !== imageSha256
-      || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(descriptor)) {
+      || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(descriptor) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {
       throw new AppError(403, 'quote_mismatch', '見積もりの内容と、実行しようとした依頼が一致しません。費用を確かめ直してください。');
     }
     return row;
@@ -349,7 +358,7 @@ export class GenJobs {
         } catch (error) {
           // 同時に別の承認が同じ見積もりを使い切っていた（UNIQUE 違反）: 使用済み。予約は戻っている。
           if (!(error instanceof AppError) && /UNIQUE constraint failed: gen_jobs\.quote_id/.test(String(error?.message))) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
-          throw this.#stop(error, descriptor);
+          throw this.#stop(busyDb(error), descriptor);
         }
       } else {
         insertJob();

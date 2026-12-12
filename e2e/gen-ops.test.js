@@ -1340,7 +1340,7 @@ test('28. 書き出せない形（500mm）: 入口は出さず、理由を出す
   } finally { await context.close(); }
 });
 
-test('44. PM の決定 1・5: パネルを開く・「もう一度確かめる」だけが recheck=1。見せ直しの同期は recheck なし。関門を通らない保存は「未確定の下書き」と明示し、前の確定版を上書きしない', async () => {
+test('44. PM の決定 1・5: パネルを開く・「もう一度確かめる」だけが recheck=1。見せ直しの同期は recheck なし。関門を通らない保存は、書き出せないことを示し（「保存」「下書き」「確定」の語は出さない）、前の確定版を上書きしない', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
     await enterResult(page);
@@ -2046,7 +2046,7 @@ test('47. 21-C × 関門: 書き出し（GET）は確定版を書かない。前
 });
 
 for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
-  test(`45. 造形範囲を超える大きさ（500 mm）の直後: 結果の文は重複せず、ボタンのそばの複写は 1 文目だけ。「大きさを合わせる」が画面内に収まる（${label}）`, async () => {
+  test(`48. 造形範囲を超える大きさ（500 mm）の直後: 結果の文は重複せず、ボタンのそばの複写は 1 文目だけ。「大きさを合わせる」が画面内に収まる（${label}）`, async () => {
     const { context, page, problems } = await openApp(viewport);
     try {
       await enterResult(page);

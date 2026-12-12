@@ -329,6 +329,8 @@ export const exportBlockedText = (blocking) => `書き出せません（${blocki
 export const exportBlockedNext = (blocking) => (blocking.includes('build') ? '大きさを小さく合わせ直すか、操作を取り消してください。' : '操作を取り消すと、書き出せる形に戻ることがあります。');
 /** 大きさを合わせた直後の結果の文に添える、書き出せるかどうか。 */
 export const exportAfterScale = (sizing) => (exportOffered(sizing) ? '下の「書き出し」から STL / GLB を書き出せます。' : sizing.sized ? exportBlockedText(sizing.blocking) : '');
+// 一覧の入口が使える版（サーバー版）では、再読み込みしても作品一覧の「生成したメッシュ」から開き直せる
+export const REOPEN_NOTE = '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。';
 export const RELOAD_NOTE = '再読み込みすると、この形と加工の内容は開けなくなります。';
 
 /** 書き出すファイル名: 「<名前>-mock.<拡張子>」（模擬と分かる名前）。使えない文字・長さは既存の safeFileName が整える。 */
@@ -588,7 +590,7 @@ const DONE = Object.freeze({
  * @param {() => void} [deps.onOpen]
  * @param {() => void} [deps.onClose]
  */
-export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {} }) {
+export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false }) {
   const root = $('mesh-ops');
   const requests = latestOnly(); // 古い応答（閉じた後・別の要求の後に届いたもの）を捨てる
   const sent = new WeakMap(); // shown → 最後に送った一覧（JSON）。照合で自分の変更を「別の画面での変更」と取り違えないため
@@ -659,7 +661,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (showBody) renderBody(view);
     if (showBody && view.sized) renderExport(view);
     // 書き出しの欄を出している間は、欄の中に「保証しない」旨と「保存されない」旨があるので、末尾は再読み込みの注意だけ（重複させない）
-    $('ops-foot').textContent = showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`;
+    $('ops-foot').textContent = reopenable()
+      ? (showBody && view.sized ? REOPEN_NOTE : `${GUARANTEE_TEXT}${REOPEN_NOTE}`)
+      : (showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`);
     if (keepForm) $('ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });

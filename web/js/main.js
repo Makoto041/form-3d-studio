@@ -1707,7 +1707,7 @@ async function openCollection() {
   const dialog = $('collection');
   renderSamples();
   $('collection-count').textContent = '';
-  $('open-assets').hidden = !(typeof api.genAssets === 'function' && typeof api.genPreview === 'function' && !isDeviceStorage());
+  $('open-assets').hidden = !assetListOffered();
   $('work-list').replaceChildren(h('p', {}, '読み込み中…'));
   if (!dialog.open) dialog.showModal();
   try {
@@ -1808,6 +1808,9 @@ async function newWork() {
   render();
 }
 
+/** 生成したメッシュの一覧の入口が使える版か（サーバー版で、一覧の API がある）。 */
+const assetListOffered = () => typeof api.genAssets === 'function' && typeof api.genPreview === 'function' && !isDeviceStorage();
+
 /** 一覧の行から、生成したメッシュを開き直す。結果の表示に入り、既存の「大きさ・加工」を開く（再検査 ?recheck=1 と確定は、そのパネルの既存の流れ）。 */
 async function openGeneratedAsset(id) {
   const result = await gen.openAsset(id);
@@ -1867,7 +1870,7 @@ function enterGenResult(shown) {
     drawn: null,
   };
   // ドックの高さは CSS が設計のドックと同じ規則でそろえる（向き・高さが変わっても追従する）
-  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt)), h('span', { class: 'sub-short' }, STAGE_SUBTITLE_SHORT));
+  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt, shown.preview?.name)), h('span', { class: 'sub-short' }, shown.prompt ? STAGE_SUBTITLE_SHORT : stageSubtitle(shown.prompt, shown.preview?.name)));
   paintGenText();
   $('gen-dock').hidden = false;
   $('app').dataset.gen = 'result';
@@ -2196,10 +2199,11 @@ async function start() {
     onShown: repaintGenResult,
     notify: (text) => toast(text),
     confirm: confirmDialog,
+    reopenable: () => assetListOffered(),
     onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },
     onClose: () => { $('gen-dock').hidden = !genShown; delete $('app').dataset.ops; },
   });
-  assetList = createAssetList({ api, onOpen: openGeneratedAsset });
+  assetList = createAssetList({ api, onOpen: openGeneratedAsset, onClose: () => gen.cancelOpen() });
   $('open-assets').addEventListener('click', () => assetList.open());
   loadPrefs();
   setTechnical(state.technical);

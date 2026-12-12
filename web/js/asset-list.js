@@ -2,34 +2,39 @@
 // （開き直しは既存の流れ: gen.js の openAsset → 結果の表示 → 「大きさ・加工」パネルが ?recheck=1 で確かめる）。
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
 // 画面の文言に「保存」「下書き」「確定」は使わない（Issue #41 の文言方針）。
+import { icon } from './icons.js';
 
 export const ASSET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const LIST_LIMIT = 50;
 export const TEXT = Object.freeze({
   entry: '生成したメッシュ',
   empty: '生成したメッシュはまだありません。',
-  emptyHint: '作りたい形を指示して「生成方式」から作ると、ここに並びます。',
+  emptyHint: '作りたい形を指示して「生成方式の提案」から作ると、ここに並びます。',
   failed: '一覧を読み込めませんでした。',
   retry: 'もう一度読み込む',
-  broken: '開けません',
-  more: 'さらに古いものがあります。新しい順に表示しています。',
-  mock: '模擬',
-  notShown: 'この画面では開けません',
+  brokenName: '読み込めない項目',
+  brokenNote: 'データが壊れているため開けません',
+  more: `新しい ${LIST_LIMIT} 件を表示しています。それより古いものはここには出ません。`,
+  mockNote: 'ここに並ぶのは模擬の形です。',
+  notShown: '表示できない形式です',
+  opening: '開いています…',
 });
 
 const isText = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const isDate = (v) => isText(v, 40) && !Number.isNaN(Date.parse(v));
 
-/** 一覧の応答を確かめる。形が違えば null（行ごとに直さず、画面は「読み込めませんでした」にする）。 */
+/**
+ * 一覧の応答を確かめる。応答全体の形（配列でない・件数超過・more が真偽値でない）が違えば null（画面は「読み込めませんでした」）。
+ * 行ごとの形が違えば、その行だけ broken（id が UUID でなければ id は null。どちらも押せない）。
+ */
 export function readAssetList(raw) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.assets) || typeof raw.more !== 'boolean' || raw.assets.length > 100) return null;
-  const rows = [];
-  for (const row of raw.assets) {
-    if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !ASSET_ID.test(row.id)) return null;
-    if (row.broken === true) { rows.push({ id: row.id, broken: true }); continue; }
-    if (!isText(row.name, 200) || typeof row.mock !== 'boolean' || !isDate(row.updatedAt) || !Number.isInteger(row.triangles) || row.triangles < 0) return null;
-    rows.push({ id: row.id, broken: false, name: row.name, mock: row.mock, updatedAt: row.updatedAt, triangles: row.triangles });
-  }
+  const rows = raw.assets.map((row) => {
+    const id = row && typeof row === 'object' && typeof row.id === 'string' && ASSET_ID.test(row.id) ? row.id : null;
+    if (id === null || row.broken === true) return { id, broken: true };
+    if (!isText(row.name, 200) || typeof row.mock !== 'boolean' || !isDate(row.updatedAt) || !Number.isInteger(row.triangles) || row.triangles < 0) return { id, broken: true };
+    return { id, broken: false, name: row.name, mock: row.mock, updatedAt: row.updatedAt, triangles: row.triangles };
+  });
   return { rows, more: raw.more };
 }
 
@@ -46,23 +51,38 @@ function el(tag, props = {}, ...children) {
  * @param {object} deps
  * @param {{genAssets?: Function}} deps.api
  * @param {(id: string) => Promise<{ok: boolean, message?: string}>} deps.onOpen 行を押した（開けるのは、模擬の形で壊れていない行だけ）
+ * @param {() => void} [deps.onClose] 一覧を閉じた（進行中の開き直しを捨てるため）
  */
-export function createAssetList({ api, onOpen }) {
+export function createAssetList({ api, onOpen, onClose = () => {} }) {
   const root = document.getElementById('assets');
   const body = document.getElementById('assets-body');
   const status = document.getElementById('assets-status');
   let token = 0;
   let picking = false;
 
-  /** 行を押した: 開けなければ、一覧の下に理由を出す（開けたら onOpen が一覧を閉じる）。二重には押せない。 */
+  const setBusy = (id) => {
+    for (const li of body.querySelectorAll('.asset-row')) {
+      const button = li.querySelector('button.open');
+      if (!button) continue;
+      const mine = li.dataset.id === id;
+      button.disabled = id !== null && !mine;
+      if (mine) { li.setAttribute('aria-busy', 'true'); button.querySelector('small').textContent = TEXT.opening; } else li.removeAttribute('aria-busy');
+    }
+  };
+
+  /** 行を押した: 開いている間は、その行に「開いています…」を出し、ほかの行は押せなくする。開けなければ、見出しの下に理由を出す。 */
   async function pick(id) {
     if (picking) return;
     picking = true;
     status.hidden = true;
+    setBusy(id);
     try {
       const result = await onOpen(id);
       if (result && result.ok === false && result.message) { status.textContent = result.message; status.hidden = false; }
-    } catch { status.textContent = '開けませんでした。'; status.hidden = false; } finally { picking = false; }
+    } catch { status.textContent = '開けませんでした。'; status.hidden = false; } finally {
+      picking = false;
+      for (const li of body.querySelectorAll('.asset-row')) { li.removeAttribute('aria-busy'); const b = li.querySelector('button.open'); if (b) { b.disabled = false; b.querySelector('small').textContent = li.dataset.meta; } }
+    }
   }
 
   function paintRows({ rows, more }) {
@@ -71,18 +91,17 @@ export function createAssetList({ api, onOpen }) {
       return;
     }
     const list = el('ul', { class: 'asset-list' }, ...rows.map((row) => {
-      if (row.broken) return el('li', { class: 'asset-row broken' }, el('span', { class: 'asset-text' }, el('b', { class: 'work-title' }, TEXT.broken)));
+      if (row.broken) return el('li', { class: 'asset-row broken' }, el('span', { class: 'asset-text' }, el('b', { class: 'work-title' }, TEXT.brokenName), el('small', {}, TEXT.brokenNote)));
       const openable = row.mock; // 結果の画面は模擬の形だけを見せる（gen.js と同じ条件）
       const meta = [formatDate(row.updatedAt), `三角形 ${row.triangles.toLocaleString('en-US')}`, openable ? null : TEXT.notShown].filter(Boolean).join(' ・ ');
-      const text = el('span', { class: 'asset-text' },
-        el('b', { class: 'work-title' }, row.mock ? el('span', { class: 'badge mock' }, TEXT.mock) : null, row.name),
-        el('small', {}, meta));
+      const text = el('span', { class: 'asset-text' }, el('b', { class: 'work-title' }, row.name), el('small', {}, meta));
       if (!openable) return el('li', { class: 'asset-row broken' }, text);
-      const button = el('button', { type: 'button', class: 'open' }, text);
+      const button = el('button', { type: 'button', class: 'open' }, text, el('span', { class: 'asset-go', 'aria-hidden': 'true' }, icon('chevron')));
       button.addEventListener('click', () => pick(row.id));
-      return el('li', { class: 'asset-row' }, button);
+      const li = el('li', { class: 'asset-row', 'data-id': row.id, 'data-meta': meta }, button);
+      return li;
     }));
-    body.replaceChildren(list, more ? el('p', { class: 'fine asset-more' }, TEXT.more) : '');
+    body.replaceChildren(el('p', { class: 'fine asset-note' }, TEXT.mockNote), list, more ? el('p', { class: 'fine asset-more' }, TEXT.more) : '');
   }
 
   async function load() {
@@ -106,7 +125,9 @@ export function createAssetList({ api, onOpen }) {
     if (!root.open) root.showModal();
     return load();
   }
-  function close() { token += 1; if (root.open) root.close(); }
+  function close() { if (root.open) root.close(); }
+  // 閉じ方によらず（閉じるボタン・Esc・開けたあと）、進行中の一覧の読み込みと開き直しを捨てる
+  root.addEventListener('close', () => { if (root.open) return; token += 1; onClose(); }); // close は遅れて届く: すぐ開き直していたら何もしない
   document.getElementById('close-assets').addEventListener('click', close);
   return { open, close };
 }

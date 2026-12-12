@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { historyView, opsSummary, readMeshVersions } from '../web/js/mesh-works.js';
-import { exportFileName, restoreConfirmText, restoreFailedText, versionExportFileName } from '../web/js/mesh-ops.js';
+import { exportFileName, restoreChangedText, restoreConfirmText, restoreFailedText, restoreRefusedText, restoreUnreadText, restoreUnsureText, versionExportFileName } from '../web/js/mesh-ops.js';
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const ASSET = '22222222-2222-4222-8222-222222222222';
@@ -60,11 +60,30 @@ test('履歴の表示: いまの token と同じ版は current（戻さない）
   assert.equal(h.note, null);
   assert.deepEqual(h.rows.map((r) => [r.seq, r.broken, r.head, r.current ?? null]), [[3, false, true, true], [2, true, false, null], [1, false, false, false]]);
   assert.match(h.rows[2].meta, /100 × 80 × 60 mm/);
-  assert.match(h.rows[2].meta, /模擬 ・ mock-creative/);
+  assert.match(h.rows[2].meta, /・ 模擬$/, '模擬のときは内部の識別子（mock-creative）を出さない');
+  assert.doesNotMatch(h.rows[2].meta, /mock-creative/);
+  assert.match(historyView(w([version(1, T1, { source: { tier: 'creative', provider: 'other-x', mock: true } })], 1), T1, 'x').rows[0].meta, /模擬 ・ other-x$/, '模擬の識別子でない名前は添える');
   assert.deepEqual(h.rows[2].operations, [{ op: 'scale', axis: 'z', to: 100 }]);
+  assert.equal(h.rows[1].seq, 2);
   assert.equal(historyView(null, T1, 'x'), null);
   assert.equal(historyView({ ...w([version(1, T1)], 1), versions: null }, T1, 'x'), null);
   assert.equal(historyView({ ...w([version(1, T1)], 1), versions: [] }, T1, 'x'), null);
+});
+
+test('履歴の表示: どの版とも一致しないときだけ「いまの形はどの版とも違います。」。一致する版があれば出さない。token が読めなければ出さない', () => {
+  const base = w([version(1, T1), version(2, T2)], 2);
+  assert.equal(historyView(base, T3, '猫の置物').note, 'いまの形はどの版とも違います。');
+  assert.equal(historyView(base, T1, '猫の置物').note, null);
+  assert.equal(historyView(base, null, '猫の置物').note, null);
+  assert.equal(historyView({ ...base, versionCount: 9 }, T3, '猫の置物').note, '新しい 2 件を表示しています。いまの形はどの版とも違います。');
+});
+
+test('版の読み取り: 最新の版と資産（assetId）が違う版は broken（戻す先の資産が別）', () => {
+  const OTHER = '99999999-9999-4999-8999-999999999999';
+  const v = readMeshVersions(work([version(1, T1, { assetId: OTHER }), version(2, T2), version(3, T3)]), ID);
+  assert.deepEqual(v.map((x) => [x.seq, x.broken]), [[3, false], [2, false], [1, true]]);
+  assert.deepEqual(Object.keys(v[2]).sort(), ['broken', 'seq']);
+  assert.deepEqual(readMeshVersions(work([version(1, T1), version(2, T2, { assetId: undefined }), version(3, T3)]), ID).map((x) => x.broken), [false, true, false].reverse());
 });
 
 test('履歴の表示: token が読めない（null）なら、どの版も current にしない。versionCount が多ければ注記', () => {
@@ -97,5 +116,8 @@ test('ファイル名: 版の番号は名前の後ろ・「-mock」の前。長�
 test('戻す操作の文言: 確認は消える旨と版の番号を言う。「確定」「下書き」「token」は出さない', () => {
   assert.equal(restoreConfirmText(1), 'いまの加工は作品に保存されていません。v1 の形に戻すと、いまの加工の内容は消えます。');
   assert.equal(restoreFailedText(2), 'v2 の形に戻せませんでした。');
-  for (const text of [restoreConfirmText(1), restoreFailedText(1)]) assert.doesNotMatch(text, /確定|下書き|token/i);
+  assert.equal(restoreRefusedText(1), 'v1 の形に戻せませんでした（サーバーが受け付けませんでした）。いまの形と操作の一覧は変わっていません。');
+  assert.equal(restoreChangedText, '状態が変わったため、戻していません。');
+  assert.equal(restoreUnsureText(2), 'v2 の形に戻せたかは、履歴の「いまの形」で確かめてください。');
+  for (const text of [restoreConfirmText(1), restoreFailedText(1), restoreRefusedText(1), restoreChangedText, restoreUnreadText, restoreUnsureText(1)]) assert.doesNotMatch(text, /確定|下書き|token/i);
 });

@@ -67,11 +67,12 @@ export function readMeshWork(raw, expectedId) {
 
 /**
  * 作品 1 件の応答から、版の履歴の元になる一覧を読む（seq の降順）。readMeshWork が通る応答だけ（同じ関門）。
- * 版ごとに検証し、読めない版・模擬でない版・操作の一覧が不正な版は { seq, broken: true }（選べない行。ほかの版は生かす）。seq が重複していれば null。
+ * 版ごとに検証し、読めない版・模擬でない版・最新の版と資産が違う版（戻す先の資産が別）・操作の一覧が不正な版は { seq, broken: true }（選べない行。ほかの版は生かす）。seq が重複していれば null。
  * 戻すときに送る operations は、画面が知っている操作だけに正規化したもの。
  */
 export function readMeshVersions(raw, expectedId) {
-  if (readMeshWork(raw, expectedId) === null) return null;
+  const work = readMeshWork(raw, expectedId);
+  if (work === null) return null;
   const seen = new Set();
   const out = [];
   for (const v of raw.work.versions) {
@@ -79,7 +80,7 @@ export function readMeshVersions(raw, expectedId) {
     seen.add(v.seq);
     const ops = isObject(v) && Array.isArray(v.operations) && v.operations.length <= OPERATIONS_MAX ? v.operations.map(readOperation) : null;
     const dims = isObject(v.check) ? v.check.dimensions : null;
-    const ok = v.broken !== true && ops !== null && ops.every((op) => op !== null) && isDate(v.savedAt) && typeof v.token === 'string' && HEX64.test(v.token) && isText(v.name, NAME_LIMIT)
+    const ok = v.broken !== true && v.assetId === work.head.assetId && ops !== null && ops.every((op) => op !== null) && isDate(v.savedAt) && typeof v.token === 'string' && HEX64.test(v.token) && isText(v.name, NAME_LIMIT)
       && isObject(v.source) && v.source.mock === true && isText(v.source.provider, 80) && Array.isArray(dims) && dims.length === 3 && dims.every(isDim);
     out.push(ok ? { seq: v.seq, broken: false, savedAt: v.savedAt, token: v.token, name: v.name, operations: ops, provider: v.source.provider, dimensions: [...dims] } : { seq: v.seq, broken: true });
   }
@@ -107,13 +108,17 @@ export function historyView(work, token, name) {
   const rows = work.versions.map((v) => {
     const head = v.seq === work.seq;
     if (v.broken) return { seq: v.seq, broken: true, head };
-    return { seq: v.seq, broken: false, head, current: same(v), token: v.token, operations: v.operations, summary: opsSummary(v.operations), meta: [formatDate(v.savedAt), sizedDimensions(v.dimensions), `${TEXT.label} ・ ${v.provider}`].join(' ・ ') };
+    // 模擬の識別子（mock-creative など）は内部の名前なので、ラベルと重ねて出さない。模擬でない名前のときだけ添える
+    const origin = /^mock(-|$)/.test(v.provider) ? TEXT.label : `${TEXT.label} ・ ${v.provider}`;
+    return { seq: v.seq, broken: false, head, current: same(v), token: v.token, operations: v.operations, summary: opsSummary(v.operations), meta: [formatDate(v.savedAt), sizedDimensions(v.dimensions), origin].join(' ・ ') };
   });
   const hit = work.versions.filter((v) => !v.broken && same(v) && typeof name === 'string' && v.name === name).map((v) => v.seq);
   const count = Number.isSafeInteger(work.versionCount) ? work.versionCount : rows.length;
+  const mismatch = typeof token === 'string' && rows.length > 0 && !rows.some((r) => r.current);
+  const notes = [...(count > rows.length ? [`新しい ${rows.length} 件を表示しています。`] : []), ...(mismatch ? ['いまの形はどの版とも違います。'] : [])];
   return {
     title: `版の履歴（${count} 件）`,
-    note: count > rows.length ? `新しい ${rows.length} 件を表示しています。` : null,
+    note: notes.length ? notes.join('') : null,
     rows,
     exportSeq: hit.length ? Math.max(...hit) : null,
   };
@@ -125,20 +130,26 @@ const short = (name) => { const chars = Array.from(String(name).replace(/\s+/g, 
 /**
  * 開いた作品と、いま見えている形の関係。token は、開いたあとに資産から読んだ版の識別子（読めていなければ null）。
  *  - same: 作品の最新の版と同じ形。「名前 ・ v2」
- *  - changed: 最新の版のあとに、作品に入っていない変更がある。版の番号だけを出さない
+ *  - past: 最新ではない保存済みの版と同じ形（戻したあと）。「vN と同じ形（最新は vM）」
+ *  - changed: どの版とも違う（作品に入っていない変更がある）。版の番号だけを出さない
  *  - unknown: まだ確かめていない。版の番号は出さない（fail closed）
  * work が無ければ null。名前は長ければ省略（描くときは textContent だけ）。
  */
 export function workNote(work, token) {
   if (!work || typeof work.name !== 'string' || !Number.isInteger(work.seq)) return null;
   const name = short(work.name);
-  const kind = typeof token !== 'string' || typeof work.token !== 'string' ? 'unknown' : token === work.token ? 'same' : 'changed';
+  const known = typeof token === 'string' && typeof work.token === 'string';
+  // 最新ではないが、保存済みの過去の版のどれかと同じ形（戻したあと）: 注意ではなく「vN と同じ形」。複数あれば最も新しい版
+  const past = known && token !== work.token && Array.isArray(work.versions)
+    ? Math.max(0, ...work.versions.filter((v) => v && !v.broken && v.token === token && Number.isInteger(v.seq)).map((v) => v.seq)) : 0;
+  const kind = !known ? 'unknown' : token === work.token ? 'same' : past > 0 ? 'past' : 'changed';
   const changed = `v${work.seq} のあとに、作品に入っていない変更があります。`;
+  const pastText = `v${past} と同じ形（最新は v${work.seq}）`;
   return {
     kind,
-    title: kind === 'same' ? `${name} ・ v${work.seq}` : name,
+    title: kind === 'same' ? `${name} ・ v${work.seq}` : kind === 'past' ? `${name} ・ ${pastText}` : name,
     warning: kind === 'changed' ? changed : null,
-    subtitle: kind === 'same' ? `作品: ${name} ・ v${work.seq}` : kind === 'changed' ? `作品: ${name} ・ ${changed}` : `作品: ${name}`,
+    subtitle: kind === 'same' ? `作品: ${name} ・ v${work.seq}` : kind === 'past' ? `作品: ${name} ・ ${pastText}` : kind === 'changed' ? `作品: ${name} ・ ${changed}` : `作品: ${name}`,
   };
 }
 

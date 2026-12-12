@@ -782,6 +782,9 @@ dialog.sheet {
 .ops-history[open] summary::after { margin-top: 4px; transform: rotate(-135deg); }
 .ops-history summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .ops-history > .fine { margin: 0 0 6px; }
+.ops-versions > .ops-history-result { display: block; margin: 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--ink); color: var(--ink); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; list-style: none; }
+.ops-history-result .badge { margin-right: .6em; }
+.ops-version:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .ops-version { gap: 4px; }
 .ops-version-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; }
 .ops-version-head .badge { margin: 0 0 0 .6em; }

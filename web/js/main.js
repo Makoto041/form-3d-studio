@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, openFailureText, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, openFailureText, historyView, readMeshVersions, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1804,9 +1804,10 @@ async function loadMeshWorks({ focus = false } = {}) {
 /** メッシュの作品の行から開く: 作品の GET → 最新の版の資産 → 既存の開き直し → 「大きさ・加工」（再検査・確定は既存の流れ。ここでは何も書かない）。 */
 async function openMeshWork(id, name = '') {
   let work;
-  try { work = readMeshWork(await api.genMeshWork(id), id); } catch (error) { return { ok: false, message: openFailureText(error, name) }; }
+  let versions = null;
+  try { const raw = await api.genMeshWork(id); work = readMeshWork(raw, id); versions = work ? readMeshVersions(raw, id) : null; } catch (error) { return { ok: false, message: openFailureText(error, name) }; }
   if (!work || !work.head.mock) return { ok: false, message: `「${name}」を開けませんでした。${MESH_WORKS_TEXT.badData}` };
-  const result = await gen.openAsset(work.head.assetId, { work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount } });
+  const result = await gen.openAsset(work.head.assetId, { work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount, versions } });
   if (!result.ok) return result.message ? { ok: false, message: `「${work.name}」を開けませんでした。${result.message}` } : result;
   if ($('collection').open) $('collection').close();
   $('gen-ops').click();
@@ -2262,6 +2263,7 @@ async function start() {
     getShown: () => genShown?.shown ?? null,
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
+    history: (shown, token, name) => historyView(shown?.work, token, name),
     notify: (text) => toast(text),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

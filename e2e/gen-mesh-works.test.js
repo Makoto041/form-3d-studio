@@ -306,3 +306,269 @@ test('9. more の注記 / 一覧は list（名前が読み上げの先頭）/ �
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+// ---------------------------------------------------------------- C-2c: 版の履歴・「この版に戻す」・版つきの書き出し名
+
+let historySeq = 0;
+/** 2 つの版を持つ作品を API で用意する（v1: 高さ 100 mm / v2: 高さ 100 mm + 向き）。作品ごとに別の資産。 */
+async function prepareHistory() {
+  historySeq += 1;
+  const assetId = (await post('/api/gen/jobs', { prompt: `履歴の試験 ${historySeq}`, providerId: 'mock-creative', idempotencyKey: `e2e-history-${String(historySeq).padStart(4, '0')}` })).job.assetId;
+  const ops1 = [{ op: 'scale', axis: 'z', to: 100 }];
+  const ops2 = [...ops1, { op: 'orient', up: '+x' }];
+  const put = async (operations) => {
+    const res = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) });
+    assert.equal(res.status, 200);
+    return tokenOf(assetId);
+  };
+  const t1 = await put(ops1);
+  const saved1 = await post(`/api/gen/assets/${assetId}/save`, { token: t1, workId: null });
+  assert.ok(saved1.version, JSON.stringify(saved1).slice(0, 200));
+  const workId = (await (await fetch(`${server.url}/api/gen/mesh-works?limit=50&asset=${assetId}`)).json()).works[0].id;
+  const t2 = await put(ops2);
+  const saved2 = await post(`/api/gen/assets/${assetId}/save`, { token: t2, workId, baseSeq: 1 });
+  assert.ok(saved2.version, JSON.stringify(saved2).slice(0, 200));
+  assert.notEqual(t1, t2);
+  return { assetId, workId, t1, t2, ops1, ops2 };
+}
+const tokenOf = async (assetId) => (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
+const putAssetOps = async (assetId, operations) => assert.equal((await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status, 200);
+
+/** PUT の本文と、書き出しの要求の URL を記録する。 */
+function recordWrites(page) {
+  const log = { puts: [], models: [], posts: [] };
+  page.on('request', (request) => {
+    const { pathname, search } = new URL(request.url());
+    if (request.method() === 'PUT' && pathname.endsWith('/operations')) log.puts.push(JSON.parse(request.postData()));
+    if (request.method() === 'POST' && pathname.startsWith('/api/gen/')) log.posts.push(pathname);
+    if (/\/model\.(stl|glb)$/.test(pathname)) log.models.push(`${pathname.split('/').at(-1)}${search}`);
+  });
+  return log;
+}
+async function openWork(page, workId) {
+  await openCollection(page);
+  await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${workId}"]`);
+  await page.locator(`#mesh-work-list .mesh-row[data-id="${workId}"] button.open`).tap();
+  await page.waitForSelector('#mesh-ops[data-state=ready]');
+}
+const rowOf = (page, seq) => page.locator('#ops-history-list .ops-version').filter({ has: page.locator('b', { hasText: new RegExp(`^v${seq}$`) }) });
+const expandHistory = async (page) => {
+  await page.locator('#ops-history-title').scrollIntoViewIfNeeded();
+  if (!(await page.locator('#ops-history-box').evaluate((el) => el.open))) await page.locator('#ops-history-title').tap();
+};
+const settled = (page) => page.waitForSelector('#mesh-ops[data-state=ready]:not([aria-busy])');
+
+test('10. 作品から開くと「版の履歴」が畳んで置かれ、開くと版ごとの行（番号・最新・いまの形・日時・外寸・来歴・操作の要約）が出る。いまの形の行に戻す操作は無い。読むだけ（PUT・POST なし）', async () => {
+  const { workId, t2 } = await prepareHistory();
+  const { context, page, problems, requests } = await openApp();
+  try {
+    await openWork(page, workId);
+    requests.length = 0;
+    assert.equal(await page.locator('#ops-history-box').isVisible(), true);
+    assert.equal(await page.locator('#ops-history-box').evaluate((el) => el.open), false, '既定は畳む');
+    assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（2 件）');
+    await expandHistory(page);
+    assert.equal(await page.locator('#ops-history-list .ops-version').count(), 2);
+    const v2 = await rowOf(page, 2).innerText();
+    assert.match(v2, /最新/);
+    assert.match(v2, /いまの形/);
+    assert.match(v2, /[\d.]+ × [\d.]+ × [\d.]+ mm/);
+    assert.match(v2, /模擬 ・ mock-creative/);
+    assert.match(v2, /大きさ: 高さ（z）を 100 mm に ほか 1 件/);
+    assert.equal(await rowOf(page, 2).locator('button').count(), 0, 'いまの形と同じ版には戻す操作を出さない');
+    const v1 = await rowOf(page, 1).innerText();
+    assert.doesNotMatch(v1, /最新|いまの形/);
+    assert.match(v1, /大きさ: 高さ（z）を 100 mm に$/m);
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), 'この版に戻す');
+    assert.equal(await tokenOf((await (await fetch(`${server.url}/api/gen/mesh-works/${workId}`)).json()).work.versions[0].assetId), t2);
+    assert.equal(await page.locator('#ops-work').innerText(), `${await page.locator('#ops-work b').innerText()}`, '最新の版と同じ形なので、注意は出ない');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    assert.deepEqual(requests.filter((r) => !r.startsWith('GET ')), [], '開いて履歴を見るだけでは何も書かない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産の版が v1 と一致すると「v1 の形に戻しました」。保存した版どうしの行き来に確認は挟まない。注意（作品に入っていない変更）も矛盾しない。書き出し名は一致する版の番号つき', async () => {
+  const { assetId, workId, t1, t2, ops1, ops2 } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    const log = recordWrites(page);
+    await openWork(page, workId);
+    await expandHistory(page);
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false, 'いまの形が保存した版と同じなら確認しない');
+    assert.deepEqual(log.puts, [{ operations: ops1 }], 'v1 の操作の一覧だけを送る');
+    assert.equal(await tokenOf(assetId), t1, '資産の版が v1 と一致する');
+    assert.equal(await rowOf(page, 1).locator('button').count(), 0);
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    assert.doesNotMatch(await rowOf(page, 2).innerText(), /いまの形/);
+    assert.equal(await rowOf(page, 2).locator('button').innerText(), 'この版に戻す');
+    assert.match(await page.locator('#ops-work').innerText(), /v2 のあとに、作品に入っていない変更があります。/, 'v1 の形は作品の最新の版ではない: 版の番号だけを出さない');
+    assert.doesNotMatch(await page.locator('#ops-work').innerText(), /・ v\d/);
+    const gap = await page.evaluate(() => ({ work: document.getElementById('ops-work').getBoundingClientRect().bottom, body: document.querySelector('#mesh-ops .ops-body').getBoundingClientRect().top }));
+    assert.ok(gap.work <= gap.body + 0.5, `作品の行が本文に重ならない ${JSON.stringify(gap)}`);
+    // 書き出し: いまの形は v1 と一致 → v1 の番号つき。送る token は v1 の
+    const [stl] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok(stl);
+    await page.waitForFunction(() => /書き出しました/.test(document.getElementById('ops-result').innerText));
+    assert.match(await page.locator('#ops-result').innerText(), /-v1-mock\.stl を書き出しました（模擬の形。[\d.]+ × [\d.]+ × [\d.]+ mm。作品の v1 と同じ形）。/);
+    assert.deepEqual(log.models, [`model.stl?token=${t1}`]);
+    // v2 に戻し直す → v2 の番号
+    await rowOf(page, 2).locator('button').tap();
+    await page.waitForFunction(() => /v2 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    assert.deepEqual(log.puts.at(-1), { operations: ops2 });
+    assert.equal(await tokenOf(assetId), t2);
+    assert.equal(await page.locator('#ops-work').innerText(), await page.locator('#ops-work b').innerText(), '最新の版と同じ形に戻ったので、注意は消える');
+    await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-glb').tap()]);
+    await page.waitForFunction(() => /-v2-mock\.glb を書き出しました/.test(document.getElementById('ops-result').innerText));
+    assert.deepEqual(log.models.at(-1), `model.glb?token=${t2}`);
+    assert.deepEqual(log.posts.filter((p) => p.endsWith('/save')), [], '戻しても保存はしない');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('12. 作品に入っていない加工があるとき（どの版とも違う形）: 戻す前に確認が出る。やめれば何も送らない。実行すると v1 に戻る。書き出し名に版の番号は付かない', async () => {
+  const { assetId, workId, t1, ops1 } = await prepareHistory();
+  await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 140 }]); // 保存しないまま、資産の形だけ変える
+  const unsaved = await tokenOf(assetId);
+  assert.notEqual(unsaved, t1);
+  const { context, page, problems } = await openApp();
+  try {
+    const log = recordWrites(page);
+    await openWork(page, workId);
+    await expandHistory(page);
+    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0, 'どの版も「いまの形」ではない');
+    // 書き出し: どの版とも一致しない形には、版の名前を付けない
+    await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    await page.waitForFunction(() => /書き出しました/.test(document.getElementById('ops-result').innerText));
+    const unversioned = await page.locator('#ops-result').innerText();
+    assert.match(unversioned, /-mock\.stl を書き出しました/);
+    assert.doesNotMatch(unversioned, /-v\d+-mock|作品の v\d/);
+    assert.deepEqual(log.models, [`model.stl?token=${unsaved}`]);
+    // 戻す: 確認 → やめる
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForSelector('#confirm[open]');
+    assert.equal(await page.locator('#confirm-text').innerText(), 'いまの加工は作品に保存されていません。v1 の形に戻すと、いまの加工の内容は消えます。');
+    assert.equal(await page.locator('#confirm-ok').innerText(), 'v1 の形に戻す');
+    await page.locator('#confirm-cancel').tap();
+    await page.waitForFunction(() => !document.getElementById('confirm').open);
+    assert.deepEqual(log.puts, [], 'やめれば何も送らない');
+    assert.equal(await tokenOf(assetId), unsaved);
+    // 実行
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForSelector('#confirm[open]');
+    await page.locator('#confirm-ok').tap();
+    await page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    assert.deepEqual(log.puts, [{ operations: ops1 }]);
+    assert.equal(await tokenOf(assetId), t1);
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('13. 戻しの失敗: 別の操作が入ってしまい版の token と一致しない場合・サーバーが断った場合は、「戻せませんでした」と正直に出す（成功とは言わない）', async () => {
+  const { assetId, workId, t2 } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    let mode = 'mismatch';
+    await page.route(`**/api/gen/assets/${assetId}/operations`, async (route) => {
+      if (mode === 'mismatch') await route.continue({ postData: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 120 }] }) }); // 版と違う操作が入った
+      else await route.fulfill(json(400, { error: { code: 'invalid_request', message: 'SERVER-TEXT' } }));
+    });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    let text = await page.locator('#ops-result').innerText();
+    assert.match(text, /失敗/);
+    assert.match(text, /v1 の形に戻せませんでした。いまの形は v1 と同じになりませんでした。/);
+    assert.doesNotMatch(text, /戻しました/);
+    assert.equal(await rowOf(page, 1).locator('button').count(), 1, '一致していないので、v1 は「いまの形」にならない');
+    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0);
+    assert.notEqual(await tokenOf(assetId), t2);
+    // サーバーが断った
+    mode = 'reject';
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForSelector('#confirm[open]'); // 版と違う形になっているので、確認が出る
+    await page.locator('#confirm-ok').tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'rejected');
+    text = await page.locator('#ops-result').innerText();
+    assert.match(text, /v1 の形に戻せませんでした。/);
+    assert.doesNotMatch(text, /SERVER-TEXT|戻しました/);
+    assert.deepEqual(problems.filter((p) => !/status of 400/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('14. 壊れた版（broken:true・操作の一覧が不正）は「読み込めない版です」の選べない行。ほかの版は戻せる', async () => {
+  const { workId, assetId, t1, ops1 } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await page.route(new RegExp(`/api/gen/mesh-works/${workId}$`), async (route) => {
+      const body = await (await route.fetch()).json();
+      body.work.versions = [...body.work.versions, { id: '33333333-3333-4333-8333-333333333333', seq: 3, broken: true }, { ...body.work.versions.find((v) => v.seq === 1), id: '44444444-4444-4444-8444-444444444444', seq: 4, operations: [{ op: 'run', code: 'x' }] }];
+      body.work.versionCount = 4;
+      await route.fulfill(json(200, body));
+    });
+    await openWork(page, workId);
+    await expandHistory(page);
+    assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（4 件）');
+    for (const seq of [3, 4]) {
+      assert.match(await rowOf(page, seq).innerText(), /読み込めない版です（選べません）/);
+      assert.equal(await rowOf(page, seq).locator('button').count(), 0);
+    }
+    assert.equal(await page.locator('#ops-history-list .ops-version').nth(0).locator('b').innerText(), 'v4', '番号の降順');
+    assert.equal(await rowOf(page, 3).locator('.badge').count(), 0);
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    assert.equal(await tokenOf(assetId), t1);
+    assert.ok(ops1.length);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('15. 320×568 で履歴（開いたところ・長い名前）に横スクロールが出ず、押せる要素は 44px 以上。履歴の行に XSS の文字列も文字として描く', async () => {
+  const { workId, assetId } = await prepareHistory();
+  const { context, page, problems } = await openApp({ width: 320, height: 568 });
+  try {
+    await page.route(new RegExp(`/api/gen/mesh-works/${workId}$`), async (route) => {
+      const body = await (await route.fetch()).json();
+      body.work.versions.find((v) => v.seq === 1).source.provider = '<img src=x onerror=alert(1)>'.repeat(3);
+      await route.fulfill(json(200, body));
+    });
+    await openWork(page, workId);
+    await expandHistory(page);
+    await page.locator('#ops-history-box').scrollIntoViewIfNeeded();
+    const m = await page.evaluate(() => {
+      const body = document.querySelector('#mesh-ops .ops-body');
+      const buttons = [...document.querySelectorAll('#ops-history-list button')].map((el) => el.getBoundingClientRect().height);
+      const summary = document.getElementById('ops-history-title').getBoundingClientRect().height;
+      return { scroll: body.scrollWidth, client: body.clientWidth, doc: document.documentElement.scrollWidth, vw: innerWidth, minButton: Math.min(...buttons), summary, imgs: document.querySelectorAll('#ops-history-list img').length };
+    });
+    assert.ok(m.scroll <= m.client && m.doc <= m.vw, JSON.stringify(m));
+    assert.ok(m.minButton >= 44 && m.summary >= 44, JSON.stringify(m));
+    assert.equal(m.imgs, 0, 'HTML として解釈しない');
+    assert.ok(assetId);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('16. 作品から開いていない（生成したメッシュの一覧から開いた）形には、版の履歴を出さない', async () => {
+  const { assetId } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await page.locator('#open-collection').tap();
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector('#assets .asset-row button.open');
+    await page.locator('#assets .asset-row button.open').first().tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    assert.equal(await page.locator('#ops-history-box').isVisible(), false);
+    assert.ok(assetId);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

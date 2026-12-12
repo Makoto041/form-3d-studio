@@ -2,7 +2,7 @@
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
 // 小さな絵は描かない（実メッシュを偽らない）。中立の枠に線のアイコンを置く。画面の文言に「確定」「下書き」「token」は使わない。
 import { icon } from './icons.js';
-import { sizedDimensions } from './mesh-ops.js';
+import { OPERATIONS_MAX, operationLabel, readOperation, sizedDimensions } from './mesh-ops.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const LIST_MAX = 100;
@@ -65,11 +65,59 @@ export function readMeshWork(raw, expectedId) {
   return { id: w.id, name: w.name, versionCount: w.versionCount, head: { seq: head.seq, assetId: head.assetId, token: head.token, mock: head.source.mock } };
 }
 
+/**
+ * 作品 1 件の応答から、版の履歴の元になる一覧を読む（seq の降順）。readMeshWork が通る応答だけ（同じ関門）。
+ * 版ごとに検証し、読めない版・模擬でない版・操作の一覧が不正な版は { seq, broken: true }（選べない行。ほかの版は生かす）。seq が重複していれば null。
+ * 戻すときに送る operations は、画面が知っている操作だけに正規化したもの。
+ */
+export function readMeshVersions(raw, expectedId) {
+  if (readMeshWork(raw, expectedId) === null) return null;
+  const seen = new Set();
+  const out = [];
+  for (const v of raw.work.versions) {
+    if (seen.has(v.seq)) return null;
+    seen.add(v.seq);
+    const ops = isObject(v) && Array.isArray(v.operations) && v.operations.length <= OPERATIONS_MAX ? v.operations.map(readOperation) : null;
+    const dims = isObject(v.check) ? v.check.dimensions : null;
+    const ok = v.broken !== true && ops !== null && ops.every((op) => op !== null) && isDate(v.savedAt) && typeof v.token === 'string' && HEX64.test(v.token) && isText(v.name, NAME_LIMIT)
+      && isObject(v.source) && v.source.mock === true && isText(v.source.provider, 80) && Array.isArray(dims) && dims.length === 3 && dims.every(isDim);
+    out.push(ok ? { seq: v.seq, broken: false, savedAt: v.savedAt, token: v.token, name: v.name, operations: ops, provider: v.source.provider, dimensions: [...dims] } : { seq: v.seq, broken: true });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
+}
+
+/** 操作の要約: 先頭の操作と「ほか n 件」。無ければ元の形のまま。 */
+export const opsSummary = (operations) => (operations.length === 0 ? '操作なし（元の形のまま）' : `${operationLabel(operations[0])}${operations.length > 1 ? ` ほか ${operations.length - 1} 件` : ''}`);
+
 const formatDate = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 /** 行の小さな文の部分: 「最新 v3」「100 × 80 × 60 mm」「12/12 10:30」。寸法の丸めは既存の画面（開いたあとの表示）と同じ関数。 */
 const metaParts = (row) => [`最新 v${row.head.seq}`, sizedDimensions(row.head.dimensions), formatDate(row.updatedAt)];
 export const rowMeta = (row) => metaParts(row).join(' ・ ');
+
+/**
+ * 版の履歴の表示用（パネルが使う）。work は開いたときの作品の情報（versions は readMeshVersions の結果）、token・name は資産のいまの値。
+ *  - current: 版の token がいまの token と同じ（戻す必要がない）。名前は見ない
+ *  - exportSeq: 書き出しのファイル名に付ける版の番号。token と名前の両方が一致する版のうち最も新しいもの。無ければ null（版の名前はつけない）
+ * 履歴が無ければ null。
+ */
+export function historyView(work, token, name) {
+  if (!work || !Array.isArray(work.versions) || work.versions.length === 0) return null;
+  const same = (v) => typeof token === 'string' && v.token === token;
+  const rows = work.versions.map((v) => {
+    const head = v.seq === work.seq;
+    if (v.broken) return { seq: v.seq, broken: true, head };
+    return { seq: v.seq, broken: false, head, current: same(v), token: v.token, operations: v.operations, summary: opsSummary(v.operations), meta: [formatDate(v.savedAt), sizedDimensions(v.dimensions), `${TEXT.label} ・ ${v.provider}`].join(' ・ ') };
+  });
+  const hit = work.versions.filter((v) => !v.broken && same(v) && typeof name === 'string' && v.name === name).map((v) => v.seq);
+  const count = Number.isSafeInteger(work.versionCount) ? work.versionCount : rows.length;
+  return {
+    title: `版の履歴（${count} 件）`,
+    note: count > rows.length ? `新しい ${rows.length} 件を表示しています。` : null,
+    rows,
+    exportSeq: hit.length ? Math.max(...hit) : null,
+  };
+}
 
 const NAME_SHORT = 20;
 const short = (name) => { const chars = Array.from(String(name).replace(/\s+/g, ' ').trim()); return `${chars.slice(0, NAME_SHORT).join('')}${chars.length > NAME_SHORT ? '…' : ''}`; };

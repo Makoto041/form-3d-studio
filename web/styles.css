@@ -775,6 +775,21 @@ dialog.sheet {
 #ops-export-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
+/* 版の履歴（既定は畳む）。行は縦に積み、長い名前・要約は折り返す */
+.ops-history summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; font-size: 14px; font-weight: 600; cursor: pointer; list-style: none; }
+.ops-history summary::-webkit-details-marker { display: none; }
+.ops-history summary::after { content: ""; flex: none; width: 7px; height: 7px; margin: -4px 4px 0 0; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(45deg); }
+.ops-history[open] summary::after { margin-top: 4px; transform: rotate(-135deg); }
+.ops-history summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ops-history > .fine { margin: 0 0 6px; }
+.ops-version { gap: 4px; }
+.ops-version-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; }
+.ops-version-head .badge { margin: 0 0 0 .6em; }
+.ops-version .fine { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.ops-version .link { align-self: flex-start; margin: 0; padding: 0 2px; white-space: normal; text-align: left; }
+.ops-version .link[aria-disabled="true"] { color: var(--muted); text-decoration: none; cursor: default; }
+.ops-version.broken { color: var(--muted); }
+
 /* 背の低い画面（320×568）: 大きさ未指定の文が 2 行になっても、最初の画面に「大きさを合わせる」が入るよう、上の余白を詰める */
 @media (max-height: 620px) {
   .ops-body { padding-top: 6px; }
@@ -861,6 +876,10 @@ dialog.view {
 .mesh-row .label { display: block; }
 .mesh-row small .seg { white-space: nowrap; }
 .work-list > .asset-note { margin-bottom: 14px; }
+/* 見出し・作品の行・本文の 3 段（作品の行が隠れているときは高さ 0）。.details の 2 段のままだと、本文が作品の行に重なる */
+.mesh-ops { grid-template-rows: auto auto minmax(0, 1fr); }
+.mesh-ops .ops-work { grid-row: 2; }
+.mesh-ops .ops-body { grid-row: 3; }
 .ops-work { margin: 0; padding: 8px var(--pad-r) 8px var(--pad-l); border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .ops-work[hidden] { display: none; }
 .ops-work b { font-weight: 600; }

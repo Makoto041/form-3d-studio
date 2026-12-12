@@ -30,8 +30,8 @@ async function openApp(viewport = null) {
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
   page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()}`); });
   page.on('request', (request) => {
-    const { pathname } = new URL(request.url());
-    if (pathname.startsWith('/api/gen/')) genRequests.push({ method: request.method(), pathname, body: request.postData() });
+    const { pathname, search } = new URL(request.url());
+    if (pathname.startsWith('/api/gen/')) genRequests.push({ method: request.method(), pathname, search, body: request.postData() });
   });
   await page.goto(server.url);
   await page.waitForFunction(() => window.__form?.state().online === true);
@@ -390,6 +390,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.waitForFunction(() => document.getElementById('ops-status').innerText.includes('適用されていませんでした'));
     await ready(page);
     assert.equal(gets(genRequests).length, getsBefore + 1, '通信が切れた後に GET して確かめた');
+    assert.equal(gets(genRequests).at(-1).search, '', '保存の失敗の後の自動の確認は、いまの状態を読むだけ（recheck を付けない）');
     assert.match(await page.locator('#ops-status').innerText(), /大きさは適用されていませんでした。もう一度試せます。/);
     assert.equal(await page.locator('#ops-list li').count(), 0);
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
@@ -417,6 +418,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.unroute('**/api/gen/assets/*/operations');
     await page.locator('#ops-retry').tap();
     await ready(page);
+    assert.equal(gets(genRequests).at(-1).search, '?recheck=1', '「もう一度確かめる」は利用者の明示的な操作（recheck=1）');
     assert.match(await page.locator('#ops-status').innerText(), /適用されていませんでした/);
     assert.equal(await page.locator('#ops-add-orient').getAttribute('aria-disabled'), null);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
@@ -1050,6 +1052,7 @@ test('22. タスクのエラー区分: 503 task_busy / 504 task_timeout / 500 ta
       } else assert.match(status2, new RegExp(`${text} 底面の平坦化は適用されていませんでした。もう一度試せます。`), code);
       assert.doesNotMatch(status2, /worker|internal/, 'サーバーの文は出さない');
       assert.equal(gets(genRequests).length, getsBefore + 1, `${code}: 適用されたか分からないので GET して確かめた`);
+      assert.equal(gets(genRequests).at(-1).search, '', `${code}: 自動の確認は recheck を付けない（失敗した重い処理を自動でやり直させない）`);
       assert.equal(await page.locator('#ops-list').innerText(), listBefore);
       await page.unroute('**/api/gen/assets/*/operations');
     }
@@ -1220,6 +1223,47 @@ test('26. 平坦化のあとに向きがある一覧（別の画面での変更�
     // 平坦化の行: いまの接地面積ではなく「平坦化した時点」
     assert.match(await page.locator('#ops-list li').nth(1).innerText(), /平坦化した時点の接地面積 \d+(\.\d)? mm²/);
     assert.equal(puts(genRequests).length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('27. PM の決定 1・5: パネルを開く・「もう一度確かめる」だけが recheck=1。見せ直しの同期は recheck なし。関門を通らない保存は「未確定の下書き」と明示し、前の確定版を上書きしない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await enterResult(page);
+    const id = assetIdOf(genRequests);
+    assert.ok(gets(genRequests).every((r) => r.search === ''), '結果の表示までに、recheck を付けた GET は送らない');
+    await openPanel(page);
+    assert.equal(gets(genRequests).at(-1).search, '?recheck=1', 'パネルを開く（開き直す）は利用者の明示的な操作');
+    await addScale(page, 100);
+    await listCount(page, 1);
+    await ready(page);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /下書き/, '関門を通った保存は確定版（下書きと言わない）');
+    const confirmed = (await serverAsset(id)).version;
+    assert.equal(confirmed.state, 'confirmed');
+    // 造形範囲を超える大きさ: 未確定の下書きとして保存し、前の確定版は上書きしない
+    await addScale(page, 500);
+    await page.waitForFunction(() => /未確定の下書きとして保存しました/.test(document.getElementById('ops-status').innerText));
+    await ready(page);
+    const status = await page.locator('#ops-status').innerText();
+    assert.match(status, /大きさを反映しました。 未確定の下書きとして保存しました（書き出せない理由は「問題・注意」にあります）。 前に確定した形は上書きしていません。/);
+    assert.match(status, /注意/, '書き出せない理由があるので注意の印');
+    const after = await serverAsset(id);
+    assert.deepEqual([after.version.state, after.version.confirmed], ['draft', confirmed.confirmed]);
+    assert.match(await page.locator('#ops-issues').innerText(), /造形範囲/);
+    await checkLayout(page, '下書きの文');
+    // 見せ直し（結果へ戻る）の同期 GET は recheck を付けない
+    await page.keyboard.press('Escape');
+    await page.locator('#gen-back').tap();
+    const before = gets(genRequests).length;
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    for (let i = 0; i < 100 && gets(genRequests).length <= before; i += 1) await page.waitForTimeout(50); // 見せ直しの同期 GET を待つ
+    assert.ok(gets(genRequests).length > before, '見せ直すと asset を GET する');
+    assert.ok(gets(genRequests).slice(before).every((r) => r.search === ''), '見せ直しの同期は、いまの状態を読むだけ');
+    assert.ok(genRequests.every((r) => !/model\.(stl|glb)$/.test(r.pathname)), 'この画面からは書き出さない');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

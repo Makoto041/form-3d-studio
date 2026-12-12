@@ -97,7 +97,9 @@ const TASKS = Object.freeze({
     return { mesh: packMesh(mesh), steps, report };
   },
 
-  // 自己交差の検査（shared/mesh/intersect.js をそのまま包む）。{mesh（packMesh の形）, workLimit?, maxPairs?} → 検査器の結果。
+  // 自己交差の検査（shared/mesh/intersect.js をそのまま包む）。{mesh（packMesh の形）, workLimit?, maxPairs?} → 検査器の結果 ＋ shape。
+  // shape は、検査した形の指紋（packedMeshDigest。64 桁の 16 進）。親（server/gen/jobs.js）は送った形の指紋と比べ、違えば結果を使わない
+  // （結果の取り違え・別の形の結果を、この形の結果として扱わない）。
   // 上限は既定値以下の整数だけ（Infinity で上限を外すことはできない）。大きさの上限を超えるメッシュは、詰め替えずに検査器の invalid（size）を返す。
   'mesh.selfIntersections': (input) => {
     const { mesh, workLimit = SELF_INTERSECT_WORK_LIMIT, maxPairs = SELF_INTERSECT_MAX_PAIRS } = record(input, ['mesh', 'workLimit', 'maxPairs'], ['workLimit', 'maxPairs']);
@@ -105,14 +107,15 @@ const TASKS = Object.freeze({
     const options = { workLimit, maxPairs };
     record(mesh, ['v', 'f']);
     if (!(mesh.v instanceof Float64Array) || !(mesh.f instanceof Uint32Array) || mesh.v.length % 3 !== 0 || mesh.f.length % 3 !== 0) bad();
+    const shape = packedMeshDigest(mesh);
     const V = mesh.v.length / 3;
     const N = mesh.f.length / 3;
     // 検査器と同じ判定（size）を、巨大な配列を作らずに得る（長さだけの疎な配列は、要素を読む前に size で止まる）
-    if (N > SELF_INTERSECT_MAX_TRIANGLES || V > SELF_INTERSECT_MAX_VERTICES) return selfIntersections({ v: new Array(V), f: new Array(N) }, options);
+    if (N > SELF_INTERSECT_MAX_TRIANGLES || V > SELF_INTERSECT_MAX_VERTICES) return { ...selfIntersections({ v: new Array(V), f: new Array(N) }, options), shape };
     // 注意: unpack は全頂点の NaN を拒否するが、検査器は使われている頂点しか見ない。「検査器と同じ結果」は正しい（NaN を含まない）入力に限る。
     let unpacked;
     try { unpacked = unpackMesh(mesh); } catch { bad(); }
-    return selfIntersections(unpacked, options);
+    return { ...selfIntersections(unpacked, options), shape };
   },
 
   // 書き出し。{bytes, asset, printer, format: 'stl' | 'glb', selfIntersection, shape} → {bytes: Uint8Array} | {notExportable: {message, blocking}} | {rejected} | {broken}。

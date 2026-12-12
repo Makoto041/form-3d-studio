@@ -370,18 +370,18 @@ test('F4: 組み立て結果は（元のメッシュ, 操作一覧）ごとに�
   try {
     const created = await app.call('POST', '/api/gen/jobs', { prompt: '花瓶', providerId: 'mock-creative', idempotencyKey: 'mesh-ops-cache1' });
     const id = created.data.job.assetId;
-    const first = app.jobs.build(id);
-    assert.equal(app.jobs.build(id).mesh, first.mesh, '同じ操作一覧なら、持っておいた結果をそのまま返す');
+    const first = await app.jobs.build(id);
+    assert.equal((await app.jobs.build(id)).mesh, first.mesh, '同じ操作一覧なら、持っておいた結果をそのまま返す');
     const put = (operations) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations });
     const sized = await put([{ op: 'scale', axis: 'z', to: 80 }]);
     assert.equal(sized.status, 200);
-    const built = app.jobs.build(id);
+    const built = await app.jobs.build(id);
     assert.equal(built.report.metrics.dimensions[2], 80);
-    assert.equal(app.jobs.build(id).mesh, built.mesh, '保存のときに適用した結果を、続く表示でも使う');
+    assert.equal((await app.jobs.build(id)).mesh, built.mesh, '保存のときに適用した結果を、続く表示でも使う');
     assert.deepEqual((await app.call('GET', `/api/gen/assets/${id}`)).data.asset.report, JSON.parse(JSON.stringify(sized.data.asset.report)));
     for (const to of [60, 70, 90]) assert.equal((await put([{ op: 'scale', axis: 'z', to }])).status, 200);
     assert.ok(app.jobs.builds.size <= 2, `持っている件数 ${app.jobs.builds.size}`);
-    assert.equal(app.jobs.build(id).report.metrics.dimensions[2], 90, '操作を変えれば、別の結果');
+    assert.equal((await app.jobs.build(id)).report.metrics.dimensions[2], 90, '操作を変えれば、別の結果');
   } finally { await app.close(); }
 });
 

@@ -415,7 +415,12 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   `mergeSelfIntersection` でレポートへ合流させる。**親で検査器を走らせることはしない**（プールが使えない・失敗したときに同じプロセスへ切り替えない）。
   子の中で合流させて report ごと返す形にしなかった理由: 検査を別のタスクにすると、組み立て（最悪 約 24 秒）と検査（最悪 約 5 秒）がそれぞれ既定の
   制限時間（30 秒）を持てる。検査の結果を親で形ごとに持てる（組み立て結果の 2 件から落ちても、同じ形なら検査し直さない）。B2-1 で用意したタスクをそのまま使える。
-  プールを渡さない構成（`GenJobs` を `tasks` なしで作る単体の試験など。製品の `server/index.js` は必ずプールを渡す）だけ、ほかの処理と同じく同じプロセスで同期に調べる。
+  **同じプロセスで調べる経路は無い**（2026-12-12 の PM の決定 2 で削除）。`GenJobs` はプール（`run` を持つもの）を必須とし、無ければ構築しない（`TypeError`。fail closed）。
+  単体の試験は、同じ一覧（`shared/tasks.js`）を同じプロセスで実行する代役 `inlineTasks`（`test/helpers.js`。test/ の中だけ）を注入する。製品のコード（server・shared・web・scripts）が
+  代役を参照しないこと、`GenJobs` を作るのは `server/index.js` だけで必ず `createTaskPool` のプールを渡すこと、`jobs.js` が組み立て・検査器・読み取り・符号化の関数を取り込んで
+  いないことは、ソースの走査の試験で固定した（`test/gen-fail-closed.test.js`）。製品の起動（`startServer`）で子プロセスが動くことも試験で確かめている。
+- **結果の取り違えの照合**: 子の `mesh.selfIntersections` は、検査した形の指紋（`shape`。`packedMeshDigest`）を結果に添える。親は送った形の指紋（`meshDigest`）と比べ、
+  違えば（または無ければ）その結果を使わず、持たず、`invalid`（`reason.code` は `shape_mismatch`、「検査の結果が、この形のものと確かめられませんでした」）として書き出さない。
 - **書き出しの関門**: 親が、自己交差を合流させたレポート（組み立て結果のキャッシュか、子で組み立て直して検査したもの）で `exportRefusal` を確かめ、
   止めるなら書き出しのタスクを呼ばずに 422。通ったら、`asset.export` に検査の結果（`report.selfIntersection`、閉じていない形は `null`）を渡す。
   子は組み立て直したレポートにその結果を合流させてから関門を確かめる（`shared/mesh/pipeline.js` の `gatedReport`。閉じた形で結果が `null` なら
@@ -436,19 +441,32 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   - **検査を行えなかった**（子のタスクの失敗。統合の PM 決定 2026-12-11、fail closed）→ `invalid` として合流させ、**書き出しを止める**（`limited` と同一視しない）。
     `report.selfIntersection.reason.code` はタスクのエラーのコード、`blocking` は `self_intersection_unchecked`、文は理由ごと（`SELF_INTERSECTION_UNCHECKED_REASONS`）:
     `task_timeout`（時間内に終わらない）・`task_out_of_memory`（ヒープ超過）・`task_crashed`（異常終了）・`task_busy`（待ち行列の拒否。「しばらくしてから開き直すと、
-    もう一度検査します」）・`task_failed`（子の中の例外・入力の拒否）・`task_unlimited`・`task_closed`。同じプロセスの構成の例外は `error`、書き出しのタスクに結果が
-    渡らなかったものは `missing`。どの理由でも、preview は 200 で形を返し（`exportable: false`）、`/model.stl|glb` は 422 `not_exportable`。
-    自動の再試行・親での実行・古い結果の流用はしない。結果は持たず、利用者の操作に当たる要求（作品を開き直す GET /assets/:id・操作の変更 PUT・書き出し）でだけ
-    検査をやり直す（手動の再試行）。画面が自動で送る表示専用の preview（生成の直後・PUT の直後）ではやり直さず、同じ理由の invalid をそのまま返す
-    （組み立て結果から落ちても、検査できなかった形の指紋と理由のコードを直近 32 件覚えておき、同じ理由を返す。書き出しを止める側の情報だけで、許す側には使わない）。
+    もう一度検査します」）・`task_failed`（子の中の例外・入力の拒否）・`task_unlimited`・`task_closed`。親での想定外の例外は `error`、書き出しのタスクに結果が
+    渡らなかったものは `missing`、子が別の形の結果を返したものは `shape_mismatch`。どの理由でも、preview は 200 で形を返し（`exportable: false`）、`/model.stl|glb` は 422 `not_exportable`。
+    自動の再試行・親での実行・古い結果の流用はしない。結果は持たない。
+  - **やり直すのは利用者の明示的な操作だけ**（2026-12-12 の PM の決定 1）: 作品を開き直す `GET /assets/:id?recheck=1`（画面ではパネルを開く・「もう一度確かめる」）・
+    操作の変更 PUT・書き出し・生成の実行（同じ冪等キーの再送を含む。利用者がボタンを押したときだけ送る）。**画面が自動で送る要求**（結果を見せ直すときの同期
+    `syncOnShow`、PUT がタスクのエラーで失敗した後の確認、表示専用の preview）は `recheck` を付けず、サーバーは**いまの状態を読むだけ**で、失敗した組み立て・検査を
+    再起動しない: 検査を行えなかった形は同じ理由の invalid、組み立てに失敗したキーは同じエラー（例: 504 `task_timeout`）をそのまま返す。
+    そのために、検査を行えなかった形の指紋 → 理由のコードと、組み立てに失敗したキー → エラーを、それぞれ直近 `FAILURE_MEMORY_ENTRIES`（256）件まで覚える
+    （書き出しを止める側の情報だけで、許す側には使わない）。`recheck` は `?recheck=1` だけを受け付け、ほかの値・重複は 400。
+    未検証・制約: 失敗の記憶はプロセスのメモリだけにあり、**再起動・件数の超過で消えた後は、自動の読み取りが 1 回だけ組み立て・検査を行いうる**（そのときは
+    失敗とは知らないため。同じ失敗なら再び覚えて、以後は繰り返さない）。持っておいた結果も失敗の記憶も無いキーの自動の読み取りは、従来どおり組み立てて検査する。
     画面は、開き直し（GET）の判定（`exportable`・`blocking`）が表示中の preview と食い違えば preview を取り直す（`web/js/mesh-ops.js` の `verdictDiffers`）。
-    要求の出どころはサーバーでは区別できないので、画面が自動で送る GET（結果を見せ直すときの `syncOnShow`、PUT がタスクのエラーで失敗した後の確認）でも
-    検査はやり直す（どちらも利用者の操作〔結果へ戻る・操作の変更〕に 1 回だけ付随し、繰り返さない）。
   - **許すのは `limited` かつ検出なしだけ**（warn。ほかの検査が合格なら書き出せ、「自己交差」を未検証に残す）。`found` ＋ `limited`（見つけた後の打ち切り）は止める。
     状態の名前が `limited`（や `clear`）でも、交差を 1 組でも数えた結果（`count` > 0 か `pairs` あり）は合流のときに `found` として扱う（`summarizeSelfIntersection`）。
-  - **作業中の保存（PUT の操作の一覧・生成の取り込み）は止めない**（統合の判断）。`found`・`invalid`・検査を行えなかった場合も、生成の取り込みは資産を保存して
-    ジョブは `succeeded`、PUT は操作の一覧を保存して 200 を返し、レポートで書き出せないことを伝える（A2 の契約のまま。書き出しだけを止める）。
-    資産を作品として確定して保存する経路（Issue #21 の 21-C）はまだ無い。足すときは、書き出しと同じ判定（`exportRefusal`）で止めること。
+  - **確定版と未確定の下書き**（2026-12-12 の PM の決定 5）: `mesh_assets.doc_json` は作業中の一覧（いまの形）、`mesh_assets.confirmed_json`（DB の移行 4 で追加。
+    既存の行は NULL）は**確定版**（書き出しの関門を通った最後の一覧 `{operations, shape（形の指紋）, savedAt}`）。
+    PUT で関門を通らない形（`found`・`invalid`・例外・時間切れ・メモリ不足・異常終了・混雑・形の不一致、ほかに大きさ未指定・閉じていない・造形範囲の超過など）は、
+    **未確定の下書き**として `doc_json` だけを保存し（応答 200）、**確定版は上書きしない**。応答（GET・PUT・生成の応答の `asset`）の `version` が
+    `{state: 'confirmed' | 'draft', confirmed: {operations, savedAt} | null}` で、いまの形が確定版か下書きか、保存されている確定版を明示し、理由は `report`（`blocking`・`issues`）で返す。
+    `state` が `confirmed` なのは、いまの判定が関門を通り、確定版の一覧と形の指紋がいまの形と一致するときだけ。確定版を書き込むのは、関門を通ったときの
+    利用者の明示的な操作（PUT・開き直す `?recheck=1`・書き出し）だけで、自動の読み取りは書き込まない（行を読んだ後に作業中の一覧が変わっていれば書かない）。
+    `limited`（検出なし）は従前どおり関門を通るので確定版になる。組み立てがタスクの失敗で終わった PUT は、下書きとしても保存しない（従来どおりエラー）。
+    生成の取り込みは、`found`・`invalid`・検査を行えなかった場合も資産を保存してジョブは `succeeded`（操作なし＝大きさ未指定なので常に下書き）。
+    書き出し（`/model.stl|glb`）は、いまの形を関門に通し、通らなければ 422（確定版を代わりに書き出すことはしない）。画面（`web/js/mesh-ops.js`）は、下書きとして保存した
+    ときに結果の文へ「未確定の下書きとして保存しました…」「前に確定した形は上書きしていません。」を添える（`savedNote`）。確定版へ戻す操作・確定版の書き出しの入口は無い。
+    資産を設計の作品（works）として保存する経路（Issue #21 の 21-C）はまだ無い。足すときは、確定版だけを対象にし、書き出しと同じ判定（`exportRefusal`）で止めること。
   - 上限（40 万面・計算量 6,400 万）と既定値は変えていない。タスクの制限時間・ヒープ・同時数・待ち行列の既定も変えていない。
   - issue は `id` / `level` / `text` の 3 項目だけ（画面がこの 3 項目で受ける）。詳しい結果は `report.selfIntersection`
     （`status`・`count`・`pairs`（最大 100 組）・`truncated`・`limited`・調べた面の数など）。preview の応答の `report` は従来の 3 項目（`level` / `blocking` / `unverified`）のまま。
@@ -459,8 +477,14 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
   **直近 32 件**メモリに持つ（1 件 数 KB）。形が 1 ビットでも変われば別のキーなので、古い結果を別の形に使うことはない（-0 と 0 も別。検査し直すだけ）。
   組み立て結果（2 件）から落ちても、同じ形なら検査はやり直さない（大きさの上限超えの `invalid` も形で決まるので持っておく）。
   検査を行えなかった結果（タスクの失敗・例外・子の結果の形の誤り）は持たない: 組み立て結果には自己交差を合流させる前のレポート（`base`）も持ち、
-  開き直し（GET /assets/:id）・書き出し・PUT で検査だけをやり直す（操作の適用・書き出しのタスクはやり直さない。preview ではやり直さない）。直っていれば書き出せる。
+  開き直し（GET /assets/:id?recheck=1）・書き出し・PUT で検査だけをやり直す（操作の適用・書き出しのタスクはやり直さない。自動の読み取りではやり直さない）。直っていれば書き出せる。
   直らなければ、開き直し・書き出しのたびに検査し直して止め続ける（その都度、検査の時間がかかる）。
+- **重なった要求**（2026-12-12 の PM の決定 4）: 同じ形（元の sha256, 操作一覧）の組み立てと検査は、`recheck` の有無でキーを分けず、実行中のものにどの要求も合流する
+  （preview・自動の GET・開き直す GET・書き出し・PUT のどれでも。書き出しのタスクは形式・資産ごとに 1 回）。自動の読み取りが始めた組み立てに、開き直す要求が合流したときは、
+  組み立ての後の検査で、前に行えなかった形もやり直す（古い失敗を開き直しに渡さない）。どの処理も同じプール（同時数・待ち行列・制限時間・ヒープの上限）を通り、
+  親は検査の上限（`workLimit`・`maxPairs`）を渡さない（子の既定値）。要求の増幅（同じ形の二重の組み立て・検査）が無いこと、別の資産の結果を取り違えないこと、
+  開き直しに古い失敗を渡さないことは、実行を保留できる代役で要求を確実に重ねる試験で固定した（`test/gen-fail-closed.test.js`）。実際の子での同時要求は
+  `test/gen-tasks-http.test.js`（同じキーの同時 4 件で組み立て 1 回）。性能の最適化（例: 組み立ての結果の件数）は後続。
 - **書き出しのタスクの形の照合**: 親は `asset.export` に、検査の結果と一緒に検査した形の指紋（`shape`。64 桁の 16 進か null。必須）を渡す。子は閉じた形のとき、
   組み立て直した形を詰めて同じ並びの SHA-256（`shared/mesh/digest.js` の `packedMeshDigest`。Node の API を使わない純粋な JS）を計算して比べ、違えば
   （または null なら）結果を使わず `missing` として書き出さない。399,200 面の形で、詰め直し 約 18ms・純粋な JS の SHA-256 約 80ms（親の node:crypto は約 8ms。開発機・1 回）。
@@ -653,12 +677,12 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 
 メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:
 
-- 判定と文言を 1 か所にそろえるため、取り込み・組み立て・書き出しの関門を純粋な関数として `shared/mesh/pipeline.js` に切り出し、同じプロセスの経路（`jobs.js`・`api.js`。挙動は不変）とタスクの両方から使う: `ingestMesh(bytes)`（読み取りと検査。読めなければ `{ok:false, message}`）、`buildAsset(original, asset, printer)`（操作の適用と `assetReport`。適用できなければ `{rejected}`）、`exportRefusal(report)`（422 `not_exportable` の文言と blocking。書き出せるなら `null`）、`encodeAssetMesh(asset, mesh, format)`。
+- 判定と文言を 1 か所にそろえるため、取り込み・組み立て・書き出しの関門を純粋な関数として `shared/mesh/pipeline.js` に切り出し、同じプロセスの経路（`jobs.js`・`api.js`。挙動は不変。この経路は 2026-12-12 に削除し、いまはタスクだけが使う）とタスクの両方から使う: `ingestMesh(bytes)`（読み取りと検査。読めなければ `{ok:false, message}`）、`buildAsset(original, asset, printer)`（操作の適用と `assetReport`。適用できなければ `{rejected}`）、`exportRefusal(report)`（422 `not_exportable` の文言と blocking。書き出せるなら `null`）、`encodeAssetMesh(asset, mesh, format)`。
 - プロセス間のメッシュは `shared/mesh/pack.js` の `packMesh` / `unpackMesh` で `{v: Float64Array, f: Uint32Array}` に詰める（Float64 のまま。往復でビット単位で同じ。受け取る側は型・長さが 3 の倍数・有限の数・番号の範囲を確かめ、違えば固定の文言で拒否）。
 - 入出力（入力はタスクの中で確かめ、形が違えば固定の文言の `task_failed`。子は使い続けられる）:
   - `asset.ingest {bytes}` → `{ok:true, format, notes, vertices, triangles, size}` | `{ok:false, message}`（生成ジョブの `invalid_output` の括弧内と同じ文言。`bytes` が Uint8Array でないときも同じ扱い）。メッシュそのものは返さない（組み立てのたびに子で元のファイルから読み直す）。
   - `asset.build {bytes, asset, printer}` → `{mesh（pack 済み）, steps, report}` | `{rejected: 文言}`（同じプロセスの PUT の 400 と同じ文言）| `{broken: 文言}`（元のファイルが読めない）。`asset` は `validateAsset` を通し、`printer` は `{name, build[3], nozzle?}` だけを受ける。カーネルが未初期化なら実行しない。report は同じプロセスで作ったものと構造化複製のまま deepEqual（試験で固定）。
-  - `mesh.selfIntersections {mesh（pack 済み）, workLimit?, maxPairs?}` → 検査器（`shared/mesh/intersect.js`）の結果そのまま。上限は既定値以下の整数だけ（`Infinity` で外せない）。大きさの上限を超えるメッシュは詰め替えずに検査器と同じ `invalid`（`size`）。自由造形の組み立ての後に、親（`jobs.js`）がこのタスクを呼ぶ（18 章の「外部メッシュへの配線」）。
+  - `mesh.selfIntersections {mesh（pack 済み）, workLimit?, maxPairs?}` → 検査器（`shared/mesh/intersect.js`）の結果に、検査した形の指紋 `shape`（`packedMeshDigest`）を添えたもの。上限は既定値以下の整数だけ（`Infinity` で外せない）。大きさの上限を超えるメッシュは詰め替えずに検査器と同じ `invalid`（`size`）。自由造形の組み立ての後に、親（`jobs.js`）がこのタスクを呼ぶ（18 章の「外部メッシュへの配線」）。
   - `asset.export {bytes, asset, printer, format: 'stl'|'glb', selfIntersection}` → `{bytes: Uint8Array}` | `{notExportable: {message, blocking}}`（exportable でなければバイト列を作らない）| `{rejected}` | `{broken}`。
     `selfIntersection`（必須。同じ形の `mesh.selfIntersections` の結果か `null`）を組み立て直したレポートに合流させてから関門を確かめる（`gatedReport`。閉じた形で `null` なら書き出さない）。
 - 元のファイルの sha256 と `asset.original.sha256` の照合は子ではしない（shared/ は Node の API を使わないため。親の `GenJobs` が DB から読んだものを照合してから渡す。B2-2）。
@@ -669,19 +693,19 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 
 自由造形の取り込み・操作の適用・検査・書き出しを、HTTP を受けるプロセスから子プロセスのプールへ移した。重い形でサーバー全体が止まる・無限ループやメモリ超過を止められない、という問題への対応。
 
-- `server/index.js` がプールを 1 つ作り（`createTaskPool(config.tasks)`。既定は old 256MB・30 秒・待ち 16 のまま。上限を上げて通すことも、試験用の設定を製品で使うこともしない）、`GenJobs({ tasks })` に注入し、終了時に `close()`（子は残らない。実測 0）。**`tasks` を渡さない構成（既存の単体試験など）は従来どおり同じプロセスで実行**し、戻り値も同期のまま（`build` / `view` / `setOperations` / `export` は、tasks なしでは同期の値、ありでは Promise。`api.js` は常に `await`）。プールが使えない（`task_unlimited` など）ときに、同じプロセスへ黙って切り替えない（エラーを返す）。
+- `server/index.js` がプールを 1 つ作り（`createTaskPool(config.tasks)`。既定は old 256MB・30 秒・待ち 16 のまま。上限を上げて通すことも、試験用の設定を製品で使うこともしない）、`GenJobs({ tasks })` に注入し、終了時に `close()`（子は残らない。実測 0）。**`tasks` を渡さない構成は無い**（2026-12-12 の PM の決定 2 で、同じプロセスで実行する経路を削除。`GenJobs` は `tasks` が無い・`run` を持たないと `TypeError` で構築しない）。`build` / `view` / `setOperations` / `export` は常に Promise。単体の試験は、同じ一覧を同じプロセスで実行する代役 `inlineTasks`（`test/helpers.js`）を注入する（`startTestApp` の既定）。プールが使えない（`task_unlimited` など）ときに、同じプロセスへ切り替える先は無い（エラーを返す）。
 - 親で行う検査: 元ファイルの sha256 と `asset.original.sha256` の照合、子へ送る前の `byteLength <= MESH_LIMITS.maxBytes`（欠落・不一致・超過は子を呼ばずに 500 `asset_broken`、PUT は 400）、子から返ったメッシュは `unpackMesh` で検査してから使う。**ファイルのバイト列を返すのは `asset.export` だけ**（`asset.build` の mesh は表示用）。書き出しの関門（exportable・sized・422 の条件と本文）は現状と同じ。
-- 同じキー（元の sha256 + 操作一覧）の組み立ては同時に 1 回（`Map<key, Promise>`。失敗は残さない）、書き出しは（キー + 形式）で同様。`setOperations` は資産ごとに直列。組み立て結果のキャッシュ（`builds`、2 件）は親で維持し、当たれば子を呼ばない。build・export のたびに元ファイルを子へ送り直す（キャッシュに当たらない場合）。
+- 同じキー（元の sha256 + 操作一覧）の組み立ては同時に 1 回（`Map<key, Promise>`。`recheck` の有無でキーを分けない。PUT の組み立ても同じ所を通る）、書き出しは（キー + 形式）で同様。失敗は結果として残さないが、自動の読み取りがやり直さないよう、失敗したキーとエラーを覚える（18 章の「外部メッシュへの配線」）。`setOperations` は資産ごとに直列。組み立て結果のキャッシュ（`builds`、2 件）は親で維持し、当たれば子を呼ばない。build・export のたびに元ファイルを子へ送り直す（キャッシュに当たらない場合）。
 - 子の結果の対応（現在の応答を変えない）: `{rejected}` → build・view・export は 500 `internal`、PUT は 400 `invalid_request`（同じ文言）。`{broken}` → build・view・export は 500 `internal`、PUT は 400（文言は固定の「保存されている元のメッシュを読み込めません。」で、同じプロセスのときの `MeshInputError` の文言とは異なる）。`{notExportable}` → 422 `not_exportable`（同じ本文）。
 - プールのエラー → HTTP（`server/gen/tasks.js`。message は固定の日本語で、入力の中身・例外の文・パスを出さない）: `task_busy` 503／`task_timeout` 504／`task_out_of_memory` 500（「この形は大きすぎるため、この操作を処理できませんでした。面の数を減らすか、操作を減らしてください。」）／`task_unlimited`・`task_closed` 503／`task_crashed` 500／`task_failed`・`unknown_task`・`task_bad_input` は 500 `task_failed`。`Retry-After` は付けていない（app.js の応答に追加ヘッダーの仕組みが無く、いまの 503 にも付いていないため）。
-- 生成ジョブ（`POST /api/gen/jobs`）の取り込み（`asset.ingest`）がタスクで失敗したら、ジョブは `failed`（`error_code` = `task_*`）で終わり、保存しない。費用の記録・承認・予約の契約は、`invalid_output` で失敗した場合と同じ（プロバイダーを呼んだ後なので、費用は記録済み）。取り込みの後の表示（`view`）がタスクで失敗したときは、ジョブは `succeeded` で保存済みのまま、`POST` の応答がエラー（503/504/500）になる（再送は `replayed` で、表示は次の `GET` で通る）。
+- 生成ジョブ（`POST /api/gen/jobs`）の取り込み（`asset.ingest`）がタスクで失敗したら、ジョブは `failed`（`error_code` = `task_*`）で終わり、保存しない。費用の記録・承認・予約の契約は、`invalid_output` で失敗した場合と同じ（プロバイダーを呼んだ後なので、費用は記録済み）。取り込みの後の表示（`view`）がタスクで失敗したときは、ジョブは `succeeded` で保存済みのまま、`POST` の応答がエラー（503/504/500）になる（利用者がもう一度押したときの再送は `replayed` で、組み立てをやり直す。画面が自動で送る GET・preview は同じエラーを返すだけ）。
 - 自己交差（`mesh.selfIntersections`）は、A2 との統合で配線した（組み立ての後に親が子のタスクで検査し、親で合流させる。18 章の「外部メッシュへの配線」）。
   これで、取り込み直後の表示は子の呼び出しが 3 回（`asset.ingest`・`asset.build`・`mesh.selfIntersections`）になる。
-- 親は取り込みのときにメッシュを読まないので、`meshes`（読み取り済みの元メッシュの 3 件キャッシュ）は tasks ありでは使わない。
+- 親は取り込みのときにメッシュを読まない（元メッシュの読み取りのキャッシュ `meshes` は、同じプロセスの経路とともに削除した）。
 - 実測（開発機・Node 22.23、1 回ずつ、合否には使わない。生成〜PUT（大きさ）〜STL の合計）: 面 3 千 106ms → 215ms（同一プロセス → プール）、面 17 万 約 2.0 秒 → 約 4.6 秒（内訳 生成 1.2→2.0 秒、PUT 0.7→1.3 秒、STL 0.07→1.4 秒。STL はキャッシュに当たらず、元ファイルの送り直しと子での組み立てをやり直す）。
-- 取り込みの再試行と失敗時の扱い: 取り込み（`asset.ingest`）が `task_busy`・`task_crashed`（中身と関係のない一時的な理由）で失敗したときだけ、約 200ms 待って **1 回だけ**再試行する（プロバイダーは呼び直さず、費用も二重に記録しない）。`task_timeout`・`task_out_of_memory`（中身に関係する）・`task_unlimited`・`task_closed` は再試行しない。再試行しても失敗したら、ジョブは `failed`（`task_*`）で、**生成結果は失われる（有料の方式を有効にする前に、この扱いを決める）**。プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗）は、ジョブを `failed`（`internal`、固定の文）で閉じてから投げ直す（`running` のまま残さない。費用は記録済みのまま）。
+- 取り込みの再試行と失敗時の扱い（2026-12-12 の PM の決定 3）: 取り込み（`asset.ingest`）の自動の再試行は、**処理の開始前に断られたと分かる `task_busy` だけ**、約 200ms 待って **1 回だけ**（プロバイダーは呼び直さず、費用も二重に記録しない）。`task_busy` は `pool.run` が待ち行列に入れる前に返す拒否で、子へは何も送っていない（副作用が無い。待ち行列・子の数が変わらず、断られた件が子で実行されないことを `test/task-pool.test.js` で固定）。`task_crashed` は子へ送った後にも起きうる（開始前か後かを区別できない）ので、**再試行しない**（以前は 1 回再試行していた）。`task_timeout`・`task_out_of_memory`・`task_failed`・原因不明の例外・`task_unlimited`・`task_closed` も再試行しない。再試行しても失敗したら、ジョブは `failed`（`task_*`）で、**生成結果は失われる（有料の方式を有効にする前に、この扱いを決める）**。プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗）は、ジョブを `failed`（`internal`、固定の文）で閉じてから投げ直す（`running` のまま残さない。費用は記録済みのまま）。
 - 書き出しの重複まとめのキーは、検証済みの資産全体の JSON・形式・プリンターを含む（GLB に名前・色が入るため）。組み立てのキー（元の sha256 + 操作一覧）は変えていない。
-- 既知の問題（直していない）: ① 256MB では 39.9 万面への修復・平坦化・穴あけが `task_out_of_memory` になる（保存済みの作品の表示・書き出しも同じ。本人の判断待ち）。② build・export のたびに元ファイルを子へ送り直す費用（0.2〜0.65 秒 / 27MB）。③ カーネルの読み込みに失敗し続けると、件ごとに子を起動し直す。④ WASM の異常終了後に同じ子を使い続けたときの挙動は未検証。⑤ 子はヒープ外（ArrayBuffer・WASM）の上限を持たない。⑥ tasks なしは同期・ありは Promise という二面性が `build` / `view` / `setOperations` / `export` に残り、製品の経路（プールあり）を通して試すのは `test/gen-tasks-http.test.js` だけ。⑦ 子の返す `steps`・`report` の形は、親が `report` がオブジェクトであること以外は確かめていない。⑧ タスクの失敗はエラーログに残らない（応答とジョブの `error_code` だけ）。待つ側がやめても（接続の切断など）、子で実行中の件は取り消されない。書き出しは毎回、子で組み立て直してバイト列を作る（関門の判定は、親の組み立て結果のキャッシュ〔自己交差を合流させたもの〕を使う。キャッシュに無ければ、親の判定のための組み立てと検査、書き出しのための組み立てで、子の組み立てが 2 回になる）。
+- 既知の問題（直していない）: ① 256MB では 39.9 万面への修復・平坦化・穴あけが `task_out_of_memory` になる（保存済みの作品の表示・書き出しも同じ。本人の判断待ち）。② build・export のたびに元ファイルを子へ送り直す費用（0.2〜0.65 秒 / 27MB）。③ カーネルの読み込みに失敗し続けると、件ごとに子を起動し直す。④ WASM の異常終了後に同じ子を使い続けたときの挙動は未検証。⑤ 子はヒープ外（ArrayBuffer・WASM）の上限を持たない。⑥ （解消: 2026-12-12 に同じプロセスの経路を削除し、`build` / `view` / `setOperations` / `export` は常に Promise。単体の試験は同じ一覧を同じプロセスで実行する代役を通り、実際の子を通して試すのは `test/gen-tasks-http.test.js`・`test/gen-self-intersect-tasks.test.js`・`test/task-mesh.test.js`。）⑦ 子の返す `steps`・`report` の形は、親が `report` がオブジェクトであること以外は確かめていない。⑧ タスクの失敗はエラーログに残らない（応答とジョブの `error_code` だけ）。待つ側がやめても（接続の切断など）、子で実行中の件は取り消されない。書き出しは毎回、子で組み立て直してバイト列を作る（関門の判定は、親の組み立て結果のキャッシュ〔自己交差を合流させたもの〕を使う。キャッシュに無ければ、親の判定のための組み立てと検査、書き出しのための組み立てで、子の組み立てが 2 回になる）。
 
 
 ## 既知の弱点

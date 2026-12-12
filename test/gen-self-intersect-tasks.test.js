@@ -2,8 +2,8 @@
 //   - 検査は子のタスク mesh.selfIntersections で行い、親で mergeSelfIntersection に合流させる。取り込み・操作の適用（PUT）・
 //     書き出しのどの経路でも、found / invalid は書き出せない（422 と blocking、preview の exportable: false）。
 //   - 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときも書き出さず、理由のコードと文を返す（fail closed）。
-//     行えなかった結果は持たず、利用者の操作に当たる要求（開き直す GET /assets/:id・PUT・書き出し）でだけ検査をやり直す。
-//     画面が自動で送る表示専用の preview ではやり直さず、同じ理由の invalid を返す（自動の再試行をしない）。親で検査器を走らせることはしない。
+//     行えなかった結果は持たず、利用者の明示的な操作（開き直す GET /assets/:id?recheck=1・PUT・書き出し）でだけ検査をやり直す。
+//     画面が自動で送る要求（同期の GET・preview）ではやり直さず、同じ理由の invalid を返す（自動の再試行をしない）。親で検査器を走らせることはしない。
 //   - 計算量の上限での打ち切り（limited）かつ検出なしだけは書き出せ、「自己交差」は未検証に残る。
 //   - 検査の結果は形そのもの（詰めたメッシュの指紋）をキーに持つ。同じ形は検査し直さず、形が変われば検査し直す。
 // 失敗は実際の子で起こす（試験用の子の入口 task-selfint-faults.fixture.js と、件ごとの制限時間・待ち行列 0 の注入）。
@@ -21,6 +21,7 @@ import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
 import { SELF_INTERSECTION_UNCHECKED_REASONS, mergeSelfIntersection } from '../shared/mesh/asset.js';
 import { SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_WORK_LIMIT } from '../shared/mesh/intersect.js';
 import { packMesh } from '../shared/mesh/pack.js';
+import { packedMeshDigest } from '../shared/mesh/digest.js';
 import { checkMesh } from '../shared/mesh/check.js';
 import { parseMesh } from '../shared/mesh/formats.js';
 import { defineProvider } from '../shared/gen/providers.js';
@@ -72,7 +73,8 @@ function faultPool(pool) {
         return pool.run(task, input);
       }
       if (fault === 'workLimit') return pool.run(task, { ...input, workLimit: 1000 });
-      if (fault === 'oversize') return pool.run(task, { mesh: { v: new Float64Array(9), f: new Uint32Array(3 * (SELF_INTERSECT_MAX_TRIANGLES + 1)) } });
+      // 面の数が上限を超える形の結果を、送られた形の結果として返す（検査器の invalid size の代わり。形の指紋は送られた形のもの）
+      if (fault === 'oversize') return pool.run(task, { mesh: { v: new Float64Array(9), f: new Uint32Array(3 * (SELF_INTERSECT_MAX_TRIANGLES + 1)) } }).then((result) => ({ ...result, shape: packedMeshDigest(input.mesh) }));
       return pool.run(task, { ...input, fault });
     },
     close: () => pool.close(),
@@ -172,7 +174,7 @@ test('子の経路: 検査器の invalid（面の数が検査の上限を超え�
   } finally { await app.close(); await pool.close(); }
 });
 
-test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときは書き出さず、理由のコードと文を返す。結果は持たず、preview ではやり直さず、開き直し・書き出しでだけ検査をやり直す', { timeout: 300_000 }, async () => {
+test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過・異常終了・混雑・例外）ときは書き出さず、理由のコードと文を返す。結果は持たず、preview・自動の同期ではやり直さず、開き直し（?recheck=1）・書き出しでだけ検査をやり直す', { timeout: 300_000 }, async () => {
   // 試験用の子の入口（製品のタスク＋失敗の印）。ヒープ超過を短く起こすため old を 64MB に（製品の既定 256MB は変えない）。
   // 待ち行列 0・1 体で、子をふさいだときの拒否（混雑）を起こす。
   assert.deepEqual([loadConfig({}).tasks.maxOldGenerationSizeMb, loadConfig({}).tasks.timeoutMs], [256, 30000]);
@@ -193,7 +195,10 @@ test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過
       assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: 生成直後の自動の preview では検査をやり直さない`);
       pool.fault = null;
       await new Promise((resolve) => setTimeout(resolve, fault === 'busy' ? 1600 : 0)); // ふさいだ件が終わるのを待つ
-      const reopened = await app.call('GET', `/api/gen/assets/${madeId}`);
+      const synced = await app.call('GET', `/api/gen/assets/${madeId}`); // 画面が自動で送る同期: いまの状態を読むだけ
+      assert.deepEqual([synced.status, synced.data.asset.report.selfIntersection.reason], [200, { code }], fault);
+      assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: 自動の同期では検査をやり直さない`);
+      const reopened = await app.call('GET', `/api/gen/assets/${madeId}?recheck=1`);
       assert.deepEqual([reopened.status, reopened.data.asset.report.selfIntersection.status], [200, 'clear'], fault);
       assert.equal(count(pool, 'mesh.selfIntersections'), before + 1, `${fault}: 開き直すと検査をやり直す`);
       const after = await app.call('GET', `/api/gen/assets/${madeId}/preview`);
@@ -239,8 +244,12 @@ test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過
         assert.deepEqual([preview.status, preview.data.exportable, preview.data.report.blocking], [200, false, ['self_intersection_unchecked']], fault);
       }
       assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: preview では検査をやり直さない`);
-      // 開き直す（GET /assets/:id。利用者の操作）: 検査をやり直す（+1）。失敗が続く間は、同じく止める（親で検査器を走らせることはしない）
-      const reopened = await app.call('GET', `/api/gen/assets/${id}`);
+      // 画面が自動で送る同期の GET・保存の失敗の後の確認（いまの状態を読むだけ）: 検査をやり直さない（+0）。下書きと明示する
+      const synced = await app.call('GET', `/api/gen/assets/${id}`);
+      assert.deepEqual([synced.status, synced.data.asset.report.selfIntersection.reason, synced.data.asset.version.state], [200, { code }, 'draft'], fault);
+      assert.equal(count(pool, 'mesh.selfIntersections'), before, `${fault}: 自動の読み取りでは検査をやり直さない`);
+      // 開き直す（GET /assets/:id?recheck=1。利用者の明示的な操作）: 検査をやり直す（+1）。失敗が続く間は、同じく止める（親で検査器を走らせることはしない）
+      const reopened = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
       assert.deepEqual([reopened.status, reopened.data.asset.report.exportable, reopened.data.asset.report.selfIntersection.reason], [200, false, { code }], fault);
       assert.equal(count(pool, 'mesh.selfIntersections'), before + 1, `${fault}: 開き直すと検査をやり直す`);
       before = count(pool, 'mesh.selfIntersections');
@@ -257,8 +266,8 @@ test('子の経路: 検査を行えなかった（時間切れ・ヒープ超過
       pool.fault = null;
       await new Promise((resolve) => setTimeout(resolve, fault === 'busy' ? 1600 : 0)); // ふさいだ件が終わるのを待つ
       before = count(pool, 'mesh.selfIntersections');
-      const got = await app.call('GET', `/api/gen/assets/${id}`);
-      assert.deepEqual([got.status, got.data.asset.report.exportable, got.data.asset.report.selfIntersection.status], [200, true, 'clear'], fault);
+      const got = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
+      assert.deepEqual([got.status, got.data.asset.report.exportable, got.data.asset.report.selfIntersection.status, got.data.asset.version.state], [200, true, 'clear', 'confirmed'], fault);
       assert.equal(count(pool, 'mesh.selfIntersections'), before + 1);
       assert.equal(app.jobs.intersections.size, cachedBefore + 1);
       const exports = count(pool, 'asset.export');

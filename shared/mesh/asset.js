@@ -404,9 +404,11 @@ function selfIntersectionLimitedText(summary) {
 /**
  * invalid（検査できなかった）の error の文の理由。利用者向けの言葉だけにする（検査器の内部の語・例外の文は出さない）。
  * キーは report.selfIntersection.reason.code。検査器の invalid（size）と、サーバーが検査を行えなかったときのコード
- * （子プロセスのタスクのエラーのコード task_*、同じプロセスの例外 error、書き出しのタスクに結果が渡らなかった missing）。
- * 「開き直すと、もう一度検査します」: サーバーは行えなかった結果を検査の結果として持たず、利用者の操作に当たる要求（作品を開き直す
- * GET /assets/:id・操作の変更 PUT・書き出し）でだけ検査し直す。画面が自動で送る表示専用の preview ではやり直さない（自動の再試行をしない）。
+ * （子プロセスのタスクのエラーのコード task_*、親での想定外の例外 error、書き出しのタスクに結果が渡らなかった missing、
+ * 子が検査した形の指紋が送った形と違う shape_mismatch）。
+ * 「開き直すと、もう一度検査します」: サーバーは行えなかった結果を検査の結果として持たず、利用者の明示的な操作（作品を開き直す
+ * GET /assets/:id?recheck=1・操作の変更 PUT・書き出し）でだけ検査し直す。画面が自動で送る要求（同期の GET・保存の失敗の後の確認・
+ * 表示専用の preview）ではやり直さない（自動の再試行をしない）。
  * ここに無いコード（形のデータを読めない・知らない結果）は一般の文。
  */
 export const SELF_INTERSECTION_UNCHECKED_REASONS = Object.freeze({
@@ -420,6 +422,7 @@ export const SELF_INTERSECTION_UNCHECKED_REASONS = Object.freeze({
   task_failed: '検査を最後まで行えませんでした。開き直すと、もう一度検査します',
   error: '検査を最後まで行えませんでした。開き直すと、もう一度検査します',
   missing: '書き出す形の検査の結果がありません。開き直すと、もう一度検査します',
+  shape_mismatch: '検査の結果が、この形のものと確かめられませんでした。開き直すと、もう一度検査します',
 });
 const UNCHECKED_OTHER = '形のデータを検査できませんでした';
 

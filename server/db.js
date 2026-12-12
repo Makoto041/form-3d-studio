@@ -74,6 +74,10 @@ const MIGRATIONS = [
   // 冪等キーの内容照合に、参考画像の内容（SHA-256）を加える。画像そのものは保存しない。
   // 既存の行（この列が無かった行）は NULL になる。照合では、画像の有無（has_image）だけを比べる。
   'ALTER TABLE gen_jobs ADD COLUMN image_sha256 TEXT;',
+  // 自由造形の確定版: 書き出しの関門を通った最後の操作の一覧（{operations, shape, savedAt} の JSON）。doc_json は作業中の一覧
+  // （未確定の下書きのこともある）。関門を通らない保存は doc_json だけを書き換え、この列は上書きしない（server/gen/jobs.js）。
+  // 既存の行は NULL（確定版なし）。利用者が開き直して関門を通ったときに書き込まれる。
+  'ALTER TABLE mesh_assets ADD COLUMN confirmed_json TEXT;',
 ];
 
 export const MAX_VERSIONS_RETURNED = 100;

@@ -169,7 +169,18 @@ test('時間切れ: 504 task_timeout。そのあともサーバーは応答し�
     assert.ok(!text.includes(SECRET_PROMPT) && !/\/(home|tmp|usr)\//.test(text) && !/Error|at /.test(text), text);
     assert.equal((await app.call('GET', '/api/health')).status, 200);
     assert.equal(app.jobs.pending.size, 0, '失敗はキャッシュしない');
-    const next = await app.call('GET', `/api/gen/assets/${id}/preview`); // 次の件は新しい子で通る
+    // 画面が自動で送る preview・同期の GET は、いまの状態（同じ失敗）を返すだけで、失敗した組み立てをやり直さない（子を呼ばない）
+    const calls = spy.calls.length;
+    for (const path of ['/preview', '']) {
+      const again = await app.call('GET', `/api/gen/assets/${id}${path}`);
+      assert.deepEqual([again.status, again.data.error.code], [504, 'task_timeout'], `自動の読み取り ${path}`);
+    }
+    assert.equal(spy.calls.length, calls, '自動の読み取りでは子を呼ばない');
+    // 利用者が開き直す（?recheck=1）と、組み立てをやり直す。次の件は新しい子で通る
+    const reopened = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
+    assert.equal(reopened.status, 200);
+    assert.ok(spy.calls.length > calls);
+    const next = await app.call('GET', `/api/gen/assets/${id}/preview`);
     assert.equal(next.status, 200);
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.stl`)).status, 422); // 大きさ未指定
   } finally { await app.close(); await pool.close(); }
@@ -273,11 +284,15 @@ test('同じキーの同時要求: 子の実行は 1 回で、全員が同じ結
     slowNext = true;
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview`)).status, 504);
     const before = count('asset.build');
-    const rs = await Promise.all([1, 2, 3, 4].map(() => app.call('GET', `/api/gen/assets/${id}/preview`)));
+    // 失敗のあとのやり直しは、利用者の明示的な操作（開き直す ?recheck=1）。同時の 4 件でも子の実行は 1 回
+    const rs = await Promise.all([1, 2, 3, 4].map(() => app.call('GET', `/api/gen/assets/${id}?recheck=1`)));
     assert.ok(rs.every((r) => r.status === 200), rs.map((r) => r.status).join());
     assert.equal(count('asset.build') - before, 1, '失敗のあとの組み立ても、同時の 4 件で子の実行は 1 回');
-    assert.ok(rs.every((r) => JSON.stringify(withoutId(r.data)) === JSON.stringify(withoutId(rs[0].data))));
+    assert.ok(rs.every((r) => JSON.stringify(r.data) === JSON.stringify(rs[0].data)));
     assert.equal(app.jobs.pending.size, 0);
+    const previews = await Promise.all([1, 2].map(() => app.call('GET', `/api/gen/assets/${id}/preview`)));
+    assert.ok(previews.every((r) => r.status === 200 && JSON.stringify(withoutId(r.data)) === JSON.stringify(withoutId(previews[0].data))));
+    assert.equal(count('asset.build') - before, 1, '続く preview は持っておいた結果を使う');
     // 書き出しも同じ
     assert.equal((await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }] })).status, 200);
     const exportsBefore = count('asset.export');
@@ -359,10 +374,10 @@ function countingFree(bytes) {
   return { state, provider: { descriptor: provider.descriptor, async generate(...args) { state.calls++; return provider.generate(...args); } } };
 }
 
-test('取り込みの再試行: task_busy・task_crashed は 1 回だけ再試行し、プロバイダーは 1 回・費用の記録は 1 回のまま succeeded', { timeout: 120_000 }, async () => {
+test('取り込みの再試行: 処理の開始前に断られたと分かる task_busy だけ 1 回だけ再試行し、プロバイダーは 1 回・費用の記録は 1 回のまま succeeded', { timeout: 120_000 }, async () => {
   const pool = createTaskPool();
   try {
-    for (const code of ['task_busy', 'task_crashed']) {
+    for (const code of ['task_busy']) {
       const flaky = flakyIngest(pool, { code, count: 1 });
       const counted = countingFree(glb(3));
       const app = await startTestApp({ tasks: flaky, genProviders: [counted.provider] });
@@ -375,16 +390,16 @@ test('取り込みの再試行: task_busy・task_crashed は 1 回だけ再試�
   } finally { await pool.close(); }
 });
 
-test('取り込みの再試行: 2 回とも失敗なら failed（task_*）で ingest は 2 回まで。task_timeout・task_out_of_memory・task_unlimited・task_closed は再試行しない', { timeout: 120_000 }, async () => {
+test('取り込みの再試行: 2 回とも失敗なら failed（task_*）で ingest は 2 回まで。開始後に起きうる失敗（task_crashed・task_timeout・task_out_of_memory・task_failed・原因不明）と task_unlimited・task_closed は再試行しない', { timeout: 120_000 }, async () => {
   const pool = createTaskPool();
   try {
-    for (const [code, ingests] of [['task_busy', 2], ['task_crashed', 2], ['task_timeout', 1], ['task_out_of_memory', 1], ['task_unlimited', 1], ['task_closed', 1]]) {
+    for (const [code, ingests] of [['task_busy', 2], ['task_crashed', 1], ['task_timeout', 1], ['task_out_of_memory', 1], ['task_failed', 1], ['task_unlimited', 1], ['task_closed', 1]]) {
       const flaky = flakyIngest(pool, { code, count: 99 });
       const counted = countingFree(glb(3));
       const app = await startTestApp({ tasks: flaky, genProviders: [counted.provider] });
       try {
         const r = await create(app, { provider: 'fake-free', prompt: SECRET_PROMPT });
-        assert.deepEqual([r.status, r.data.job.status, r.data.job.error.code, r.data.job.assetId], [201, 'failed', code, null], code);
+        assert.deepEqual([r.status, r.data.job.status, r.data.job.error.code, r.data.job.assetId], [201, 'failed', code === 'task_failed' ? 'task_failed' : code, null], code);
         assert.deepEqual([flaky.state.ingests, counted.state.calls, app.db.prepare('SELECT COUNT(*) AS n FROM usage').get().n], [ingests, 1, 1], code);
         assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 0);
       } finally { await app.close(); }

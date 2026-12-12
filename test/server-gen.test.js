@@ -309,7 +309,7 @@ test('同時実行と中断: 生成は 1 つずつ。止まったジョブは、
     // プロセスが途中で止まった状況を作る: running のままの行と、予約のままの利用記録
     app.db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, estimated_usd, cost_usd, cost_estimated, created_at) VALUES ('11111111-1111-1111-1111-111111111111', 'stale-key-0001', 'fake-paid', 'ultra', 'running', '猫', 0.5, 0.5, 1, '2026-12-08T00:00:00.000Z')").run();
     const { GenJobs } = await import('../server/gen/jobs.js');
-    const restarted = new GenJobs({ db: app.db, budget: app.budget, gen: app.config.gen, printer: app.config.printer, providers: app.jobs.providers });
+    const restarted = new GenJobs({ db: app.db, budget: app.budget, gen: app.config.gen, printer: app.config.printer, providers: app.jobs.providers, tasks: app.jobs.tasks });
     const stale = restarted.get('11111111-1111-1111-1111-111111111111');
     assert.deepEqual([stale.status, stale.error.code, stale.costUsd, stale.costEstimated], ['failed', 'interrupted', 0.5, true]);
   } finally { await app.close(); }
@@ -320,7 +320,7 @@ test('保存したアセットは読み直すたびに検証する。元のメ�
   try {
     const { data } = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(1) });
     await app.call('PUT', `/api/gen/assets/${data.job.assetId}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }] });
-    app.jobs.meshes.clear();
+    app.jobs.builds.clear(); // 持っておいた組み立て結果を捨て、保存されている文書を読み直させる
     app.db.prepare('UPDATE mesh_assets SET doc_json = ? WHERE id = ?').run(JSON.stringify({ ...data.asset.asset, operations: [{ op: 'exec' }] }), data.job.assetId);
     const broken = await app.call('GET', `/api/gen/assets/${data.job.assetId}/model.stl`);
     assert.deepEqual([broken.status, broken.data.error.code], [500, 'asset_broken']);
@@ -561,7 +561,7 @@ test('preview の上限: 頂点の数だけが超えた場合も 422（頂点の
   try {
     const real = app.jobs.build.bind(app.jobs);
     // 面の数は上限内のまま、頂点の数だけを超えさせる（読み取りでは面より頂点が多い形は作りにくいため、組み立て結果だけ差し替える）
-    app.jobs.build = (assetId) => { const out = real(assetId); return { ...out, mesh: { v: { length: PREVIEW_MAX_VERTICES + 1 }, f: out.mesh.f } }; };
+    app.jobs.build = async (assetId) => { const out = await real(assetId); return { ...out, mesh: { v: { length: PREVIEW_MAX_VERTICES + 1 }, f: out.mesh.f } }; };
     const r = await app.call('GET', `/api/gen/assets/${id}/preview`);
     assert.deepEqual([r.status, r.data.error.code], [422, 'preview_too_large']);
   } finally { await app.close(); }

@@ -1,6 +1,6 @@
 // 子プロセスのタスク（shared/tasks.js の asset.ingest / asset.build / mesh.selfIntersections / asset.export）を、
-// 製品の子の入口（server/tasks/worker.js。createTaskPool）で実際に動かし、同じプロセスの経路（server/gen/jobs.js・api.js）と同じ結果になるかを確かめる。
-// まだ配線していない（jobs.js・api.js はプールを使わない）。ここでは同じプロセスの結果を正として比べる。
+// 製品の子の入口（server/tasks/worker.js。createTaskPool）で実際に動かし、同じプロセスで同じ一覧を実行した結果（試験の代役 inlineTasks を
+// 渡した server/gen/jobs.js・api.js。jobs.js に同じプロセスの経路は無い）と同じ結果になるかを確かめる。
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -106,7 +106,7 @@ test('asset.build: 操作の一覧（向き・修復・大きさ・平坦化・�
   for (const operations of OPERATION_LISTS) {
     const put = await app.call('PUT', `/api/gen/assets/${asset.id}/operations`, { operations });
     assert.equal(put.status, 200, JSON.stringify(operations));
-    const local = app.jobs.build(asset.id); // 同じプロセスの結果（PUT で組み立てたもの）
+    const local = await app.jobs.build(asset.id); // 同じプロセスの結果（PUT で組み立てたもの）
     const child = await pool.run('asset.build', { bytes, asset: local.asset, printer });
     assert.deepEqual(Object.keys(child).sort(), ['mesh', 'report', 'steps']);
     // 子の組み立ては自己交差を含まないレポートを返す。閉じた形なら、子の自己交差の検査（mesh.selfIntersections）を合流させると同じプロセスの結果になる
@@ -145,10 +145,10 @@ test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイ
   const seen = new Set();
   for (const operations of OPERATION_LISTS) {
     assert.equal((await app.call('PUT', `/api/gen/assets/${asset.id}/operations`, { operations })).status, 200);
-    const { asset: doc, report: localReport } = app.jobs.view(asset.id);
+    const { asset: doc, report: localReport } = await app.jobs.view(asset.id);
     // 書き出しのタスクには、同じ形の自己交差の検査の結果と、その形の指紋を渡す（閉じていない形は null）
     const selfIntersection = localReport.selfIntersection ?? null;
-    const shape = localReport.check.watertight ? meshDigest(packMesh(app.jobs.build(asset.id).mesh)) : null;
+    const shape = localReport.check.watertight ? meshDigest(packMesh((await app.jobs.build(asset.id)).mesh)) : null;
     for (const format of ['stl', 'glb']) {
       const http = await app.call('GET', `/api/gen/assets/${asset.id}/model.${format}`);
       const child = await pool.run('asset.export', { bytes, asset: doc, printer, format, selfIntersection, shape });
@@ -163,14 +163,14 @@ test('asset.export: 書き出せる形は HTTP の model.stl|glb と同じバイ
         // 退行（書き出せない形でバイト列を返す）のとき、下の deepEqual が Uint8Array を全展開してメモリを使い切らないよう、先に確かめる
         assert.equal('bytes' in child, false, 'バイト列を返してはいけない');
         assert.deepEqual(Object.keys(child), ['notExportable']);
-        assert.deepEqual(child, { notExportable: { message: http.data.error.message, blocking: app.jobs.build(asset.id).report.blocking } });
+        assert.deepEqual(child, { notExportable: { message: http.data.error.message, blocking: (await app.jobs.build(asset.id)).report.blocking } });
         assert.equal('bytes' in child, false);
       }
     }
   }
   // 書き出せる形と、書き出せない形（大きさ未指定・造形範囲の超過）の両方を比べた
   assert.deepEqual([...seen].sort(), [200, 422]);
-  const local = app.jobs.build(asset.id); // 最後の一覧（造形範囲の超過）
+  const local = await app.jobs.build(asset.id); // 最後の一覧（造形範囲の超過）
   assert.deepEqual(exportRefusal(local.report)?.blocking, ['build']);
   assert.throws(() => encodeAssetMesh(local.asset, local.mesh, 'obj'), TypeError);
   await app.call('PUT', `/api/gen/assets/${asset.id}/operations`, { operations: [] });
@@ -249,7 +249,7 @@ const cubeAt = ([x, y, z], s = 2) => ({
 });
 const merge = (a, b) => ({ v: [...a.v, ...b.v], f: [...a.f, ...b.f.map((t) => t.map((i) => i + a.v.length))] });
 
-test('mesh.selfIntersections: 検査器（同じプロセス）と同じ結果（clear・found・limited・上限を超える大きさの invalid）', async () => {
+test('mesh.selfIntersections: 検査器（同じプロセス）と同じ結果（clear・found・limited・上限を超える大きさの invalid）に、検査した形の指紋（shape）を添える', async () => {
   const blob = blobMesh(5);
   const crossing = merge(cubeAt([0, 0, 0]), cubeAt([1, 1, 1]));
   const cases = [
@@ -261,15 +261,19 @@ test('mesh.selfIntersections: 検査器（同じプロセス）と同じ結果�
   ];
   const statuses = [];
   for (const [mesh, options] of cases) {
-    const child = await pool.run('mesh.selfIntersections', { mesh: packMesh(mesh), ...options });
-    assert.deepEqual(child, selfIntersections(mesh, options));
+    const packed = packMesh(mesh);
+    const child = await pool.run('mesh.selfIntersections', { mesh: packed, ...options });
+    const { shape, ...result } = child;
+    assert.equal(shape, meshDigest(packed), '検査した形の指紋（親の node:crypto と同じ値）');
+    assert.deepEqual(result, selfIntersections(mesh, options));
     statuses.push(child.status);
   }
   assert.deepEqual(statuses, ['clear', 'found', 'found', 'limited', 'limited']);
   // 上限を超える大きさ（面 40 万 + 1）: 詰め替えずに、検査器と同じ invalid（size）
   const N = SELF_INTERSECT_MAX_TRIANGLES + 1;
   const huge = { v: new Float64Array(9), f: new Uint32Array(3 * N) };
-  const child = await pool.run('mesh.selfIntersections', { mesh: huge });
+  const { shape: hugeShape, ...child } = await pool.run('mesh.selfIntersections', { mesh: huge });
+  assert.equal(hugeShape, meshDigest(huge));
   assert.equal(child.status, 'invalid');
   assert.deepEqual(child, selfIntersections({ v: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], f: Array.from({ length: N }, () => [0, 1, 2]) }));
 });
@@ -366,12 +370,15 @@ test('実測（合否には使わない）: 面 10 万の詰め替え・往復�
   unpackMesh(packed);
   const unpackMs = performance.now() - start;
   start = performance.now();
-  const child = await pool.run('mesh.selfIntersections', { mesh: packed });
+  const { shape, ...child } = await pool.run('mesh.selfIntersections', { mesh: packed });
   const childMs = performance.now() - start;
   start = performance.now();
   const local = selfIntersections(unit);
   const localMs = performance.now() - start;
   assert.deepEqual(child, local);
+  start = performance.now();
+  assert.equal(shape, packedMeshDigest(packed));
+  const digestMs = performance.now() - start;
   const big = new Uint8Array(toGlb({ v: unit.v.map((p) => p.map((x) => x * 1000)), f: unit.f }, { name: 'mock' }));
   const doc = { ...asset.doc, original: { ...asset.doc.original, bytes: big.byteLength }, operations: [{ op: 'scale', axis: 'longest', to: 100 }] };
   start = performance.now();
@@ -381,7 +388,7 @@ test('実測（合否には使わない）: 面 10 万の詰め替え・往復�
   const builtLocal = buildAsset(ingestMesh(big).mesh, validateAsset(doc).asset, app.config.printer);
   const buildLocalMs = performance.now() - start;
   assert.deepEqual(built.report, builtLocal.report);
-  t.diagnostic(`面 10 万: pack ${packMs.toFixed(0)}ms / unpack ${unpackMs.toFixed(0)}ms / 自己交差 子 ${childMs.toFixed(0)}ms（同じプロセス ${localMs.toFixed(0)}ms、${local.status}）/ 組み立て（scale）子 ${buildChildMs.toFixed(0)}ms（同じプロセス ${buildLocalMs.toFixed(0)}ms）`);
+  t.diagnostic(`面 10 万: pack ${packMs.toFixed(0)}ms / unpack ${unpackMs.toFixed(0)}ms / 自己交差 子 ${childMs.toFixed(0)}ms（同じプロセス ${localMs.toFixed(0)}ms、${local.status}。うち形の指紋 約 ${digestMs.toFixed(0)}ms）/ 組み立て（scale）子 ${buildChildMs.toFixed(0)}ms（同じプロセス ${buildLocalMs.toFixed(0)}ms）`);
 });
 
 test('実測（上限は変えない）: ヒープ old 256MB の子で、面 39.9 万の組み立て（大きさ + 平坦化）が通るか。通らなければ task_out_of_memory で、プールは続行できる', async (t) => {

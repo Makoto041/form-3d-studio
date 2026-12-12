@@ -2,8 +2,10 @@
 import { getHeapStatistics } from 'node:v8';
 import { serveTasks } from '../server/tasks/serve.js';
 
+let tally = 0; // この子が実行した tally の件数（断られた件が子へ届いていないことを確かめる）
 const TASKS = {
   echo: (input) => input,
+  tally: () => (tally += 1),
   sum: (input) => {
     const n = input?.n;
     if (!Number.isInteger(n) || n < 0 || n > 1e9) throw new TypeError('invalid input');

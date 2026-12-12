@@ -102,6 +102,23 @@ test('待ち行列 0: 空きがあれば実行し、ふさがっていれば即�
   });
 });
 
+test('task_busy は処理の開始前の拒否: 待ち行列にも子にも入らず（副作用なし）、同じ呼び出しの中で拒否が決まる（取り込みの 1 回だけの再試行の前提）', async () => {
+  await withPool({ size: 1, maxQueue: 0 }, async (pool) => {
+    const first = pool.run('slow', { ms: 400, tag: 'a' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const before = pool.stats();
+    let settled = false;
+    const busy = pool.run('tally', null);
+    busy.catch(() => {}).finally(() => { settled = true; });
+    await Promise.resolve(); await Promise.resolve(); // 同じ呼び出しの中で決まった拒否は、マイクロタスクだけで届く（I/O を待たない）
+    assert.equal(settled, true, '子とのやり取りの前に拒否が決まっている');
+    assert.equal((await rejection(busy)).code, 'task_busy');
+    assert.deepEqual(pool.stats(), before, '待ち行列・子の数・実行中の数は変わらない');
+    assert.equal(await first, 'a');
+    assert.equal(await pool.run('tally', null), 1, '断られた件は子で実行されていない（この子の tally は 1 回目）');
+  });
+});
+
 test('close(): 待ちと実行中を拒否し、以後は task_closed。二重の close も安全', async () => {
   const pool = createTaskPoolForTest({ size: 1, timeoutMs: 20000, workerFile: FIXTURE, checkHeap: false });
   const running = rejection(pool.run('spin', null));

@@ -327,11 +327,15 @@ test('失敗経路: 検査器の例外は持っておかない。直ったら次
     before = calls;
     assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.glb`)).status, 422);
     assert.equal(calls, before + 1);
-    // 直った: 次の GET で調べ直して clear。書き出せる。以後は持っておいた結果を使う
+    // 直った: 画面が自動で送る GET（いまの状態を読むだけ）では調べ直さず、同じ理由の invalid のまま
     broken = false;
     before = calls;
-    const got = await app.call('GET', `/api/gen/assets/${id}`);
-    assert.equal(calls, before + 1, '次の GET で調べ直す');
+    const auto = await app.call('GET', `/api/gen/assets/${id}`);
+    assert.deepEqual([auto.status, auto.data.asset.report.blocking, auto.data.asset.version.state, calls], [200, ['self_intersection_unchecked'], 'draft', before], '自動の読み取りは調べ直さない');
+    // 開き直す（GET ?recheck=1。利用者の明示的な操作）で調べ直して clear。書き出せる。以後は持っておいた結果を使う
+    const got = await app.call('GET', `/api/gen/assets/${id}?recheck=1`);
+    assert.equal(calls, before + 1, '開き直す GET で調べ直す');
+    assert.equal(got.data.asset.version.state, 'confirmed', '関門を通ったので確定版になる');
     assert.deepEqual([got.data.asset.report.exportable, got.data.asset.report.blocking, got.data.asset.report.selfIntersection.status, got.data.asset.report.unverified], [true, [], 'clear', ALL_UNVERIFIED.slice(1)]);
     assert.equal(app.jobs.intersections.size, 1);
     for (const kind of ['stl', 'glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}/model.${kind}`)).status, 200, kind);

@@ -14,6 +14,13 @@ if (scenario === 'idle-exit') {
   // 製品のワーカーで 1 件動かし、close せずに main を抜ける。プロセスは終了するはず。
   const pool = createTaskPool({ size: 1 });
   out(await code(pool.run('mesh.check', { mesh: cube })));
+} else if (scenario === 'idle-exit-kids') {
+  // idle-exit と同じく close せずに main を抜ける。抜ける前に、自分の子（プールの子）の pid を知らせる（試験が、子が残らないかを見る）。
+  const { execFileSync } = await import('node:child_process');
+  const pool = createTaskPool({ size: 1 });
+  const result = await code(pool.run('mesh.check', { mesh: cube }));
+  const kids = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean).map(Number);
+  out({ ok: result.ok, kids });
 } else if (scenario === 'running-keeps-alive') {
   // 実行中の件があるまま main を抜ける。結果が返るまでプロセスは残るはず。
   const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false });
@@ -31,6 +38,26 @@ if (scenario === 'idle-exit') {
   const oom = await code(pool.run('alloc', null));
   out({ limit, oom });
   await pool.close();
+} else if (scenario === 'orphan') {
+  // 子を 1 体起動して親の pid を知らせ、そのまま生き続ける（試験が親を SIGKILL して、子が残らないかを見る）。
+  // 3 つ目の引数が 'spin' なら、子は無限ループの最中。
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, timeoutMs: 600000 });
+  await pool.run('echo', 1);
+  if (process.argv[3] === 'spin') { pool.run('spin', null).catch(() => {}); await new Promise((r) => setTimeout(r, 300)); }
+  out({ pid: process.pid });
+  // 3 つ目の引数が 'spin' のあとの 4 つ目が 'throw' なら、親は未捕捉の例外で落ちる。
+  if (process.argv[4] === 'throw') setTimeout(() => { throw new Error('boom'); }, 20);
+  else setInterval(() => {}, 1 << 30);
+} else if (scenario === 'badexec') {
+  // 子を起動できない（存在しない execPath）。未捕捉の例外を出さず task_crashed になり、close() が戻るはず。
+  let uncaught = null;
+  process.on('uncaughtException', (e) => { uncaught = e.code ?? e.name; });
+  process.execPath = '/nonexistent/node';
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, timeoutMs: 5000 });
+  const result = await code(pool.run('echo', 1));
+  await pool.close();
+  await new Promise((r) => setTimeout(r, 100));
+  out({ result, uncaught });
 } else {
   throw new Error('unknown scenario');
 }

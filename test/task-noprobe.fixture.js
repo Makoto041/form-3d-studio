@@ -1,12 +1,14 @@
-// 試験専用: 確認用のワーカー（old の上限を小さくして起動される側）だけが応答しない入口。
-// 対象のワーカーは普通に起動を知らせる。プールは「確かめられない」として、件を実行せずに拒否するはず。
-import { parentPort, resourceLimits } from 'node:worker_threads';
-import { getHeapStatistics } from 'node:v8';
+// 試験専用: 最初に起動された子だけが起動の知らせ（ready）を出さず、固まる入口。2 体目以降は普通に動く。
+// 「起動を確かめられなかったら件を実行せず拒否し、次の割り当てでは新しい子で確かめ直す」ことを確かめるための入口。
+// 状態は親（プールを持つ試験）の pid で決まる印のファイルに持つ（子の環境変数は空なので）。
+import { existsSync, writeFileSync } from 'node:fs';
+import { serveTasks } from '../server/tasks/serve.js';
 
-const PROBE_OLD_MB = 56; // 試験が old 64 で起動するときの、確認用のワーカーの old（64 - 8）
-if (resourceLimits.maxOldGenerationSizeMb !== PROBE_OLD_MB) {
-  parentPort.postMessage({ ready: true, heapLimit: getHeapStatistics().heap_size_limit });
-  parentPort.on('message', (msg) => parentPort.postMessage({ id: msg.id, ok: true, result: 'ran' }));
+// 印の場所は試験と同じ規則（/tmp 固定）。子の環境変数は空で tmpdir() が親と異なりうるため、tmpdir() は使わない。
+const mark = `/tmp/form-task-noready-${process.ppid}`;
+if (!existsSync(mark)) {
+  writeFileSync(mark, '1');
+  setInterval(() => {}, 1 << 30); // ready を出さずに生き続ける
 } else {
-  parentPort.on('message', () => {});
+  serveTasks((name) => (name === 'echo' ? (input) => input : null));
 }

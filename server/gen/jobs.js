@@ -12,9 +12,11 @@ import { AppError } from '../errors.js';
 import { classifyIntent } from '../../shared/gen/intent.js';
 import { describeProvider } from '../../shared/gen/providers.js';
 import { paidBlocker, providerFits, routeGeneration, validApproval } from '../../shared/gen/router.js';
-import { ASSET_FORMAT, ASSET_VERSION, applyOperations, assetReport, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
-import { checkMesh } from '../../shared/mesh/check.js';
-import { MeshInputError, parseMesh } from '../../shared/mesh/formats.js';
+import { ASSET_FORMAT, ASSET_VERSION, mergeSelfIntersection, summarizeSelfIntersection, validateAsset, validateOperations } from '../../shared/mesh/asset.js';
+import { MESH_LIMITS } from '../../shared/mesh/formats.js';
+import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
+import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
+import { runTask } from './tasks.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -25,6 +27,39 @@ const KEY = /^[A-Za-z0-9_-]{8,64}$/;
  * 2 件で 約 100MB。元のメッシュの読み取り結果（meshes、3 件まで）とは別に持つ。
  */
 export const BUILD_CACHE_ENTRIES = 2;
+/**
+ * 自己交差の検査の結果（report.selfIntersection の形。pairs は最大 100 組で 1 件 数 KB）を持っておく件数。キーは検査した形そのもの
+ * （詰めたメッシュの座標と面の番号の SHA-256。meshDigest）。形が 1 ビットでも変われば別のキーになり、検査し直す。
+ * 組み立て結果（2 件）より多く持ち、操作を行き来しても重い検査をやり直さない。検査を行えなかった（タスクの失敗）結果は持たない。
+ */
+export const SELF_INTERSECT_CACHE_ENTRIES = 32;
+/** 検査器が返す状態。これ以外（子の結果の形の誤り）は invalid として合流させるが、持っておかない。 */
+const SELF_INTERSECT_STATUSES = new Set(['clear', 'found', 'limited', 'invalid']);
+
+/**
+ * 形の指紋（自己交差の検査の結果を持っておくキー）。詰めたメッシュ（Float64Array の座標・Uint32Array の面の番号）を
+ * ビット単位で SHA-256 にかける（-0 と 0 も別の形として扱う。違えば検査し直すだけで、安全側）。
+ */
+export function meshDigest({ v, f }) {
+  const hash = createHash('sha256');
+  hash.update(`${v.length},${f.length}\n`);
+  hash.update(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  hash.update(new Uint8Array(f.buffer, f.byteOffset, f.byteLength));
+  return hash.digest('hex');
+}
+/**
+ * 取り込みを 1 回だけやり直してよい失敗: 処理が始まる前に断られたと分かる混雑（task_busy）だけ。待ちは短い固定値。
+ * task_crashed（子の異常終了）は、子へ送った後にも起きうる（処理の開始前か後かを区別できない）ので、再試行しない。
+ */
+const INGEST_RETRY_CODE = 'task_busy';
+const INGEST_RETRY_WAIT_MS = 200;
+/**
+ * 失敗の記憶（組み立てに失敗したキー → エラー、自己交差の検査を行えなかった形の指紋 → 理由のコード）の件数。
+ * 自動の読み取り（画面の同期・preview）が、失敗した重い処理をやり直さずに同じ失敗を返すためだけに使う（結果としては使わない）。
+ * 1 件は数 KB 以下。プロセスの再起動で消え、件数を超えると古いものから消える（消えた後の自動の読み取りは、1 回だけ処理しうる。
+ * docs/architecture.md の未検証・制約）。
+ */
+export const FAILURE_MEMORY_ENTRIES = 256;
 
 export class GenJobs {
   /**
@@ -34,12 +69,26 @@ export class GenJobs {
    * @param {{timeoutMs: number, providerCapUsd: number}} deps.gen config.gen
    * @param {{name: string, build: number[]}} deps.printer
    * @param {Array<{descriptor: object, generate?: Function}>} deps.providers
+   * @param {{run: Function}} deps.tasks タスクのプール（server/tasks/pool.js。必須）。取り込み・組み立て・自己交差の検査・書き出しは
+   *   すべて子プロセスで行う。同じプロセスで実行する経路は無い（2026-12-12 の決定で削除）。試験は同じ形の代役（test/helpers.js の
+   *   inlineTasks）を注入する。プールが無い・run を持たないときは構築しない（TypeError。fail closed）。
+   *   プールが使えないとき（task_unlimited など）は、エラーか書き出せないレポートを返す（同じプロセスへ切り替える先が無い）。
    */
-  constructor({ db, budget, gen, printer, providers, now = () => new Date() }) {
-    Object.assign(this, { db, budget, gen, printer, providers, now });
+  constructor({ db, budget, gen, printer, providers, tasks, now = () => new Date() }) {
+    if (tasks === null || typeof tasks !== 'object' || typeof tasks.run !== 'function') {
+      throw new TypeError('GenJobs にはタスクのプール（run を持つもの）が必要です。重い形状処理を同じプロセスで実行する経路はありません。');
+    }
+    Object.assign(this, { db, budget, gen, printer, providers, tasks, now });
+    this.pending = new Map(); // 実行中の組み立て・書き出し（キー → Promise）。同じキーは同時に 1 回だけ実行する
+    this.recheckWanted = new Set(); // 実行中の組み立てに、やり直しを求める要求（recheck）が合流した組み立てのキー
+    this.serial = new Map(); // 資産ごとの操作の置き換えの直列化（id → 最後の Promise）
     this.running = false;
-    this.meshes = new Map(); // 読み取り済みの元メッシュ（sha256 → mesh）。直近の数個だけ持つ
-    this.builds = new Map(); // 組み立て結果（キー → {mesh, steps, report}）。直近の BUILD_CACHE_ENTRIES 件だけ持つ
+    this.builds = new Map(); // 組み立て結果（キー → {mesh, steps, report, base, digest}）。直近の BUILD_CACHE_ENTRIES 件だけ持つ
+    this.intersections = new Map(); // 自己交差の検査の結果（形の指紋 → 要約）。直近の SELF_INTERSECT_CACHE_ENTRIES 件だけ持つ
+    // 自己交差の検査を行えなかった形（形の指紋 → 理由のコード）。結果としては使わない（書き出しを止める理由を、やり直さない要求で同じに返すためだけ）。
+    this.uncheckedShapes = new Map();
+    // 組み立てに失敗したキー（組み立てのキー → エラー）。自動の読み取りは、これをそのまま返し、組み立てをやり直さない。
+    this.failedBuilds = new Map();
     // 前回の起動中に終わらなかったジョブを閉じる。予約した費用は最大のまま残す（過小に計上しない）。
     this.db.prepare("UPDATE gen_jobs SET status = 'failed', error_code = 'interrupted', error_message = ?, finished_at = ? WHERE status = 'running'")
       .run('サーバーが止まったため、生成は完了しませんでした。有料の方式では、費用が発生している可能性があります。', this.now().toISOString());
@@ -179,65 +228,58 @@ export class GenJobs {
       settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
       if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
 
-      // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
-      let parsed;
+      // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
+      // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。
       try {
-        if (!(result?.bytes instanceof Uint8Array)) throw new MeshInputError('malformed', '生成結果にメッシュが含まれていません。');
-        parsed = parseMesh(result.bytes);
+        // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
+        let parsed;
+        try {
+          parsed = await this.#ingest(result?.bytes);
+        } catch (error) {
+          // タスク（子プロセス）の失敗。費用は発生済みなので、ジョブは task_* で失敗として終える（保存しない）。
+          if (!(error instanceof AppError)) throw error;
+          return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: error.code, error_message: error.message });
+        }
+        if (!parsed.ok) {
+          return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${parsed.message}）` });
+        }
+        const sha256 = createHash('sha256').update(result.bytes).digest('hex');
+        const license = typeof result.license === 'string' ? result.license.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) : null;
+        const validated = validateAsset({
+          format: ASSET_FORMAT,
+          version: ASSET_VERSION,
+          name: (text.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, NAME_MAX).toWellFormed().trim()) || '自由造形',
+          material: 'PLA',
+          color: COLORS[0].hex,
+          source: { tier: descriptor.tier, provider: descriptor.id, model, mock: descriptor.mock, prompt: text, image: hasImage, jobId: id, createdAt, costUsd: actual, license },
+          original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: parsed.vertices, triangles: parsed.triangles, size: parsed.size },
+          operations: [],
+        });
+        if (!validated.ok) throw new Error(`アセットを作れませんでした: ${validated.message}`);
+        const assetId = randomUUID();
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          this.db.prepare('INSERT OR IGNORE INTO mesh_originals (sha256, format, data, created_at) VALUES (?, ?, ?, ?)').run(sha256, parsed.format, result.bytes, createdAt);
+          this.db.prepare('INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(assetId, sha256, JSON.stringify(validated.asset), createdAt, createdAt);
+          this.db.exec('COMMIT');
+        } catch (error) {
+          this.db.exec('ROLLBACK');
+          throw error;
+        }
+        const note = [typeof result.note === 'string' ? result.note.slice(0, 300) : null, ...parsed.notes].filter(Boolean).join('\n') || null;
+        return finish({ status: 'succeeded', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, asset_id: assetId, note });
       } catch (error) {
-        if (!(error instanceof MeshInputError)) throw error;
-        return finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'invalid_output', error_message: `生成結果を読み込めませんでした（${error.message}）` });
-      }
-      const check = checkMesh(parsed.mesh);
-      const sha256 = createHash('sha256').update(result.bytes).digest('hex');
-      const license = typeof result.license === 'string' ? result.license.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) : null;
-      const validated = validateAsset({
-        format: ASSET_FORMAT,
-        version: ASSET_VERSION,
-        name: (text.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, NAME_MAX).toWellFormed().trim()) || '自由造形',
-        material: 'PLA',
-        color: COLORS[0].hex,
-        source: { tier: descriptor.tier, provider: descriptor.id, model, mock: descriptor.mock, prompt: text, image: hasImage, jobId: id, createdAt, costUsd: actual, license },
-        original: { sha256, format: parsed.format, bytes: result.bytes.byteLength, vertices: check.vertices, triangles: check.triangles, size: check.dimensions },
-        operations: [],
-      });
-      if (!validated.ok) throw new Error(`アセットを作れませんでした: ${validated.message}`);
-      const assetId = randomUUID();
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        this.db.prepare('INSERT OR IGNORE INTO mesh_originals (sha256, format, data, created_at) VALUES (?, ?, ?, ?)').run(sha256, parsed.format, result.bytes, createdAt);
-        this.db.prepare('INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(assetId, sha256, JSON.stringify(validated.asset), createdAt, createdAt);
-        this.db.exec('COMMIT');
-      } catch (error) {
-        this.db.exec('ROLLBACK');
+        try {
+          finish({ status: 'failed', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, error_code: 'internal', error_message: '生成結果の保存中に内部エラーが起きました。' });
+        } catch { /* 閉じられなければ、起動時に「中断」として閉じられる */ }
         throw error;
       }
-      this.#remember(sha256, parsed.mesh);
-      const note = [typeof result.note === 'string' ? result.note.slice(0, 300) : null, ...parsed.notes].filter(Boolean).join('\n') || null;
-      return finish({ status: 'succeeded', model, cost_usd: actual, cost_estimated: costEstimated ? 1 : 0, asset_id: assetId, note });
     } finally {
       this.running = false;
     }
   }
 
   // ---------------------------------------------------------------- アセット
-
-  #remember(sha256, mesh) {
-    this.meshes.delete(sha256);
-    this.meshes.set(sha256, mesh);
-    while (this.meshes.size > 3) this.meshes.delete(this.meshes.keys().next().value);
-  }
-
-  #original(sha256) {
-    const cached = this.meshes.get(sha256);
-    if (cached) return cached;
-    const row = this.db.prepare('SELECT data FROM mesh_originals WHERE sha256 = ?').get(sha256);
-    if (!row) throw new AppError(500, 'asset_broken', '元のメッシュが見つかりません。');
-    // 保存してあるデータも、読み直すたびに同じ検証を通す。
-    const { mesh } = parseMesh(new Uint8Array(row.data));
-    this.#remember(sha256, mesh);
-    return mesh;
-  }
 
   #assetRow(id) {
     const row = this.db.prepare('SELECT * FROM mesh_assets WHERE id = ?').get(id);
@@ -257,49 +299,375 @@ export class GenJobs {
     while (this.builds.size > BUILD_CACHE_ENTRIES) this.builds.delete(this.builds.keys().next().value);
   }
 
+  /** 失敗の記憶（failedBuilds・uncheckedShapes）に入れる。古いものから捨て、FAILURE_MEMORY_ENTRIES 件まで。 */
+  static #rememberFailure(map, key, value) {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > FAILURE_MEMORY_ENTRIES) map.delete(map.keys().next().value);
+  }
+
   /**
-   * 操作を適用したメッシュと、その検査結果。同じ元のメッシュ・同じ操作一覧の結果は持っておいたものを返す
-   * （返すメッシュ・検査結果は共有なので、呼び出し側で書き換えない）。
+   * 生成結果の取り込み。子プロセスで読み取り・検査する（親では parse しない）。
+   * 自動の再試行は、処理が始まる前に断られたと分かる task_busy だけ、1 回（server/tasks/pool.js の run は、待ち行列が一杯のとき
+   * 件を待ち行列に入れる前に task_busy で返す。子へは何も送っておらず、副作用が無い）。始まった後の失敗（時間切れ・メモリ超過・
+   * 異常終了・混雑以外の原因不明の失敗）は、重い処理の途中で起きたかもしれないので再試行しない（2026-12-12 の決定）。
    */
-  build(id) {
-    const { row, asset } = this.#assetRow(id);
-    const key = GenJobs.#buildKey(asset);
-    let entry = this.builds.get(key);
-    if (entry) {
-      this.#keepBuild(key, entry); // 最近使ったものとして残す
-    } else {
-      const { mesh, steps } = applyOperations(this.#original(asset.original.sha256), asset.operations);
-      entry = { mesh, steps, report: assetReport(asset, mesh, this.printer, steps) };
-      this.#keepBuild(key, entry);
+  async #ingest(bytes) {
+    // 子へ送る前の検査（同じ文言）。Uint8Array でない（読み取らずに {ok: false}）・大きすぎるものは送らない。
+    if (!(bytes instanceof Uint8Array)) return ingestMesh(bytes);
+    if (bytes.byteLength > MESH_LIMITS.maxBytes) return { ok: false, message: `データが大きすぎます（上限 ${Math.round(MESH_LIMITS.maxBytes / 1024 / 1024)}MB）。` };
+    let out;
+    try {
+      out = await runTask(this.tasks, 'asset.ingest', { bytes });
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== INGEST_RETRY_CODE) throw error;
+      await new Promise((resolve) => setTimeout(resolve, INGEST_RETRY_WAIT_MS));
+      out = await runTask(this.tasks, 'asset.ingest', { bytes });
     }
+    if (out?.ok === false && typeof out.message === 'string') return { ok: false, message: out.message };
+    if (!out?.ok || typeof out.format !== 'string' || !Array.isArray(out.notes) || !out.notes.every((n) => typeof n === 'string') || !Array.isArray(out.size)) throw new Error('取り込みの結果が不正です。');
+    return out;
+  }
+
+  /** 同じキーの処理は同時に 1 回だけ実行し、待っている側には同じ結果（失敗も）を返す。終われば残さない（失敗をキャッシュしない）。 */
+  #once(key, fn) {
+    let promise = this.pending.get(key);
+    if (!promise) {
+      promise = Promise.resolve().then(fn).finally(() => { if (this.pending.get(key) === promise) this.pending.delete(key); });
+      this.pending.set(key, promise);
+    }
+    return promise;
+  }
+
+  /** 元のファイルのバイト列（タスクに送る用）。保存の欠落・大きすぎる・sha256 の不一致は、子を呼ばずに asset_broken。 */
+  #originalBytes(sha256) {
+    const row = this.db.prepare('SELECT data FROM mesh_originals WHERE sha256 = ?').get(sha256);
+    if (!row) throw new AppError(500, 'asset_broken', '元のメッシュが見つかりません。');
+    const bytes = new Uint8Array(row.data);
+    if (bytes.byteLength > MESH_LIMITS.maxBytes || createHash('sha256').update(bytes).digest('hex') !== sha256) {
+      throw new AppError(500, 'asset_broken', '元のメッシュが保存時と一致しません。');
+    }
+    return bytes;
+  }
+
+  /** 子プロセスで組み立てる。結果は不信入力として検査する（unpackMesh）。{rejected} / {broken} は呼び出し側が応答を決める。 */
+  async #buildInChild(asset) {
+    const bytes = this.#originalBytes(asset.original.sha256);
+    const out = await runTask(this.tasks, 'asset.build', { bytes, asset, printer: this.printer });
+    if (typeof out?.broken === 'string') return { broken: out.broken };
+    if (typeof out?.rejected === 'string') return { rejected: out.rejected };
+    if (!out || typeof out.steps === 'undefined' || typeof out.report !== 'object' || out.report === null) throw new Error('組み立ての結果が不正です。');
+    // packed: 子が返した詰めた形（unpackMesh で確かめ済み）。自己交差の検査（子）へそのまま渡し、形の指紋にも使う
+    return { mesh: unpackMesh(out.mesh), packed: out.mesh, steps: out.steps, report: out.report };
+  }
+
+  // ---------------------------------------------------------------- 自己交差の検査（書き出しの関門の一部）
+  //
+  // 組み立てたメッシュが閉じた形（watertight）のときだけ調べる（閉じていない形は、既存の問題で書き出しが止まるので調べず、
+  // 「自己交差」は未検証に残る）。子プロセスのタスク mesh.selfIntersections で調べ、結果は親で mergeSelfIntersection
+  // （shared/mesh/asset.js）に通してレポートへ合流させる。親で検査器を走らせることはしない（同じプロセスの経路は無い）。
+  // 子は検査した形の指紋（shape）を返し、親が送った形の指紋と違えば、その結果は使わない（invalid の shape_mismatch）。
+  // 検査を行えなかった（時間切れ・メモリ不足・異常終了・混雑・例外・形の不一致など）ときは、invalid（reason.code にそのコード）として
+  // 合流させ、書き出しを止める。その結果は検査の結果としては持たず、組み立て結果には合流させる前のレポート（base）を残す。
+  // 検査・組み立てをやり直すのは、利用者の明示的な操作（開き直す GET /assets/:id?recheck=1・操作の変更 PUT・書き出し・生成の実行）だけ。
+  // 画面が自動で送る要求（再表示のときの同期 GET・保存の失敗の後の確認 GET・preview）は、いまの状態を読むだけで、失敗した検査・組み立てを
+  // やり直さない（同じ理由の invalid・同じエラーを返す。2026-12-12 の決定）。
+
+  #keepIntersection(digest, summary) {
+    this.intersections.delete(digest);
+    this.intersections.set(digest, summary);
+    while (this.intersections.size > SELF_INTERSECT_CACHE_ENTRIES) this.intersections.delete(this.intersections.keys().next().value);
+  }
+
+  /**
+   * 検査器の結果を合流させた組み立て結果。結果が検査器の 4 つの状態のどれかなら、形の指紋をキーに持っておく。
+   * それ以外（子の結果の形の誤り）は検査を行えなかったものとして扱う（invalid の unknown。持っておかず、base を残す）。
+   */
+  #checked(mesh, steps, base, digest, result) {
+    const summary = summarizeSelfIntersection(result);
+    if (!SELF_INTERSECT_STATUSES.has(result?.status)) return this.#unchecked(mesh, steps, base, digest, summary.reason?.code ?? 'unknown');
+    this.#keepIntersection(digest, summary);
+    this.uncheckedShapes.delete(digest);
+    return { mesh, steps, report: mergeSelfIntersection(base, summary), base: null, digest };
+  }
+
+  /**
+   * 検査を行えなかった組み立て結果（書き出せない）。base を残し、利用者の明示的な操作でだけ検査をやり直す。
+   * 理由のコードは形の指紋ごとに覚え、やり直さない要求（自動の読み取り）では、組み立て結果から落ちたあとも同じ理由を返す。
+   */
+  #unchecked(mesh, steps, base, digest, code) {
+    GenJobs.#rememberFailure(this.uncheckedShapes, digest, code);
+    return { mesh, steps, report: mergeSelfIntersection(base, { status: 'invalid', reason: { code } }), base, digest };
+  }
+
+  /**
+   * 検査の前段。閉じていない形は検査せず、持っておいた結果があればそれを合流させて、組み立て結果を返す（{entry}）。
+   * recheck が false（自動の読み取り）で、前に検査を行えなかった形なら、検査せずに同じ理由の invalid を返す。
+   * どれでもなければ、検査に渡す詰めた形と指紋（{shape, digest}）。
+   */
+  #prepare(mesh, packed, steps, base, recheck) {
+    if (base.check?.watertight !== true) return { entry: { mesh, steps, report: base, base: null, digest: null } };
+    const shape = packed ?? packMesh(mesh);
+    const digest = meshDigest(shape);
+    const cached = this.intersections.get(digest);
+    if (cached) {
+      this.#keepIntersection(digest, cached); // 最近使ったものとして残す
+      return { entry: { mesh, steps, report: mergeSelfIntersection(base, cached), base: null, digest } };
+    }
+    if (!recheck && this.uncheckedShapes.has(digest)) return { entry: this.#unchecked(mesh, steps, base, digest, this.uncheckedShapes.get(digest)) };
+    return { shape, digest };
+  }
+
+  /** 子プロセスのタスクで調べる。タスクの失敗はタスクのエラーのコード（task_*）の invalid にする（例外の文は出さない）。 */
+  async #withSelfIntersection(mesh, packed, steps, base, recheck) {
+    const plan = this.#prepare(mesh, packed, steps, base, recheck);
+    if (plan.entry) return plan.entry;
+    let result;
+    try {
+      result = await runTask(this.tasks, 'mesh.selfIntersections', { mesh: plan.shape });
+    } catch (error) {
+      const code = error instanceof AppError && typeof error.code === 'string' ? error.code : 'error';
+      return this.#unchecked(mesh, steps, base, plan.digest, code);
+    }
+    // 結果の取り違えを防ぐ: 子が検査した形の指紋が、送った形の指紋と違えば（または無ければ）、この形の結果として使わない。
+    if (result === null || typeof result !== 'object' || result.shape !== plan.digest) return this.#unchecked(mesh, steps, base, plan.digest, 'shape_mismatch');
+    return this.#checked(mesh, steps, base, plan.digest, result);
+  }
+
+  /**
+   * 検証済みの資産の組み立て結果 {mesh, steps, report, base, digest}（Promise。共有なので呼び出し側で書き換えない）。
+   * 同じ元のメッシュ・同じ操作一覧の結果は持っておいたものを返す（決定論的）。
+   *  - 同じキーの組み立て・検査が実行中なら、どの要求もそれに合流する（recheck の有無でキーを分けない。二重に実行しない）。
+   *    recheck の要求が組み立ての途中で合流したときは、組み立ての後の検査で、前に行えなかった形もやり直す。
+   *  - recheck が false（自動の読み取り）: 前に組み立てに失敗したキーは、同じエラーをそのまま返す（やり直さない）。
+   *    前に検査を行えなかった形は、同じ理由の invalid を返す。持っておいた結果も失敗の記憶も無いキーだけ、組み立てて検査する。
+   *  - recheck が true（利用者の明示的な操作）: 前に失敗した組み立て・検査をやり直す。
+   * 組み立てで適用できない（rejected）・元のファイルが読めない（broken）は BuildRefused を投げる（PUT は 400、それ以外は 500）。
+   */
+  #built(asset, recheck) {
+    const key = GenJobs.#buildKey(asset);
+    const slot = `build\n${key}`;
+    const running = this.pending.get(slot);
+    if (running) {
+      if (recheck) this.recheckWanted.add(key);
+      return running;
+    }
+    const entry = this.builds.get(key);
+    if (entry && (!entry.base || !recheck)) {
+      this.#keepBuild(key, entry); // 最近使ったものとして残す
+      return Promise.resolve(entry);
+    }
+    if (!entry && !recheck && this.failedBuilds.has(key)) return Promise.reject(this.failedBuilds.get(key));
+    if (recheck) this.recheckWanted.add(key);
+    return this.#once(slot, async () => {
+      try {
+        const cached = this.builds.get(key);
+        let made;
+        if (cached) {
+          // 組み立ては済んでいて、検査だけを行えなかった形（ここへ来るのは recheck の要求だけ）。検査だけやり直す
+          made = cached.base ? await this.#withSelfIntersection(cached.mesh, null, cached.steps, cached.base, true) : cached;
+        } else {
+          let built;
+          try {
+            built = await this.#buildInChild(asset);
+            if (built.rejected !== undefined) throw new BuildRefused(built.rejected);
+            if (built.broken !== undefined) throw new BuildRefused(built.broken);
+          } catch (error) {
+            GenJobs.#rememberFailure(this.failedBuilds, key, error);
+            throw error;
+          }
+          this.failedBuilds.delete(key);
+          // 組み立ての途中で recheck の要求が合流していれば、前に行えなかった形の検査もやり直す（引数は組み立ての後に評価する）
+          made = await this.#withSelfIntersection(built.mesh, built.packed, built.steps, built.report, this.recheckWanted.has(key));
+        }
+        this.#keepBuild(key, made);
+        return made;
+      } finally {
+        this.recheckWanted.delete(key);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- 確定版と下書き
+  //
+  // mesh_assets.doc_json は作業中の一覧（いまの形。下書きのこともある）。confirmed_json は、書き出しの関門を通った最後の一覧
+  // （確定版: {operations, shape（形の指紋）, savedAt}）。関門を通らない形（found / invalid / 例外 / 時間切れ / メモリ不足 /
+  // 異常終了 / 混雑 / 形の不一致 / 閉じていない / 大きさ未指定 / 造形範囲の超過など）の保存は、未確定の下書きとして doc_json だけを
+  // 書き換え、確定版は上書きしない。応答の version.state で、いまの形が確定版か下書きかを明示する。
+  // 確定版を書くのは変更メソッドだけ（PUT operations・POST assets/:id/confirm）。POST jobs（再送を含む）は書かない。GET / HEAD（開き直す ?recheck=1・preview・
+  // 書き出し STL / GLB を含む）は永続状態を変えない。確定にしたい画面は、関門を通ったあとに POST confirm を明示的に呼ぶ。
+
+  /** いまの形が確定版か（state）と、保存されている確定版（無ければ null）。 */
+  #version(confirmedJson, asset, entry) {
+    const confirmed = readConfirmed(confirmedJson);
+    const head = confirmed !== null && entry.report.exportable === true && typeof entry.digest === 'string'
+      && confirmed.shape === entry.digest && JSON.stringify(confirmed.operations) === JSON.stringify(asset.operations);
+    return { state: head ? 'confirmed' : 'draft', confirmed: confirmed && { operations: confirmed.operations, savedAt: confirmed.savedAt }, token: assetToken(asset) };
+  }
+
+  /**
+   * 関門を通った いまの形を、確定版として書き込む（すでに同じなら書かない）。row を読んだ後に作業中の一覧が変わっていれば
+   * 書かない（doc_json と updated_at の比較つきの更新）。変更メソッドからだけ呼ぶ。
+   * @returns {{json: string|null, conflict: boolean}} json: 書き込んだ confirmed_json（書かなければ null）。conflict: 比較に負けて書かなかった
+   */
+  #promote(row, asset, entry) {
+    if (entry.report.exportable !== true || typeof entry.digest !== 'string') return { json: null, conflict: false };
+    const current = readConfirmed(row.confirmed_json);
+    if (current && current.shape === entry.digest && JSON.stringify(current.operations) === JSON.stringify(asset.operations)) return { json: null, conflict: false };
+    const json = JSON.stringify({ operations: asset.operations, shape: entry.digest, savedAt: this.now().toISOString() });
+    const { changes } = this.db.prepare('UPDATE mesh_assets SET confirmed_json = ? WHERE id = ? AND doc_json = ? AND updated_at = ?').run(json, row.id, row.doc_json, row.updated_at);
+    return changes === 1 ? { json, conflict: false } : { json: null, conflict: true };
+  }
+
+  /**
+   * 表示専用の preview のための組み立て結果。いまの状態を読むだけ（recheck しない。前に失敗した組み立て・検査はやり直さない）。
+   * @returns {Promise<{id, asset, mesh, steps, report, updatedAt}>}
+   */
+  async build(id) {
+    const { row, asset } = this.#assetRow(id);
+    const entry = await this.#built(asset, false);
     return { id, asset, mesh: entry.mesh, steps: entry.steps, report: entry.report, updatedAt: row.updated_at };
   }
 
-  view(id) {
-    const { asset, steps, report, updatedAt } = this.build(id);
-    return { id, asset, steps, report, updatedAt };
+  /**
+   * 資産を開く（GET /assets/:id）。recheck: 利用者が開き直す・もう一度確かめる明示的な操作（?recheck=1）。前に失敗した組み立て・
+   * 検査をやり直す（プロセス内のメモリだけを更新する。DB は書かない）。既定（画面が自動で送る同期・保存の失敗の後の確認）は、いまの状態を読むだけ。
+   * 確定版は書かない（確定は confirm と PUT だけ。POST /jobs の再送でも書き換えない）。
+   */
+  async view(id, { recheck = false } = {}) {
+    const { row, asset } = this.#assetRow(id);
+    const entry = await this.#built(asset, recheck);
+        return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(row.confirmed_json, asset, entry) };
+  }
+
+  /**
+   * 書き出し（STL / GLB）。検査で「問題」のあるもの（自己交差の検査を行えなかったもの・形の不一致を含む）は 422 not_exportable。
+   * バイト列を返すのはここだけ。親が組み立て結果（自己交差を合流させたレポート）で関門を確かめてから、asset.export に自己交差の検査の
+   * 結果と形の指紋を渡す。子は自分で組み立て直したレポートにその結果を合流させ、指紋が一致して関門を通ったときだけバイト列を返す
+   * （閉じた形で結果が無い・指紋が違えば書き出さない。shared/mesh/pipeline.js の gatedReport）。書き出しは利用者の明示的な操作なので、
+   * 前に失敗した組み立て・検査はやり直す（メモリだけ）。書き出しは GET なので、確定版は書かない（確定は confirm）。
+   * @returns {Promise<{asset: object, data: Uint8Array}>}
+   */
+  async export(id, format) {
+    const { row, asset } = this.#assetRow(id);
+    const entry = await this.#built(asset, true);
+    const refusal = exportRefusal(entry.report);
+    if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+    const selfIntersection = entry.report.selfIntersection ?? null;
+    const shape = entry.digest ?? null; // 検査した形の指紋。子は組み立て直した形の指紋と比べ、違えば書き出さない
+    // キーは書き出しの結果を決めるものすべて（名前・色などの検証済みの資産全体、形式、プリンター、自己交差の検査の結果と形の指紋）。組み立てのキーより広い。
+    const out = await this.#once(`export\n${format}\n${JSON.stringify(this.printer)}\n${JSON.stringify(asset)}\n${JSON.stringify(selfIntersection)}\n${shape}`, async () => {
+      const bytes = this.#originalBytes(asset.original.sha256);
+      return runTask(this.tasks, 'asset.export', { bytes, asset, printer: this.printer, format, selfIntersection, shape });
+    });
+    if (out?.notExportable) throw new AppError(422, 'not_exportable', String(out.notExportable.message), { blocking: out.notExportable.blocking });
+    if (typeof out?.broken === 'string') throw new Error(out.broken);
+    if (typeof out?.rejected === 'string') throw new Error(out.rejected);
+    if (!(out?.bytes instanceof Uint8Array)) throw new Error('書き出しの結果が不正です。');
+    return { asset, data: out.bytes };
+  }
+
+  /**
+   * 確定版にする（POST /assets/:id/confirm。書き込み保護を受ける変更リクエスト）。検査をやり直し、関門を通らなければ 422 not_exportable で
+   * 何も書かない。通れば、いまの形を確定版として書く（doc_json と updated_at の比較つきの更新）。待っている間に別の保存が入っていれば
+   * 古い形では書かず 409 conflict（確定版も作業中の一覧も変えない）。すでに同じ確定版なら何も書かず、いまの状態を返す。
+   * token: 利用者が GET で確かめた版の識別子（応答の version.token）。POST の開始時点の行の識別子と違えば、組み立てもせず 409 conflict
+   * （GET と POST の間に別の画面が変えた版を、確かめていないまま確定しない）。処理中の別の保存は、上の比較つきの更新が防ぐ。
+   */
+  async confirm(id, token) {
+    const { row, asset } = this.#assetRow(id);
+    if (typeof token !== 'string' || token !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
+    const entry = await this.#built(asset, true);
+    const refusal = exportRefusal(entry.report);
+    if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+    if (entry.report.exportable !== true || typeof entry.digest !== 'string') throw new AppError(422, 'not_exportable', '形の検査を終えていないため、確定版にできません。', { blocking: entry.report.blocking ?? [] });
+    const { json, conflict } = this.#promote(row, asset, entry);
+    if (conflict) throw new AppError(409, 'conflict', '確定している間に、別の画面で変更されました。最新の状態を開き直してください。');
+    return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(json ?? row.confirmed_json, asset, entry) };
   }
 
   /**
    * 操作の一覧を置き換える（向き・大きさ・修復・平坦化・穴あけ。生成はやり直さない。空にすれば元のメッシュに戻る）。
-   * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない。
+   * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない（400）。組み立てがタスクの失敗で
+   * 終わったときも保存しない（タスクのエラー）。同じ資産への置き換えは直列に行う。
    */
   setOperations(id, input) {
+    const previous = this.serial.get(id) ?? Promise.resolve();
+    const run = previous.then(() => this.#setOperationsInChild(id, input));
+    const tail = run.catch(() => {});
+    this.serial.set(id, tail);
+    tail.then(() => { if (this.serial.get(id) === tail) this.serial.delete(id); });
+    return run;
+  }
+
+  #nextAsset(id, input) {
     const { asset } = this.#assetRow(id);
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
-    const next = { ...asset, operations: operations.operations };
-    let applied;
-    try {
-      applied = applyOperations(this.#original(asset.original.sha256), next.operations);
-    } catch (error) {
-      throw new AppError(400, 'invalid_request', error.message);
-    }
-    const report = assetReport(next, applied.mesh, this.printer, applied.steps);
-    const updatedAt = this.now().toISOString();
-    this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(next), updatedAt, id);
-    // 大きなメッシュでは適用に数秒かかるので、保存のために適用した結果をそのまま返し、続く表示・書き出しのために持っておく。
-    this.#keepBuild(GenJobs.#buildKey(next), { mesh: applied.mesh, steps: applied.steps, report });
-    return { id, asset: next, steps: applied.steps, report, updatedAt };
+    return { asset, next: { ...asset, operations: operations.operations } };
   }
+
+  /**
+   * 自己交差の検査まで終えた組み立て結果（entry）で、操作の一覧を保存する（この応答・続く preview・書き出しが同じ判定になる）。
+   * レポートは DB に保存しない。関門を通れば確定版として保存する（doc_json と confirmed_json）。通らなければ（found・invalid・
+   * 検査を行えなかった場合・大きさ未指定などを含む）、未確定の下書きとして doc_json だけを保存し、確定版は上書きしない。
+   * 応答の version.state と report（blocking・issues）で、下書きであることと理由を伝える。
+   */
+  #saveOperations(id, next, entry) {
+    const updatedAt = this.now().toISOString();
+    const docJson = JSON.stringify(next);
+    if (entry.report.exportable === true && typeof entry.digest === 'string') {
+      const confirmedJson = JSON.stringify({ operations: next.operations, shape: entry.digest, savedAt: updatedAt });
+      this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ?, confirmed_json = ? WHERE id = ?').run(docJson, updatedAt, confirmedJson, id);
+    } else {
+      this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(docJson, updatedAt, id);
+    }
+    const { confirmed_json: confirmedJson } = this.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id);
+    return { id, asset: next, steps: entry.steps, report: entry.report, updatedAt, version: this.#version(confirmedJson, next, entry) };
+  }
+
+  async #setOperationsInChild(id, input) {
+    const { next } = this.#nextAsset(id, input);
+    let entry;
+    try {
+      entry = await this.#built(next, true);
+    } catch (error) {
+      if (error instanceof BuildRefused) throw new AppError(400, 'invalid_request', error.message);
+      // 元のメッシュを読めない（保存の欠落・不一致）ときも、既存の挙動のまま 400
+      if (error instanceof AppError && error.code === 'asset_broken') throw new AppError(400, 'invalid_request', error.message);
+      throw error;
+    }
+    return this.#saveOperations(id, next, entry);
+  }
+}
+
+/** 組み立てで操作を適用できない（rejected）・元のファイルが読めない（broken）。PUT では 400、それ以外の経路では 500（内部の誤り）。 */
+class BuildRefused extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'BuildRefused';
+  }
+}
+
+/**
+ * 版の識別子（応答の version.token。POST confirm の本文に、そのまま入れて返す）。資産の内容（元のメッシュの sha256 と操作の一覧）の
+ * SHA-256（hex 64 文字）。時刻には依存しない。同じ内容に戻れば（A → B → A）同じ識別子になる（利用者が確かめた内容と同じ版）。
+ * 名前・色など操作の一覧以外は含めない（形を決めるものではなく、確定版の対象でもない）。
+ */
+export function assetToken(asset) {
+  return createHash('sha256').update(`form-asset-token-v1\n${asset.original.sha256}\n${JSON.stringify(asset.operations)}`).digest('hex');
+}
+
+/** 保存されている確定版（confirmed_json）を読む。形が違えば null（確定版が無いものとして扱う。fail closed）。 */
+export function readConfirmed(json) {
+  if (typeof json !== 'string') return null;
+  let value;
+  try { value = JSON.parse(json); } catch { return null; }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length !== 3 || !['operations', 'shape', 'savedAt'].every((k) => Object.hasOwn(value, k))) return null;
+  const operations = validateOperations(value.operations);
+  if (!operations.ok || typeof value.shape !== 'string' || !/^[0-9a-f]{64}$/.test(value.shape)) return null;
+  if (typeof value.savedAt !== 'string' || value.savedAt.length > 40 || Number.isNaN(Date.parse(value.savedAt))) return null;
+  return { operations: operations.operations, shape: value.shape, savedAt: value.savedAt };
 }

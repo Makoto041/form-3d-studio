@@ -59,7 +59,12 @@ const server = {
   genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
   genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),
   // 外部メッシュの加工（Issue #21）。読むのと、操作の一覧を丸ごと置き換えるのだけ（書き出し model.stl|glb は、この画面からは呼ばない）。
-  genAsset: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}`, undefined, 30000, cancel),
+  // recheck: 利用者の明示的な操作（パネルを開く・「もう一度確かめる」）。前に失敗した組み立て・検査をサーバーがやり直す。
+  // 既定（再表示のときの同期・保存の失敗の後の確認）は、いまの状態を読むだけ（失敗した重い処理を自動でやり直させない）。
+  genAsset: (assetId, cancel, { recheck = false } = {}) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}${recheck ? '?recheck=1' : ''}`, undefined, 30000, cancel),
+  // 確定版にする明示的な変更リクエスト（POST。同一オリジンの確認を受ける）。開き直し・「もう一度確かめる」で関門を通ったあとにだけ呼ぶ。
+  // 自動の同期・再表示・再送からは呼ばない。
+  genConfirm: (assetId, token, cancel) => request('POST', `/api/gen/assets/${encodeURIComponent(assetId)}/confirm`, { token }, 60000, cancel),
   genSetOperations: (assetId, operations, cancel) => request('PUT', `/api/gen/assets/${encodeURIComponent(assetId)}/operations`, { operations }, 60000, cancel),
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),

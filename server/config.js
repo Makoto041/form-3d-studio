@@ -64,7 +64,7 @@ export function loadConfig(env = process.env) {
       monthlyBudgetUsd: number(env, 'FORM_AI_MONTHLY_BUDGET_USD', 20, { min: 0, max: 1000 }),
       dailyRequestLimit: number(env, 'FORM_AI_DAILY_REQUEST_LIMIT', 100, { min: 0, max: 10000, integer: true }),
     },
-    // 重い形状処理を隔離して実行するワーカー（server/tasks/）。createTaskPool にそのまま渡せる形。まだ既存の処理には配線していない。
+    // 重い形状処理を隔離して実行するワーカー（server/tasks/）。createTaskPool にそのまま渡せる形。server/index.js が自由造形の経路（server/gen/）に配線している。
     tasks: {
       size: number(env, 'FORM_TASK_WORKERS', 1, { min: 1, max: 8, integer: true }),
       timeoutMs: number(env, 'FORM_TASK_TIMEOUT_MS', 30000, { min: 1000, max: 600000, integer: true }),

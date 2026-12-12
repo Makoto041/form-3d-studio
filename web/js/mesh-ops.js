@@ -1,6 +1,10 @@
 // 模擬の形の「大きさ・向き」と取り消し（Issue #21 の 21-A）。
 //  - 既存の API を呼ぶだけ: GET /api/gen/assets/:id と PUT /api/gen/assets/:id/operations（操作の一覧を丸ごと置き換える）。
 //    表示専用の preview は、PUT が成功したときだけ取り直す。書き出し（model.stl|glb）・承認・画像は、この画面からは送らない。
+//  - GET に ?recheck=1（前に失敗した組み立て・自己交差の検査をサーバーがやり直す）を付けるのは、利用者の明示的な操作（パネルを開く・
+//    「もう一度確かめる」）だけ。再表示のときの同期・保存の失敗の後の自動の確認は、いまの状態を読むだけ（2026-12-12 の決定）。
+//  - 確定版は GET では書かれない。開き直し・「もう一度確かめる」で関門を通ったのに下書きなら、POST /confirm を 1 回だけ送る（自動の同期・再表示・再送では送らない）。
+//  - PUT の応答の version.state が draft（関門を通らない形）なら、未確定の下書きとして保存されたことを結果の文で明示する。
 //  - 足せる操作は scale（大きさ）・orient（向き）・repair（修復）・flatten（底面の平坦化）・drill（穴あけ）。stretch は一覧に入っていれば表示するだけで足さない。
 //    足す操作は「種類を選ぶ → その入力だけが出る」。いまの一覧に足せない操作は、選べるが理由を出す（サーバーの規則と同じ。性質テストで一致を確かめる）。
 //  - 設計（state.spec）・下書き・履歴・版には触れない。結果は保存しない（再読み込みで、この画面からは開けなくなる）。
@@ -109,7 +113,7 @@ function readStep(step, op) {
 export function readAssetView(raw, expectedId) {
   if (!isObject(raw) || !exactKeys(raw, ['asset'])) return null;
   const doc = raw.asset;
-  if (!exactKeys(doc, ['id', 'asset', 'steps', 'report', 'updatedAt']) || doc.id !== expectedId) return null;
+  if (!exactKeys(doc, ['id', 'asset', 'steps', 'report', 'updatedAt', 'version']) || doc.id !== expectedId) return null;
   if (!isText(doc.updatedAt, LIMITS.updatedAt) || Number.isNaN(Date.parse(doc.updatedAt))) return null;
   const { asset, report } = doc;
   if (!isObject(asset) || !isText(asset.name, 200) || !isObject(asset.source) || asset.source.mock !== true || !Array.isArray(asset.operations) || asset.operations.length > OPERATIONS_MAX) return null;
@@ -134,6 +138,8 @@ export function readAssetView(raw, expectedId) {
   if (!repair) return null;
   if (report.sized !== operations.some((op) => op.op === 'scale')) return null; // 大きさの操作が無いのに「大きさ指定済み」とは言わせない
   if (report.exportable !== (report.blocking.length === 0)) return null;
+  const version = readVersion(doc.version, { exportable: report.exportable, operations });
+  if (!version) return null;
   return {
     id: doc.id,
     name: asset.name,
@@ -148,7 +154,27 @@ export function readAssetView(raw, expectedId) {
     unverified: report.unverified.slice(),
     dimensions: report.metrics.dimensions.slice(),
     repair,
+    version,
   };
+}
+
+/**
+ * version（いまの形が確定版か下書きか、保存されている確定版）。形が違う・矛盾（書き出せないのに確定版、確定版が無いのに確定版、
+ * 確定版の一覧がいまの一覧と違うのに確定版）があれば null（応答ごと表示しない）。
+ */
+function readVersion(raw, { exportable, operations }) {
+  if (!exactKeys(raw, ['state', 'confirmed', 'token']) || !['confirmed', 'draft'].includes(raw.state)) return null;
+  if (typeof raw.token !== 'string' || !/^[0-9a-f]{64}$/.test(raw.token)) return null; // 版の識別子（POST confirm にそのまま返す）
+  let confirmed = null;
+  if (raw.confirmed !== null) {
+    if (!exactKeys(raw.confirmed, ['operations', 'savedAt']) || !Array.isArray(raw.confirmed.operations) || raw.confirmed.operations.length > OPERATIONS_MAX) return null;
+    if (!isText(raw.confirmed.savedAt, LIMITS.updatedAt) || Number.isNaN(Date.parse(raw.confirmed.savedAt))) return null;
+    const list = raw.confirmed.operations.map(readOperation);
+    if (list.some((op) => op === null)) return null;
+    confirmed = { operations: list, savedAt: raw.confirmed.savedAt };
+  }
+  if (raw.state === 'confirmed' && (!exportable || !confirmed || JSON.stringify(confirmed.operations) !== JSON.stringify(operations))) return null;
+  return { state: raw.state, confirmed, token: raw.token };
 }
 
 /** report.repair（いまの形に効きそうな修復の提案）。手順は知っているものだけ。形が違えば null（応答ごと表示しない）。 */
@@ -173,9 +199,31 @@ export function sizeText(sizing) {
 }
 
 /** サーバーの検査結果から、画面が持つ大きさの状態を作る。 */
+/**
+ * 表示中の preview と、サーバーの最新の状態（view）で、書き出しの可否・理由が食い違うか。
+ * 自己交差の検査は、開き直し（GET）でやり直すことがあり（表示専用の preview ではやり直さない）、判定が変わりうる。食い違えば preview を取り直す。
+ */
+export function verdictDiffers(preview, view) {
+  if (preview?.exportable !== view.exportable) return true;
+  const shown = Array.isArray(preview?.report?.blocking) ? preview.report.blocking : [];
+  return shown.length !== view.blocking.length || shown.some((code, index) => code !== view.blocking[index]);
+}
+
 export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exportable, blocking: view.blocking.slice(), dimensions: view.dimensions.slice() });
 
 export const SAVE_TEXT = 'この形は保存・書き出しできません';
+export const DRAFT_SAVED_TEXT = '未確定の下書きとして保存しました（書き出せない理由は「問題・注意」にあります）。';
+export const CONFIRMED_KEPT_TEXT = '前に確定した形は上書きしていません。';
+
+/**
+ * 操作を保存した後の結果の文。関門を通った（確定版）ならそのまま。通らなければ（下書き）、未確定の下書きとして保存したことと、
+ * 前の確定版を上書きしていないことを添える。大きさ未指定だけが理由のときは注意にしない（大きさを決める途中のふつうの状態）。
+ */
+export function savedNote(view, done) {
+  if (view.version.state === 'confirmed') return { text: done, kind: 'info' };
+  const kept = view.version.confirmed ? ` ${CONFIRMED_KEPT_TEXT}` : '';
+  return { text: `${done} ${DRAFT_SAVED_TEXT}${kept}`, kind: view.blocking.every((code) => code === 'unsized') ? 'info' : 'warn' };
+}
 export const STALE_TEXT = '形の表示を更新できませんでした';
 export const STALE_DIMS_TEXT = '形の表示が古いままです';
 
@@ -615,7 +663,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const changed = baseline !== null && baseline !== view.updatedAt;
     const own = sent.get(captured) === JSON.stringify(view.operations);
     const conflict = !force && changed && !own;
-    const mismatch = captured.preview.sized !== view.sized;
+    const mismatch = captured.preview.sized !== view.sized || verdictDiffers(captured.preview, view);
     if (force || changed || mismatch || captured.previewStale) {
       let preview;
       try {
@@ -640,8 +688,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     return { conflict };
   }
 
-  /** パネルを開いたとき・「もう一度確かめる」・通信断の後に、サーバーの実際の状態を読む。 */
-  async function load() {
+  /**
+   * パネルを開いたとき・「もう一度確かめる」・通信断の後に、サーバーの実際の状態を読む。
+   * recheck: 利用者の明示的な操作（パネルを開く・「もう一度確かめる」）のときだけ true。前に失敗した組み立て・検査をサーバーがやり直す。
+   * 保存の失敗の後に自動で確かめるとき（apply から）は false（いまの状態を読むだけ）。
+   */
+  async function load({ recheck = false } = {}) {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (!assetId) return;
@@ -652,9 +704,27 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (expected) { state = 'checking'; } else { state = 'loading'; note = null; failure = null; }
     render();
     try {
-      const view = readAssetView(await api.genAsset(assetId, signal), assetId);
+      let view = readAssetView(await api.genAsset(assetId, signal, { recheck }), assetId);
       if (!requests.isLatest(id)) return;
       if (!view) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      // GET は確定版を書かない。利用者の明示的な操作（開き直し・もう一度確かめる）で関門を通ったときだけ、確定の変更リクエストを送る。
+      // 失敗（別の画面の変更による 409・関門を通らない 422・通信断）は、下書きのまま表示する（確定版は書かれていない）。
+      if (recheck && !expected && view.exportable && view.version.state !== 'confirmed' && typeof api.genConfirm === 'function') {
+        try {
+          const confirmedView = readAssetView(await api.genConfirm(assetId, view.version.token, signal), assetId);
+          if (!requests.isLatest(id)) return;
+          if (confirmedView) view = confirmedView;
+        } catch (error) {
+          if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
+          if (!(error instanceof ApiError)) console.error(error);
+          if (error instanceof ApiError && error.code === 'conflict') {
+            // 別の画面や保存で変わっていた: 古い内容を見せず、最新を読み直す（recheck なし。確定の再送はしない）
+            const latest = readAssetView(await api.genAsset(assetId, signal), assetId);
+            if (!requests.isLatest(id)) return;
+            if (latest) view = latest;
+          }
+        }
+      }
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);
       const result = await adopt(view, { captured, force: applied, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return;
@@ -707,7 +777,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       state = 'ready';
       pending = false;
       failure = null;
-      note = { text: done, kind: 'info' };
+      note = savedNote(view, done);
       render();
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
@@ -863,7 +933,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     onOpen();
     render();
     $('ops-title').focus({ preventScroll: true });
-    load();
+    load({ recheck: true }); // パネルを開く（開き直す）のは利用者の明示的な操作
   }
 
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
@@ -918,7 +988,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   renderDrillAxes();
   $('ops-undo').addEventListener('click', () => { if ($('ops-undo').getAttribute('aria-disabled') !== 'true') undo(withoutLast, 'undo'); });
   $('ops-reset').addEventListener('click', () => { if ($('ops-reset').getAttribute('aria-disabled') !== 'true') resetAll(); });
-  $('ops-retry').addEventListener('click', () => load());
+  $('ops-retry').addEventListener('click', () => load({ recheck: true })); // 「もう一度確かめる」は利用者の明示的な操作
   $('ops-to').addEventListener('input', () => showError(null));
   $('ops-up').addEventListener('change', () => showError(null, 'orient'));
   $('ops-to').addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); addScale(); } });

@@ -9,10 +9,10 @@ import { drillHole, flattenBase } from '../shared/mesh/solid.js';
 import { loadKernel } from '../shared/kernel.js';
 import { ApiError } from '../web/js/api-error.js';
 import {
-  ADD_KINDS, AXIS_LABEL, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
+  ADD_KINDS, AXIS_LABEL, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRAFT_SAVED_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   addBlockedReason, blockedText, cleared, dockParts, failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
   FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
-  sizeText, sizingOf, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
+  savedNote, sizeText, sizingOf, verdictDiffers, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
 
@@ -55,7 +55,8 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.deepEqual(view.operations, []);
     assert.deepEqual(view.steps, []);
     assert.equal(view.mock, true);
-    assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt']);
+    assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt', 'version']);
+    assert.deepEqual(view.version, { state: 'draft', confirmed: null, token: t.initial.asset.version.token }, '生成直後（大きさ未指定）は未確定の下書き。確定版は無い');
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
     assert.equal(blockedText(sizingOf(view)), 'この形は保存・書き出しできません', '未指定でも常に同じ文（21-A には書き出しが無い）');
     assert.ok(view.issues.some((issue) => issue.id === 'unsized' && issue.level === 'error'));
@@ -66,6 +67,8 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.ok(sized);
     assert.equal(sized.sized, true);
     assert.equal(sized.exportable, true);
+    assert.equal(sized.version.state, 'confirmed', '関門を通った一覧は確定版として保存される');
+    assert.deepEqual(sized.version.confirmed.operations, sized.operations);
     assert.equal(Math.max(...sized.dimensions), 100, '長辺が 100 mm（サーバーの report.metrics.dimensions）');
     assert.match(sizeText(sizingOf(sized)), /^[\d.]+ × [\d.]+ × [\d.]+ mm$/);
     assert.ok(sizeText(sizingOf(sized)).includes('100'));
@@ -84,6 +87,8 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.equal(big.sized, true);
     assert.equal(big.exportable, false);
     assert.deepEqual(big.blocking, ['build']);
+    assert.equal(big.version.state, 'draft', '造形範囲の超過は未確定の下書き');
+    assert.deepEqual(big.version.confirmed.operations, sized.operations, '前の確定版は上書きしない');
     assert.ok(big.issues.some((issue) => issue.id === 'build' && issue.level === 'error'));
     assert.deepEqual(issueRows(big).find((row) => /造形範囲/.test(row.text)), { level: 'error', text: big.issues.find((issue) => issue.id === 'build').text }, '造形範囲の超過は「問題」の行に出る');
     assert.deepEqual(dockParts(sizingOf(big)), ['この形は保存・書き出しできません'], 'sized / exportable によらず同じ文');
@@ -117,7 +122,7 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.equal(readAssetView(sizedRaw, '00000000-0000-0000-0000-000000000000'), null, 'id が食い違う');
     assert.equal(readAssetView({ ...sizedRaw, extra: 1 }, t.id), null, '外側の未知のキー');
     assert.equal(mutate((a) => { a.extra = 1; }), null, '未知のキー');
-    for (const key of ['id', 'asset', 'steps', 'report', 'updatedAt']) assert.equal(mutate((a) => { delete a[key]; }), null, `${key} が無い`);
+    for (const key of ['id', 'asset', 'steps', 'report', 'updatedAt', 'version']) assert.equal(mutate((a) => { delete a[key]; }), null, `${key} が無い`);
     assert.equal(mutate((a) => { a.updatedAt = 5; }), null);
     assert.equal(mutate((a) => { a.updatedAt = 'いつか'; }), null);
     assert.equal(mutate((a) => { a.updatedAt = 'x'.repeat(41); }), null);
@@ -165,6 +170,31 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     assert.equal(mutate((a) => { a.report.unverified = [5]; }), null);
     assert.equal(mutate((a) => { a.report.metrics.dimensions = [1, 2]; }), null);
     assert.equal(mutate((a) => { a.report.metrics = null; }), null);
+    // version（確定版か下書きか）: 形が違う・矛盾は null
+    assert.equal(sizedRaw.asset.version.state, 'confirmed', '前提: 関門を通った一覧');
+    assert.deepEqual(readAssetView(sizedRaw, t.id).version, { state: 'confirmed', confirmed: { operations: [{ op: 'orient', up: '+z' }, { op: 'scale', axis: 'x', to: 80 }], savedAt: sizedRaw.asset.version.confirmed.savedAt }, token: sizedRaw.asset.version.token });
+    assert.notEqual(sizedRaw.asset.version.token, t.initial.asset.version.token, '操作の一覧が違えば識別子も違う');
+    // 識別子（POST confirm にそのまま返す版の識別子）: 小文字 16 進 64 文字だけ。欠落・型違い・形式違いは応答ごと拒否
+    for (const bad of [undefined, null, 1, '', 'abc', 'A'.repeat(64), `${sizedRaw.asset.version.token}0`, sizedRaw.asset.version.token.slice(1), [sizedRaw.asset.version.token]]) {
+      assert.equal(mutate((a) => { if (bad === undefined) delete a.version.token; else a.version.token = bad; }), null, `token: ${JSON.stringify(bad)}`);
+    }
+    assert.equal(mutate((a) => { a.version = null; }), null);
+    assert.equal(mutate((a) => { a.version.state = 'final'; }), null, '知らない状態');
+    assert.equal(mutate((a) => { a.version.extra = 1; }), null);
+    assert.equal(mutate((a) => { a.version.confirmed = null; }), null, '確定版が無いのに確定版');
+    assert.equal(mutate((a) => { a.version.confirmed.operations = []; }), null, '確定版の一覧がいまの一覧と違うのに確定版');
+    assert.equal(mutate((a) => { a.version.confirmed.operations[0] = { op: 'exec' }; }), null, '確定版の一覧に未知の op');
+    assert.equal(mutate((a) => { a.version.confirmed.savedAt = 'いつか'; }), null);
+    assert.equal(mutate((a) => { a.version.confirmed.extra = 1; }), null);
+    assert.equal(mutate((a) => { a.report.blocking = ['self_intersection']; a.report.exportable = false; }), null, '書き出せないのに確定版');
+    const draft = mutate((a) => { a.report.blocking = ['self_intersection']; a.report.exportable = false; a.version.state = 'draft'; });
+    assert.deepEqual([draft.version.state, draft.version.confirmed.operations.length], ['draft', 2], '書き出せない形は下書き（前の確定版は残る）');
+    assert.ok(mutate((a) => { a.version = { state: 'draft', confirmed: null, token: a.version.token }; }), '確定版の無い下書き');
+    // 保存の後の結果の文: 下書きなら、未確定であることと、前の確定版を上書きしていないことを明示する
+    assert.deepEqual(savedNote(readAssetView(sizedRaw, t.id), '大きさを反映しました。'), { text: '大きさを反映しました。', kind: 'info' });
+    assert.deepEqual(savedNote(draft, '大きさを反映しました。'), { text: `大きさを反映しました。 ${DRAFT_SAVED_TEXT} ${CONFIRMED_KEPT_TEXT}`, kind: 'warn' });
+    const unsizedDraft = { blocking: ['unsized'], version: { state: 'draft', confirmed: null } };
+    assert.deepEqual(savedNote(unsizedDraft, '向きを反映しました。'), { text: `向きを反映しました。 ${DRAFT_SAVED_TEXT}`, kind: 'info' }, '大きさ未指定だけの下書きは注意にしない');
     // 知らないキーの detail は、拒否せず捨てる（表示しない）。知っているキーだけ拾う
     const withDetail = structuredClone(sizedRaw);
     withDetail.asset.steps[0].detail = { removedVolume: 12.5, throughHoles: 2, secret: '<img src=x onerror=alert(1)>', removedFaces: 'x', flippedFaces: -1 };
@@ -180,6 +210,7 @@ test('応答の確認: 異常系・境界はすべて null（型違い・欠け�
     const raw = structuredClone(sizedRaw);
     raw.asset.asset.operations = [{ op: 'repair', steps: ['clean', 'holes'], holeEdges: 100 }, { op: 'scale', axis: 'z', to: 50 }, { op: 'flatten', depth: 2 }, { op: 'drill', axis: 'z', at: [0, 0], diameter: 5 }, { op: 'stretch', factors: [1, 1, 2] }];
     raw.asset.steps = raw.asset.asset.operations.map((op) => ({ op: op.op, before: [1, 1, 1], after: [2, 2, 2] }));
+    raw.asset.version.state = 'draft'; // 確定版（前の一覧）と違う一覧なので、下書き
     const view = readAssetView(raw, t.id);
     assert.ok(view);
     assert.deepEqual(operationRows(view).map((row) => row.label), ['修復（2 手順）', '大きさ: 高さ（z）を 50 mm に', '底面を 2 mm 切り落とす', '穴あけ: z 向き・直径 5 mm', '伸縮: 1 × 1 × 2 倍']);
@@ -381,6 +412,26 @@ test('ドックの文: 書き出せない理由は、検査のコードから画
   assert.equal(operationLabel({ op: 'scale', axis: 'longest', to: 100 }), '大きさ: 長辺を 100 mm に');
 });
 
+test('ドックの文: 自己交差の 2 つのコードは、それぞれの文になる。既定の文に落ちるのは未知のコード（継承された名前を含む）だけ', () => {
+  const FALLBACK = '書き出せない理由があります';
+  const crossing = blockingText(['self_intersection']);
+  const unchecked = blockingText(['self_intersection_unchecked']);
+  assert.equal(crossing, '面どうしが交差・接触しています');
+  assert.equal(unchecked, '自己交差を検査できませんでした');
+  for (const text of [crossing, unchecked]) assert.notEqual(text, FALLBACK, '既定の文ではない');
+  assert.notEqual(crossing, unchecked, '見つかったことと、検査できなかったことは別の文');
+  // 未知のコードだけが既定の文。接頭辞が同じでも別のコード（warn の id・綴り違い）、空・Object のプロパティ名は、文を取り違えない
+  for (const code of ['zzz', 'self_intersection_unverified', 'self_intersection_', 'self_intersections', 'SELF_INTERSECTION', '', 'constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.equal(blockingText([code]), FALLBACK, JSON.stringify(code));
+  }
+  // 並べる: 順序どおりに「・」でつなぎ、同じ文は 1 つにまとめる。未知のコードが混ざっても、知っているコードの文は消えない
+  assert.equal(blockingText(['self_intersection', 'self_intersection_unchecked']), `${crossing}・${unchecked}`);
+  assert.equal(blockingText(['unsized', 'self_intersection', 'zzz']), `大きさ（mm）が決まっていません・${crossing}・${FALLBACK}`);
+  assert.equal(blockingText(['zzz', 'self_intersection_unchecked', 'yyy', 'zzz']), `${FALLBACK}・${unchecked}`, '未知のコードは何個あっても既定の文 1 つ');
+  assert.equal(blockingText(['self_intersection', 'self_intersection']), crossing);
+  assert.equal(blockingText([]), '');
+});
+
 test('足す操作（修復・平坦化・穴あけ）: 既定の値・丸め・範囲・順序の理由。元の一覧は書き換えない', () => {
   const base = [{ op: 'orient', up: '+x' }];
   const frozen = JSON.stringify(base);
@@ -578,4 +629,18 @@ test('タスクのエラー区分（B2-3 の先取り）: 503 task_busy / 504 ta
   // 既存の区分は変わらない
   assert.equal(failureState(new ApiError('offline', 'x')).state, 'checking');
   assert.equal(failureState(new ApiError('offline', 'x')).task, undefined);
+});
+
+test('書き出しの可否・理由が preview と GET の結果で食い違えば、preview を取り直す（開き直しで自己交差の検査がやり直されたとき）', () => {
+  const preview = (exportable, blocking) => ({ exportable, report: { level: blocking.length ? 'error' : 'ok', blocking, unverified: [] } });
+  const view = (exportable, blocking) => ({ exportable, blocking });
+  // 同じ判定なら取り直さない
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(false, ['self_intersection_unchecked'])), false);
+  assert.equal(verdictDiffers(preview(true, []), view(true, [])), false);
+  // 検査をやり直して判定が変わった（検査できなかった → 書き出せる / 交差あり）
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(true, [])), true);
+  assert.equal(verdictDiffers(preview(false, ['self_intersection_unchecked']), view(false, ['self_intersection'])), true);
+  assert.equal(verdictDiffers(preview(false, ['unsized', 'self_intersection_unchecked']), view(false, ['unsized'])), true);
+  // preview の形が欠けていても、食い違いとして扱う（取り直す側）
+  assert.equal(verdictDiffers(undefined, view(true, [])), true);
 });

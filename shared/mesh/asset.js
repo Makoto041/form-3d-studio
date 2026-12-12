@@ -12,6 +12,7 @@ import { COLORS, MATERIALS, NAME_MAX, PROMPT_MAX } from '../spec.js';
 import { TIER_IDS } from '../gen/providers.js';
 import { checkMesh, checkStoredPrecision, meshIssues } from './check.js';
 import { MESH_FORMATS } from './formats.js';
+import { SELF_INTERSECT_MAX_PAIRS, SELF_INTERSECT_MAX_TRIANGLES, SELF_INTERSECT_MAX_VERTICES } from './intersect.js';
 import { HOLE_EDGES, REPAIR_STEPS, repairMesh, suggestRepair } from './repair.js';
 import { acceptedAsSolid, drillHole, flattenBase } from './solid.js';
 import { STORED_COORDINATES } from '../geometry/export.js';
@@ -279,8 +280,9 @@ export function applyOperations(original, operations) {
 export const hasSizing = (operations) => operations.some((operation) => operation.op === 'scale');
 
 /**
- * 操作を適用したあとのメッシュの検査結果（実測）。設計データの品質レポートとは別物で、肉厚や自己交差は見ていない
- * （平均の厚みの目安だけを見る）。
+ * 操作を適用したあとのメッシュの検査結果（実測）。設計データの品質レポートとは別物で、肉厚は見ていない
+ * （平均の厚みの目安だけを見る）。自己交差はこの関数では調べない（重いので、呼び出し側が閉じた形のときだけ
+ * selfIntersections を走らせ、mergeSelfIntersection で合流させる。サーバーでは server/gen/jobs.js）。
  * @param {{name: string, build: number[]}} printer
  * @param {Array<{op: string, detail?: object}>} [steps] applyOperations の steps（修復で塞いだ面積の注意に使う）
  */
@@ -353,6 +355,126 @@ function precisionText(failed, precision) {
       : `${label}では、体積や塊の向きの判定が変わり、立体として成り立ちません`;
   });
   return `書き出すファイルの座標の精度（float32）に丸めると、形が変わります（${parts.join('。')}）。検査した形と違うファイルになるため、書き出しません。元のメッシュに、ごく近い位置の頂点（外寸の約 1000 万分の 1 以下の間隔）があると起きます。`;
+}
+
+// ---------------------------------------------------------------- 自己交差の検査結果の合流
+
+/** 未検証の一覧での自己交差の項目（check.js の unverified と同じ文字列）。 */
+export const SELF_INTERSECTION_UNVERIFIED = '自己交差';
+/** レポートの report.selfIntersection に並べる交差の組の数の上限（数は count で全部数える）。 */
+export const SELF_INTERSECTION_REPORT_PAIRS = SELF_INTERSECT_MAX_PAIRS;
+const SELF_ISSUE_IDS = ['self_intersection', 'self_intersection_unchecked', 'self_intersection_unverified'];
+const SELF_STATUSES = ['clear', 'found', 'limited', 'invalid'];
+const nonNegative = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+const fmt = (n) => n.toLocaleString('en-US');
+
+/**
+ * selfIntersections の結果を、レポートに載せる小さな形にする（pairs は最大 SELF_INTERSECTION_REPORT_PAIRS 組）。
+ * 知らない status は invalid として扱う（検査したとは言わない）。
+ */
+export function summarizeSelfIntersection(result) {
+  const pairs = Array.isArray(result?.pairs) ? result.pairs.slice(0, SELF_INTERSECTION_REPORT_PAIRS).map((pair) => [pair[0], pair[1]]) : [];
+  const found = nonNegative(result?.count);
+  let status = SELF_STATUSES.includes(result?.status) ? result.status : 'invalid';
+  // 交差を 1 組でも数えた結果は、状態の名前にかかわらず found（書き出さない）。limited（上限で打ち切り）で見つけたものは limited: true のまま残る。
+  if ((status === 'limited' || status === 'clear') && (found > 0 || pairs.length > 0)) status = 'found';
+  const summary = {
+    status,
+    count: found,
+    pairs,
+    truncated: found > pairs.length,
+    limited: result?.limited === true,
+    triangles: nonNegative(result?.triangles),
+    tested: nonNegative(result?.tested),
+    scanned: nonNegative(result?.scanned),
+    degenerate: nonNegative(result?.degenerate),
+    checked: nonNegative(result?.checked),
+    work: nonNegative(result?.work),
+    workLimit: Number.isFinite(result?.workLimit) ? result.workLimit : null, // 上限なし（Infinity）は null
+  };
+  if (status === 'invalid') summary.reason = { code: typeof result?.reason?.code === 'string' ? result.reason.code : 'unknown' };
+  return summary;
+}
+
+/** limited（計算量の上限で打ち切り）の warn の文。 */
+function selfIntersectionLimitedText(summary) {
+  return `自己交差の検査を、計算量の上限で途中（面 ${fmt(summary.scanned)} / ${fmt(summary.tested)} 枚まで）で打ち切りました。交差は見つかっていませんが、無いことは確かめていません（自己交差は未検証のままです）。`;
+}
+
+/**
+ * invalid（検査できなかった）の error の文の理由。利用者向けの言葉だけにする（検査器の内部の語・例外の文は出さない）。
+ * キーは report.selfIntersection.reason.code。検査器の invalid（size）と、サーバーが検査を行えなかったときのコード
+ * （子プロセスのタスクのエラーのコード task_*、親での想定外の例外 error、書き出しのタスクに結果が渡らなかった missing、
+ * 子が検査した形の指紋が送った形と違う shape_mismatch）。
+ * 「開き直すと、もう一度検査します」: サーバーは行えなかった結果を検査の結果として持たず、利用者の明示的な操作（作品を開き直す
+ * GET /assets/:id?recheck=1・操作の変更 PUT・書き出し）でだけ検査し直す。画面が自動で送る要求（同期の GET・保存の失敗の後の確認・
+ * 表示専用の preview）ではやり直さない（自動の再試行をしない）。
+ * ここに無いコード（形のデータを読めない・知らない結果）は一般の文。
+ */
+export const SELF_INTERSECTION_UNCHECKED_REASONS = Object.freeze({
+  size: `形の面・頂点の数が、検査の上限（面 ${fmt(SELF_INTERSECT_MAX_TRIANGLES)} 枚・頂点 ${fmt(SELF_INTERSECT_MAX_VERTICES)} 個）を超えています`,
+  task_busy: '処理が混み合っていて、検査を始められませんでした。しばらくしてから開き直すと、もう一度検査します',
+  task_timeout: '検査が時間内に終わりませんでした。開き直すと、もう一度検査します。続くときは、形を簡単にするか操作を減らしてください',
+  task_out_of_memory: '形が大きすぎて、検査の途中でメモリが足りなくなりました。面の数を減らすか、操作を減らしてください',
+  task_crashed: '検査の処理が異常終了しました。開き直すと、もう一度検査します',
+  task_unlimited: 'このサーバーでは、検査を安全に実行できません',
+  task_closed: 'サーバーが処理の受付を終了しています',
+  task_failed: '検査を最後まで行えませんでした。開き直すと、もう一度検査します',
+  error: '検査を最後まで行えませんでした。開き直すと、もう一度検査します',
+  missing: '書き出す形の検査の結果がありません。開き直すと、もう一度検査します',
+  shape_mismatch: '検査の結果が、この形のものと確かめられませんでした。開き直すと、もう一度検査します',
+});
+const UNCHECKED_OTHER = '形のデータを検査できませんでした';
+
+function selfIntersectionUncheckedText(summary) {
+  const code = summary.reason?.code;
+  const why = typeof code === 'string' && Object.hasOwn(SELF_INTERSECTION_UNCHECKED_REASONS, code) ? SELF_INTERSECTION_UNCHECKED_REASONS[code] : UNCHECKED_OTHER;
+  return `自己交差を検査できなかったため、書き出しません（${why}）。交差が無いことを確かめられない形は、書き出すとスライサーで形が変わったり造形に失敗したりするおそれがあるためです。`;
+}
+
+/**
+ * 自己交差の検査の結果（selfIntersections の戻り値）を、assetReport のレポートへ合流させる（純粋。引数のレポートは書き換えない）。
+ *   - found: 書き出しを止める（blocking に self_intersection、error の issue）。未検証の一覧から「自己交差」を外す。
+ *   - clear: 未検証の一覧から「自己交差」を外す（面積ゼロの面があって調べていない面があるときは外さない）。issue は足さない。
+ *     「印刷できるかどうか」などほかの未検証の項目はそのまま残す（検査は印刷を保証しない）。
+ *   - limited（計算量の上限で打ち切り）: 書き出しは止めない。warn の issue self_intersection_unverified を足し、未検証の一覧に残す。
+ *   - invalid（大きさの上限を超える・不正な入力・検査器の例外・子プロセスのタスクの失敗〔時間切れ・メモリ不足・異常終了・混雑〕。
+ *     知らない status も含む）: 検査できなかったので書き出しを止める
+ *     （blocking に self_intersection_unchecked、error の issue）。未検証の一覧に残す。limited とは同一視しない（2026-12-10 の決定）。
+ *   - result が undefined / null（検査していない。閉じていない形など）: レポートをそのまま返す。
+ * issue は id / level / text の 3 項目だけ（画面はこの 3 項目で受ける）。詳しい結果は report.selfIntersection。
+ * 同じレポートに 2 度合流させても、自己交差の issue は 1 つだけ（前の結果を置き換える）。
+ */
+export function mergeSelfIntersection(report, result) {
+  if (result === undefined || result === null) return report;
+  const summary = summarizeSelfIntersection(result);
+  const issues = report.issues.filter((issue) => !SELF_ISSUE_IDS.includes(issue.id));
+  let verified;
+  if (summary.status === 'found') {
+    const scope = summary.limited ? '。検査は計算量の上限で途中までで、ほかにもある可能性があります' : '';
+    issues.push({ id: 'self_intersection', level: 'error', text: `面どうしが交差・接触しています（${fmt(summary.count)} 組${scope}）。別々の塊が重なる・接する、面がほかの面を突き抜けるなどの形は、書き出すとスライサーで形が変わったり造形に失敗したりするおそれがあるため、書き出しません。穴あけ・平坦化を足した後に出たときは、位置や大きさを少し変えると解消することがあります。` });
+    verified = true;
+  } else if (summary.status === 'clear') {
+    verified = summary.degenerate === 0;
+  } else if (summary.status === 'limited') {
+    issues.push({ id: 'self_intersection_unverified', level: 'warn', text: selfIntersectionLimitedText(summary) });
+    verified = false;
+  } else {
+    issues.push({ id: 'self_intersection_unchecked', level: 'error', text: selfIntersectionUncheckedText(summary) });
+    verified = false;
+  }
+  const rest = report.unverified.filter((item) => item !== SELF_INTERSECTION_UNVERIFIED);
+  const unverified = verified ? rest : report.unverified.includes(SELF_INTERSECTION_UNVERIFIED) ? [...report.unverified] : [SELF_INTERSECTION_UNVERIFIED, ...report.unverified];
+  const blocking = issues.filter((issue) => issue.level === 'error').map((issue) => issue.id);
+  return {
+    ...report,
+    level: blocking.length ? 'error' : issues.length ? 'warn' : 'ok',
+    exportable: blocking.length === 0,
+    blocking,
+    issues,
+    unverified,
+    selfIntersection: summary,
+  };
 }
 
 /** 色の名前（画面表示用）。 */

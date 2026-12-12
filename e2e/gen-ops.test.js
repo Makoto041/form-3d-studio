@@ -1735,7 +1735,8 @@ test('36. 競合: model を取っている間に別の画面が変更しても�
     assert.ok((await readDownload(download)).length > 84);
     await page.waitForFunction(() => /書き出しました/.test(document.getElementById('ops-result').innerText));
     assert.match(await page.locator('#ops-result').innerText(), /\b200(\.0)?\b/, '渡したのは最新（200 mm）の形');
-    assert.deepEqual(problems.filter((p) => !/status of 409/.test(p)), [], '409 の読み込みの記録（サーバーが版の違いを断った印）以外の問題は無い');
+    assert.equal(problems.filter((p) => /status of 409/.test(p)).length, 1, '409 の記録（サーバーが版の違いを断った印）はちょうど 1 件');
+    assert.deepEqual(problems.filter((p) => !/status of 409/.test(p)), [], 'それ以外の問題は無い');
   } finally { await context.close(); }
 });
 
@@ -2082,7 +2083,7 @@ async function readyToExport(page) {
 }
 const ASSET_URL = /\/api\/gen\/assets\/[0-9a-f-]{36}(\?.*)?$/;
 
-test('48. 書き出しの要求には、確かめた版の token（asset の version.token）が付き、一致すればファイルが渡る', async () => {
+test('49. 書き出しの要求には、確かめた版の token（asset の version.token）が付き、一致すればファイルが渡る', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
     await readyToExport(page);
@@ -2097,7 +2098,7 @@ test('48. 書き出しの要求には、確かめた版の token（asset の ver
   } finally { await context.close(); }
 });
 
-test('49. サーバーが 409（版が違う）を返したら、ファイルを渡さず最新を表示して知らせる。ダウンロードは起きない', async () => {
+test('50. サーバーが 409（版が違う）を返したら、ファイルを渡さず最新を表示して知らせる。ダウンロードは起きない', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
     await readyToExport(page);
@@ -2112,11 +2113,12 @@ test('49. サーバーが 409（版が違う）を返したら、ファイルを
     await page.waitForTimeout(300);
     assert.equal(files.length, 0);
     assert.equal(modelRequests(genRequests).length, 1);
+    assert.equal(problems.filter((p) => /status of 409/.test(p)).length, 1, '409 の記録はちょうど 1 件');
     assert.deepEqual(problems.filter((p) => !/status of 409/.test(p)), []);
   } finally { await context.close(); }
 });
 
-test('50. 同じ時刻（updatedAt が同じ）で内容だけが変わっていても、書き出し直前の読み直しの token が違えば書き出さない（model は取りに行かない）', async () => {
+test('51. 同じ時刻（updatedAt が同じ）で内容だけが変わっていても、書き出し直前の読み直しの token が違えば書き出さない（model は取りに行かない）', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {
     await readyToExport(page);
@@ -2139,7 +2141,7 @@ test('50. 同じ時刻（updatedAt が同じ）で内容だけが変わってい
   } finally { await context.close(); }
 });
 
-test('51. 取得後の照合: ファイルの版（応答の X-Form-Asset-Token）が確かめた版と違う・無いときは渡さない', async () => {
+test('52. 取得後の照合: ファイルの版（応答の X-Form-Asset-Token）が確かめた版と違う・無いときは渡さない', async () => {
   const { context, page, problems } = await openApp();
   try {
     await readyToExport(page);
@@ -2163,30 +2165,53 @@ test('51. 取得後の照合: ファイルの版（応答の X-Form-Asset-Token�
   } finally { await context.close(); }
 });
 
-test('52. 取得後の読み直し: token が違う・読み直しに失敗したときは渡さない（確かめられないものは渡さない）', async () => {
+test('53. 取得後の読み直し: token が違えば渡さない（model は取った。読み直しの応答だけ別の版）', async () => {
   const { context, page, problems } = await openApp();
   try {
     await readyToExport(page);
     const files = countDownloads(page);
-    const cases = [
-      ['token が違う', async (route) => { const response = await route.fetch(); const body = await response.json(); body.asset.version.token = 'e'.repeat(64); await route.fulfill({ response, json: body }); }, /別の画面で変更されています。.*ファイルは渡していません。/],
-      ['読み直しに失敗', (route) => route.abort('failed'), /ファイルは渡していません。/],
-    ];
-    for (const [name, after, pattern] of cases) {
-      let modelSeen = false;
-      const onModel = async (route) => { modelSeen = true; await route.continue(); };
-      const onAsset = (route) => (route.request().method() === 'GET' && modelSeen ? after(route) : route.continue());
-      await page.route(/\/model\.stl(\?|$)/, onModel);
-      await page.route(ASSET_URL, onAsset);
-      await page.locator('#ops-export-stl').tap();
-      await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
-      await ready(page);
-      assert.match(await page.locator('#ops-export-result').innerText(), pattern, name);
-      await page.unroute(/\/model\.stl(\?|$)/, onModel);
-      await page.unroute(ASSET_URL, onAsset);
-    }
+    let modelSeen = false;
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { modelSeen = true; await route.continue(); });
+    await page.route(ASSET_URL, async (route) => {
+      if (route.request().method() !== 'GET' || !modelSeen) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      body.asset.version.token = 'e'.repeat(64);
+      return route.fulfill({ response, json: body });
+    });
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    assert.ok(modelSeen, '取得後の照合まで進んだ（model の要求が出た）');
+    assert.match(await page.locator('#ops-export-result').innerText(), /別の画面で変更されています。.*ファイルは渡していません。/);
     await page.waitForTimeout(300);
     assert.equal(files.length, 0);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('54. 取得後の読み直しに失敗したら渡さない（確かめられないものは渡さない）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    let modelSeen = false;
+    let aborted = 0;
+    await page.route(/\/model\.stl(\?|$)/, async (route) => { modelSeen = true; await route.continue(); });
+    await page.route(ASSET_URL, (route) => {
+      if (route.request().method() !== 'GET' || !modelSeen) return route.continue();
+      aborted += 1;
+      return route.abort('failed');
+    });
+    await page.locator('#ops-export-stl').tap();
+    await page.waitForFunction(() => /渡していません/.test(document.getElementById('ops-export-result').innerText));
+    await ready(page);
+    assert.ok(modelSeen, '取得後の照合まで進んだ（model の要求が出た）');
+    assert.ok(aborted >= 1, '読み直しが実際に失敗した');
+    assert.match(await page.locator('#ops-export-result').innerText(), /ファイルは渡していません。/);
+    await page.waitForTimeout(300);
+    assert.equal(files.length, 0);
+    assert.equal(problems.filter((p) => /net::ERR_FAILED/.test(p)).length, 1, '失敗の記録はちょうど 1 件');
+    assert.deepEqual(problems.filter((p) => !/net::ERR_FAILED/.test(p)), []);
   } finally { await context.close(); }
 });

@@ -2,7 +2,7 @@
 //  - 既存の API を呼ぶだけ: GET /api/gen/assets/:id と PUT /api/gen/assets/:id/operations（操作の一覧を丸ごと置き換える）。
 //    表示専用の preview は、PUT が成功したときだけ取り直す。承認・画像は、この画面からは送らない。
 //  - 書き出し（21-C）: サーバーが「書き出せる」と言い（report.exportable）、大きさ（mm）が決まっているときだけ、STL / GLB の入口を出す。
-//    押した直後に GET して updatedAt を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。保存はしない。
+//    押した直後に GET して updatedAt と版の token を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。保存はしない。
 //    書き出し（GET）は確定版を書かない。前後の照合の GET は recheck なし。
 //  - GET に ?recheck=1（前に失敗した組み立て・自己交差の検査をサーバーがやり直す）を付けるのは、利用者の明示的な操作（パネルを開く・
 //    「もう一度確かめる」）だけ。再表示のときの同期・保存の失敗の後の自動の確認は、いまの状態を読むだけ（2026-12-12 の決定）。
@@ -917,8 +917,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /**
-   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を取る。
-   * 受け取った後、渡す前にもう一度 asset を GET し、updatedAt と操作の一覧が最初と同じときだけ deliverFile で渡す（取っている間の別の画面の変更で、画面と違う形を渡さない）。
+   * STL / GLB を書き出す。押した直後に asset を GET して updatedAt と版の token を確かめ（違えば書き出さず、最新を表示する）、model.stl|glb を token つきで取る（サーバーは版が違えば 409）。
+   * 受け取った後、応答の X-Form-Asset-Token が確かめた版と同じか確かめ、渡す前にもう一度 asset を GET し、token・updatedAt・操作の一覧が最初と同じときだけ deliverFile で渡す（取っている間の別の画面の変更で、画面と違う形を渡さない）。
    * 書き出し中にパネルを閉じる・設計に戻る・別の結果に替わったら、あとから届いた応答ではファイルを渡さない（live）。
    */
   async function exportModel(ext) {

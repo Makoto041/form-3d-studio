@@ -1,0 +1,231 @@
+// 確定版を作品の版として保存する API（POST /api/gen/assets/:id/save。C-1b）。実 DB・mock-creative・inlineTasks。鍵・外部通信なし。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { inlineTasks, startTestApp } from './helpers.js';
+import { AppError } from '../server/errors.js';
+import { selfIntersections } from '../shared/mesh/intersect.js';
+import { defaultSpec } from '../shared/spec.js';
+
+const scale = (to) => [{ op: 'scale', axis: 'z', to }];
+const made = async (app, n) => (await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: `save-${String(n).padStart(4, '0')}` })).data.job.assetId;
+const put = (app, id, operations) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations });
+const tokenOf = async (app, id) => (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.token;
+const save = (app, id, body) => app.call('POST', `/api/gen/assets/${id}/save`, body);
+const dump = (app) => JSON.stringify(['works', 'mesh_versions', 'mesh_assets', 'versions', 'usage', 'gen_jobs'].map((t) => app.db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()));
+const count = (app, t) => app.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+const err = (r, status, code) => assert.deepEqual([r.status, r.data.error?.code], [status, code]);
+
+/** 検査の失敗・組み立ての停止を切り替えられる app。 */
+async function ctl() {
+  const state = { fail: false, hold: null };
+  const inner = inlineTasks({ selfIntersect: (mesh) => { if (state.fail) throw new AppError(504, 'task_timeout', 'x'); return selfIntersections(mesh); } });
+  const tasks = {
+    calls: inner.calls,
+    async run(name, input) {
+      if (name === 'asset.build' && state.hold) { const waiting = state.hold; state.hold = null; await waiting; }
+      return inner.run(name, input);
+    },
+    close: async () => {},
+  };
+  const app = await startTestApp({ tasks });
+  return { app, state, calls: inner.calls };
+}
+
+test('1 新規保存: 201・作品 1 件（mesh）・版 seq 1。snapshot の asset は GET と一致し、資産の行・usage・生成は変わらない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 1);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const rowBefore = app.db.prepare('SELECT * FROM mesh_assets').all();
+    const usageBefore = JSON.stringify(app.db.prepare('SELECT * FROM usage').all());
+    const jobsBefore = count(app, 'gen_jobs');
+    const r = await save(app, id, { token, workId: null });
+    assert.equal(r.status, 201);
+    assert.equal(r.data.created, true);
+    assert.deepEqual([r.data.work.content, r.data.work.versionCount, r.data.work.name, r.data.version.seq, r.data.version.assetId, r.data.version.token], ['mesh', 1, '猫の置物', 1, id, token]);
+    assert.deepEqual(r.data.version.operations, scale(90));
+    assert.equal(count(app, 'works'), 1);
+    const snap = JSON.parse(app.db.prepare('SELECT snapshot_json FROM mesh_versions').get().snapshot_json);
+    assert.deepEqual([snap.asset.operations, snap.asset.name, snap.asset.source.mock, snap.shape.length], [scale(90), '猫の置物', true, 64]);
+    assert.deepEqual(app.db.prepare('SELECT * FROM mesh_assets').all(), rowBefore);
+    assert.equal(JSON.stringify(app.db.prepare('SELECT * FROM usage').all()), usageBefore);
+    assert.equal(count(app, 'gen_jobs'), jobsBefore);
+  } finally { await app.close(); }
+});
+
+test('2 追記: seq 2・updated_at は更新・名前は変わらない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 2);
+    await put(app, id, scale(90));
+    const first = await save(app, id, { token: await tokenOf(app, id), workId: null });
+    await put(app, id, scale(70));
+    const r = await save(app, id, { token: await tokenOf(app, id), workId: first.data.work.id, baseSeq: 1 });
+    assert.equal(r.status, 201);
+    assert.deepEqual([r.data.version.seq, r.data.work.versionCount, r.data.work.name, r.data.work.createdAt], [2, 2, first.data.work.name, first.data.work.createdAt]);
+    assert.deepEqual(r.data.version.operations, scale(70));
+    assert.ok(r.data.work.updatedAt >= first.data.work.updatedAt);
+  } finally { await app.close(); }
+});
+
+test('3 token 不一致: 409。行は増えず、タスクも呼ばれない（組み立ての前）', async () => {
+  const { app, calls } = await ctl();
+  try {
+    const id = await made(app, 3);
+    await put(app, id, scale(90));
+    const stale = await tokenOf(app, id);
+    await put(app, id, scale(70));
+    const before = dump(app);
+    app.jobs.builds.clear(); // 組み立てを持っていないとき、照合の前に組み立てれば、タスクが呼ばれる
+    const n = calls.length;
+    err(await save(app, id, { token: stale, workId: null }), 409, 'conflict');
+    assert.equal(calls.length, n);
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('4 確定版でない: 下書き・大きさ未指定は 422 not_confirmed。組み立ても書き込みも無い', async () => {
+  const { app, state, calls } = await ctl();
+  try {
+    const id = await made(app, 4);
+    const unsized = await tokenOf(app, id); // 大きさ未指定: confirmed_json は NULL
+    let before = dump(app);
+    let n = calls.length;
+    err(await save(app, id, { token: unsized, workId: null }), 422, 'not_confirmed');
+    assert.deepEqual([calls.length, dump(app)], [n, before]);
+    await put(app, id, scale(90)); // 確定版 90
+    state.fail = true;
+    await put(app, id, scale(95)); // 下書き 95
+    state.fail = false;
+    const draft = await tokenOf(app, id);
+    before = dump(app);
+    n = calls.length;
+    err(await save(app, id, { token: draft, workId: null }), 422, 'not_confirmed');
+    assert.deepEqual([calls.length, dump(app)], [n, before]);
+    assert.equal(count(app, 'mesh_versions'), 0);
+  } finally { await app.close(); }
+});
+
+test('5 関門で拒否: 確定版はあるが検査を行えなければ 422 not_exportable。行は増えない', async () => {
+  const { app, state } = await ctl();
+  try {
+    const id = await made(app, 5);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    state.fail = true;
+    app.jobs.builds.clear();
+    app.jobs.intersections.clear?.();
+    const before = dump(app);
+    const r = await save(app, id, { token, workId: null });
+    err(r, 422, 'not_exportable');
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('6a 保存している間に別の画面が変更: 409 で何も書かない', async () => {
+  const { app, state } = await ctl();
+  try {
+    const id = await made(app, 6);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    app.jobs.builds.clear();
+    let open;
+    state.hold = new Promise((resolve) => { open = resolve; });
+    const pending = save(app, id, { token, workId: null });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await put(app, id, scale(70));
+    open();
+    err(await pending, 409, 'conflict');
+    assert.equal(count(app, 'works') + count(app, 'mesh_versions'), 0);
+  } finally { await app.close(); }
+});
+
+test('6b 同じ token の新規保存を同時に 2 本: 201 と 200 が 1 つずつ・作品は 1 件。6c 古い baseSeq は 409', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 7);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const rs = await Promise.all([save(app, id, { token, workId: null }), save(app, id, { token, workId: null })]);
+    assert.deepEqual(rs.map((r) => r.status).sort(), [200, 201]);
+    assert.equal(rs[0].data.work.id, rs[1].data.work.id);
+    assert.equal(rs[0].data.version.id, rs[1].data.version.id);
+    assert.deepEqual([count(app, 'works'), count(app, 'mesh_versions')], [1, 1]);
+    const workId = rs[0].data.work.id;
+    await put(app, id, scale(70));
+    assert.equal((await save(app, id, { token: await tokenOf(app, id), workId, baseSeq: 1 })).status, 201);
+    await put(app, id, scale(60));
+    const before = dump(app);
+    err(await save(app, id, { token: await tokenOf(app, id), workId, baseSeq: 1 }), 409, 'conflict');
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('7 冪等: 同じ要求の 2 回目は 200・created:false・同じ版・件数は変わらない。関門は再送でも通す', async () => {
+  const { app, state } = await ctl();
+  try {
+    const id = await made(app, 8);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const a = await save(app, id, { token, workId: null });
+    const before = dump(app);
+    const b = await save(app, id, { token, workId: null });
+    assert.deepEqual([b.status, b.data.created, b.data.version.id], [200, false, a.data.version.id]);
+    const c = await save(app, id, { token, workId: a.data.work.id, baseSeq: 1 });
+    assert.deepEqual([c.status, c.data.created, c.data.version.id], [200, false, a.data.version.id]);
+    assert.equal(dump(app), before);
+    state.fail = true; // 関門が通らなければ、保存済みでも「保存済み」と答えない
+    app.jobs.builds.clear();
+    app.jobs.intersections.clear?.();
+    err(await save(app, id, { token, workId: null }), 422, 'not_exportable');
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+test('8 入力: 400（token・workId・baseSeq・未知のキー）、415、403、404、asset_mismatch', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 9);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const first = await save(app, id, { token, workId: null });
+    const workId = first.data.work.id;
+    const before = dump(app);
+    const bads = [
+      {}, { workId: null }, { token: 'abc', workId: null }, { token: token.toUpperCase(), workId: null }, { token: 5, workId: null }, { token },
+      { token, workId: 'x' }, { token, workId: 5 }, { token, workId: workId.toUpperCase() + 'z' },
+      { token, workId, }, { token, workId, baseSeq: 0 }, { token, workId, baseSeq: 1.5 }, { token, workId, baseSeq: '1' },
+      { token, workId: null, baseSeq: 1 }, { token, workId: null, extra: 1 }, { token, workId: null, baseSeq: 'x' },
+    ];
+    for (const body of bads) err(await save(app, id, body), 400, 'invalid_request');
+    assert.equal(dump(app), before);
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/save`, 'token=x', { 'Content-Type': 'text/plain' })).status, 415);
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/save`, { token, workId: null }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+    err(await save(app, '55555555-5555-4555-8555-555555555555', { token, workId: null }), 404, 'not_found');
+    err(await save(app, id, { token, workId: '33333333-3333-4333-8333-333333333333', baseSeq: 1 }), 404, 'not_found');
+    const design = (await app.call('POST', '/api/works', { spec: defaultSpec(), source: 'manual' })).data.work;
+    const beforeDesign = dump(app);
+    err(await save(app, id, { token, workId: design.id, baseSeq: 1 }), 404, 'not_found');
+    assert.equal(dump(app), beforeDesign);
+    const other = await made(app, 10);
+    await put(app, other, scale(80));
+    const beforeOther = dump(app);
+    err(await save(app, other, { token: await tokenOf(app, other), workId, baseSeq: 1 }), 409, 'asset_mismatch');
+    assert.equal(dump(app), beforeOther);
+  } finally { await app.close(); }
+});
+
+test('10 GET は書かない: 保存の後の GET・recheck・preview・書き出し・作品一覧の前後で、行が変わらない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 11);
+    await put(app, id, scale(90));
+    await save(app, id, { token: await tokenOf(app, id), workId: null });
+    const before = dump(app);
+    for (const p of ['', '?recheck=1', '/preview', '/model.stl', '/model.glb']) assert.equal((await app.call('GET', `/api/gen/assets/${id}${p}`)).status, 200, p);
+    assert.equal((await app.call('GET', '/api/gen/assets')).status, 200);
+    assert.deepEqual((await app.call('GET', '/api/works')).data.works, []);
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});

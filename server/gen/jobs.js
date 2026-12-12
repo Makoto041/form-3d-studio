@@ -18,6 +18,7 @@ import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
+import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView } from './mesh-works.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -611,6 +612,40 @@ export class GenJobs {
     const { json, conflict } = this.#promote(row, asset, entry);
     if (conflict) throw new AppError(409, 'conflict', '確定している間に、別の画面で変更されました。最新の状態を開き直してください。');
     return { id, asset, steps: entry.steps, report: entry.report, updatedAt: row.updated_at, version: this.#version(json ?? row.confirmed_json, asset, entry) };
+  }
+
+  /**
+   * 確定版を作品の版として保存する（POST /assets/:id/save。変更リクエスト）。どこで止まっても何も書かない。
+   * 順序: token の照合（409。組み立ての前）→ 確定版であること（422 not_confirmed。組み立ての前）→ 保存先の事前確認（読むだけ）→
+   * 組み立て → 書き出しと同じ関門 → 写しを作る → 比較つきの追記（同期。待っている間に資産が変わっていれば 409）。
+   * 同じ token の再送は新しい版を作らず既存の版を返す（created: false）が、関門は必ず通す。課金・生成・外部通信には触れない。
+   * @param {{token: string, workId: string|null, baseSeq?: number}} input api.js が検証済み
+   */
+  async save(id, { token, workId, baseSeq }) {
+    const { row, asset } = this.#assetRow(id);
+    if (token !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
+    const confirmed = readConfirmed(row.confirmed_json);
+    if (confirmed === null || JSON.stringify(confirmed.operations) !== JSON.stringify(asset.operations)) {
+      throw new AppError(422, 'not_confirmed', 'いまの形は確定版ではないため、保存できません。先に書き出せることを確かめてください。');
+    }
+    if (workId !== null) {
+      if (!this.db.prepare("SELECT 1 FROM works WHERE id = ? AND content = 'mesh'").get(workId)) throw new AppError(404, 'not_found', '作品が見つかりません。');
+      const head = this.db.prepare('SELECT asset_id FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
+      if (head && head.asset_id !== id) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
+    }
+    const entry = await this.#built(asset, true);
+    const refusal = exportRefusal(entry.report);
+    if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
+    if (entry.report.exportable !== true || typeof entry.digest !== 'string') throw new AppError(422, 'not_exportable', '形の検査を終えていないため、保存できません。', { blocking: entry.report.blocking ?? [] });
+    if (entry.digest !== confirmed.shape) throw new AppError(422, 'not_confirmed', '確定した形と、いまの形が違います。もう一度確かめてください。');
+    const at = this.now().toISOString();
+    const snapshotJson = meshSnapshot({ assetId: id, asset, token, shape: entry.digest, report: entry.report, printer: this.printer, confirmedAt: confirmed.savedAt, savedAt: at });
+    const done = appendMeshVersion(this.db, {
+      assetId: id, expect: { doc_json: row.doc_json, updated_at: row.updated_at, confirmed_json: row.confirmed_json },
+      workId, baseSeq, token, shape: entry.digest, originalSha256: asset.original.sha256, snapshotJson, name: asset.name, at,
+    });
+    const versionRow = this.db.prepare('SELECT * FROM mesh_versions WHERE id = ?').get(done.versionId);
+    return { work: meshWorkView(this.db, done.workId), version: meshVersionView(versionRow), created: done.created };
   }
 
   /**

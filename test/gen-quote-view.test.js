@@ -216,7 +216,7 @@ test('結果の詳細: 模擬の費用の行（記録の仕方つき）。無料
   const base = { method: '自由造形（有料・模擬）', note: null, preview };
   assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.4, estimated: true } } }).includes('費用（模擬）: $0.40（見積もり額で記録）'));
   assert.ok(resultDetail({ ...base, job: { components: 1, cost: { usd: 0.25, estimated: false } } }).includes('費用（模擬）: $0.25（報告された額で記録）'));
-  assert.equal(resultCostLine({ cost: { usd: 0.4, estimated: true } }), '模擬の費用 $0.40 を記録しました。');
+  assert.equal(resultCostLine({ cost: { usd: 0.4, estimated: true } }), '模擬の費用 $0.40 を記録しました。指示は形に反映されません。');
   assert.equal(resultCostLine({ components: 1 }), null, '承認つきでない形には出さない');
   assert.equal(resultCostLine(null), null);
   assert.ok(!resultDetail({ ...base, job: { components: 1 } }).some((line) => line.includes('費用')), '無料の形に費用の行は出さない');

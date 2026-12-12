@@ -210,7 +210,7 @@ test('4. 承認 → 模擬の実行 → 結果。要求は承認つきで 1 件�
       assert.match(body.idempotencyKey, /^g-[0-9a-f]{32}$/);
       await shot(page, '3-result', viewport);
       assert.equal(await page.locator('#gen-badge').innerText(), '模擬');
-      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。', '結果の画面に記録額を 1 行');
+      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。指示は形に反映されません。', '結果の画面に記録額を 1 行');
       await page.locator('#gen-detail').tap();
       await page.waitForSelector('#gen[data-state=result]');
       const lines = await page.locator('#gen-detail-list li').allInnerTexts();
@@ -649,7 +649,7 @@ test('16b. 承認して実行中に閉じ、サーバーが完了してから開
       assert.equal(quotesOf(reqs).length, 1);
       assert.equal((await (await fetch(`${server.url}/api/gen/assets`)).json()).assets.length, 1, '記録は 1 件');
       assert.equal((await (await fetch(`${server.url}/api/gen/providers`)).json()).budget.simulatedRemainingUsd, 1.6, '模擬の費用は 1 回分だけ');
-      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。');
+      assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。指示は形に反映されません。');
       assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
     } finally { await context.close(); }
   }

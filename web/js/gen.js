@@ -318,7 +318,7 @@ const costText = (cost) => `費用（模擬）: ${usdUp(cost.usd)}（${cost.esti
 
 /** 結果の画面の 1 行。承認つきの実行の結果（応答に記録額があるとき）だけ。無料の形・一覧から開いた形では null。 */
 export function resultCostLine(job) {
-  return job?.cost ? `模擬の費用 ${usdUp(job.cost.usd)} を記録しました。` : null;
+  return job?.cost ? `模擬の費用 ${usdUp(job.cost.usd)} を記録しました。指示は形に反映されません。` : null;
 }
 
 /** 承認した実行の結果を受け取れていない（シートを閉じた・開き直した）。失敗とは言わず、同じ承認で受け取り直せる。 */

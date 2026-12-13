@@ -157,7 +157,7 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.equal(await page.locator('#ops-issues li .badge.solid').first().innerText(), '問題', '問題は札と文字で区別する');
     assert.match(await page.locator('#ops-issues li').first().innerText(), /大きさ（mm）がまだ決まっていません/);
     assert.match(text, /検査は印刷できることを保証しません。/);
-    assert.match(text, /作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。/);
+    assert.match(text, /作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。/);
     assert.equal((text.match(/保証しません/g) ?? []).length, 1, '末尾の注記は 1 つ');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-title');
     await checkLayout(page, '1 390');
@@ -1269,7 +1269,7 @@ test('27. 書き出しの入口: 大きさ未指定では出ない。scale の�
     assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。下の「書き出し」から STL \/ GLB を書き出せます。/);
     assert.equal(await page.locator('#ops-result').evaluate((el) => el.getAttribute('aria-live')), 'polite', '読み上げは 1 か所');
     assert.equal(await page.locator('#ops-result-near').getAttribute('aria-hidden'), 'true');
-    assert.equal(await page.locator('#ops-foot').innerText(), '再読み込みすると、この形と加工の内容は開けなくなります。');
+    assert.equal(await page.locator('#ops-foot').innerText(), '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。');
     assert.doesNotMatch(await page.locator('#ops-foot').innerText(), /保証しません|保存されません/);
     assert.equal(await box.locator('.badge.mock').innerText(), '模擬');
     assert.match(await box.innerText(), /検査は印刷できることを保証しません/);
@@ -1331,7 +1331,7 @@ test('28. 書き出せない形（500mm）: 入口は出さず、理由を出す
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], '入口は出さない');
     assert.match(await page.locator('#ops-export-text').innerText(), /^書き出せません（造形範囲に収まりません）。大きさを小さく合わせ直すか、操作を取り消してください。$/);
     assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。書き出せません（造形範囲に収まりません）。/, '大きさを合わせた直後の結果の文に、書き出せない旨を添える');
-    assert.equal(await page.locator('#ops-foot').innerText(), '再読み込みすると、この形と加工の内容は開けなくなります。', '書き出しの欄と重複する文は末尾から外す');
+    assert.equal(await page.locator('#ops-foot').innerText(), '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄と重複する文は末尾から外す');
     assert.equal(await page.locator('#ops-export-box .badge.mock').innerText(), '模擬');
     assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません');
     assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。保存・書き出しはできません）');
@@ -1941,7 +1941,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       assert.equal(await page.locator('#stage').getAttribute('aria-label'), `3D プレビュー（模擬の形。${NOT_OFFERED}）`);
       await openPanel(page);
       assert.equal(await page.locator('#ops-save').innerText(), UNSIZED);
-      assert.equal(await page.locator('#ops-foot').innerText(), '検査は印刷できることを保証しません。作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。', '書き出しの欄が無いときは、末尾に全文');
+      assert.equal(await page.locator('#ops-foot').innerText(), '検査は印刷できることを保証しません。作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄が無いときは、末尾に全文');
       await checkLayout(page, `43 panel ${label}`);
       assert.deepEqual(problems, []);
     } finally { await context.close(); }

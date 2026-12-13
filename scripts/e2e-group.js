@@ -6,7 +6,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/flow.test.js', 'e2e/compare.test.js', 'e2e/static.test.js']),
+  a: Object.freeze(['e2e/flow.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/gen-assets-list.test.js']),
   b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen.test.js', 'e2e/model.test.js']),
 });
 

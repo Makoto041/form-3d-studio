@@ -262,7 +262,11 @@ export function validatePreview(raw) {
 }
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
-export function stageSubtitle(prompt) {
+export function stageSubtitle(prompt, name = '') {
+  if (!String(prompt ?? '').trim()) { // 一覧から開き直した形: 指示は無い。どの形かを名前で示す（長ければ省略）
+    const chars = Array.from(String(name ?? '').replace(/\s+/g, ' ').trim());
+    return chars.length ? `生成したメッシュ: ${chars.slice(0, 20).join('')}${chars.length > 20 ? '…' : ''}` : STAGE_SUBTITLE_SHORT;
+  } // 一覧から開き直した形は、指示を持たない
   const chars = Array.from(String(prompt ?? '').replace(/\s+/g, ' ').trim());
   return `指示: ${chars.slice(0, 24).join('')}${chars.length > 24 ? '…' : ''}・内容は形に反映されていません`;
 }
@@ -365,6 +369,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   let view = null;
   let attempt = null; // { prompt, providerId, key }: 同じ指示・方式の間だけ冪等キーを引き継ぐ
   let shown = null; // 直近に表示した結果 { prompt, providerId, source, method, note, preview, job, opener }
+  let openingId = null; // 一覧から開き直している要求の番号
   let phase = 'idle'; // 'idle' | 'running'
   let lastFailure = null;
   let settled = null; // 再試行なしの失敗（{ prompt, providerId, failure }）。同じ指示・同じ方式の間は、開き直しても同じ失敗を見せる（指示か方式が変われば解く）
@@ -386,8 +391,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     const active = document.activeElement;
     root.dataset.state = state;
     const t = target;
-    $('gen-target').hidden = !t;
-    if (t) {
+    $('gen-target').hidden = !(t && t.prompt);
+    if (t && t.prompt) {
       const quoted = el('b', { title: t.prompt }, `「${t.prompt}」`);
       $('gen-target').replaceChildren(quoted, el('span', {}, t.source), t.hasImage ? el('span', {}, '参考画像は送りません') : '');
     }
@@ -548,6 +553,42 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     }
   }
 
+  /**
+   * 一覧から資産を開き直す（結果の表示へ入る。そのあと main.js が「大きさ・加工」を開き、再検査と確定の既存の流れに乗せる）。
+   * 書き込みはしない（表示用の GET だけ）。id は UUID の形だけ通す。返すのは { ok } か { ok: false, message }。
+   */
+  async function openAsset(assetId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(assetId)) || typeof api.genPreview !== 'function' || typeof api.genAsset !== 'function') return { ok: false, message: '開けません' };
+    if (isBusy()) return { ok: false, message: BUSY_AI_TEXT };
+    const id = requests.begin();
+    openingId = id;
+    abort?.abort();
+    abort = new AbortController();
+    try {
+      // 行を押す = 利用者の明示的な操作。サーバーが覚えている前回の組み立ての失敗（一時的な障害など）をやり直させてから preview を読む。
+      // 表示用の GET だけ（確定の POST は「大きさ・加工」の側）。
+      const read = await api.genAsset(assetId, abort.signal, { recheck: true });
+      if (!requests.isLatest(id)) return { ok: false, message: '' };
+      if (read?.asset?.id !== assetId) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
+      const checked = validatePreview(await api.genPreview(assetId, abort.signal));
+      if (!requests.isLatest(id)) return { ok: false, message: '' };
+      if (!checked.ok || checked.preview.id !== assetId || checked.preview.mock !== true) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
+      shown = { prompt: '', providerId: null, source: null, method: '生成したメッシュ', note: null, preview: checked.preview, job: null, opener: null };
+      showResult(shown);
+      return { ok: true };
+    } catch (error) {
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return { ok: false, message: '' };
+      return { ok: false, message: error instanceof ApiError ? error.message : '開けませんでした。' };
+    } finally { if (openingId === id) openingId = null; }
+  }
+
+  /** 一覧を閉じたとき: 進行中の開き直し（preview の取得）を捨てる。遅れて届いても結果の画面には入らない。 */
+  function cancelOpen() {
+    if (openingId === null || !requests.isLatest(openingId)) return; // 開き直しの最中だけ（生成の待ちには触れない）
+    requests.invalidate();
+    abort?.abort();
+  }
+
   /** 待つのをやめる。サーバー側の処理は止まらない（同じキーで再試行すれば、結果をそのまま返す）。 */
   function giveUp() {
     if (phase !== 'running') return;
@@ -610,6 +651,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   return {
     open,
+    openAsset,
+    cancelOpen,
     /** AI の返答待ちが変わったとき（開いている間だけ描き直す）。 */
     refresh() {
       if (root.open && phase === 'idle' && root.dataset.state !== 'result' && isBusy() !== lastBusy) show();

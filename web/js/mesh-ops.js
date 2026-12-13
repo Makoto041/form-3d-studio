@@ -158,6 +158,7 @@ export function readAssetView(raw, expectedId) {
     blocking: report.blocking.slice(),
     issues,
     unverified: report.unverified.slice(),
+    level: report.level,
     dimensions: report.metrics.dimensions.slice(),
     repair,
     version,
@@ -627,7 +628,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
   let unsureShown = null; // 保存の途中で閉じた結果（保存できたか分からない。開き直すとき保存先を必ず読み直す）
   let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
-  let restate = null; // 明示の再保存の案内: { offer, captured, assetId, verified, sending }。409 のあと、照合が通ったときだけ置く。パネルを閉じる・資産・作品・版・token が変わったら捨てる
+  let restate = null; // 明示の再保存の案内: { offer, captured, assetId, token, verified, sending, requireRecheck, notice, armedAt }。409 のあと、照合が通ったときだけ置く。パネルを閉じる・資産・作品・版・token が変わったら捨てる
   const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
   let workAbort = null;
   let delivering = false; // ファイルを渡している最中（共有シートなど）。このあとで閉じても「渡していません」とは言えない
@@ -648,6 +649,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const setBusy = (node, on) => { if (on) node.setAttribute('aria-disabled', 'true'); else node.removeAttribute('aria-disabled'); };
 
   function render() {
+    // 案内は、見える状態で形（token）が変わっていたら捨てる（元の token に戻っても、「確かめた」状態で再び出さない）
+    if (restate !== null && state !== 'loading' && confirmed && confirmed.version.token !== restate.token) restate = null;
     root.dataset.state = state;
     if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || saving !== null) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
     const view = confirmed;
@@ -659,7 +662,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-  else if (saving !== null) line.push(el('span', {}, '保存しています…'));
+    else if (saving !== null) { line.push(el('span', {}, '保存しています…')); if (restate?.sending) result.push(el('span', {}, works.RESTATE_TEXT.sending)); } // 再保存の送信中は、読み上げ（#ops-result）にも言う
     else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : '実際の状態を確かめられませんでした。'}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
@@ -745,7 +748,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const r = restate;
     const shown = shownOf();
     if (r === null || !open || !confirmed || shown !== r.captured || assetIdOf(shown) !== r.assetId) return { show: false };
-    return works.restateView({ offer: r.offer, work: shown.work, token: confirmed.version.token, confirmed: confirmed.version.state === 'confirmed', stale: shown.previewStale === true, exportable: sizingOf(confirmed).exportable === true, verified: r.verified, sending: r.sending });
+    // now: 画面が読んだ確認結果。案内の「いま」の要約（判定・寸法・未検証の事項）と違えば出さない
+    const now = { level: confirmed.level, dimensions: confirmed.dimensions, unverified: confirmed.unverified.slice(0, 16) };
+    return works.restateView({ offer: r.offer, work: shown.work, token: confirmed.version.token, now, confirmed: confirmed.version.state === 'confirmed', stale: shown.previewStale === true, exportable: sizingOf(confirmed).exportable === true, verified: r.verified, sending: r.sending, requireRecheck: r.requireRecheck, notice: r.notice });
   }
   /** 描くときの見え方。読み込み中などで見えない間は残し、見える状態で照合が外れていたら捨てる（次の 409 で取り直す） */
   function restateNow() {
@@ -769,33 +774,44 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const box = $('ops-work-box');
     const sv = view ? saveNow(view) : { hidden: true };
     box.hidden = sv.hidden;
-    if (sv.hidden) return;
+    if (sv.hidden) {
+      if (state !== 'loading') restate = null; // 保存の欄を隠すとき（大きさを外した・読めない状態）は、案内を捨てる。確かめ直しの読み込み中だけ残す
+      $('ops-restate').hidden = true;
+      return;
+    }
     const lostFocus = box.contains(document.activeElement);
     const mine = note?.scope === 'save' && state === 'ready' ? note : null;
-    $('ops-work-text').textContent = sv.text;
     const save = sv.button?.action === 'save' ? sv.button : null;
     const rv = restateNow();
+    $('ops-work-text').textContent = rv.show ? '' : sv.text; // 案内があるときは、同じ意味の文を重ねない（案内の文が言う）
+    $('ops-work-text').hidden = rv.show;
     $('ops-restate').hidden = !rv.show;
     if (rv.show) {
-      const column = (side) => el('div', {}, el('b', {}, side.title), el('ul', {}, ...side.lines.map((line) => el('li', {}, line))));
-      $('ops-restate-text').textContent = rv.text;
-      $('ops-restate-cols').replaceChildren(column(rv.saved), column(rv.current));
-      $('ops-restate-more').textContent = rv.others ?? '';
-      $('ops-restate-more').hidden = rv.others === null;
-      $('ops-restate-hint').textContent = rv.hint ?? '';
-      $('ops-restate-hint').hidden = rv.hint === null;
+      const fill = (id, value) => { $(id).textContent = value ?? ''; $(id).hidden = value === null || value === undefined || value === ''; };
+      fill('ops-restate-notice', rv.notice);
+      fill('ops-restate-text', rv.text);
+      $('ops-restate-rows').replaceChildren(...rv.rows.map((row) => el('div', { class: 'rr' }, el('b', {}, row.label), el('span', {}, el('i', {}, `${rv.titles.saved} `), row.saved), el('span', {}, el('i', {}, `${rv.titles.now} `), row.now))));
+      $('ops-restate-rows').hidden = rv.rows.length === 0;
+      fill('ops-restate-same', rv.sameText);
+      fill('ops-restate-explain', rv.explain);
+      fill('ops-restate-more', rv.others);
+      fill('ops-restate-hint', rv.hint);
+      $('ops-restate-recheck').hidden = !rv.recheck.show;
+      setBusy($('ops-restate-recheck'), busy());
       $('ops-restate-go').textContent = rv.button.label;
       setBusy($('ops-restate-go'), rv.button.disabled || busy());
       $('ops-restate-cancel').textContent = rv.cancel.label;
       setBusy($('ops-restate-cancel'), rv.cancel.disabled || busy());
     }
-    const recheck = sv.button?.action === 'recheck' || mine?.recheck === true || rv.needsRecheck === true;
+    const recheck = sv.button?.action === 'recheck' || mine?.recheck === true;
     $('ops-work-save').hidden = save === null;
     if (save) { $('ops-work-save').textContent = save.label; setBusy($('ops-work-save'), save.disabled || busy()); }
     $('ops-work-recheck').hidden = !recheck;
     setBusy($('ops-work-recheck'), busy());
     $('ops-work-actions').hidden = save === null && !recheck;
-    const lines = mine ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
+    // 案内・保存先の文が同じ意味を言っているときは、結果の複写を重ねない（読み上げは #ops-result で済む）
+    const dup = mine?.dup === true && (rv.show || sv.text === mine.text);
+    const lines = mine && !dup ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
     $('ops-work-result').replaceChildren(...lines);
     $('ops-work-result').hidden = lines.length === 0;
     if (lines.length) box.scrollIntoView({ block: 'nearest' }); // 欄の見出しから結果の文まで見せる（320 幅で見出しが画面の外へ出ない）
@@ -820,7 +836,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': `この版に戻す（v${row.seq}）` }, 'この版に戻す');
       if (button) setBusy(button, locked);
       return el('li', { class: 'ops-version', 'data-seq': String(row.seq), tabindex: '-1' },
-        el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : [])),
+        el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : []), ...(row.rewritten ? [el('span', { class: 'badge' }, '確認結果を記録し直した版')] : [])),
         el('span', { class: 'fine' }, row.meta), el('span', { class: 'fine' }, row.summary), button);
     });
     // 戻した結果の文は、押した版の行のすぐ下に置く（見るための複写。読み上げは #ops-result だけ）。行と結果が同時に見える
@@ -951,7 +967,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const assetId = assetIdOf(captured);
     if (!assetId) return;
     // 再保存の案内は、形の違いを含むときの「もう一度確かめる」だけ残す（今の形を表示し直したら有効にする）。ほかの読み直しでは捨てる
-    const keepRestate = recheck && !expectedAfter && restate !== null && restate.captured === captured && !restate.sending && restate.offer.differs.includes('shape');
+    let reverified = false; // 確かめ直しで案内のボタンが有効になった（結果の文・スクロール・フォーカスを案内へ）
+    const keepRestate = recheck && !expectedAfter && restate !== null && restate.captured === captured && !restate.sending && (restate.requireRecheck || restate.offer.differs.includes('shape'));
     if (!keepRestate) restate = null;
     const id = begin();
     const signal = abort.signal;
@@ -994,7 +1011,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           captured.preview = preview;
           captured.previewStale = false;
           onShown(captured);
-          if (restateComputed().show) restate.verified = true; else restate = null;
+          if (restateComputed().show) { restate.verified = true; restate.armedAt = Date.now() + 700; reverified = true; } else restate = null;
         }
       }
       state = 'ready';
@@ -1016,8 +1033,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         note = result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
+      if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1), kind: 'info', scope: 'save', dup: true };
       ensureWork(captured);
       render();
+      if (reverified && restate !== null && !$('ops-restate').hidden) {
+        // 本文は読み込みの間に先頭へ戻っている。案内の位置へ戻し、有効になったボタンにフォーカスを置く（押したボタンは読み込みの間に隠れている）
+        $('ops-restate').scrollIntoView({ block: 'start' });
+        $('ops-restate-go').focus({ preventScroll: true });
+      }
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
@@ -1204,7 +1227,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       }
     };
     /** 最新の版を読めない作品: 保存先を出さず（保存のボタンを出さない）、版を足せない旨だけを言う。保存できたかどうかは言わない */
-    const closeBroken = () => { captured.work = undefined; resolve = 'failed'; say(works.BROKEN_HEAD_TEXT, 'warn'); };
+    const closeBroken = () => {
+      restate = null;
+      const prev = isObject(captured.work) ? captured.work : null;
+      captured.work = { broken: true, id: send.workId, name: typeof prev?.name === 'string' ? prev.name : null }; // 作品の行（名前）は残す。保存のボタンも「もう一度確かめる」も出さない
+      resolve = null;
+      onShown(captured);
+      say(works.BROKEN_HEAD_TEXT, 'warn', { dup: true });
+    };
     try {
       const raw = await api.genSave(assetId, send, signal);
       if (!live()) return;
@@ -1280,6 +1310,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         }
       } else if (failed.kind === 'version_mismatch' || failed.kind === 'restate_stale') {
         // 保存済みの版（同じ形）と、いまの確認結果が違う（restate_stale: 案内のあとに状態が変わった）。資産（recheck なし）と保存先の作品を読み直して事実を言う。自動では送らない
+        const previous = restate?.offer ?? null; // restate_stale で何が変わったかを言うために、捨てる前の案内を覚えておく
         restate = null; // 古い案内は捨てる。新しい案内は、読み直した結果が照合を通ったときだけ置く
         const stalled = failed.kind === 'restate_stale';
         const seen = await refreshAsset();
@@ -1296,15 +1327,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             captured.work = reread.work;
             resolve = null;
             onShown(captured);
-            const noted = works.mismatchNote({ work: reread.work, token: seen.latest?.version.token ?? null });
             // 案内: 409 の error.details を厳格に読み、読み直した作品・資産と照合が通ったときだけ（通らなければ出さない）
-            const next = noted.kind === 'same' ? works.readRestateOffer(error.details) : null;
-            if (next) {
-              restate = { offer: next, captured, assetId, verified: false, sending: false };
+            const next = works.readRestateOffer(error.details);
+            const noted = works.mismatchNote({ work: reread.work, token: seen.latest?.version.token ?? null, differs: next?.differs ?? null });
+            if (next && noted.kind !== 'other') {
+              // restate_stale から作った案内は、違いの種類に関係なく、利用者が「もう一度確かめる」を押すまで押せない（読んでいない内容を保存させない）
+              restate = { offer: next, captured, assetId, token: confirmed?.version.token ?? null, verified: false, sending: false, requireRecheck: stalled, notice: stalled ? works.staleNotice(previous, next) : null, armedAt: 0 };
               if (!restateComputed().show) restate = null;
             }
-            if (stalled) say(restate !== null ? works.RESTATE_TEXT.stale : failed.text, 'warn');
-            else say(noted.kind === 'same' ? noted.text : failed.text, noted.kind === 'same' ? 'warn' : 'error');
+            const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
+            if (stalled) say(restate !== null ? restate.notice : failed.text, 'warn', { dup: restate !== null });
+            else if (noted.kind === 'other') say(failed.text, 'error');
+            else {
+              // 案内を出さない（details が無い・照合が外れた）ときは、次にできること（書き出し）を添える
+              const next1 = restate === null && confirmed && exportOffered(sizingOf(confirmed)) ? works.RESTATE_TEXT.noOffer : '';
+              say(`${noted.text}${offered}${next1}`, 'warn', { dup: restate !== null });
+            }
           } else {
             captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
             resolve = 'failed';
@@ -1649,7 +1687,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     restate = null;
     resolve = null;
     // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
-    if ((shown.work && shown.work.id === null) || unsureShown === shown) shown.work = undefined;
+    if ((shown.work && (shown.work.id === null || shown.work.broken === true)) || unsureShown === shown) shown.work = undefined;
     unsureShown = null;
     clearErrors();
     root.hidden = false;
@@ -1721,8 +1759,15 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   $('ops-export-stl').addEventListener('click', () => { if ($('ops-export-stl').getAttribute('aria-disabled') !== 'true') exportModel('stl'); });
   $('ops-export-glb').addEventListener('click', () => { if ($('ops-export-glb').getAttribute('aria-disabled') !== 'true') exportModel('glb'); });
   $('ops-work-save').addEventListener('click', () => { if ($('ops-work-save').getAttribute('aria-disabled') !== 'true') saveToWork(); });
-  $('ops-restate-go').addEventListener('click', () => { if ($('ops-restate-go').getAttribute('aria-disabled') !== 'true') saveToWork({ again: true }); });
+  $('ops-restate-go').addEventListener('click', (event) => {
+    if ($('ops-restate-go').getAttribute('aria-disabled') === 'true') return;
+    // 確かめ直しの直後は、キーボードの押しっぱなし・連打が、フォーカスの移った先のボタンを押さないようにする（キーボード由来の click だけ。タップは通す）
+    if (event.detail === 0 && restate !== null && Date.now() < restate.armedAt) return;
+    saveToWork({ again: true });
+  });
+  $('ops-restate-go').addEventListener('keydown', (event) => { if (event.repeat) event.preventDefault(); });
   $('ops-restate-cancel').addEventListener('click', () => { if ($('ops-restate-cancel').getAttribute('aria-disabled') !== 'true') { restate = null; render(); } });
+  $('ops-restate-recheck').addEventListener('click', () => { if ($('ops-restate-recheck').getAttribute('aria-disabled') !== 'true') load({ recheck: true }); });
   $('ops-work-recheck').addEventListener('click', () => {
     if ($('ops-work-recheck').getAttribute('aria-disabled') === 'true') return;
     if (resolve === 'failed' && !shownOf()?.previewStale && confirmed?.version.state === 'confirmed') resolveWork({ force: true }); // 保存先だけ読み直す

@@ -56,7 +56,7 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.deepEqual(view.operations, []);
     assert.deepEqual(view.steps, []);
     assert.equal(view.mock, true);
-    assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt', 'version']);
+    assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'level', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt', 'version']);
     assert.deepEqual(view.version, { state: 'draft', confirmed: null, token: t.initial.asset.version.token }, '生成直後（大きさ未指定）は未確定の下書き。確定版は無い');
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
     assert.equal(blockedText(sizingOf(view)), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります', '未指定は、次の操作（入口は出さない）');

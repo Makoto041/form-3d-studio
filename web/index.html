@@ -272,14 +272,20 @@
         <h3 id="ops-work-title" tabindex="-1">作品に保存 <span class="badge mock">模擬</span></h3>
         <p class="fine" id="ops-work-text"></p>
         <!-- 明示の再保存の案内（409 のあと、照合が通ったときだけ）。控えめなボタン（link の様式）。自動では送らない -->
-        <div class="ops-restate" id="ops-restate" hidden>
-          <p class="fine" id="ops-restate-text"></p>
-          <div class="ops-restate-cols" id="ops-restate-cols"></div>
+        <div class="ops-restate" id="ops-restate" role="group" aria-labelledby="ops-restate-text" hidden>
+          <p class="ops-restate-notice" id="ops-restate-notice" hidden></p>
+          <p class="ops-restate-text" id="ops-restate-text"></p>
+          <div class="ops-restate-rows" id="ops-restate-rows"></div>
+          <p class="fine" id="ops-restate-same" hidden></p>
+          <p class="fine" id="ops-restate-explain" hidden></p>
           <p class="fine" id="ops-restate-more" hidden></p>
           <p class="fine" id="ops-restate-hint" hidden></p>
           <div class="ops-actions">
-            <button class="link" id="ops-restate-go" type="button"></button>
-            <button class="link" id="ops-restate-cancel" type="button">やめる</button>
+            <button class="link" id="ops-restate-recheck" type="button" hidden>もう一度確かめる</button>
+          </div>
+          <div class="ops-actions">
+            <button class="link" id="ops-restate-go" type="button" aria-describedby="ops-restate-hint"></button>
+            <button class="link minor" id="ops-restate-cancel" type="button">やめる</button>
           </div>
         </div>
         <div class="ops-actions" id="ops-work-actions" hidden>

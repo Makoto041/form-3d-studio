@@ -778,11 +778,15 @@ dialog.sheet {
 .ops-restate { margin: 8px 0 4px; padding: 8px 0 0; border-top: 1px solid var(--line); }
 .ops-restate[hidden] { display: none; }
 .ops-restate p { margin: 0 0 6px; line-height: 1.6; overflow-wrap: anywhere; }
-.ops-restate-cols { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 4px 0 6px; font-size: 13px; line-height: 1.6; }
-.ops-restate-cols > div { flex: 1 1 140px; min-width: 0; }
-.ops-restate-cols b { display: block; font-size: 12px; font-weight: 600; color: var(--muted); }
-.ops-restate-cols ul { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
-.ops-restate-cols li { overflow-wrap: anywhere; }
+.ops-restate .ops-restate-text { font-size: 14px; color: var(--ink); }
+.ops-restate .ops-restate-notice { font-size: 13px; font-weight: 600; color: var(--ink); padding-left: 12px; border-left: 3px solid var(--ink); }
+.ops-restate-rows { margin: 4px 0 6px; font-size: 13px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.ops-restate-rows[hidden] { display: none; }
+.ops-restate-rows .rr { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); column-gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); }
+.ops-restate-rows .rr b { grid-row: 1 / span 2; font-weight: 600; }
+.ops-restate-rows .rr span { overflow-wrap: anywhere; }
+.ops-restate-rows .rr i { font-style: normal; font-size: 12px; color: var(--muted); }
+.ops-restate .ops-actions + .ops-actions { margin-top: 0; }
 #ops-restate-hint { color: var(--ink); }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }

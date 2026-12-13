@@ -103,18 +103,23 @@ export function prMeta(p) {
     mergeableState: MERGEABLE_STATES.includes(p?.mergeable_state) ? p.mergeable_state : null
   };
 }
+// Only the first block is read. No block = LEGACY (older header-only format); a block that is
+// broken, foreign, for another id, or lacks the required head = MALFORMED. Neither is read as structured.
 function jsonBlock(body, key, id) {
-  // Only the first block is read; a broken or foreign block yields nothing.
   const m = body.slice(0, 20000).match(/```json\s*\n([\s\S]*?)```/);
-  if (!m) return null;
+  if (!m) return { format: 'LEGACY', o: null };
   try {
     const o = JSON.parse(m[1]);
-    return isObj(o) && o[key] === 1 && (o.id === undefined || o.id === id) ? o : null;
-  } catch { return null; }
+    if (isObj(o) && o[key] === 1 && (o.id === undefined || o.id === id) && SHA.test(o.head)) return { format: 'STRUCTURED', o };
+  } catch { /* falls through */ }
+  return { format: 'MALFORMED', o: null };
 }
 // Pairs owner-authored requests with answers. Raw comment text is never returned.
 export function pmPairing(comments) {
-  if (!Array.isArray(comments) || comments.length >= 100) return { state: 'UNKNOWN' };
+  // Scope is always stated: one page of up to 100 comments; 100 or more may be cut off, so it is not trusted.
+  if (!Array.isArray(comments)) return { state: 'UNKNOWN', reason: 'comments_unavailable', scope: { commentsRead: null, pagesRead: 0, perPage: 100, truncated: 'UNKNOWN' } };
+  const scope = { commentsRead: comments.length, pagesRead: 1, perPage: 100, truncated: comments.length >= 100 };
+  if (scope.truncated) return { state: 'UNKNOWN', reason: 'comments_truncated', scope };
   const reqs = new Map(); const decs = new Map();
   for (const c of [...comments].filter(x => validId(x?.id)).sort((a, b) => a.id - b.id)) {
     if (c.author_association !== 'OWNER' || typeof c.body !== 'string') continue;
@@ -126,30 +131,47 @@ export function pmPairing(comments) {
     const r = h[1] === 'REQUEST' ? [h[0], h[2]] : null;
     if (d && d[2] === undefined) continue;
     if (d) {
-      const j = jsonBlock(c.body, 'pm_decision', d[1]);
+      const { format, o: j } = jsonBlock(c.body, 'pm_decision', d[1]);
       const head = SHA.test(j?.head) ? j.head : null;
       const requestComment = validId(j?.request_comment) ? j.request_comment : null;
-      const list = decs.get(d[1]) ?? []; list.push({ commentId: c.id, at, decision: DECISIONS.includes(d[2]) && (j?.decision === undefined || j.decision === d[2]) ? d[2] : 'UNKNOWN', head, requestComment });
+      const list = decs.get(d[1]) ?? []; list.push({ commentId: c.id, at, format, decision: DECISIONS.includes(d[2]) && (j?.decision === undefined || j.decision === d[2]) ? d[2] : 'UNKNOWN', head, requestComment });
       decs.set(d[1], list);
     } else if (r) {
-      const j = jsonBlock(c.body, 'pm_request', r[1]);
-      reqs.set(r[1], { id: r[1], commentId: c.id, at, head: SHA.test(j?.head) ? j.head : null,
+      const { format, o: j } = jsonBlock(c.body, 'pm_request', r[1]);
+      reqs.set(r[1], { id: r[1], commentId: c.id, at, format, head: SHA.test(j?.head) ? j.head : null,
         type: typeof j?.type === 'string' && /^[a-z_]{1,40}$/.test(j.type) ? j.type : null, pr: validId(j?.pr) ? j.pr : null });
     }
   }
   const requests = [...reqs.values()].sort((a, b) => a.commentId - b.commentId).map(q => {
+    // Only answers written after this very request count; an answer to an earlier request with the same id never does.
     const later = (decs.get(q.id) ?? []).filter(x => x.commentId > q.commentId);
     const last = later[later.length - 1];
-    // A decision that names a different request comment does not answer this one.
-    return { ...q, decision: last && (last.requestComment === null || last.requestComment === q.commentId) ? last : null };
+    // A decision that names a different request comment does not answer this one (flagged, not hidden).
+    const matched = !!last && (last.requestComment === null || last.requestComment === q.commentId);
+    return { ...q, decision: matched ? { ...last, mapping: last.requestComment === null ? 'BY_ORDER' : 'EXPLICIT' } : null, misdirectedAnswer: !!last && !matched };
   });
-  return { state: 'OBSERVED', requests };
+  return { state: 'OBSERVED', requests, scope };
 }
 // CURRENT only when the answer names exactly the PR's present head.
 export function decisionValidity(request, headSha) {
   const h = request?.decision?.head;
   if (!SHA.test(h) || !SHA.test(headSha)) return 'UNKNOWN';
   return h === headSha ? 'CURRENT' : 'STALE';
+}
+// Request head vs the PR's present head. A request for an older head must be re-issued.
+export function requestValidity(request, headSha) {
+  if (!SHA.test(request?.head) || !SHA.test(headSha)) return 'UNKNOWN';
+  return request.head === headSha ? 'CURRENT' : 'STALE';
+}
+// Request, answer and present head must all agree. NONE = unanswered; MISMATCH = the answer names the
+// present head but its request does not: never an approval of the current request.
+export function judgementValidity(request, headSha) {
+  const d = request?.decision;
+  if (!d) return 'NONE';
+  if (!SHA.test(d.head) || !SHA.test(headSha)) return 'UNKNOWN';
+  if (d.head !== headSha) return 'STALE';
+  const r = requestValidity(request, headSha);
+  return r === 'CURRENT' ? 'CURRENT' : r === 'STALE' ? 'MISMATCH' : 'UNKNOWN';
 }
 export const ciStatus = c => !c || c.state === 'unknown' ? 'UNKNOWN' : c.state !== 'completed' ? 'PENDING' : c.conclusion === 'success' ? 'PASS' : 'FAIL';
 export const codexStatus = c => !c || c.state === 'unknown' ? 'UNKNOWN' : c.state === 'completed' ? (c.unresolved === true ? 'FAIL' : c.unresolved === false ? 'PASS' : 'UNKNOWN') : ['running', 'in_progress'].includes(c.state) ? 'PENDING' : 'UNKNOWN';
@@ -203,39 +225,70 @@ export function validateOverlay(value) {
 
 const AUTHORITY = 'CACHE_ONLY — 承認や権限の正本ではない。統合の前に、最新の main・対象 head・必須条件を必ず取り直す。mergeCandidate は機械的に分かる条件がそろったという印で、統合の許可ではない。mergeCandidate が true でも、独立レビューは機械では確かめられず（gate は CLAIMED）、PM が実物で確かめる。overlay 由来の項目は実装者側の主張（claimed）であり、独立した証拠ではない';
 const CLAIMED = ['risk', 'riskBasis', 'independentReview', 'uxReview', 'dependsOn', 'next', 'blocked'];
-function decisionGate(pm, head, number) {
+function decisionGate(pm, number) {
   if (pm?.state !== 'OBSERVED' || !pm.requests.length) return 'UNKNOWN';
   const q = pm.requests[pm.requests.length - 1];
-  if (!q.decision) return 'PENDING';
+  if (!q.decision) return q.requestValidity === 'STALE' ? 'STALE' : q.requestValidity === 'UNKNOWN' ? 'UNKNOWN' : 'PENDING';
   if (q.decision.decision === 'UNKNOWN') return 'UNKNOWN';
+  // An answer for an older head (or an unmatched request) is re-check material even when it is not an approval.
+  if (q.judgement === 'STALE' || q.judgement === 'MISMATCH') return 'STALE';
   if (q.decision.decision !== 'APPROVE') return 'FAIL';
   // The approved request must be a merge request for this very PR (legacy requests carry no type: UNKNOWN).
   if (q.type === null || q.type === undefined || q.pr === null || q.pr === undefined) return 'UNKNOWN';
   if (q.type !== 'merge' || q.pr !== number) return 'FAIL';
-  const v = decisionValidity(q, head);
-  return v === 'CURRENT' ? 'PASS' : v === 'STALE' ? 'FAIL' : 'UNKNOWN';
+  return q.judgement === 'CURRENT' ? 'PASS' : 'UNKNOWN';
+}
+// What must be (re)done about PM requests. Unanswered, stale or unverifiable ones are all targets.
+function pmAttention(pm) {
+  if (pm.state !== 'OBSERVED') return null;
+  const open = pm.requests.find(q => !q.decision);
+  if (open) return open.requestValidity === 'STALE'
+    ? { kind: 'RE_REQUEST', id: open.id, commentId: open.commentId, reason: 'request_head_not_current' }
+    : { kind: 'ANSWER', id: open.id, commentId: open.commentId, reason: open.requestValidity === 'UNKNOWN' ? 'request_head_unknown' : 'unanswered' };
+  const last = pm.requests[pm.requests.length - 1];
+  if (last && (last.judgement === 'STALE' || last.judgement === 'MISMATCH')) return { kind: 'RE_REQUEST', id: last.id, commentId: last.commentId, reason: last.judgement === 'STALE' ? 'decision_head_not_current' : 'request_decision_head_mismatch' };
+  if (last && last.judgement === 'UNKNOWN') return { kind: 'RECHECK', id: last.id, commentId: last.commentId, reason: 'validity_unknown' };
+  return null;
+}
+function pmNext(a) {
+  if (!a) return null;
+  const t = a.id + '（コメント ' + a.commentId + '）';
+  return a.kind === 'ANSWER' ? { actor: 'PM', action: a.id + ' に回答（コメント ' + a.commentId + '）' }
+    : a.kind === 'RE_REQUEST' ? { actor: 'REQUESTER', action: t + 'は現在の head に対して有効でない。現在 head で再依頼し、PM が再判断する' }
+    : { actor: 'PM', action: t + 'の判断が現在 head に有効か不明。現在 head で再確認する' };
+}
+// Required conditions that are not confirmed (unknown, pending, stale or only claimed): listed, never dropped.
+function unconfirmedGates(g) {
+  const names = ['ci', 'codex', 'threads', 'conflict', 'mainCi', 'independentReview', 'decisionCurrent'];
+  return names.filter(k => k === 'independentReview' ? g[k] !== 'CLAIMED' : !['PASS', 'FAIL'].includes(g[k]));
 }
 // Pure: snapshot (collectSnapshot result) + claims -> queue. All facts come from the snapshot only.
 export function buildQueue(snapshot, { overlay = null, pairings = {}, bridge = null, meta = {}, now = () => new Date().toISOString(), extraOverlayIssues = 0 } = {}) {
   const v = validateOverlay(overlay);
   const ov = v.overlay;
+  // The hand-written overlay may be absent or broken: say so, never read it as "nothing to report".
+  const overlayState = overlay === null || overlay === undefined ? (extraOverlayIssues > 0 ? 'INVALID' : 'MISSING')
+    : !isObj(overlay) ? 'INVALID' : v.overlayIssues + extraOverlayIssues > 0 ? 'PARTIAL' : 'OBSERVED';
   const main = snapshot?.main;
   const mainCi = ciStatus(main?.ci);
   const prs = Array.isArray(snapshot?.pullRequests) ? snapshot.pullRequests.map(p => {
     const o = ov.prs?.[p.number] ?? {};
+    const hasOverlay = ov.prs?.[p.number] !== undefined;
     const m = meta[p.number] ?? {};
     const head = SHA.test(p.head) ? p.head : null;
     const pm0 = pairings[p.number] ?? { state: 'UNKNOWN' };
     const pm = pm0.state === 'OBSERVED'
-      ? { state: 'OBSERVED', requests: pm0.requests.map(q => ({ ...q, decision: q.decision ? { ...q.decision, validity: decisionValidity(q, head) } : null })) }
-      : { state: 'UNKNOWN' };
-    const open = pm.state === 'OBSERVED' ? pm.requests.filter(q => !q.decision) : [];
+      ? { state: 'OBSERVED', scope: pm0.scope ?? null, requests: pm0.requests.map(q => ({ ...q, requestValidity: requestValidity(q, head),
+          decision: q.decision ? { ...q.decision, validity: decisionValidity(q, head) } : null, judgement: judgementValidity(q, head) })) }
+      : { state: 'UNKNOWN', reason: pm0.reason ?? 'not_collected', scope: pm0.scope ?? { commentsRead: null, pagesRead: 0, perPage: 100, truncated: 'UNKNOWN' } };
+    pm.attention = pmAttention(pm);
+    const computedNext = pmNext(pm.attention);
     let ir = o.independentReview ?? { state: 'UNKNOWN' };
     if (['PASS', 'FAIL', 'PENDING'].includes(ir.state) && (head === null || ir.head !== head)) ir = { ...ir, state: 'UNKNOWN', ...(ir.head ? { staleHead: true } : { headMissing: true }) };
     const ci = ciStatus(p.ci); const codex = codexStatus(p.codex); const threads = threadStatus(p.threads); const conflict = conflictStatus(p.mergeable);
     const gates = { ci, codex, threads: threads === 0 ? 'PASS' : threads === 'UNKNOWN' ? 'UNKNOWN' : 'FAIL', conflict, mainCi,
       notDraft: p.draft === false ? 'PASS' : p.draft === true ? 'FAIL' : 'UNKNOWN', // An overlay PASS is only a claim; it can never be a machine PASS.
-      independentReview: ir.state === 'PASS' ? 'CLAIMED' : ir.state, decisionCurrent: decisionGate(pm, head, p.number) };
+      independentReview: ir.state === 'PASS' ? 'CLAIMED' : ir.state, decisionCurrent: decisionGate(pm, p.number) };
     const blockers = [];
     if (ov.ownerStop?.state !== 'NOT_OBSERVED') blockers.push('owner_stop');
     if (snapshot?.mainChangedDuringRead !== false) blockers.push('main_changed');
@@ -247,13 +300,14 @@ export function buildQueue(snapshot, { overlay = null, pairings = {}, bridge = n
       number: p.number, title: m.title ?? null, branch: m.branch ?? null, head, base: SHA.test(p.base) ? p.base : null, draft: typeof p.draft === 'boolean' ? p.draft : null,
       conflict, mergeableState: m.mergeableState ?? null, risk: o.risk ?? 'UNKNOWN', riskBasis: o.riskBasis ?? null,
       ci, ciRunId: p.ci?.runId ?? null, codex, codexCommentId: p.codex?.commentId ?? null, unresolvedThreads: threads,
-      independentReview: ir, uxReview: o.uxReview ?? { state: 'UNKNOWN' }, dependsOn: o.dependsOn ?? [], pm,
+      independentReview: ir, uxReview: o.uxReview ?? { state: 'UNKNOWN' }, dependsOn: o.dependsOn ?? 'UNKNOWN', pm,
+      overlay: hasOverlay ? 'OBSERVED' : 'MISSING',
       // A computed "PM must answer" is never replaced by the implementer's claim.
-      next: open.length ? { actor: 'PM', action: open[0].id + ' に回答（コメント ' + open[0].commentId + '）' } : o.next ?? { actor: 'UNKNOWN', action: null },
-      ...(open.length && o.next ? { claimedNext: o.next } : {}),
-      blocked: o.blocked ?? null,
-      claimed: CLAIMED.filter(k => k in o),
-      gates, candidateBlockers: blockers,
+      next: computedNext ?? o.next ?? { actor: 'UNKNOWN', action: null },
+      ...(computedNext && o.next ? { claimedNext: o.next } : {}),
+      blocked: o.blocked !== undefined ? o.blocked : 'UNKNOWN',
+      claimed: CLAIMED.filter(k => k in o), overlayMissing: CLAIMED.filter(k => o[k] === undefined),
+      gates, unconfirmed: unconfirmedGates(gates), candidateBlockers: blockers,
       // Never a permission to merge; independentReview is CLAIMED (unverifiable by machine) and PM checks it.
       mergeCandidate: blockers.length === 0 && gates.independentReview === 'CLAIMED' && Object.entries(gates).every(([k, x]) => k === 'independentReview' || x === 'PASS')
     };
@@ -264,7 +318,8 @@ export function buildQueue(snapshot, { overlay = null, pairings = {}, bridge = n
     bridge: bridge ?? { state: 'UNKNOWN', reason: 'not_collected' },
     wip: { openClaudePrs: Array.isArray(prs) ? prs.filter(p => (p.branch ?? '').startsWith('claude/')).length : 'UNKNOWN', limit: 2 },
     ownerStop: ov.ownerStop ?? { state: 'UNKNOWN', note: null }, pullRequests: prs,
-    otherRequests: ov.otherRequests ?? [], pipeline: ov.pipeline ?? [], ownerActions: ov.ownerActions ?? [],
+    overlay: { state: overlayState, issues: v.overlayIssues + extraOverlayIssues },
+    otherRequests: ov.otherRequests ?? 'UNKNOWN', pipeline: ov.pipeline ?? 'UNKNOWN', ownerActions: ov.ownerActions ?? 'UNKNOWN',
     overlayIssues: v.overlayIssues + extraOverlayIssues
   };
 }

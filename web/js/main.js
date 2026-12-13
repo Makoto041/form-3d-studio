@@ -2030,7 +2030,7 @@ function repaintGenResult() {
 
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
-  const unsure = meshOps?.saveUnsure() === true; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
+  const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
   genShown = null;
@@ -2043,7 +2043,7 @@ function leaveGenResult({ quiet = false } = {}) {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  if (!quiet) toast(unsure ? `設計に戻りました。${SAVE_TEXT_SET.closedWhileSaving}` : leaveText(shown?.work, shown?.token ?? null));
+  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? SAVE_TEXT_SET.leftUnsure : SAVE_TEXT_SET.closedWhileSaving}` : leaveText(shown?.work, shown?.token ?? null));
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }

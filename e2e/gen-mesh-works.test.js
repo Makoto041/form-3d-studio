@@ -372,7 +372,7 @@ test('10. 作品から開くと「版の履歴」が畳んで置かれ、開く�
     await expandHistory(page);
     assert.equal(await page.locator('#ops-history-list .ops-version').count(), 2);
     assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
-    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻しても、保存した版は消えず、新しい版も増えません。いまの形だけが、その版の形に変わります。', '戻す前に、何が起きるかを言う');
+    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。', '戻す前に、何が起きるかを言う');
     const v2 = await rowOf(page, 2).innerText();
     assert.match(v2, /最新/);
     assert.match(v2, /いまの形/);
@@ -416,6 +416,8 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: 履歴の試験 \d+ ・ v1 と同じ形（最新は v2）/);
     assert.equal(await page.locator('#ops-history-note').isVisible(), false, 'どれかの版と一致しているので、「どの版とも違います」は出ない');
     assert.match(await page.locator('#ops-history-result').innerText(), /v1 の形に戻しました。/, '結果の文は履歴の欄の中にも見える');
+    assert.match(await page.locator('#ops-result').innerText(), /^v1 の形に戻しました。作品に残すには「v3 として保存」を押します。$/, '保存のボタンが出ているので、作品に残す方法を言う（ボタンの文言・番号と同じ）');
+    assert.equal(await page.locator('#ops-work-save').innerText(), 'v3 として保存');
     assert.equal(await page.locator('#ops-history-result').getAttribute('aria-hidden'), 'true', '複写は読み上げない');
     assert.equal(await page.locator('#ops-result-near').isVisible(), false, '操作を足す欄の上には出さない');
     assert.equal(await page.evaluate(() => document.activeElement?.closest('#ops-history-list') !== null), true, 'フォーカスは履歴の行に残る（パネルの先頭へ飛ばない）');
@@ -434,6 +436,7 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     assert.deepEqual(log.puts.at(-1), { operations: ops2 });
     assert.equal(await tokenOf(assetId), t2);
     assert.equal(await page.locator('#ops-work').innerText(), await page.locator('#ops-work b').innerText(), '最新の版と同じ形に戻ったので、注意は消える');
+    assert.doesNotMatch(await page.locator('#ops-result').innerText(), /作品に残すには/, '保存のボタンが出ていないときは、保存の案内を足さない');
     await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-glb').tap()]);
     await page.waitForFunction(() => /-v2-mock\.glb を書き出しました/.test(document.getElementById('ops-result').innerText));
     assert.deepEqual(log.models.at(-1), `model.glb?token=${t2}`);

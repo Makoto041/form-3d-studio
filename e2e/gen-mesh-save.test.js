@@ -456,6 +456,80 @@ test('7c. 保存中に閉じてそのまま設計に戻る: 「保存してい�
   } finally { await context.close(); }
 });
 
+const toastText = (page) => page.locator('#toast, .toast').allInnerTexts().then((a) => a.join('\n'));
+const UNSURE_TOAST = /保存できたかは分かりません。作品一覧で確かめてください。/;
+
+test('R1. 保存の要求は届いたが応答が切れ、読み直しも切れた: ドック・ステージは「作品に保存」と言わず、設計に戻る通知も「保存していません」と言い切らない', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await page.route('**/save', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
+    await page.route('**/api/gen/mesh-works**', (route) => route.abort('connectionreset'));
+    await pressSave(page);
+    await waitResult(page, /保存できたかを確かめられませんでした。/);
+    assert.equal((await meshWorks(assetId)).length, 1, 'サーバーには作品ができている');
+    await page.locator('#close-ops').tap();
+    assert.equal(await page.locator('#gen-dock-status').innerText(), 'STL / GLB を書き出せます', 'ドックは「作品に保存」と言わない（試験 8 と同じ）');
+    assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。STL / GLB を書き出せます）');
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /設計に戻りました。/.test(document.body.innerText));
+    const toast = await toastText(page);
+    assert.match(toast, UNSURE_TOAST);
+    assert.doesNotMatch(toast, /作品に保存していません/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('R2. 切断を返したあと要求が遅れて届く（読み直した時点では見当たらない）: 設計に戻る通知は「保存していません」と言い切らない。保存し直せば事実が分かり、印は外れる', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems } = await openApp();
+  try {
+    await openReady(page, assetId);
+    let later;
+    await page.route('**/save', async (route) => {
+      const body = route.request().postData();
+      later = new Promise((resolve) => { setTimeout(async () => resolve(await post(`/api/gen/assets/${assetId}/save`, JSON.parse(body))), 1500); });
+      await route.abort('connectionreset');
+    });
+    await pressSave(page);
+    await waitResult(page, /いまのところ作品には見当たりません/);
+    assert.equal((await later).status, 201);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /設計に戻りました。/.test(document.body.innerText));
+    const toast = await toastText(page);
+    assert.match(toast, UNSURE_TOAST);
+    assert.doesNotMatch(toast, /作品に保存していません/);
+    // 事実が分かったら印は外れる: 開き直して読み直せば「保存済み」。戻る通知は言い切らない文にならない
+    await page.waitForTimeout(100);
+    await openReady(page, assetId);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => document.body.innerText.includes('設計に戻りました。'));
+    assert.doesNotMatch(await toastText(page), /作品に保存していません|分かりません/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('R3. 409 conflict のあと資産の読み直しが通信断: 「最新の内容を表示しました」とは言わず、確かめられなかった旨と「もう一度確かめる」を出す', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]); // 別の画面が変更した
+    await page.route(`**/api/gen/assets/${assetId}`, (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.continue()));
+    await pressSave(page);
+    await waitResult(page, /最新を確かめられませんでした。/);
+    assert.equal(saves.length, 1);
+    assert.equal(await resultText(page), '注意最新を確かめられませんでした。作品には保存していません。「もう一度確かめる」で確かめてください。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /最新の内容を表示しました/);
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true);
+    assert.equal((await meshWorks(assetId)).length, 0);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 test('8. 保存先が分からないときは保存を出さない（POST は 0 回）。「もう一度確かめる」で読み直せる。workId: null に倒さない', async () => {
   const assetId = await makeAsset();
   const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });

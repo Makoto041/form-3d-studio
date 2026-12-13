@@ -558,13 +558,18 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
    * 書き込みはしない（表示用の GET だけ）。id は UUID の形だけ通す。返すのは { ok } か { ok: false, message }。
    */
   async function openAsset(assetId) {
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(assetId)) || typeof api.genPreview !== 'function') return { ok: false, message: '開けません' };
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(String(assetId)) || typeof api.genPreview !== 'function' || typeof api.genAsset !== 'function') return { ok: false, message: '開けません' };
     if (isBusy()) return { ok: false, message: BUSY_AI_TEXT };
     const id = requests.begin();
     openingId = id;
     abort?.abort();
     abort = new AbortController();
     try {
+      // 行を押す = 利用者の明示的な操作。サーバーが覚えている前回の組み立ての失敗（一時的な障害など）をやり直させてから preview を読む。
+      // 表示用の GET だけ（確定の POST は「大きさ・加工」の側）。
+      const read = await api.genAsset(assetId, abort.signal, { recheck: true });
+      if (!requests.isLatest(id)) return { ok: false, message: '' };
+      if (read?.asset?.id !== assetId) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
       const checked = validatePreview(await api.genPreview(assetId, abort.signal));
       if (!requests.isLatest(id)) return { ok: false, message: '' };
       if (!checked.ok || checked.preview.id !== assetId || checked.preview.mock !== true) return { ok: false, message: '形のデータが想定と違うため、開けません。' };

@@ -371,6 +371,8 @@ test('10. 作品から開くと「版の履歴」が畳んで置かれ、開く�
     assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（2 件）');
     await expandHistory(page);
     assert.equal(await page.locator('#ops-history-list .ops-version').count(), 2);
+    assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
+    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻しても、保存した版は消えず、新しい版も増えません。いまの形だけが、その版の形に変わります。', '戻す前に、何が起きるかを言う');
     const v2 = await rowOf(page, 2).innerText();
     assert.match(v2, /最新/);
     assert.match(v2, /いまの形/);
@@ -598,6 +600,15 @@ const inView = (page, selector) => page.evaluate((sel) => {
   return { ok: r.height > 0 && r.top >= body.top - 1 && r.bottom <= body.bottom + 1, r: [r.top, r.bottom], body: [body.top, body.bottom] };
 }, selector);
 
+/** 要素が .ops-body の見える範囲に入るまで待つ（固定の待ちは使わない。入らなければ待ちが切れて落ちる）。 */
+const inViewSettled = (page, selector) => page.waitForFunction((sel) => {
+  const node = document.querySelector(sel);
+  if (!node) return false;
+  const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+  const r = node.getBoundingClientRect();
+  return r.height > 0 && r.top >= body.top - 1 && r.bottom <= body.bottom + 1;
+}, selector);
+
 test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行が .ops-body の見える範囲に入る（成功・失敗とも）。「操作を足す」の欄へはスクロールしない', async () => {
   const { assetId, workId } = await prepareHistory();
   const { context, page, problems } = await openApp({ width: 320, height: 568 });
@@ -608,7 +619,7 @@ test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行�
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /v1 の形に戻しました。/.test((document.getElementById('ops-history-result')?.innerText ?? '')));
     await settled(page);
-    await page.waitForTimeout(200);
+    await inViewSettled(page, '#ops-history-result'); // スクロールが落ち着くまで、条件で待つ
     const ok1 = await inView(page, '#ops-history-result');
     const ok2 = await inView(page, '#ops-history-list .ops-version[data-seq="1"]');
     assert.ok(ok1.ok, `結果の文が見える ${JSON.stringify(ok1)}`);
@@ -621,7 +632,7 @@ test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行�
     await rowOf(page, 2).locator('button').scrollIntoViewIfNeeded();
     await rowOf(page, 2).locator('button').tap();
     await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'rejected');
-    await page.waitForTimeout(200);
+    await inViewSettled(page, '#ops-history-result');
     const bad = await inView(page, '#ops-history-result');
     assert.ok(bad.ok, `失敗の文も見える ${JSON.stringify(bad)}`);
     assert.match(await page.locator('#ops-history-result').innerText(), /v2 の形に戻せませんでした（サーバーが受け付けませんでした）。/);
@@ -1334,6 +1345,172 @@ test('39. 破棄の確認が出ている間に一覧が閉じられたら、確�
     await stillEdited(page, '確認のあと');
     assert.notEqual((await formState(page)).workId, dId);
     assert.equal(await page.locator('#toast').isVisible(), false, '取り消しの文も出さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 戻す途中の失敗（サーバー 500・通信断）と、戻している間の表示
+
+const OPS_URL = (assetId) => `**/api/gen/assets/${assetId}/operations`;
+const historyShown = async (page) => {
+  assert.equal(await page.locator('#ops-history-box').isVisible(), true, '履歴は消えない');
+  assert.equal(await page.locator('#ops-history-box').evaluate((el) => el.open), true);
+  assert.notEqual(await page.locator('#mesh-ops').getAttribute('data-state'), 'unavailable');
+  assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /開けません|この形を開けませんでした/);
+};
+
+test('40. 戻す途中で PUT がサーバーの 500: 履歴は表示したまま、読み直して分かった結果を履歴の中に出す（届いていなければ「戻せませんでした」、届いていれば「戻っていました」）。「開けません」にはしない', async () => {
+  const { assetId, workId, t1, t2 } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    // 500 を返して、PUT は届かせない
+    await page.route(OPS_URL(assetId), (route) => route.fulfill(json(500, { error: { code: 'internal', message: 'SERVER-TEXT' } })));
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    const text = await page.locator('#ops-history-result').innerText();
+    assert.match(text, /サーバーで問題が起きたため、v1 の形には戻せませんでした。いまの形は v2 です。/);
+    assert.match(await page.locator('#ops-result').innerText(), /v1 の形には戻せませんでした。いまの形は v2 です。/, '読み上げも同じ文');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /SERVER-TEXT/);
+    assert.equal(await tokenOf(assetId), t2);
+    assert.equal(await rowOf(page, 1).locator('button').count(), 1, 'もう一度押せる');
+    // 実際には届いていた（応答だけが 500）
+    await page.unroute(OPS_URL(assetId));
+    await page.route(OPS_URL(assetId), async (route) => { await route.fetch(); await route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /サーバーで問題が起きましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    assert.equal(await tokenOf(assetId), t1);
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    assert.deepEqual(problems.filter((p) => !/status of 500/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('41. 戻す途中で PUT が通信断: 読み直して結果が分かれば、確かめてもらう文ではなく結果を言う。読み直せなければ「確かめてください」', async () => {
+  const { assetId, workId, t1, t2 } = await prepareHistory();
+  await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 100 }, { op: 'orient', up: '+x' }]); // v2 に戻しておく（前の試験の影響を消す）
+  assert.equal(await tokenOf(assetId), t2);
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    await page.route(OPS_URL(assetId), (route) => route.abort('connectionfailed'));
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /通信が途切れたため、v1 の形には戻せませんでした。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です。/);
+    assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください/, '分かっている結果を、利用者に確かめさせない');
+    // 届いていたが応答が切れた
+    await page.unroute(OPS_URL(assetId));
+    await page.route(OPS_URL(assetId), async (route) => { await route.fetch(); await route.abort('connectionfailed'); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /通信は途切れましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    assert.equal(await tokenOf(assetId), t1);
+    // 読み直せない: 確かめてもらう
+    await page.unroute(OPS_URL(assetId));
+    let unreadable = false;
+    await page.route(OPS_URL(assetId), (route) => { unreadable = true; return route.abort('connectionfailed'); });
+    await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), (route) => (unreadable && route.request().method() === 'GET' ? route.abort('connectionfailed') : route.continue()));
+    await rowOf(page, 2).locator('button').tap();
+    await page.waitForFunction(() => /v2 の形に戻せたかは、履歴の「いまの形」で確かめてください。/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    await historyShown(page);
+    assert.deepEqual(problems.filter((p) => !/ERR_|net::|status of/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('42. 戻している間: 押した行のボタンが「戻しています…」に変わり、読み直しの間もパネルに aria-busy が付く。終われば元に戻る', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    // 読み直し（GET）の間
+    const readGate = await hold(page, new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`));
+    await rowOf(page, 1).locator('button').tap();
+    await reach(page, readGate);
+    assert.equal(await page.locator('#mesh-ops').getAttribute('aria-busy'), 'true', '読み直しの間も busy');
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), '戻しています…');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-disabled'), 'true');
+    readGate.release();
+    await settled(page);
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    // PUT の間
+    let releasePut;
+    const putGate = new Promise((resolve) => { releasePut = resolve; });
+    await page.route(OPS_URL(assetId), async (route) => { await putGate; await route.continue(); });
+    await rowOf(page, 2).locator('button').tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'applying');
+    assert.equal(await rowOf(page, 2).locator('button').innerText(), '戻しています…');
+    assert.equal(await rowOf(page, 2).locator('button').getAttribute('aria-label'), 'v2 の形に戻しています');
+    assert.equal(await rowOf(page, 2).locator('button').evaluate((el) => el.getBoundingClientRect().height >= 44), true);
+    releasePut();
+    await page.waitForFunction(() => /v2 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), 'この版に戻す', '終われば元の文');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-label'), 'この版に戻す（v1）');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('43. 320×568 でも、戻す前の説明の 1 行と「戻しています…」で横スクロールが出ない', async () => {
+  const { workId } = await prepareHistory();
+  const { context, page, problems } = await openApp({ width: 320, height: 568 });
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
+    const m = await page.evaluate(() => ({ scroll: document.querySelector('#mesh-ops .ops-body').scrollWidth, client: document.querySelector('#mesh-ops .ops-body').clientWidth, doc: document.documentElement.scrollWidth, vw: innerWidth }));
+    assert.ok(m.scroll <= m.client && m.doc <= m.vw, JSON.stringify(m));
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('44. 戻す前の読み直しのあと、表示中の結果が替わっていたら（パネルは開いたまま・要求も最新のまま）、戻す PUT を送らない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    // 画面の本体とは別の、もう 1 つのパネル（同じ部品・本物のサーバー）を作り、読み直しの完了の直後に表示中の結果だけを入れ替える
+    const outcome = await page.evaluate(async ({ assetId }) => {
+      const { createMeshOps } = await import('/js/mesh-ops.js');
+      const { api } = await import('/js/api.js');
+      const { validatePreview } = await import('/js/gen.js');
+      const preview = validatePreview(await api.genPreview(assetId)).preview;
+      const asset = (await api.genAsset(assetId)).asset;
+      const make = () => ({ preview: { ...preview }, updatedAt: asset.updatedAt, token: asset.version.token, previewStale: false });
+      const first = make();
+      const second = make();
+      let current = first;
+      let swap = false;
+      const puts = [];
+      const row = { seq: 1, token: 'f'.repeat(64), operations: [{ op: 'scale', axis: 'z', to: 100 }], broken: false, current: false };
+      const fake = {
+        ...api,
+        genSetOperations: async (...args) => { puts.push(args[1]); return api.genSetOperations(...args); },
+      };
+      const ops = createMeshOps({
+        api: fake,
+        getShown: () => current,
+        onShown: () => { if (swap) { swap = false; current = second; } },
+        history: () => ({ title: '版の履歴（1 件）', note: null, rows: [row, { ...row, seq: 2, token: asset.version.token, current: true }] }),
+      });
+      document.getElementById('gen-ops').click();
+      for (let i = 0; i < 200 && document.getElementById('mesh-ops').dataset.state !== 'ready'; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (document.getElementById('mesh-ops').dataset.state !== 'ready') return { error: 'not ready' };
+      document.getElementById('ops-history-box').open = true;
+      swap = true; // 読み直しの結果を取り込んだ直後（onShown）に、表示中の結果が替わる
+      document.querySelector('#ops-history-list button[data-seq="1"]').click();
+      for (let i = 0; i < 200 && swap; i += 1) await new Promise((resolve) => setTimeout(resolve, 20)); // 入れ替えが起きるまで（条件で待つ）
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))); // 続きの処理（マイクロタスク）が流れ終わるまで
+      return { puts: puts.length, open: ops.isOpen(), swapped: current === second };
+    }, { assetId });
+    assert.deepEqual(outcome, { puts: 0, open: true, swapped: true });
+    assert.ok(workId);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

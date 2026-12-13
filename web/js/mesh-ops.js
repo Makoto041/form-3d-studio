@@ -343,6 +343,12 @@ export const restoreRefusedText = (seq) => `v${seq} の形に戻せませんで�
 export const restoreChangedText = '状態が変わったため、戻していません。';
 export const restoreUnreadText = 'いまの状態を確かめられなかったため、戻していません。';
 export const restoreUnsureText = (seq) => `v${seq} の形に戻せたかは、履歴の「いまの形」で確かめてください。`;
+/** 戻す途中で通信が切れた・サーバーが失敗したあと、読み直して分かった結果の文。読み直せなかったときは restoreUnsureText（確かめてもらう）。cause: 'offline' | 'server'。current: いまの形に当たる版の番号（どの版とも違えば null）。 */
+export const restoreOutcomeText = (seq, { cause, same, current }) => {
+  const lead = cause === 'offline' ? '通信が途切れたため、' : 'サーバーで問題が起きたため、';
+  if (same) return cause === 'offline' ? `通信は途切れましたが、v${seq} の形に戻っていました。` : `サーバーで問題が起きましたが、v${seq} の形に戻っていました。`;
+  return `${lead}v${seq} の形には戻せませんでした。${current === null ? 'いまの形はどの版とも違います。' : `いまの形は v${current} です。`}`;
+};
 
 /** サーバーから受け取ったファイルの形（STL: 件数と長さが合う / GLB: magic・版・長さが合う）。違えば false（渡さない）。 */
 export function checkModelFile(bytes, ext) {
@@ -612,6 +618,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let open = false;
   let opener = null;
   let exporting = null; // 書き出し中の要求の番号（二重に押せない・適用と同時にできない）
+  let reading = false; // 戻す前に状態を読んでいる間（確認を出している間は含まない）
+  let restoreSeq = null; // 戻している最中の版の番号（押した行に「戻しています…」を出す）
   let restoring = false; // 「この版に戻す」の確認を出している間・戻す前に状態を読んでいる間（二重に押せない）
   let reveal = false; // 戻した結果を履歴の欄の中で見える位置に出す（次に結果を描くとき 1 回だけ）
   let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
@@ -634,7 +642,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   function render() {
     root.dataset.state = state;
-    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
+    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || reading) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
     const view = confirmed;
     const sizing = view ? sizingOf(view) : null;
     const hadFocus = root.contains(document.activeElement);
@@ -644,7 +652,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : '実際の状態を確かめられませんでした。'}`.trim()));
+    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : `実際の状態を確かめられませんでした。${expectedAfter?.restore ? restoreUnsureText(expectedAfter.restore.seq) : ''}`}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
     if (state === 'rejected') result.push(el('span', { class: 'badge solid' }, '適用できません'), el('span', {}, note?.text ?? ''));
@@ -724,13 +732,15 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const list = $('ops-history-list');
     if (list.contains(document.activeElement)) { const own = document.activeElement.closest('li[data-seq]'); if (own) historyFocus = Number(own.dataset.seq); }
     $('ops-history-title').textContent = h.title;
+    $('ops-history-explain').hidden = !h.rows.some((row) => !row.broken && !row.current); // 戻せる版があるときだけ
     $('ops-history-note').hidden = !h.note;
     $('ops-history-note').textContent = h.note ?? '';
     const mine = note?.scope === 'restore' && result.length > 0;
     const locked = busy();
     const items = h.rows.map((row) => {
       if (row.broken) return el('li', { class: 'ops-version broken', 'data-seq': String(row.seq), tabindex: '-1' }, el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : [])), el('span', { class: 'fine' }, '読み込めない版です（この版には戻せません）'));
-      const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': `この版に戻す（v${row.seq}）` }, 'この版に戻す');
+      const working = restoreSeq === row.seq && (reading || state === 'applying' || (state === 'checking' && pending));
+      const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': working ? `v${row.seq} の形に戻しています` : `この版に戻す（v${row.seq}）` }, working ? '戻しています…' : 'この版に戻す');
       if (button) setBusy(button, locked);
       return el('li', { class: 'ops-version', 'data-seq': String(row.seq), tabindex: '-1' },
         el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : [])),
@@ -900,10 +910,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       expectedAfter = null;
       if (expected?.restore) {
         // 戻す操作の確認: 一覧だけでなく、読み直した版の識別子が戻す先の版と一致したときだけ「戻せた」と言う
+        // 読み直せたので、分かった結果を言う（確かめてもらうのは、読み直せなかったときだけ）
         const same = view.version.token === expected.restore.token;
-        note = same
-          ? { text: `通信は途切れましたが、v${expected.restore.seq} の形に戻っていました。`, kind: 'info', scope: 'restore', seq: expected.restore.seq }
-          : { text: `通信が途切れたため、${restoreUnsureText(expected.restore.seq)}`, kind: 'warn', scope: 'restore', seq: expected.restore.seq };
+        const cur = confirmed && open ? history(shownOf(), confirmed.version.token, confirmed.name)?.rows.find((row) => row.current) : null;
+        note = { text: restoreOutcomeText(expected.restore.seq, { cause: expected.cause ?? 'offline', same, current: cur ? cur.seq : null }), kind: same ? 'info' : 'warn', scope: 'restore', seq: expected.restore.seq };
       } else if (expected) {
         // 通信が切れた後の確認: 送った一覧と同じなら適用されていた
         note = applied
@@ -936,6 +946,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     state = 'applying';
     note = null;
     pending = true;
+    restoreSeq = restore ? restore.seq : null;
     sent.set(captured, JSON.stringify(next));
     render();
     let saved = false;
@@ -982,7 +993,15 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (next2.state === 'checking') {
         // 届いたかどうか分からない。次の操作の前に、GET して実際の状態を確かめる
         failure = { text: next2.text, retry: true };
-        expectedAfter = { operations: next, label, restore, reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
+        expectedAfter = { operations: next, label, restore, cause: 'offline', reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
+        state = 'checking';
+        load();
+        return 'unknown';
+      }
+      if (restore) {
+        // 戻す操作のサーバーの失敗: 形が変わったかは分からない。通信断と同じく読み直して、結果を履歴の中に出す（履歴は消さない）
+        failure = { text: 'サーバーで問題が起きました。', retry: true };
+        expectedAfter = { operations: next, label, restore, cause: 'server', reason: null, noRetry: false };
         state = 'checking';
         load();
         return 'unknown';
@@ -1129,8 +1148,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const stop = (text, kind = 'warn') => { if (state === 'rejected') state = 'ready'; if (state === 'ready') note = { text, kind, scope: 'restore', seq }; render(); };
       // 1. 手元を新しくする（確認の要否は、読み直した状態で決める）
       restoring = true;
+      reading = true;
+      restoreSeq = seq;
       render();
-      const fresh = await refreshForRestore(shown);
+      let fresh;
+      try { fresh = await refreshForRestore(shown); } finally { reading = false; }
       restoring = false;
       if (fresh === 'gone' || !open || shownOf() !== shown) return;
       if (fresh === 'failed') { stop(restoreUnreadText); return; }

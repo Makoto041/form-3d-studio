@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { historyView, opsSummary, readMeshVersions } from '../web/js/mesh-works.js';
-import { exportFileName, restoreChangedText, restoreConfirmText, restoreFailedText, restoreRefusedText, restoreUnreadText, restoreUnsureText, versionExportFileName } from '../web/js/mesh-ops.js';
+import { exportFileName, restoreChangedText, restoreConfirmText, restoreFailedText, restoreOutcomeText, restoreRefusedText, restoreUnreadText, restoreUnsureText, versionExportFileName } from '../web/js/mesh-ops.js';
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const ASSET = '22222222-2222-4222-8222-222222222222';
@@ -120,4 +120,13 @@ test('戻す操作の文言: 確認は消える旨と版の番号を言う。「
   assert.equal(restoreChangedText, '状態が変わったため、戻していません。');
   assert.equal(restoreUnsureText(2), 'v2 の形に戻せたかは、履歴の「いまの形」で確かめてください。');
   for (const text of [restoreConfirmText(1), restoreFailedText(1), restoreRefusedText(1), restoreChangedText, restoreUnreadText, restoreUnsureText(1)]) assert.doesNotMatch(text, /確定|下書き|token/i);
+});
+
+test('戻す途中の失敗のあと、読み直して分かった結果の文: 通信断・サーバーの失敗とも、戻っていた／戻せなかった（いまの形の版つき）を言い、確かめさせない', () => {
+  assert.equal(restoreOutcomeText(1, { cause: 'offline', same: true, current: 1 }), '通信は途切れましたが、v1 の形に戻っていました。');
+  assert.equal(restoreOutcomeText(1, { cause: 'offline', same: false, current: 2 }), '通信が途切れたため、v1 の形には戻せませんでした。いまの形は v2 です。');
+  assert.equal(restoreOutcomeText(1, { cause: 'server', same: true, current: 1 }), 'サーバーで問題が起きましたが、v1 の形に戻っていました。');
+  assert.equal(restoreOutcomeText(3, { cause: 'server', same: false, current: 2 }), 'サーバーで問題が起きたため、v3 の形には戻せませんでした。いまの形は v2 です。');
+  assert.equal(restoreOutcomeText(3, { cause: 'server', same: false, current: null }), 'サーバーで問題が起きたため、v3 の形には戻せませんでした。いまの形はどの版とも違います。');
+  for (const cause of ['offline', 'server']) for (const same of [true, false]) assert.doesNotMatch(restoreOutcomeText(1, { cause, same, current: 2 }), /確かめて|確定|下書き|token/i);
 });

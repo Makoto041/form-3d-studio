@@ -1849,12 +1849,14 @@ async function openWork(id) {
   const stale = () => mine !== meshOpenGen || !$('collection').open;
   if (!(await confirmDiscard())) return;
   if (stale()) return; // 確認の間に別の操作を始めた・一覧を閉じたなら、確認の答えは古い
+  let committed = false; // 作品を画面に反映し始めたか（その後の失敗は、古い操作として黙らせない）
   try {
     const { work } = await api.getWork(id, abort.signal);
     if (stale()) return; // 待つ間に編集・別の作品を開いた・一覧を閉じたなら、届いた作品で上書きしない
     const latest = work.versions[0];
     const result = validateDesign(latest.spec);
     if (!result.ok) throw new ApiError('invalid_spec', '保存データが不正なため開けません。');
+    committed = true;
     Object.assign(state, {
       spec: result.spec, work: { id: work.id, versions: work.versions, savedJson: JSON.stringify(result.spec) },
       pendingAi: null, lastSource: 'manual', undo: [], redo: [], partId: 'body',
@@ -1867,7 +1869,7 @@ async function openWork(id) {
     closeDetails();
     render();
   } catch (error) {
-    if (stale()) return;
+    if (!committed && stale()) return;
     toast(error.message || '作品を開けませんでした。', 'error');
   }
 }

@@ -1061,7 +1061,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         note = result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
-      if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };
+      if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1, restate.offer.differs.includes('shape')), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };
       ensureWork(captured);
       render();
       if (reverified && restate !== null && !$('ops-restate').hidden) {
@@ -1239,6 +1239,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     render();
     const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
     const say = (text, kind, extra = {}) => { note = { text, kind, scope: 'save', ...extra }; };
+    let reveal = null; // 描き直したあとに見せる場所: 'stale'（置き換わった案内の先頭）| 'result'（案内の下の結果の文）
     const aborted = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
     /** 資産の最新の状態を読んで取り込む（取り込めたか・見えた資産を返す。通信の失敗は null） */
     const refreshAsset = async () => {
@@ -1313,13 +1314,16 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           restate = null;
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
-          say(`${failed.text}${T.verifyFailed}`, 'warn');
+          say(`${failed.kind === 'server' ? T.serverReplied : failed.text}${T.verifyFailed}`, 'warn'); // 5xx のあと読み直せないときは「保存できませんでした」と断定しない
         } else {
           captured.work = reread.work;
           resolve = null;
           onShown(captured);
           const fact = fact0;
-          say(`${failed.text}読み直したところ、${fact.text}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : {});
+          // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
+          const lead = failed.kind === 'server' && fact.kind === 'added' ? T.serverButSaved : `${failed.text}読み直したところ、`;
+          say(`${lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : {});
+          if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
         }
       } else if (failed.kind === 'unknown' || failed.kind === 'server') {
         // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
@@ -1347,7 +1351,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
           onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
-          say(`${failed.text}${T.verifyFailed}`, 'warn');
+          say(`${failed.kind === 'server' ? T.serverReplied : failed.text}${T.verifyFailed}`, 'warn'); // 5xx のあと読み直せないときは「保存できませんでした」と断定しない
         } else {
           captured.work = after;
           resolve = null;
@@ -1389,9 +1393,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
               if (!restateComputed().show) restate = null;
             }
             const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
-            if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
-            if (differsMark !== null) onShown(captured); // ドック・ステージの文も描き直す
-            if (stalled) say(restate !== null ? works.staleNotice(previous, next) : failed.text, 'warn', restate !== null ? { dup: true, droppedSeq: next.seq } : {});
+            const unknownNow = stalled && next === null; // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）
+            if (unknownNow) differsMark = null;
+            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
+            if (differsMark !== null || unknownNow) onShown(captured); // ドック・ステージの文も描き直す
+            if (stalled) {
+              say(restate !== null ? works.staleNotice(previous, next) : failed.text, 'warn', restate !== null ? { dup: true, droppedSeq: next.seq } : {});
+              if (restate !== null) reveal = 'stale';
+            }
             else if (noted.kind === 'other') say(failed.text, 'error');
             else {
               // 案内を出さない（details が無い・照合が外れた）ときは、次にできること（書き出し）を添える
@@ -1438,6 +1447,16 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         saving = null;
         if (restate !== null) restate.sending = false;
         if (open) render();
+        if (open && live()) {
+          if (reveal === 'stale' && restate !== null && !$('ops-restate').hidden && !$('ops-restate-recheck').hidden) {
+            // 置き換わった案内の先頭（知らせ）へ戻し、押せるボタン（もう一度確かめる）にフォーカスを置く。無効のボタンには置かない
+            $('ops-restate').scrollIntoView({ block: 'start' });
+            $('ops-restate-recheck').focus({ preventScroll: true });
+            // 知らせから押せるボタンまでが本文の見える高さに入らない（320 幅）ときは、押せるボタンを見える位置に入れる（知らせは #ops-result でも読み上げる）
+            const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+            if ($('ops-restate-recheck').getBoundingClientRect().bottom > body.bottom) $('ops-restate-recheck').scrollIntoView({ block: 'end' });
+          } else if (reveal === 'result' && !$('ops-work-result').hidden) $('ops-work-result').scrollIntoView({ block: 'nearest' });
+        }
       }
     }
   }

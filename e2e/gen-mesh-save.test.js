@@ -1194,7 +1194,7 @@ test('25. restate_stale（案内のあとに確認結果が変わった）: 案�
     assert.equal(await page.locator('#ops-restate-hint').innerText(), '「もう一度確かめる」を押してから保存できます。');
     await goButton(page).dispatchEvent('click');
     await goButton(page).dispatchEvent('click');
-    await page.keyboard.press('Enter');
+    // （キーボードの Enter は、フォーカスが押せる「もう一度確かめる」にあるので、確かめ直しになる。主のボタンへの Enter 連打は試験 30 で確かめる）
     await page.waitForTimeout(400);
     assert.equal(saves.length, 2, '状態が変わった直後のもう一度の click で POST が増えない');
     assert.deepEqual(await versionsOf(workId), [1, 2]);
@@ -1202,7 +1202,7 @@ test('25. restate_stale（案内のあとに確認結果が変わった）: 案�
     await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null);
     assert.equal(saves.length, 2, '確かめ直しでは送らない');
     assert.equal(await page.locator('#ops-restate-notice').innerText(), '確認結果が変わりました（変わった項目: プリンター）。内容を確かめてから保存してください。', 'ボタンの無い指示を残さない');
-    assert.equal(await page.locator('#ops-restate-hint').innerText(), 'いまの形を表示し直しました。v3 として保存できます。', '確認の文を案内の中にも出す');
+    assert.equal(await page.locator('#ops-restate-hint').innerText(), 'いまの確認結果を読み直しました。v3 として保存できます。', 'プリンターだけの違いでは「形を表示し直した」と言わない（確認の文を案内の中にも出す）');
     await page.waitForTimeout(800);
     await goButton(page).tap();
     await waitResult(page, /v3 として保存しました（v2 は残っています）。/);
@@ -1704,7 +1704,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       await pressSave(page);
       await offerShown(page);
       const text = await page.locator('#ops-restate-text').innerText();
-      assert.match(text, /^v2 は同じ加工の版ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。$/);
+      assert.match(text, /^v2 は同じ加工の版ですが、保存したときの検査の結果・プリンターの設定・形のデータがいまと違います。v2 は残ります。$/);
       assert.match(await page.locator('#ops-restate-more').innerText(), /^ほかにも違う項目: 面の数$/);
       await page.locator('#ops-restate').scrollIntoViewIfNeeded();
       const measure = () => page.evaluate(() => {
@@ -1764,6 +1764,134 @@ test('40. 「この版に戻す」の読み直しの間・確認を出してい�
     await pressSave(page);
     await waitResult(page, /を v2 として作品に保存しました。/);
     assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---- レビュー指摘の修正（再保存の 5xx・stale の細部・スクロール）
+const SERVER_ERR = { error: { code: 'internal_error', message: 'サーバーの文 <b>x</b>' } };
+
+test('42. 再保存の 5xx（書けていた）: 「保存できませんでした」と言わず、応答はエラーでしたが作品には v3 がある旨を言う。版は増えている', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/save', async (route) => { await route.fetch(); await route.fulfill(json(500, SERVER_ERR)); });
+    await goButton(page).tap();
+    await waitResult(page, /作品には v3 があります/);
+    assert.equal(await resultText(page), '応答はエラーでしたが、読み直したところ、作品には v3 があります（v2 は残っています）。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存できませんでした|サーバーの文/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.equal(saves.length, 2);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('43. 5xx のあと読み直しにも失敗: 「保存できませんでした」と断定せず、確かめられなかった旨だけを言う（再保存・通常の保存の両方）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    // (a) 再保存
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/save', async (route) => { await route.fetch(); await route.fulfill(json(500, SERVER_ERR)); });
+    await page.route('**/api/gen/mesh-works**', (route) => route.abort('connectionreset'));
+    await goButton(page).tap();
+    await waitResult(page, /保存できたかを確かめられませんでした/);
+    assert.equal(await resultText(page), '注意サーバーがエラーを返しました。保存できたかを確かめられませんでした。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存できませんでした/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    await page.unroute('**/save');
+    await page.unroute('**/api/gen/mesh-works**');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    // (b) 通常の保存
+    const assetId = await makeAsset();
+    await openReady(page, assetId);
+    await page.route('**/save', async (route) => { await route.fetch(); await route.fulfill(json(500, SERVER_ERR)); });
+    await page.route('**/api/gen/mesh-works**', (route) => route.abort('connectionreset'));
+    await pressSave(page);
+    await waitResult(page, /保存できたかを確かめられませんでした/);
+    assert.equal(await resultText(page), '注意サーバーがエラーを返しました。保存できたかを確かめられませんでした。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存できませんでした/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('44. restate_stale が詳細なしで返った（違いが 0 種類に戻った）: 「同じ加工です（中身は違います）」と言わず、確かめたあとに状態が変わった旨だけを言う', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    const v1 = JSON.parse(rdb.prepare('SELECT snapshot_json FROM mesh_versions WHERE work_id = ? AND seq = 1').get(a.workId).snapshot_json);
+    rewrite(a.workId, 2, (snap) => { snap.printer = v1.printer; }); // 案内を見ている間に、v2 のプリンター設定が元に戻った（違いが無くなった）
+    await goButton(page).tap();
+    await waitResult(page, /確かめたあとに状態が変わりました/);
+    assert.equal(await resultText(page), '注意確かめたあとに状態が変わりました。作品には保存していません。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /同じ加工|中身が違|中身は/);
+    assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /同じ加工|中身/);
+    assert.equal(saves.length, 2);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`45. ${label}: restate_stale のあと、知らせと「もう一度確かめる」が本文の見える範囲に入り、フォーカスは押せるボタンにある`, async () => {
+    const { context, page, problems } = await openApp(viewport);
+    try {
+      const { workId } = await mismatchScene(page, withPrinter);
+      await pressSave(page);
+      await offerShown(page);
+      rewrite(workId, 2, withPrinterC);
+      await goButton(page).tap();
+      await page.waitForFunction(() => document.activeElement?.id === 'ops-restate-recheck');
+      const m = await page.evaluate(() => {
+        const r = (id) => document.getElementById(id).getBoundingClientRect();
+        const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+        return { body: [body.top, body.bottom], notice: [r('ops-restate-notice').top, r('ops-restate-notice').bottom], recheck: [r('ops-restate-recheck').top, r('ops-restate-recheck').bottom], noticeText: document.getElementById('ops-restate-notice').innerText };
+      });
+      assert.match(m.noticeText, /確認結果が変わりました/);
+      const inBody = (key) => m[key][0] >= m.body[0] - 1 && m[key][1] <= m.body[1] + 1;
+      assert.ok(inBody('recheck'), `recheck が本文の見える範囲にある ${JSON.stringify(m)}`);
+      // 知らせの上端から押せるボタンの下端までが本文の高さに入るときは、知らせも見える（320 幅では入らないので、押せるボタンを優先して見せる）
+      const fits = m.recheck[1] - m.notice[0] <= m.body[1] - m.body[0];
+      if (fits) assert.ok(inBody('notice'), `知らせが本文の見える範囲にある ${JSON.stringify(m)}`);
+      console.log(`# ${label}: 知らせと確かめ直しが同時に入る高さか: ${fits}`);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-restate-recheck');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('46. 項目名「プリンター」は折り返さず、320 幅でも横にはみ出さない', async () => {
+  const { context, page, problems } = await openApp(SMALL);
+  try {
+    await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    const m = await page.evaluate(() => {
+      const b = document.querySelector('#ops-restate-rows .rr b');
+      return { lines: (() => { const rg = document.createRange(); rg.selectNodeContents(b); return new Set([...rg.getClientRects()].map((q) => Math.round(q.top))).size; })(), scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth };
+    });
+    assert.equal(m.lines, 1, JSON.stringify(m));
+    assert.ok(m.scroll <= m.client, JSON.stringify(m));
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('47. 320×568: 再保存の要求が届かなかったときの注意文が、本文の見える範囲に入る', async () => {
+  const { context, page, problems } = await openApp(SMALL);
+  try {
+    await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/save', (route) => route.abort('connectionreset'));
+    await goButton(page).tap();
+    await waitResult(page, /いまのところ v2 のままです/);
+    await page.waitForFunction(() => { const r = document.getElementById('ops-work-result').getBoundingClientRect(); const b = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; });
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

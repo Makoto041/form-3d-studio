@@ -805,3 +805,39 @@ test('19. 保存の待ち中にパネルを閉じて別の資産を開く: あ�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+test('20. 「この版に戻す」の読み直しの間・確認を出している間は、保存を押しても POST を送らない。やめれば保存できる', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await addOrient(page, '+x'); // 保存していない加工（v1 と違う形）
+    assert.equal(await saveButton(page).innerText(), 'v2 として保存');
+    await page.locator('#ops-history-title').tap();
+    const rowButton = page.locator('#ops-history-list .ops-version button').first();
+    // 読み直し（GET）を止めて押す
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let held = false;
+    await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), async (route) => { if (!held) { held = true; await gate; } await route.continue(); });
+    await rowButton.tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').getAttribute('aria-busy') === 'true');
+    assert.equal(await saveButton(page).getAttribute('aria-disabled'), 'true', '読み直しの間は保存を押せない');
+    await saveButton(page).dispatchEvent('click'); // aria-disabled でも届いた押下は、処理の側で捨てる
+    release();
+    // 確認を出している間
+    await page.waitForSelector('#confirm[open]');
+    assert.equal(await saveButton(page).getAttribute('aria-disabled'), 'true', '確認の間も保存を押せない');
+    await saveButton(page).dispatchEvent('click');
+    assert.deepEqual(saves, [], 'どちらの間も POST を送っていない');
+    await page.locator('#confirm-cancel').tap();
+    await page.waitForFunction(() => !document.getElementById('confirm').open && document.getElementById('ops-work-save').getAttribute('aria-disabled') !== 'true');
+    assert.equal(await saveButton(page).innerText(), 'v2 として保存', 'やめれば、保存できる状態に戻る');
+    await pressSave(page);
+    await waitResult(page, /を v2 として作品に保存しました。/);
+    assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

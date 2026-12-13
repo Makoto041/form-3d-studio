@@ -100,12 +100,15 @@ test('決定 2: GenJobs はプール必須。無い・run を持たない・null
 });
 
 test('決定 2: 製品のコードに、同じプロセスで形を組み立て・検査・書き出す経路も、試験の代役への参照も無い（ソースの走査）', () => {
-  const jobs = readFileSync(path.join(ROOT, 'server/gen/jobs.js'), 'utf8');
-  const imports = jobs.split('\n').filter((line) => line.startsWith('import '));
-  // 親で重い処理をする関数（組み立て・検査器・読み取り・書き出しの符号化）を取り込んでいない
-  for (const name of ['buildAsset', 'selfIntersections', 'parseMesh', 'encodeAssetMesh', 'applyOperations', 'checkMesh', 'findTask']) {
-    assert.ok(!imports.some((line) => new RegExp(`\\b${name}\\b`).test(line)), `jobs.js が ${name} を取り込んでいる`);
+  for (const file of ['jobs.js', 'mesh-works.js']) {
+    const source = readFileSync(path.join(ROOT, 'server/gen', file), 'utf8');
+    const imports = source.split('\n').filter((line) => line.startsWith('import '));
+    // 親で重い処理をする関数（組み立て・検査器・読み取り・書き出しの符号化）を取り込んでいない
+    for (const name of ['buildAsset', 'selfIntersections', 'parseMesh', 'encodeAssetMesh', 'applyOperations', 'checkMesh', 'findTask']) {
+      assert.ok(!imports.some((line) => new RegExp(`\\b${name}\\b`).test(line)), `${file} が ${name} を取り込んでいる`);
+    }
   }
+  const jobs = readFileSync(path.join(ROOT, 'server/gen/jobs.js'), 'utf8');
   assert.ok(!/this\.tasks\s*\?|!this\.tasks|tasks\s*=\s*null/.test(jobs), 'プールの有無で分かれる経路が無い');
   // 試験の代役（inlineTasks）・test/ への参照は、製品のコード（server・shared・web・scripts）に無い
   const files = [];
@@ -473,12 +476,12 @@ test('決定 5: DB の移行: 確定版の列が無かった DB（user_version 3
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE mesh_assets DROP COLUMN confirmed_json; PRAGMA user_version = 3;');
+    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; ALTER TABLE mesh_assets DROP COLUMN confirmed_json; PRAGMA user_version = 3;');
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('s', 'stl', x'00', 't')").run();
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     db.close();
     const reopened = openDb(file);
-    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
     assert.equal(reopened.prepare("SELECT confirmed_json FROM mesh_assets WHERE id = 'a'").get().confirmed_json, null);
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -80,7 +80,28 @@ const MIGRATIONS = [
   'ALTER TABLE mesh_assets ADD COLUMN confirmed_json TEXT;',
   // 資産の一覧（更新の新しい順）用の索引。読むだけの GET /api/gen/assets が使う。
   'CREATE INDEX IF NOT EXISTS mesh_assets_updated ON mesh_assets(updated_at, id);',
+  // 作品の種類（content）と、生成メッシュの確定版（mesh_versions。追記のみ）。CHECK は付けない（後から変えるには works の作り直しが要るため）。
+  // 読み手は content = 'design' に一致する行だけを設計の作品として扱う（知らない値は隠れるだけ）。
+  // asset_id に外部キーは付けない（来歴。資産を消しても版は残る）。原本は sha256 で参照し、写さない。
+  // 注意: 版 6 の DB でメッシュ作品を保存した後に、版 5 以前のコードへ戻すと GET /api/works が壊れる（docs/architecture.md）。
+  `ALTER TABLE works ADD COLUMN content TEXT NOT NULL DEFAULT 'design';
+   CREATE TABLE mesh_versions (
+     id TEXT PRIMARY KEY,
+     work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+     seq INTEGER NOT NULL CHECK (seq >= 1),
+     asset_id TEXT NOT NULL,
+     original_sha256 TEXT NOT NULL REFERENCES mesh_originals(sha256),
+     token TEXT NOT NULL CHECK (length(token) = 64),
+     shape TEXT NOT NULL CHECK (length(shape) = 64),
+     snapshot_json TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     UNIQUE (work_id, seq)
+   );
+   CREATE INDEX mesh_versions_asset ON mesh_versions(asset_id, token);`,
 ];
+
+/** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */
+export const SCHEMA_VERSION = MIGRATIONS.length;
 
 export const MAX_VERSIONS_RETURNED = 100;
 
@@ -88,8 +109,13 @@ export function openDb(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA foreign_keys = ON');
-  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+  // 版の確認は、DB ファイルに残る変更（journal_mode）より前に行う。新しい版の DB は 1 バイトも変えずに拒否する。
   const current = db.prepare('PRAGMA user_version').get().user_version;
+  if (current > MIGRATIONS.length) {
+    db.close();
+    throw new Error(`DB の版（${current}）がこのコードの版（${MIGRATIONS.length}）より新しいため、開きません。新しいコードで開くか、バックアップから戻してください。`);
+  }
+  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
   for (let i = current; i < MIGRATIONS.length; i++) {
     db.exec('BEGIN');
     try {
@@ -138,7 +164,7 @@ export class WorkStore {
       `SELECT w.id, w.name, w.created_at, w.updated_at,
               (SELECT COUNT(*) FROM versions v WHERE v.work_id = w.id) AS version_count,
               (SELECT spec_json FROM versions v WHERE v.work_id = w.id ORDER BY seq DESC LIMIT 1) AS spec_json
-       FROM works w ORDER BY w.updated_at DESC, w.rowid DESC`,
+       FROM works w WHERE w.content = 'design' ORDER BY w.updated_at DESC, w.rowid DESC`,
     ).all().map((r) => {
       const spec = JSON.parse(r.spec_json);
       return { id: r.id, name: r.name, type: spec.type ?? null, kind: safeKind(spec), color: spec.color, material: spec.material, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.version_count };
@@ -146,7 +172,7 @@ export class WorkStore {
   }
 
   get(id) {
-    const work = this.db.prepare('SELECT * FROM works WHERE id = ?').get(id);
+    const work = this.db.prepare("SELECT * FROM works WHERE id = ? AND content = 'design'").get(id);
     if (!work) return null;
     const versions = this.db.prepare('SELECT * FROM versions WHERE work_id = ? ORDER BY seq DESC LIMIT ?').all(id, MAX_VERSIONS_RETURNED).map(versionRow);
     return { id: work.id, name: work.name, createdAt: work.created_at, updatedAt: work.updated_at, versions };
@@ -163,7 +189,7 @@ export class WorkStore {
     const id = randomUUID();
     const at = this.now().toISOString();
     this.#transaction(() => {
-      this.db.prepare('INSERT INTO works (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(id, spec.name, at, at);
+      this.db.prepare("INSERT INTO works (id, name, created_at, updated_at, content) VALUES (?, ?, ?, ?, 'design')").run(id, spec.name, at, at);
       this.#insertVersion(id, 1, { spec, source, prompt, reply }, at);
     });
     return this.get(id);
@@ -172,7 +198,7 @@ export class WorkStore {
   addVersion(id, { spec, source, prompt = null, reply = null }) {
     const at = this.now().toISOString();
     const done = this.#transaction(() => {
-      const work = this.db.prepare('SELECT id FROM works WHERE id = ?').get(id);
+      const work = this.db.prepare("SELECT id FROM works WHERE id = ? AND content = 'design'").get(id);
       if (!work) return false;
       const seq = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM versions WHERE work_id = ?').get(id).next;
       this.#insertVersion(id, seq, { spec, source, prompt, reply }, at);
@@ -188,11 +214,11 @@ export class WorkStore {
   }
 
   rename(id, name) {
-    const result = this.db.prepare('UPDATE works SET name = ?, updated_at = ? WHERE id = ?').run(name, this.now().toISOString(), id);
+    const result = this.db.prepare("UPDATE works SET name = ?, updated_at = ? WHERE id = ? AND content = 'design'").run(name, this.now().toISOString(), id);
     return result.changes ? this.get(id) : null;
   }
 
   delete(id) {
-    return this.db.prepare('DELETE FROM works WHERE id = ?').run(id).changes > 0;
+    return this.db.prepare("DELETE FROM works WHERE id = ? AND content = 'design'").run(id).changes > 0;
   }
 }

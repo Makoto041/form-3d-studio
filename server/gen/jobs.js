@@ -17,6 +17,7 @@ import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
 import { runTask } from './tasks.js';
+import { assetToken } from './token.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -675,14 +676,7 @@ class BuildRefused extends Error {
   }
 }
 
-/**
- * 版の識別子（応答の version.token。POST confirm の本文に、そのまま入れて返す）。資産の内容（元のメッシュの sha256 と操作の一覧）の
- * SHA-256（hex 64 文字）。時刻には依存しない。同じ内容に戻れば（A → B → A）同じ識別子になる（利用者が確かめた内容と同じ版）。
- * 名前・色など操作の一覧以外は含めない（形を決めるものではなく、確定版の対象でもない）。
- */
-export function assetToken(asset) {
-  return createHash('sha256').update(`form-asset-token-v1\n${asset.original.sha256}\n${JSON.stringify(asset.operations)}`).digest('hex');
-}
+export { assetToken };
 
 /** 保存されている確定版（confirmed_json）を読む。形が違えば null（確定版が無いものとして扱う。fail closed）。 */
 export function readConfirmed(json) {

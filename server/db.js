@@ -134,18 +134,22 @@ const MIGRATIONS = [
    CREATE INDEX gen_quotes_expires ON gen_quotes(expires_at);`,
 ];
 
+/** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
 export const MAX_VERSIONS_RETURNED = 100;
 
 export function openDb(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA foreign_keys = ON');
-  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+  // 版の確認は、DB ファイルに残る変更（journal_mode）より前に行う。新しい版の DB は 1 バイトも変えずに拒否する。
   const current = db.prepare('PRAGMA user_version').get().user_version;
   if (current > MIGRATIONS.length) {
     db.close();
     throw new Error(`DB の版（${current}）がこのコードの版（${MIGRATIONS.length}）より新しいため、開きません。新しいコードで開くか、バックアップから戻してください。`);
   }
+  if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
   for (let i = current; i < MIGRATIONS.length; i++) {
     db.exec('BEGIN');
     try {

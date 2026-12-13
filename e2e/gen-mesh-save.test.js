@@ -100,6 +100,26 @@ async function waitSaved(assetId) {
   assert.fail('保存が届かなかった');
 }
 
+/**
+ * 保存の要求はサーバーへ届けたうえで、応答だけをブラウザの手前で止める（release で解放）。
+ * 要求そのものを止めると（route.continue を待たせると）、パネルを閉じたときの画面側の中断（AbortController）が先に済み、
+ * 要求がサーバーへ出ないことがある（CPU を使い切る負荷をかけた実測で、15 回中 9 回）。それは「要求が届かなかった場合」で、この試験の対象は「届いたが応答を受け取る前に閉じた場合」。
+ * reached: 要求がサーバーに届いて保存が済んだ（この時点で閉じれば、応答を待つ間に閉じたことになる）。
+ */
+async function holdSaveResponse(page) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let arrived;
+  const reached = new Promise((resolve) => { arrived = resolve; });
+  await page.route('**/save', async (route) => {
+    const res = await route.fetch();
+    arrived();
+    await gate;
+    await route.fulfill({ response: res }).catch(() => {}); // 画面が中断したあとは、応答を渡せない（それでよい）
+  });
+  return { reached, release };
+}
+
 let designed = false;
 const ensureDesign = async () => { if (!designed) { designed = true; const r = await post('/api/works', { spec: defaultSpec(), source: 'manual', prompt: null, reply: null }); assert.ok(r.data.work?.id); } };
 
@@ -359,11 +379,10 @@ test('7. 保存中にパネルを閉じると、保存できたかは開き直�
   const { context, page, problems, saves } = await openApp();
   try {
     await openReady(page, assetId);
-    let release;
-    const gate = new Promise((resolve) => { release = resolve; });
-    await page.route('**/save', async (route) => { await gate; await route.continue(); });
+    const { reached, release } = await holdSaveResponse(page);
     await saveButton(page).tap();
     await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
+    await reached; // 要求はサーバーに届いている（応答は止めてある）
     await page.locator('#close-ops').tap();
     await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/.test(document.body.innerText));
     release();
@@ -388,11 +407,10 @@ test('7b. 既存の作品へ次の版を保存中に閉じる → サーバー�
   try {
     await openReady(page, assetId);
     assert.match(await text(page), /に v2 として残します（いまは v1）。/);
-    let release;
-    const gate = new Promise((resolve) => { release = resolve; });
-    await page.route('**/save', async (route) => { await gate; await route.continue(); });
+    const { reached, release } = await holdSaveResponse(page);
     await saveButton(page).tap();
     await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
+    await reached; // 要求はサーバーに届いている（応答は止めてある）
     await page.locator('#close-ops').tap();
     await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/.test(document.body.innerText));
     release();

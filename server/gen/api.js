@@ -9,6 +9,7 @@
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
 //   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
 //   POST /api/gen/assets/:id/confirm     確定版にする（本文 { token }。token は GET の応答の version.token。確かめた版と違えば 409）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
+//   POST /api/gen/assets/:id/save        確定版を作品の版として保存する（本文 { token, workId: null|uuid, baseSeq? }。新規 201・同じ内容の再送 200。確定版でなければ 422 not_confirmed、関門で拒否なら 422 not_exportable、token・baseSeq が古ければ 409）。画面はまだ無い
 //   PUT  /api/gen/assets/:id/operations  大きさ・向きの操作を置き換える（生成はやり直さない）。関門を通れば確定版、通らなければ未確定の下書きとして保存する
 //   GET  /api/gen/assets/:id/preview     表示専用のメッシュ（{v,f}）。いまの状態を読むだけ（失敗した組み立て・検査はやり直さない）。displayOnly: true。書き出せるか（exportable）・大きさ（sized / unit）は別の値で返す。DB には書かない（メモリ上の組み立て結果のキャッシュは更新する）。面 15 万・頂点 45 万を超えると 422 preview_too_large。応答は圧縮・条件付き取得なし。画面側は、渡す前に v / f の形を確かめ、unit が null のときは mm の目盛りを見せず、寸法を座標から計算しない
 //   GET  /api/gen/assets/:id/model.stl|glb[?token=<version.token>]  書き出し（検査で止めるべきものは 422）。token（任意・画面は必ず付ける）がファイルの元にした版と違えば 409。応答ヘッダー X-Form-Asset-Token に実際に使った版。DB は書かない（確定版も書かない）
@@ -112,6 +113,17 @@ export function createGenApi({ jobs }) {
       onlyKeys(body, ['token']);
       if (typeof body.token !== 'string' || !/^[0-9a-f]{64}$/.test(body.token)) throw new AppError(400, 'invalid_request', 'token は GET の応答の version.token です。');
       return { status: 200, json: { asset: await jobs.confirm(m[1], body.token) } };
+    }
+    if ((m = new RegExp(`^/api/gen/assets/${ID}/save$`).exec(pathname)) && method === 'POST') {
+      // 本文は { token, workId, baseSeq? }。workId のキーは必須（null = 新しい作品）。uuid のときは baseSeq が必須、null のときは省くか null。
+      const body = await readJson(MAX_BODY);
+      onlyKeys(body, ['token', 'workId', 'baseSeq']);
+      const bad = (message) => new AppError(400, 'invalid_request', message);
+      if (typeof body.token !== 'string' || !/^[0-9a-f]{64}$/.test(body.token)) throw bad('token は GET の応答の version.token です。');
+      if (!Object.hasOwn(body, 'workId') || (body.workId !== null && (typeof body.workId !== 'string' || !/^[0-9a-f-]{36}$/.test(body.workId)))) throw bad('workId は null（新しい作品）か作品の id です。');
+      if (body.workId === null ? body.baseSeq !== undefined && body.baseSeq !== null : !Number.isSafeInteger(body.baseSeq) || body.baseSeq < 1) throw bad('baseSeq は、既存の作品に足すときだけ、見た最新の版の番号（1 以上の整数）で指定します。');
+      const saved = await jobs.save(m[1], { token: body.token, workId: body.workId, baseSeq: body.baseSeq ?? undefined });
+      return { status: saved.created ? 201 : 200, json: saved };
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。

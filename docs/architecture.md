@@ -494,9 +494,10 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
     書き出し（`/model.stl|glb`）は、いまの形を関門に通し、通らなければ 422（確定版を代わりに書き出すことはしない）。画面（`web/js/mesh-ops.js`）は、下書きとして保存した
     ときに結果の文へ、書き出せないこと（理由、または「問題・注意」への案内）と「前に書き出せた形の記録は残っています。」を添える（`savedNote`。「保存」「下書き」「確定」の語は画面に出さない。#41 の追従での表示の是正）。確定版へ戻す操作・確定版の書き出しの入口は無い。
     資産を設計の作品（works）として保存する経路（Issue #21 の 21-C）はまだ無い。足すときは、確定版だけを対象にし、書き出しと同じ判定（`exportRefusal`）で止めること。
-  - **作品・版のデータ層（C-1a。DB の移行 6。保存 API と画面はまだ無い）**: `works.content`（`'design'` / `'mesh'`。CHECK なし）と、追記だけの `mesh_versions`（`snapshot_json` に検証済みの資産の文書・検査結果の要約〔issue は id だけ、`pairs` なし〕・プリンターを持つ。原本は `original_sha256` で参照し、写さない。`asset_id` に外部キーは無い）。
+  - **作品・版のデータ層（C-1a。DB の移行 6。画面は未実装）**: `works.content`（`'design'` / `'mesh'`。CHECK なし）と、追記だけの `mesh_versions`（`snapshot_json` に検証済みの資産の文書・検査結果の要約〔issue は id だけ、`pairs` なし〕・プリンターを持つ。原本は `original_sha256` で参照し、写さない。`asset_id` に外部キーは無い）。
     `WorkStore` は `content = 'design'` の行だけを扱う（メッシュ作品は一覧に出ず、個別の操作は 404。設計の作品の応答の形は変わらない）。`server/gen/mesh-works.js` の `appendMeshVersion` は同期のトランザクションで、資産の行（`doc_json`・`updated_at`・`confirmed_json`）の比較、同じ token の再送（冪等）、`baseSeq`、別の資産の作品（`asset_mismatch`）を判定する。
     確定版かどうか・書き出しの関門を通すのは呼び出し側（C-1b の `GenJobs.save`）の仕事で、データ層は行わない。`openDb` は、DB の版がコードより新しいと起動しない。
+    **保存 API（C-1b。画面はまだ無い）**: `POST /api/gen/assets/:id/save`、本文 `{token, workId: null|uuid, baseSeq?}`。`GenJobs.save` の順序: token の照合（409。組み立ての前）→ 確定版であること（422 `not_confirmed`。組み立ての前）→ 保存先の事前確認（404 / 409 `asset_mismatch`）→ 組み立て → 書き出しと同じ関門（422 `not_exportable` / `not_confirmed`）→ 写し → `appendMeshVersion`（待っている間に資産が変わっていれば 409）。同じ token の再送は 200 で既存の版を返し（新しい版を重ねない）、関門は再送でも通す。再送は既存の版を読み直し、いまの確認結果から作った写し（保存時刻を除く）と照合する（読めなければ 500 `version_broken`、食い違えば 409 `version_mismatch`。何も書かない）。壊れた最新の版には追記しない（500 `version_broken`）。新規は 201。課金・生成・外部通信には触れない。
     **古いコードへ戻すときの注意**: メッシュ作品を保存した後に版 5 以前のコードへ戻すと、`GET /api/works` が失敗し、メッシュ作品に設計の版を足せてしまう。戻すときは、保存前のバックアップから DB を復元すること（旧コードには DB の版の拒否処理が無く、そのままでは防げない。手順と未検証の範囲は docs/deploy.md の 6 章）。古いコードはメッシュ作品を消せてしまい（`DELETE FROM works` が種類を見ない）、その版（`mesh_versions`）も一緒に消える。
   - 上限（40 万面・計算量 6,400 万）と既定値は変えていない。タスクの制限時間・ヒープ・同時数・待ち行列の既定も変えていない。
   - issue は `id` / `level` / `text` の 3 項目だけ（画面がこの 3 項目で受ける）。詳しい結果は `report.selfIntersection`

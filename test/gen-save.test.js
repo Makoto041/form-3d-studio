@@ -388,7 +388,7 @@ test('17 同じ形を確かめ直してからの再送（確定の時刻だけ�
   } finally { await app.close(); }
 });
 
-test('18 確定の後に元のメッシュが壊れた（組み立てのキャッシュは残っている）: 500 asset_broken。新規・追記・再送のどれも行を変えない', async () => {
+test('18 確定の後に元のメッシュが壊れた（組み立てのキャッシュは残っている）: 500 asset_broken。追記・再送のどれも行を変えない（新規は 1 資産 = 1 作品で 409 work_exists）', async () => {
   const { app } = await ctl();
   try {
     const id = await made(app, 18);
@@ -402,7 +402,8 @@ test('18 確定の後に元のメッシュが壊れた（組み立てのキャ�
     const sha = app.db.prepare('SELECT sha256 FROM mesh_originals').get().sha256;
     app.db.prepare('UPDATE mesh_originals SET data = ? WHERE sha256 = ?').run(new Uint8Array([1, 2, 3]), sha);
     const before = dump(app);
-    err(await save(app, id, { token: token2, workId: null }), 500, 'asset_broken');
+    // 1 資産 = 1 作品（C-2a）: すでに作品がある資産への新規（workId: null）は、原本の確認より前に 409 work_exists で断られる
+    err(await save(app, id, { token: token2, workId: null }), 409, 'work_exists');
     err(await save(app, id, { token: token2, workId: a.data.work.id, baseSeq: 1 }), 500, 'asset_broken');
     assert.equal(dump(app), before);
   } finally { await app.close(); }

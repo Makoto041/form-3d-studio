@@ -854,6 +854,8 @@ dialog.view {
 .sample .work-title { font-size: 22px; }
 .view > #samples-label { margin-top: 44px; }
 .work-list.samples { margin-top: 12px; }
+/* 設計の見出しが出ているときだけ、見出しと一覧の間を Mesh・Samples の節（12px）に揃える（見出しが無いときの一覧の上の余白 24px は変えない） */
+#design-works-label:not([hidden]) + #work-list { margin-top: 12px; }
 /* 生成したメッシュ: 入口は作品一覧の末尾に 1 行。一覧の行は作品と同じ罫線・明朝の名前（縮小表示は付けない） */
 .assets-entry { margin-top: 28px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .assets-entry[hidden] { display: none; }

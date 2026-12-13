@@ -886,3 +886,21 @@ test('26. 「この版に戻す」の読み直し（GET）の待ち中に、別�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+test('27. 設計の見出し（Design · N）が出ているとき、見出しの下端と一覧の上端の間は Mesh の節と同じ（12px）', async () => {
+  const { workId } = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${workId}"]`);
+    await page.locator('#design-works-label:not([hidden])').waitFor();
+    const gaps = await page.evaluate(() => {
+      const gap = (label, list) => document.querySelector(list).getBoundingClientRect().top - document.querySelector(label).getBoundingClientRect().bottom;
+      return { design: gap('#design-works-label', '#work-list'), mesh: gap('#mesh-works-label', '#mesh-work-list'), samples: gap('#samples-label', '#sample-list') };
+    });
+    assert.equal(gaps.mesh, 12, `Mesh の節は 12px: ${JSON.stringify(gaps)}`);
+    assert.equal(gaps.design, gaps.mesh, `Design の節も Mesh と同じ: ${JSON.stringify(gaps)}`);
+    assert.equal(gaps.samples, gaps.mesh, `Samples とも同じ: ${JSON.stringify(gaps)}`);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

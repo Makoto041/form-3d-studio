@@ -53,3 +53,5 @@ PM が 1〜2 回の取得で判断対象を特定できるよう、収集結果�
 - overlay は実装者側が書く主張（`claimed`）で、独立した証拠ではない。許可したキーだけを通し、未知のキー・型違い・長すぎる値（300 文字、配列は 30 件まで）は捨てて `overlayIssues` に数える。CI・Codex・スレッド・競合・head は overlay で上書きできない。`independentReview.head` が PR の現在の head と違えば `UNKNOWN` + `staleHead: true` に落とす。
 - PM・Claude・本人は同じアカウントで投稿するため、コメントの投稿者だけでは PM の承認を認証できない。JSON ブロックは対応づけの目印で、承認の証明ではない。
 - スレッドは従来どおり GraphQL。使えない環境では `UNKNOWN` になる（正しい動作）。
+
+段階 2〜4（関門チェック、ブランチ保護と auto-merge、事前承認の範囲内の L/M）の安全設計と受入条件は [pm-automation-design.md](pm-automation-design.md)（提案。未承認・未実装）。

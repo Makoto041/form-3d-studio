@@ -96,6 +96,25 @@ export function readMeshVersion(row) {
   };
 }
 
+const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : isObject(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v);
+
+/**
+ * 既存の版が、いま確かめた状態から作った版（written）と同じ中身か（キーの順序は無視）。
+ * 版の識別（id・seq）と保存時刻（savedAt。再送のたびに変わる）は比べない。それ以外（shape・token・original の sha256・asset・
+ * check・printer・confirmedAt）は比べる。
+ */
+function sameVersion(existing, written) {
+  const pick = ({ id, seq, savedAt, ...rest }) => JSON.stringify(sortKeys(rest));
+  return pick(existing) === pick(written);
+}
+
+/** 既存の版（再送の相手）を読む。読めなければ 500 version_broken、中身が違えば 409 version_mismatch。 */
+function checkedExisting(row, written) {
+  const existing = readMeshVersion(row);
+  if (!existing) throw new AppError(500, 'version_broken', '保存された版を読めません。');
+  if (!sameVersion(existing, written)) throw new AppError(409, 'version_mismatch', '保存済みの版と、いまの形の確認結果が一致しません。');
+}
+
 /** 読めない行は 500 version_broken（固定の文。中身は出さない）。 */
 export function meshVersionView(row) {
   const version = readMeshVersion(row);
@@ -133,9 +152,10 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
     };
     let result;
     if (workId === null) {
-      const same = db.prepare(`SELECT v.id, v.work_id FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh'
+      const same = db.prepare(`SELECT v.* FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh'
         WHERE v.asset_id = ? AND v.token = ? AND v.seq = (SELECT MAX(seq) FROM mesh_versions WHERE work_id = v.work_id) ORDER BY w.rowid LIMIT 1`).get(assetId, token);
       if (same) {
+        checkedExisting(same, written);
         result = { created: false, workId: same.work_id, versionId: same.id };
       } else {
         const id = randomUUID();
@@ -144,12 +164,15 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
       }
     } else {
       if (!db.prepare("SELECT 1 FROM works WHERE id = ? AND content = 'mesh'").get(workId)) throw new AppError(404, 'not_found', '作品が見つかりません。');
-      const head = db.prepare('SELECT id, seq, asset_id, token FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
+      const head = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
       if (!head) throw new AppError(500, 'version_broken', '保存された版を読めません。');
       if (head.asset_id !== assetId) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
       if (head.token === token) {
+        checkedExisting(head, written);
         result = { created: false, workId, versionId: head.id };
       } else {
+        // 壊れた最新の版の上には積まない（読めない版を土台にした履歴は、どれが正しいか分からなくなる）
+        if (!readMeshVersion(head)) throw new AppError(500, 'version_broken', '保存された版を読めません。');
         if (head.seq !== baseSeq) throw new AppError(409, 'conflict', '作品が別の画面で更新されています。開き直してください。');
         result = { created: true, workId, versionId: insert(workId, head.seq + 1) };
         db.prepare('UPDATE works SET updated_at = ? WHERE id = ?').run(at, workId);

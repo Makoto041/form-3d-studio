@@ -1670,6 +1670,7 @@ const workKind = (work) => work.kind ?? SHAPES[work.type]?.label ?? work.type;
 let actionWork = null; // 「この作品の操作」シートが指している作品
 
 function openWorkActions(work, number) {
+  dropMeshOpen(); // 作品の行から開く途中の操作は、別の操作（削除など）を始めたら捨てる
   actionWork = work;
   $('work-actions-meta').textContent = `No. ${number} ・ ${workKind(work)} ・ ${work.versionCount} 版`;
   $('work-actions-title').textContent = work.name;
@@ -1691,6 +1692,7 @@ function renderSamples() {
 }
 
 async function openSample(sample) {
+  dropMeshOpen(); // 作品の行から開く途中の操作を、先に捨てる（確認でやめても、取り消したままにする）
   if (!(await confirmDiscard())) return;
   const spec = structuredClone(sample.model);
   Object.assign(state, {
@@ -1726,7 +1728,7 @@ async function openCollection() {
     $('new-work').hidden = !works.length; // 空のときは、下の「作品をつくる」1 つだけを見せる
     // まだ保存していない編集中の形は、一覧の前に 1 行で示す（一覧に無い理由が分かるように）。
     const draft = !state.work.id && hasUnsavedWork()
-      ? h('button', { type: 'button', class: 'draft-row', onclick: () => dialog.close() },
+      ? h('button', { type: 'button', class: 'draft-row', onclick: () => { dropMeshOpen(); dialog.close(); } },
         h('span', { class: 'label' }, '編集中 ・ 未保存の下書き'),
         h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`))
       : '';
@@ -1734,7 +1736,7 @@ async function openCollection() {
       $('work-list').replaceChildren(draft, h('div', { class: 'empty-state' },
         (mesh.emptyText = h('p', {}, '保存した作品はまだありません。')),
         h('p', { class: 'fine' }, '形をつくって「保存・書き出し」から保存すると、ここに並びます。'),
-        h('button', { type: 'button', class: 'primary', id: 'empty-create', onclick: () => { dialog.close(); $('prompt').focus(); } }, '作品をつくる')));
+        h('button', { type: 'button', class: 'primary', id: 'empty-create', onclick: () => { dropMeshOpen(); dialog.close(); $('prompt').focus(); } }, '作品をつくる')));
     } else {
       $('work-list').replaceChildren(draft, ...works.map((work) => {
         const number = String(order.indexOf(work.id) + 1).padStart(3, '0');
@@ -1774,6 +1776,7 @@ async function loadMeshWorks({ focus = false } = {}) {
   const list = $('mesh-work-list');
   const status = $('mesh-works-status');
   const mine = ++meshLoad;
+  dropMeshOpen(); // 行を描き直すと「開いています…」の印と二重押しの守りが外れるので、途中の操作は捨てる
   status.hidden = true;
   const hide = () => { label.hidden = true; list.hidden = true; list.replaceChildren(); };
   if (!meshWorksOffered()) { hide(); return 0; }
@@ -1813,6 +1816,7 @@ function dropMeshOpen() {
   meshOpenGen += 1;
   meshOpenAbort?.abort();
   meshOpenAbort = null;
+  gen?.cancelOpen(); // 資産の開き直し（preview の取得）の途中も捨てる（開き直しの最中でなければ何もしない）
 }
 
 /** メッシュの作品の行から開く: 作品の GET → 最新の版の資産 → 既存の開き直し → 「大きさ・加工」（再検査・確定は既存の流れ。ここでは何も書かない）。 */
@@ -1828,7 +1832,7 @@ async function openMeshWork(id, name = '') {
   try { work = readMeshWork(await api.genMeshWork(id, abort.signal), id); } catch (error) { return stale() ? dropped : { ok: false, message: openFailureText(error, name) }; }
   if (stale()) return dropped;
   if (!work || !work.head.mock) return { ok: false, message: badDataText(name) };
-  const result = await gen.openAsset(work.head.assetId, { work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount } });
+  const result = await gen.openAsset(work.head.assetId, { isCurrent: () => !stale(), work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount } });
   if (stale()) return dropped;
   if (!result.ok) { const text = assetFailureText(result, work.name); return text ? { ok: false, message: text } : result; }
   if ($('collection').open) $('collection').close();
@@ -1837,6 +1841,7 @@ async function openMeshWork(id, name = '') {
 }
 
 async function openWork(id) {
+  dropMeshOpen(); // 作品の行から開く途中の操作を、先に捨てる
   if (!(await confirmDiscard())) return;
   try {
     const { work } = await api.getWork(id);
@@ -1874,6 +1879,7 @@ async function deleteWork(work) {
 }
 
 async function newWork() {
+  dropMeshOpen(); // 作品の行から開く途中の操作を、先に捨てる
   if (!(await confirmDiscard())) return;
   const spec = { ...defaultSpec(isModel(state.spec) ? 'planter' : state.spec.type), material: state.spec.material, color: state.spec.color };
   Object.assign(state, {
@@ -2166,7 +2172,7 @@ function bind() {
   $('open-collection').addEventListener('click', openCollection);
   $('close-collection').addEventListener('click', () => $('collection').close());
   // 閉じ方によらず（閉じるボタン・Esc・別の作品を開く）、作品の行から開く途中の操作を捨てる
-  $('collection').addEventListener('close', () => { dropMeshOpen(); gen.cancelOpen(); });
+  $('collection').addEventListener('close', dropMeshOpen);
   $('new-work').addEventListener('click', newWork);
   const actions = $('work-actions');
   $('close-work-actions').addEventListener('click', () => actions.close());

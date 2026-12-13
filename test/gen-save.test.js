@@ -365,3 +365,25 @@ test('16 資産の名前を DB で直接変えた後の再送（古い token）�
     assert.equal(dump(app), before);
   } finally { await app.close(); }
 });
+
+test('17 同じ形を確かめ直してからの再送（確定の時刻だけが変わる）は、従来どおり 200・created:false。版は増えない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 17);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const a = await save(app, id, { token, workId: null });
+    assert.equal(a.status, 201);
+    const confirmedBefore = app.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id).confirmed_json;
+    await new Promise((r) => setTimeout(r, 5));
+    await put(app, id, scale(90)); // 同じ操作をもう一度確定する（token は同じ、確定の時刻だけが新しくなる）
+    assert.equal(await tokenOf(app, id), token);
+    assert.notEqual(app.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id).confirmed_json, confirmedBefore, '前提: 確定の記録（時刻）が変わっている');
+    const versions = JSON.stringify(app.db.prepare('SELECT * FROM mesh_versions ORDER BY rowid').all());
+    const b = await save(app, id, { token, workId: null });
+    assert.deepEqual([b.status, b.data.created, b.data.version.id], [200, false, a.data.version.id]);
+    const c = await save(app, id, { token, workId: a.data.work.id, baseSeq: 1 });
+    assert.deepEqual([c.status, c.data.created, c.data.version.id], [200, false, a.data.version.id]);
+    assert.equal(JSON.stringify(app.db.prepare('SELECT * FROM mesh_versions ORDER BY rowid').all()), versions);
+  } finally { await app.close(); }
+});

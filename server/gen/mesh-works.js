@@ -100,11 +100,12 @@ const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : isObject(v) ? Obje
 
 /**
  * 既存の版が、いま確かめた状態から作った版（written）と同じ中身か（キーの順序は無視）。
- * 版の識別（id・seq）と保存時刻（savedAt。再送のたびに変わる）は比べない。それ以外（shape・token・original の sha256・asset・
- * check・printer・confirmedAt）は比べる。
+ * 版の識別（id・seq）と時刻（savedAt は再送のたびに、confirmedAt は同じ形を確かめ直すたびに変わる）は比べない。
+ * 時刻は中身ではないので、同じ形を確かめ直してから保存し直しても「保存済み」と答える。
+ * それ以外（shape・token・original の sha256・asset・check・printer）は比べる。
  */
 function sameVersion(existing, written) {
-  const pick = ({ id, seq, savedAt, ...rest }) => JSON.stringify(sortKeys(rest));
+  const pick = ({ id, seq, savedAt, confirmedAt, ...rest }) => JSON.stringify(sortKeys(rest));
   return pick(existing) === pick(written);
 }
 

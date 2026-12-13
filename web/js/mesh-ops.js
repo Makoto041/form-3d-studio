@@ -750,10 +750,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-repair-hint').replaceChildren(...lines.map((line) => el('span', {}, line)));
   }
 
-  async function fetchPreview(assetId, signal) {
+  async function fetchPreview(assetId, signal, expectedToken) {
     const checked = validatePreview(await api.genPreview(assetId, signal));
     if (!checked.ok) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（${checked.reason}）`);
     if (checked.preview.id !== assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（模擬の形ではありません）`);
+    // 表示するメッシュは、期待する版（直前に読んだ asset の version.token）で組み立てたものだけ。欠落・不一致は、確かめられない表示として扱う
+    if (typeof expectedToken !== 'string' || checked.preview.token === null || checked.preview.token !== expectedToken) throw new ApiError('invalid_preview', `${PREVIEW_FAILED}（表示する形の版を確かめられませんでした）`);
     return checked.preview;
   }
 
@@ -773,10 +775,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const own = sent.get(captured) === JSON.stringify(view.operations);
     const conflict = !force && changed && !own;
     const mismatch = captured.preview.sized !== view.sized || verdictDiffers(captured.preview, view);
-    if (force || changed || mismatch || captured.previewStale) {
+    if (force || changed || mismatch || captured.previewStale || captured.preview.token !== view.version.token) {
       let preview;
       try {
-        preview = await fetchPreview(view.id, signal);
+        preview = await fetchPreview(view.id, signal, view.version.token);
       } catch (error) {
         if (isLatest() && live()) {
           captured.previewStale = true;
@@ -933,7 +935,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !open || !assetId || !confirmed || typeof api.genModel !== 'function') return;
-    if (!exportOffered(sizingOf(confirmed)) || captured.previewStale) return;
+    if (!exportOffered(sizingOf(confirmed)) || captured.previewStale || captured.preview.token !== confirmed.version.token) return;
     const id = begin();
     const signal = abort.signal;
     exporting = id;
@@ -963,13 +965,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const view = await readAsset();
       if (!live()) return;
       const shownToken = shownTokenOf(captured);
-      if (view.updatedAt === baselineOf(captured) && (shownToken === null || view.version.token === shownToken)) {
+      if (view.updatedAt === baselineOf(captured) && (shownToken === null || view.version.token === shownToken) && captured.preview.token === view.version.token) {
         confirmed = view;
       } else {
         const out = await refreshOrConflict(view);
         if (out) return;
       }
-      if (!exportOffered(sizingOf(view)) || shownOf().previewStale) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
+      if (!exportOffered(sizingOf(view)) || shownOf().previewStale || shownOf().preview.token !== view.version.token) { say(view.exportable ? `${EXPORT_STALE_TEXT}${EXPORT_NO_FILE}${EXPORT_STALE_NEXT}` : `${exportBlockedText(view.blocking)}${EXPORT_NO_FILE}${exportBlockedNext(view.blocking)}`, 'error', true); return; }
       const file = await api.genModel(assetId, ext, view.version.token, signal);
       if (!live()) return;
       if (!file || !checkModelFile(file.bytes, ext)) throw new ApiError('invalid_file', 'ファイルの形が想定と違います。');

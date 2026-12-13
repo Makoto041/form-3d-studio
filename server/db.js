@@ -100,6 +100,9 @@ const MIGRATIONS = [
    CREATE INDEX mesh_versions_asset ON mesh_versions(asset_id, token);`,
 ];
 
+/** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
 export const MAX_VERSIONS_RETURNED = 100;
 
 export function openDb(file) {

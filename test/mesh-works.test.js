@@ -2,14 +2,19 @@
 // 資産の行は直接 DB に作る（生成・組み立てを通さない）。鍵・外部通信なし。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { openDb, WorkStore } from '../server/db.js';
+import { openDb, SCHEMA_VERSION, WorkStore } from '../server/db.js';
+
+// 版 5 相当へ戻す SQL（後の移行が増えたら、その分の取り消しをここへ足す）。版の数は SCHEMA_VERSION から取り、試験に数字を埋め込まない
+const BACK_TO_V5 = 'DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;';
+const NEWER = SCHEMA_VERSION + 1;
 import { AppError } from '../server/errors.js';
 import { assetToken } from '../server/gen/token.js';
 import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, PRINTER_NAME_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
 import { MATERIAL_IDS, defaultSpec } from '../shared/spec.js';
+import { startServer } from '../server/index.js';
 import { startTestApp } from './helpers.js';
 
 const SHA = 'a'.repeat(64);
@@ -289,14 +294,14 @@ test('移行: user_version 5 相当の DB を開くと 6 になり、既存の�
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;');
+    db.exec(BACK_TO_V5);
     db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '古い作品', 't', 't')").run();
     db.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
     db.close();
     let listed;
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 6);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(reopened.prepare("SELECT content FROM works WHERE id = 'w'").get().content, 'design');
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_versions').get().n, 0);
       const list = new WorkStore(reopened).list();
@@ -318,8 +323,76 @@ test('移行: DB の版がコードより新しければ開かない（古いコ
   const file = path.join(dir, 'new.sqlite');
   try {
     const db = openDb(file);
-    db.exec('PRAGMA user_version = 7');
+    db.exec(`PRAGMA user_version = ${NEWER}`);
     db.close();
     assert.throws(() => openDb(file), /新しい/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const countOf = (db, sql) => db.prepare(sql).get().n;
+
+test('移行: 新しい版の DB は開かず、中身も版も変えず、接続を閉じる。サーバーの起動も失敗する（握りつぶさない）', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-newer-'));
+  const file = path.join(dir, 'newer.sqlite');
+  try {
+    const db = openDb(file);
+    db.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '作品', 't', 't')").run();
+    db.exec(`PRAGMA user_version = ${NEWER}`);
+    const before = dump(db);
+    db.close();
+    const bytes = readFileSync(file);
+    assert.throws(() => openDb(file), new RegExp(`DB の版（${NEWER}）.*新しい`));
+    // 接続が閉じられている: 最後の接続が閉じれば WAL の補助ファイルは消える
+    assert.equal(existsSync(`${file}-wal`), false);
+    assert.equal(existsSync(`${file}-shm`), false);
+    assert.deepEqual(readFileSync(file), bytes);
+    const check = new (await import('node:sqlite')).DatabaseSync(file);
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, NEWER);
+    assert.equal(JSON.stringify(['works', 'mesh_versions', 'mesh_assets', 'versions'].map((t) => check.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all())), before);
+    check.close();
+    // 起動経路: openDb の例外はそのまま startServer の失敗になる
+    await assert.rejects(startServer({ FORM_PORT: '0', FORM_DB_FILE: file }, { log: () => {} }), new RegExp(`DB の版（${NEWER}）`));
+    assert.deepEqual(readFileSync(file), bytes);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('復元: 版 5 相当の DB をコピーしてバックアップ → 移行（6）・メッシュ作品を保存 → バックアップを戻すと、設計作品は読め、移行が再び当たり、メッシュ作品は無い', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-restore-'));
+  const file = path.join(dir, 'live.sqlite');
+  const backup = path.join(dir, 'backup.sqlite');
+  try {
+    const old = openDb(file);
+    old.exec(BACK_TO_V5);
+    old.prepare("INSERT INTO works (id, name, created_at, updated_at) VALUES ('w', '設計作品', 't', 't')").run();
+    old.prepare("INSERT INTO versions (id, work_id, seq, spec_json, source, created_at) VALUES ('v', 'w', 1, ?, 'manual', 't')").run(JSON.stringify(defaultSpec()));
+    old.close(); // 閉じてから（WAL を本体へ書き戻して）コピーする = サーバー停止中のバックアップ
+    assert.equal(existsSync(`${file}-wal`), false);
+    copyFileSync(file, backup);
+
+    // 現行コードで移行し、メッシュ作品を保存する
+    const db = openDb(file);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+    db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES (?, 'stl', x'00', 't')").run(SHA);
+    putAsset(db, ID, makeAsset());
+    const saved = append(db);
+    assert.equal(meshWorkView(db, saved.workId).content, 'mesh');
+    assert.equal(countOf(db, "SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'"), 1);
+    db.close();
+
+    // バックアップを戻す（-wal / -shm は残さない）
+    for (const suffix of ['-wal', '-shm']) rmSync(`${file}${suffix}`, { force: true });
+    copyFileSync(backup, file);
+
+    const restored = openDb(file);
+    assert.equal(restored.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION); // 移行が再び当たった
+    assert.equal(countOf(restored, "SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'"), 0);
+    assert.equal(countOf(restored, 'SELECT COUNT(*) AS n FROM mesh_versions'), 0);
+    assert.equal(countOf(restored, 'SELECT COUNT(*) AS n FROM mesh_assets'), 0);
+    const list = new WorkStore(restored).list();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 'w');
+    assert.equal(list[0].name, '設計作品');
+    assert.deepEqual(new WorkStore(restored).get('w').versions.at(-1).spec, defaultSpec());
+    restored.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -43,6 +43,15 @@ function fake({ id = 'fake-sim', mock = true, costUsd = 0.5, generate, ...extra 
   return p;
 }
 
+// 生成が一度も呼ばれない退行で無限に待たないよう、待ちに上限をつける。
+async function waitRelease(get, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!get()) {
+    if (Date.now() > end) assert.fail(`生成が ${ms}ms 以内に呼ばれませんでした（release が設定されないまま）`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 test('通常の経路: 発行 → 承認 → 実行。見積もりは指示の識別（SHA-256）だけを持ち、応答に内部の情報を出さない。実の帳簿は動かない', async () => {
   const at = new Date('2026-12-12T10:00:00.000Z');
   const app = await startTestApp({ env: SIM, now: () => at });
@@ -269,7 +278,7 @@ test('同時承認: 同じ見積もりで並行に 2 つ要求しても、成功
     const a = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
     const p1 = post(app, { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(1), approval: a.approval });
     const p2 = post(app, { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(2), approval: a.approval });
-    while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+    await waitRelease(() => release);
     release();
     const results = await Promise.all([p1, p2]); // どちらが先に着いてもよい（成功は 1 つだけ）
     const ok = results.filter((r) => r.status === 201);
@@ -522,7 +531,7 @@ test('精算と冪等性: 失敗・取消（課金なしと明示）・時間切
   try {
     const a = await approve(app3, { prompt: PROMPT, providerId: 'fake-sim' });
     const running = post(app3, { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(1), approval: a.approval });
-    while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+    await waitRelease(() => release);
     assert.deepEqual(rows(app3, 'sim_usage').map((x) => [x.cost_usd, x.status]), [[0.5, 'reserved']]);
     const restarted = new GenJobs({ db: app3.db, budget: app3.budget, simBudget: app3.simBudget, gen: app3.config.gen, printer: app3.config.printer, providers: app3.jobs.providers, tasks: app3.jobs.tasks });
     const stale = restarted.get(app3.db.prepare('SELECT id FROM gen_jobs').get().id);

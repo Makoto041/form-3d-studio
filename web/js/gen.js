@@ -334,7 +334,9 @@ export function unreceivedView() {
  */
 export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job' } = {}) {
   const kind = retryKind(code, { fromJob, paid: true });
-  const detail = String(message ?? '').trim();
+  // サーバーの文は 1 行にして（改行・制御文字は空白）200 字で切る（切ったら「…」）。
+  const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  const detail = [...oneLine].length > 200 ? `${[...oneLine].slice(0, 200).join('')}…` : oneLine;
   const recorded = cost ? `記録された費用（模擬）: ${usdUp(cost.usd)}。` : '';
   const quoting = step === 'quote';
   const failed = (text, run = null) => ({ state: 'failed', badge: '失敗', solid: true, text, run, stop: false, stopLine: null });

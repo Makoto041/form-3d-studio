@@ -130,6 +130,19 @@ test('承認の本体: 4 項目だけ。承認は quoteId・providerId・maxUsd 
   assert.deepEqual(body.approval, { quoteId: q.id, providerId: 'mock-ultra', maxUsd: 0.4 });
 });
 
+test('サーバーの文は 1 行にして 200 字で切る（改行・制御文字は空白、切ったら「…」）', () => {
+  const long = 'あ'.repeat(500);
+  const v = paidFailureView('quote_invalid', long);
+  assert.equal(v.text, `承認が使えなくなりました。${'あ'.repeat(200)}…`);
+  const multi = paidFailureView('quote_invalid', '一行目\n二行目\r\n\t三行目\u0007四');
+  assert.equal(multi.text, '承認が使えなくなりました。一行目 二行目 三行目 四');
+  assert.doesNotMatch(multi.text, /[\u0000-\u001f]/);
+  const stop = paidFailureView('over_budget', `${'x'.repeat(300)}\n次`);
+  assert.equal(stop.text.split('\n')[0], `${'x'.repeat(200)}…`);
+  assert.equal(stop.stopLine, `${STOP_TEXT}${'x'.repeat(200)}…`);
+  assert.equal(paidFailureView('quote_invalid', 'あ'.repeat(200)).text, `承認が使えなくなりました。${'あ'.repeat(200)}`, '200 字ちょうどは切らない');
+});
+
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
   for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
     assert.equal(retryKind(code), 'requote', code);

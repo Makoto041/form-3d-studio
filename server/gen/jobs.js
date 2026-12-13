@@ -295,7 +295,7 @@ export class GenJobs {
    * limit + 1 件を読んで more を決める。読めない行（JSON の破損・検証を通らない）は { id, broken: true }、id が不正な行は SQL で除く（limit を消費しない。JS 側でも形を確かめる）。
    */
   listAssets(limit) {
-    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets WHERE typeof(id) = \'text\' AND length(id) = 36 ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
+    const rows = this.db.prepare('SELECT id, doc_json, confirmed_json, created_at, updated_at FROM mesh_assets WHERE typeof(id) = \'text\' AND length(id) = 36 AND id NOT GLOB \'*[^0-9a-f-]*\' ORDER BY updated_at DESC, id DESC LIMIT ?').all(limit + 1);
     const assets = [];
     const stamp = (v) => (typeof v === 'string' && v.length <= 40 ? v : null);
     for (const row of rows.slice(0, limit)) {

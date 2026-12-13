@@ -220,7 +220,7 @@ export function readJob(raw) {
 
 /** 表示専用のメッシュの上限（server/gen/api.js の PREVIEW_MAX_* と同じ。応答側が守るが、画面側でも確かめる）。 */
 export const PREVIEW_LIMITS = { triangles: 150_000, vertices: 450_000, coordinate: 1e6 };
-const PREVIEW_KEYS = ['id', 'displayOnly', 'exportable', 'sized', 'unit', 'name', 'color', 'mock', 'mesh', 'counts', 'report'];
+const PREVIEW_KEYS = ['id', 'displayOnly', 'token', 'exportable', 'sized', 'unit', 'name', 'color', 'mock', 'mesh', 'counts', 'report'];
 const onlyKeys = (value, keys) => Object.keys(value).every((key) => keys.includes(key));
 const isTextList = (value) => Array.isArray(value) && value.every(isText);
 
@@ -256,7 +256,9 @@ export function validatePreview(raw) {
     if (!Array.isArray(face) || face.length !== 3) return bad('面が 3 つの添字ではありません');
     for (const i of face) if (!Number.isInteger(i) || i < 0 || i >= v.length) return bad('面の添字が範囲外です');
   }
-  return { ok: true, preview: { id: raw.id, name: raw.name, color: raw.color, mock: raw.mock, sized: raw.sized, unit: raw.unit, exportable: raw.exportable, mesh: { v, f }, counts: { triangles: f.length, vertices: v.length }, report: { level: raw.report.level, blocking: raw.report.blocking.slice(), unverified: raw.report.unverified.slice() } } };
+  // token: このメッシュを組み立てた版（欠落・形式違いは null。呼び出し側が「確かめられない」として扱う）
+  const token = typeof raw.token === 'string' && /^[0-9a-f]{64}$/.test(raw.token) ? raw.token : null;
+  return { ok: true, preview: { id: raw.id, token, name: raw.name, color: raw.color, mock: raw.mock, sized: raw.sized, unit: raw.unit, exportable: raw.exportable, mesh: { v, f }, counts: { triangles: f.length, vertices: v.length }, report: { level: raw.report.level, blocking: raw.report.blocking.slice(), unverified: raw.report.unverified.slice() } } };
 }
 
 /** ステージの副題。指示の先頭 24 字（切ったときだけ省略記号）。 */
@@ -532,7 +534,9 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
       stopTimer();
       phase = 'idle';
-      shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy };
+      // 表示するメッシュの版が、生成の応答の版と同じと確かめられなければ、表示は「古い」扱い（書き出しは止まる。パネルの「もう一度確かめる」で読み直す）
+      const verified = checked.preview.token !== null && checked.preview.token === job.token;
+      shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy, ...(verified ? {} : { previewStale: true }) };
       root.close();
       showResult(shown);
     } catch (error) {

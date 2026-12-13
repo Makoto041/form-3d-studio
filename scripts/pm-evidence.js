@@ -137,7 +137,7 @@ export function pmPairing(comments) {
     if (!h) continue;
     const d = h[1] === 'DECISION' ? [h[0], h[2], first.slice(h.index + h[0].length).match(AFTER_ID_RE)?.[1]] : null;
     const r = h[1] === 'REQUEST' ? [h[0], h[2]] : null;
-    if (d && d[2] === undefined) continue;
+    // A PM_DECISION heading whose word cannot be read is kept as UNKNOWN (never dropped: it may withdraw an earlier approval).
     if (d) {
       const { format, o: j } = jsonBlock(c.body, 'pm_decision', d[1]);
       const head = SHA.test(j?.head) ? j.head : null;
@@ -155,6 +155,8 @@ export function pmPairing(comments) {
   const requests = [...reqs.values()].sort((a, b) => a.commentId - b.commentId).map(q => {
     // Only answers written after this very request count; an answer to an earlier request with the same id never does.
     const later = (decs.get(q.id) ?? []).filter(x => x.commentId > q.commentId);
+    // An answer filed under another id that points at this very request is a stray answer to it as well.
+    const foreign = [...decs].some(([id, l]) => id !== q.id && l.some(x => x.requestComment === q.commentId && x.commentId > q.commentId));
     // The latest answer that maps to THIS request is used; one aimed at another request is flagged, not hidden.
     const mine = later.filter(x => x.requestComment === null || x.requestComment === q.commentId);
     const last = mine[mine.length - 1];
@@ -162,7 +164,7 @@ export function pmPairing(comments) {
     const mapping = !last ? null : last.requestComment !== null ? 'EXPLICIT' : (reqCount.get(q.id) ?? 1) > 1 ? 'AMBIGUOUS' : 'BY_ORDER';
     // A later answer with this id that maps to no request (or to another one) may be the PM's newest word:
     // the earlier answer must not be read as still standing.
-    const misdirectedAfter = later.some(x => !mine.includes(x) && x.commentId > (last?.commentId ?? 0));
+    const misdirectedAfter = foreign || later.some(x => !mine.includes(x) && x.commentId > (last?.commentId ?? 0));
     return { ...q, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length, misdirectedAfter };
   });
   return { state: 'OBSERVED', requests, scope };

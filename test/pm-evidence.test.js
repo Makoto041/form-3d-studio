@@ -436,3 +436,16 @@ test('the decision word must end at a delimiter',()=>{
   const r=bq([req(1,'FORM-X-1',sha),cm(2,body)]);
   assert.notEqual(r.gates.decisionCurrent,'PASS'); assert.equal(r.mergeCandidate,false);
 });
+test('a decision heading whose word cannot be read is kept as UNKNOWN and never leaves an earlier APPROVE standing',()=>{
+  for (const w of ['REJECT.','REJECTします','HOLD中','REVISE要','REJECT!','**REJECT**','却下','']) {
+    const r=bq([req(1,'FORM-X-1',sha),dec(2,'APPROVE',sha),cm(3,'## PM_DECISION — FORM-X-1: '+w+jb({pm_decision:1,id:'FORM-X-1',head:sha}))]);
+    assert.equal(r.pm.requests[0].decision.commentId,3,w); assert.equal(r.pm.requests[0].decision.decision,'UNKNOWN',w);
+    assert.equal(r.gates.decisionCurrent,'UNKNOWN',w); assert.equal(r.mergeCandidate,false,w); assert.ok(r.pm.attention.some(a=>a.kind==='RECHECK'),w);
+  }
+  for (const w of ['APPROVE','APPROVE（条件つき）','APPROVE (cond)','APPROVE、理由','APPROVE。'])
+    assert.equal(bq([req(1,'FORM-X-1',sha),cm(2,'## PM_DECISION — FORM-X-1: '+w+jb({pm_decision:1,id:'FORM-X-1',head:sha}))]).gates.decisionCurrent,'PASS',w);
+});
+test('an answer under another id that points at this request does not leave its APPROVE standing',()=>{
+  const r=bq([req(1,'FORM-X-1',sha),dec(2,'APPROVE',sha),dec(3,'REJECT',sha,'FORM-X-2',{request_comment:1})]);
+  assert.equal(r.pm.requests[0].misdirectedAfter,true); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false);
+});

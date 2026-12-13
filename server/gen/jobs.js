@@ -814,6 +814,9 @@ export class GenJobs {
     if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
     if (entry.report.exportable !== true || typeof entry.digest !== 'string') throw new AppError(422, 'not_exportable', '形の検査を終えていないため、保存できません。', { blocking: entry.report.blocking ?? [] });
     if (entry.digest !== confirmed.shape) throw new AppError(422, 'not_confirmed', '確定した形と、いまの形が違います。もう一度確かめてください。');
+    // 版は元のメッシュを複製せず sha256 で参照する。組み立てのキャッシュが残っていると #built は原本を読まないので、ここで必ず確かめる
+    // （欠落・サイズ・sha256 の不一致は 500 asset_broken で何も書かない）。追記と同じ同期区間で行う。
+    this.#originalBytes(asset.original.sha256);
     const at = this.now().toISOString();
     const snapshotJson = meshSnapshot({ assetId: id, asset, token, shape: entry.digest, report: entry.report, printer: this.printer, confirmedAt: confirmed.savedAt, savedAt: at });
     const done = appendMeshVersion(this.db, {

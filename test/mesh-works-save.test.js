@@ -340,7 +340,8 @@ test('restateView: 形の違いを含む・restate_stale で置き換わった�
   assert.deepEqual([open.button.disabled, open.needsRecheck, open.hint, open.recheck.show], [false, false, 'いまの形を表示し直しました。v3 として保存できます。', false], '確かめ直した後は、案内の中にも確認の文を出す');
   // 形の違いが無くても、restate_stale で置き換わった案内は同じ（違いの種類に関係なく、確かめ直しが済むまで無効）
   const stale = rview({ requireRecheck: true, notice: '確認結果が変わりました。' });
-  assert.deepEqual([stale.button.disabled, stale.needsRecheck, stale.hint, stale.recheck.show, stale.notice], [true, true, '「もう一度確かめる」を押してから保存できます。', true, '確認結果が変わりました。']);
+  assert.deepEqual([stale.button.disabled, stale.needsRecheck, stale.hint, stale.recheck.show, stale.notice], [true, true, '確認結果が変わったため保存していません。「もう一度確かめる」を押してから保存できます。', true, '確認結果が変わりました。']);
+  assert.equal(rview({ offer, requireRecheck: true }).hint, '確認結果が変わったため保存していません。先に「もう一度確かめる」で、いまの形を表示し直してください。', '形の違いがあるときは、形を表示し直す旨も言う');
   assert.equal(rview({ requireRecheck: true, verified: true }).button.disabled, false);
   assert.equal(rview({ requireRecheck: true, verified: true }).hint, 'いまの確認結果を読み直しました。v3 として保存できます。', '形の違いが無い（プリンターなどだけ）ときは「形を表示し直した」と言わない');
   assert.equal(RESTATE_TEXT.verified(3), 'いまの形を表示し直しました。v3 として保存できます。');

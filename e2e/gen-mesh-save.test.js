@@ -1191,7 +1191,7 @@ test('25. restate_stale（案内のあとに確認結果が変わった）: 案�
     assert.doesNotMatch(await page.locator('#ops-restate-rows').innerText(), /別のプリンター B/);
     // 違いの種類（プリンター）に関係なく、確かめ直しが済むまで押せない。直後に押しても（二度押し）何も送らない
     assert.equal(await goButton(page).getAttribute('aria-disabled'), 'true');
-    assert.equal(await page.locator('#ops-restate-hint').innerText(), '「もう一度確かめる」を押してから保存できます。');
+    assert.equal(await page.locator('#ops-restate-hint').innerText(), '確認結果が変わったため保存していません。「もう一度確かめる」を押してから保存できます。');
     await goButton(page).dispatchEvent('click');
     await goButton(page).dispatchEvent('click');
     // （キーボードの Enter は、フォーカスが押せる「もう一度確かめる」にあるので、確かめ直しになる。主のボタンへの Enter 連打は試験 30 で確かめる）
@@ -1840,7 +1840,7 @@ test('44. restate_stale が詳細なしで返った（違いが 0 種類に戻�
 
 for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
   test(`45. ${label}: restate_stale のあと、知らせと「もう一度確かめる」が本文の見える範囲に入り、フォーカスは押せるボタンにある`, async () => {
-    const { context, page, problems } = await openApp(viewport);
+    const { context, page, problems, saves } = await openApp(viewport);
     try {
       const { workId } = await mismatchScene(page, withPrinter);
       await pressSave(page);
@@ -1861,6 +1861,16 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       if (fits) assert.ok(inBody('notice'), `知らせが本文の見える範囲にある ${JSON.stringify(m)}`);
       console.log(`# ${label}: 知らせと確かめ直しが同時に入る高さか: ${fits}`);
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-restate-recheck');
+      // フォーカスが「もう一度確かめる」にあるまま Enter: 確かめ直しが動き、保存の POST は増えない。主のボタンにフォーカスが移り、直後の Enter（armedAt の間）でも増えない
+      const before = saves.length;
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null && document.activeElement?.id === 'ops-restate-go');
+      assert.equal(saves.length, before, '確かめ直しでは送らない');
+      // 確かめ直しのあとも、主のボタンが本文の見える範囲に入る（320 幅でも画面の外に出ない）
+      await page.waitForFunction(() => { const r = document.getElementById('ops-restate-go').getBoundingClientRect(); const b = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; });
+      await page.keyboard.press('Enter');
+      await waitResult(page, /もう一度押すと保存します/);
+      assert.equal(saves.length, before, '直後の Enter（armedAt の間）でも POST が増えない');
       assert.deepEqual(problems, []);
     } finally { await context.close(); }
   });
@@ -1892,6 +1902,50 @@ test('47. 320×568: 再保存の要求が届かなかったときの注意文が
     await goButton(page).tap();
     await waitResult(page, /いまのところ v2 のままです/);
     await page.waitForFunction(() => { const r = document.getElementById('ops-work-result').getBoundingClientRect(); const b = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; });
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('48. 再保存の 5xx のあと、作品の最新が v4（他の画面が書いた）: 「保存できませんでした」と断定せず、サーバーがエラーを返した旨と読み直した事実を言う', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/save', async (route) => {
+      await route.fetch(); // v3 が書かれる
+      const v3 = rdb.prepare('SELECT * FROM mesh_versions WHERE work_id = ? AND seq = 3').get(a.workId);
+      rdb.prepare('INSERT INTO mesh_versions (id, work_id, seq, asset_id, original_sha256, token, shape, snapshot_json, created_at) VALUES (?, ?, 4, ?, ?, ?, ?, ?, ?)').run(globalThis.crypto.randomUUID(), a.workId, v3.asset_id, v3.original_sha256, v3.token, v3.shape, v3.snapshot_json, v3.created_at);
+      await route.fulfill(json(500, SERVER_ERR));
+    });
+    await goButton(page).tap();
+    await waitResult(page, /作品の最新は v4 です/);
+    assert.equal(await resultText(page), '注意サーバーがエラーを返しました。読み直したところ、作品の最新は v4 です。');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存できませんでした|サーバーの文/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('49. restate_stale の details はあるが読めない: 「違いがある」の印を残し、「同じ形」「保存済み」と言わない（詳細なしの試験 44 とは別）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const { workId } = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    rewrite(workId, 2, withPrinterC);
+    await page.route('**/save', async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      assert.equal(body.error.code, 'restate_stale');
+      body.error.details.restate.saved.printer.name = ''; // 読めない（厳格な検証で拒まれる）details
+      await route.fulfill({ response: res, json: body });
+    });
+    await goButton(page).tap();
+    await waitResult(page, /確認結果が変わりました|状態が変わりました|保存/);
+    await page.waitForFunction(() => document.getElementById('ops-restate').hidden);
+    const all = `${await page.locator('#mesh-ops').innerText()}\n${await page.locator('#gen-dock-status').innerText()}`;
+    assert.doesNotMatch(all, /同じ形|保存済み/, '読めない details では「同じ形」「保存済み」と言わない');
+    assert.doesNotMatch(all, /サーバーの文/);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

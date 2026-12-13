@@ -1068,6 +1068,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // 本文は読み込みの間に先頭へ戻っている。案内の位置へ戻し、有効になったボタンにフォーカスを置く（押したボタンは読み込みの間に隠れている）
         $('ops-restate').scrollIntoView({ block: 'start' });
         $('ops-restate-go').focus({ preventScroll: true });
+        fitRestateAction($('ops-restate-go'));
       }
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
@@ -1321,7 +1322,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           onShown(captured);
           const fact = fact0;
           // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
-          const lead = failed.kind === 'server' && fact.kind === 'added' ? T.serverButSaved : `${failed.text}読み直したところ、`;
+          const lead = failed.kind === 'server' ? (fact.kind === 'added' ? T.serverButSaved : `${T.serverReplied}読み直したところ、`) : `${failed.text}読み直したところ、`; // 5xx のあと v(N+2) 以上が見えるときも「保存できませんでした」と断定しない
           say(`${lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : {});
           if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
         }
@@ -1393,7 +1394,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
               if (!restateComputed().show) restate = null;
             }
             const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
-            const unknownNow = stalled && next === null; // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）
+            const unknownNow = stalled && (error.details === null || error.details === undefined); // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）。詳細はあるが読めなかったときは、サーバーが違いを言っているので印を残す（安全側）
             if (unknownNow) differsMark = null;
             else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
             if (differsMark !== null || unknownNow) onShown(captured); // ドック・ステージの文も描き直す
@@ -1452,13 +1453,27 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             // 置き換わった案内の先頭（知らせ）へ戻し、押せるボタン（もう一度確かめる）にフォーカスを置く。無効のボタンには置かない
             $('ops-restate').scrollIntoView({ block: 'start' });
             $('ops-restate-recheck').focus({ preventScroll: true });
-            // 知らせから押せるボタンまでが本文の見える高さに入らない（320 幅）ときは、押せるボタンを見える位置に入れる（知らせは #ops-result でも読み上げる）
-            const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
-            if ($('ops-restate-recheck').getBoundingClientRect().bottom > body.bottom) $('ops-restate-recheck').scrollIntoView({ block: 'end' });
+            fitRestateAction($('ops-restate-recheck'));
           } else if (reveal === 'result' && !$('ops-work-result').hidden) $('ops-work-result').scrollIntoView({ block: 'nearest' });
         }
       }
     }
+  }
+
+  /**
+   * 案内の先頭を見せたあと、押せるボタン（target）が本文の見える高さに入らない（320 幅）ときだけ、スクロールを直す。
+   * 違いの行の表の上端に揃える（文の切れ端が上端に残らない）。ただしボタンの下端が見える範囲に入らないなら、従来どおりボタンを優先する。
+   */
+  function fitRestateAction(target) {
+    const bodyEl = document.querySelector('#mesh-ops .ops-body');
+    const body = bodyEl.getBoundingClientRect();
+    if (target.getBoundingClientRect().bottom <= body.bottom) return;
+    const rows = $('ops-restate-rows');
+    if (!rows.hidden) {
+      const delta = rows.getBoundingClientRect().top - body.top;
+      if (delta > 0 && target.getBoundingClientRect().bottom - delta <= body.bottom) { bodyEl.scrollTop += delta; return; }
+    }
+    target.scrollIntoView({ block: 'end' });
   }
 
   /**

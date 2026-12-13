@@ -462,7 +462,7 @@ test('決定 5: DB の移行: 確定版の列が無かった DB（user_version 3
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     db.close();
     const reopened = openDb(file);
-    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 5);
     assert.equal(reopened.prepare("SELECT confirmed_json FROM mesh_assets WHERE id = 'a'").get().confirmed_json, null);
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

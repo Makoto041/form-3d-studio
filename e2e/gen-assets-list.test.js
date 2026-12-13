@@ -77,7 +77,7 @@ test('1. 入口は作品一覧の末尾に 1 行。一覧が出て、行から�
     assert.equal(await page.locator('#assets').evaluate((el) => el.open), false);
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
     const after = genRequests.slice(2).map((r) => `${r.method} ${r.pathname.replace(id, ':id')}${r.search}`);
-    assert.deepEqual(after, ['GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], '書き込み（POST・PUT）は 1 つも送らない（大きさ未指定の形は確定の対象ではない）');
+    assert.deepEqual(after, ['GET /api/gen/assets/:id?recheck=1', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], '書き込み（POST・PUT）は 1 つも送らない（大きさ未指定の形は確定の対象ではない）');
     assert.ok(after.every((r) => !r.startsWith('PUT') && !r.includes('model.')), '操作の PUT・書き出しはしない');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
@@ -142,6 +142,7 @@ test('4. 開けなかったとき（preview が 404）は一覧に理由を出�
   const { context, page, problems } = await openApp();
   try {
     await page.route('**/api/gen/assets?*', (route) => route.fulfill(json(200, { assets: [row(id)], more: false })));
+    await page.route(new RegExp(`/api/gen/assets/${id}\\?recheck=1`), (route) => route.fulfill(json(200, { asset: { id } })));
     await page.route(new RegExp(`/api/gen/assets/${id}/preview`), (route) => route.fulfill(json(404, { error: { code: 'not_found', message: '見つかりません' } })));
     await gotoApp(page);
     await openList(page);
@@ -180,6 +181,7 @@ test('6. 開けなかった理由は、50 件の一覧でも画面の中に墨�
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
     await page.route('**/api/gen/assets?*', (route) => route.fulfill(json(200, { assets: list, more: true })));
+    await page.route(new RegExp(`/api/gen/assets/${list[0].id}\\?recheck=1`), (route) => route.fulfill(json(200, { asset: { id: list[0].id } })));
     await page.route(new RegExp(`/api/gen/assets/${list[0].id}/preview`), async (route) => { await gate; await route.fulfill(json(404, { error: { code: 'not_found', message: '見つかりません' } })); });
     await gotoApp(page);
     await openList(page);
@@ -217,6 +219,59 @@ test('7. 一覧を閉じたあとに遅れて返った preview では、結果�
     await page.waitForTimeout(600);
     assert.equal(await page.evaluate(() => window.__form.state().genResult), false);
     assert.equal(await page.locator('#mesh-ops').isVisible(), false);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('7b. 一覧を閉じたあとに遅れて返った再検査（recheck の GET）では、preview を呼ばず、結果の画面に入らない', async () => {
+  const list = [row(await make(70))];
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route('**/api/gen/assets?*', (route) => route.fulfill(json(200, { assets: list, more: false })));
+    await page.route(new RegExp(`/api/gen/assets/${list[0].id}\\?recheck=1`), async (route) => { await gate; await route.continue(); });
+    await gotoApp(page);
+    await openList(page);
+    await page.locator('#assets .asset-row button.open').first().tap();
+    await page.waitForSelector('#assets .asset-row[aria-busy=true]');
+    await page.locator('#close-assets').tap();
+    release();
+    await page.waitForTimeout(600);
+    assert.equal(genRequests.filter((r) => r.pathname.endsWith('/preview')).length, 0, 'preview は呼ばない');
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), false);
+    assert.equal(await page.locator('#mesh-ops').isVisible(), false);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('7c. 前の組み立ての失敗（preview が 504）を覚えていても、行を押せば再検査が先に走って開ける。再検査が 500 なら理由を出し、preview へ進まない', async () => {
+  const id = await make(71);
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    let rechecked = false;
+    let failRecheck = false;
+    await page.route('**/api/gen/assets?*', (route) => route.fulfill(json(200, { assets: [row(id)], more: false })));
+    await page.route(new RegExp(`/api/gen/assets/${id}\\?recheck=1`), (route) => {
+      if (failRecheck) return route.fulfill(json(500, { error: { code: 'internal', message: '再検査に失敗しました' } }));
+      rechecked = true;
+      return route.continue();
+    });
+    await page.route(new RegExp(`/api/gen/assets/${id}/preview`), (route) => (rechecked
+      ? route.continue()
+      : route.fulfill(json(504, { error: { code: 'task_timeout', message: '時間がかかりすぎました' } }))));
+    await gotoApp(page);
+    await openList(page);
+    failRecheck = true;
+    await page.locator('#assets .asset-row button.open').tap();
+    await page.waitForSelector('#assets-status:not([hidden])');
+    assert.match(await page.locator('#assets-status').innerText(), /再検査に失敗しました/);
+    assert.equal(genRequests.filter((r) => r.pathname.endsWith('/preview')).length, 0, '再検査が失敗したら preview へ進まない');
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), false);
+    failRecheck = false;
+    await page.locator('#assets .asset-row button.open').tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    assert.equal(await page.evaluate(() => window.__form.state().genResult), true);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

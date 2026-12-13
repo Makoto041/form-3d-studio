@@ -67,7 +67,7 @@ const meshRow = (extra = {}, head = {}) => ({
 });
 const listRoute = (page, handler) => page.route('**/api/gen/mesh-works?*', handler);
 
-test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の作品の番号・件数は不変）。末尾は #open-assets のまま。行から開くと、要求は作品の GET・preview・?recheck=1 だけ', async () => {
+test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の作品の番号・件数は不変）。末尾は #open-assets のまま。行から開くと、要求は作品の GET・?recheck=1・preview・?recheck=1 だけ', async () => {
   const { assetId, workId } = await prepare();
   const { context, page, problems, requests } = await openApp();
   try {
@@ -97,7 +97,7 @@ test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の�
     assert.equal(await page.evaluate(() => window.__form.state().genResult), true);
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
     assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: 猫の置物 ・ v1/);
-    assert.deepEqual(requests.map((r) => r.replace(workId, ':work').replace(assetId, ':id')), ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST・書き出しは 1 つも送らない');
+    assert.deepEqual(requests.map((r) => r.replace(workId, ':work').replace(assetId, ':id')), ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id?recheck=1', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST・書き出しは 1 つも送らない');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
     assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1', '開いた形が作品の最新の版と同じなら、名前と版');
     assert.deepEqual(problems, []);
@@ -277,7 +277,7 @@ test('8. 資産が作品の最新の版と違う形（保存していない加�
       assert.equal(await page.locator('#ops-work').isVisible(), true, '書き出しの欄を見ている間も注意が見える');
       assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
       const sent = requests.map((r) => r.replace(workId, ':work').replace(assetId, ':id'));
-      assert.deepEqual(sent, ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST は送らない');
+      assert.deepEqual(sent, ['GET /api/gen/mesh-works/:work', 'GET /api/gen/assets/:id?recheck=1', 'GET /api/gen/assets/:id/preview', 'GET /api/gen/assets/:id?recheck=1'], 'PUT・POST は送らない');
       assert.deepEqual(problems, []);
     } finally { await context.close(); }
   }

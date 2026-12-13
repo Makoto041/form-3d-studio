@@ -353,6 +353,27 @@ test('移行: 新しい版の DB は開かず、中身も版も変えず、接�
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('移行: 新しい版の DB が WAL 以外の記録方式でも、拒否の前に記録方式を変えない（ファイルのバイト列も、開き直したときの方式も同じ）', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-newer-delete-'));
+  const file = path.join(dir, 'newer.sqlite');
+  try {
+    const db = new DatabaseSync(file); // openDb を通さない = WAL にしていない DB（別の道具で作った・戻したファイルを想定）
+    assert.equal(db.prepare('PRAGMA journal_mode = DELETE').get().journal_mode, 'delete');
+    db.exec(`CREATE TABLE t (x); INSERT INTO t VALUES (1); PRAGMA user_version = ${NEWER}`);
+    db.close();
+    const bytes = readFileSync(file);
+    assert.throws(() => openDb(file), new RegExp(`DB の版（${NEWER}）.*新しい`));
+    assert.deepEqual(readFileSync(file), bytes);
+    assert.equal(existsSync(`${file}-wal`), false);
+    assert.equal(existsSync(`${file}-shm`), false);
+    const check = new DatabaseSync(file);
+    assert.equal(check.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+    assert.equal(check.prepare('PRAGMA user_version').get().user_version, NEWER);
+    check.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('復元: 版 5 相当の DB をコピーしてバックアップ → 移行（6）・メッシュ作品を保存 → バックアップを戻すと、設計作品は読め、移行が再び当たり、メッシュ作品は無い', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-restore-'));
   const file = path.join(dir, 'live.sqlite');

@@ -213,6 +213,22 @@ test('決定 1: 失敗の記憶には件数の上限がある（FAILURE_MEMORY_E
   } finally { await app.close(); }
 });
 
+test('決定 1: 一時的な失敗を覚えた後、障害が直っても preview（recheck なし）は同じ失敗のまま。?recheck=1 の GET の後は preview が 200（一覧から開き直す順序）', async () => {
+  const check = controlledCheck();
+  const pool = harness(check.fn);
+  const app = await startTestApp({ tasks: pool });
+  try {
+    const id = await made(app, 11);
+    app.jobs.builds.clear();
+    pool.buildFault = 'task_timeout';
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview`)).data.error.code, 'task_timeout');
+    pool.buildFault = null;
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview`)).data.error.code, 'task_timeout', '直っても recheck なしでは同じ失敗');
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}?recheck=1`)).status, 200);
+    assert.equal((await app.call('GET', `/api/gen/assets/${id}/preview`)).status, 200);
+  } finally { await app.close(); }
+});
+
 test('決定 1: API の recheck は ?recheck=1 だけ。ほかの値・重複は 400。preview は常に読むだけ', async () => {
   const app = await startTestApp();
   try {

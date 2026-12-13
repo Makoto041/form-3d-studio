@@ -156,7 +156,7 @@ export function pmPairing(comments) {
     // Only answers written after this very request count; an answer to an earlier request with the same id never does.
     const later = (decs.get(q.id) ?? []).filter(x => x.commentId > q.commentId);
     // An answer filed under another id that points at this very request is a stray answer to it as well.
-    const foreign = [...decs].some(([id, l]) => id !== q.id && l.some(x => x.requestComment === q.commentId && x.commentId > q.commentId));
+    const foreign = [...decs].flatMap(([id, l]) => id === q.id ? [] : l.filter(x => x.requestComment === q.commentId && x.commentId > q.commentId));
     // The latest answer that maps to THIS request is used; one aimed at another request is flagged, not hidden.
     const mine = later.filter(x => x.requestComment === null || x.requestComment === q.commentId);
     const last = mine[mine.length - 1];
@@ -164,7 +164,7 @@ export function pmPairing(comments) {
     const mapping = !last ? null : last.requestComment !== null ? 'EXPLICIT' : (reqCount.get(q.id) ?? 1) > 1 ? 'AMBIGUOUS' : 'BY_ORDER';
     // A later answer with this id that maps to no request (or to another one) may be the PM's newest word:
     // the earlier answer must not be read as still standing.
-    const misdirectedAfter = foreign || later.some(x => !mine.includes(x) && x.commentId > (last?.commentId ?? 0));
+    const misdirectedAfter = [...foreign, ...later.filter(x => !mine.includes(x))].some(x => x.commentId > (last?.commentId ?? 0));
     return { ...q, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length, misdirectedAfter };
   });
   return { state: 'OBSERVED', requests, scope };
@@ -276,7 +276,7 @@ function pmAttention(pm, number) {
     if (!q.decision) { if (q.requestValidity === 'STALE') add('RE_REQUEST', 'request_head_not_current'); else add('ANSWER', q.requestValidity === 'UNKNOWN' ? 'request_head_unknown' : 'unanswered'); continue; }
     if (q.judgement === 'STALE' || q.judgement === 'MISMATCH') { add('RE_REQUEST', q.judgement === 'STALE' ? 'decision_head_not_current' : 'request_decision_head_mismatch'); continue; }
     if (q.decision.decision === 'UNKNOWN' || q.judgement === 'UNKNOWN') { add('RECHECK', q.decision.decision === 'UNKNOWN' ? 'decision_word_unknown' : q.decision.mapping === 'AMBIGUOUS' ? 'mapping_ambiguous' : 'validity_unknown'); continue; }
-    if (q === latest && ['REVISE', 'REJECT', 'HOLD'].includes(q.decision.decision)) add(q.decision.decision, 'current_decision_' + q.decision.decision.toLowerCase());
+    if (['REVISE', 'REJECT', 'HOLD'].includes(q.decision.decision)) add(q.decision.decision, 'current_decision_' + q.decision.decision.toLowerCase());
   }
   return items.sort((a, b) => ATTENTION_ORDER.indexOf(a.kind) - ATTENTION_ORDER.indexOf(b.kind) || a.commentId - b.commentId);
 }

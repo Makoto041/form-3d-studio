@@ -449,3 +449,13 @@ test('an answer under another id that points at this request does not leave its 
   const r=bq([req(1,'FORM-X-1',sha),dec(2,'APPROVE',sha),dec(3,'REJECT',sha,'FORM-X-2',{request_comment:1})]);
   assert.equal(r.pm.requests[0].misdirectedAfter,true); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false);
 });
+test('an answer under another id only counts when it comes after the adopted answer',()=>{
+  const r=bq([req(1,'FORM-X-1',sha),dec(2,'REJECT',sha,'FORM-X-2',{request_comment:1}),dec(3,'APPROVE',sha,'FORM-X-1',{request_comment:1})]);
+  assert.equal(r.pm.requests[0].misdirectedAfter,false); assert.equal(r.gates.decisionCurrent,'PASS');
+});
+test('a current REVISE / REJECT / HOLD on a non-merge request stays in attention',()=>{
+  for (const w of ['REVISE','REJECT','HOLD']) {
+    const r=bq([cm(1,'## PM_REQUEST — FORM-B-1: t'+jb({pm_request:1,id:'FORM-B-1',head:sha,type:'budget',pr:5})),dec(2,w,sha,'FORM-B-1')]);
+    assert.deepEqual(r.pm.attention.map(a=>[a.kind,a.id]),[[w,'FORM-B-1']],w); assert.notEqual(r.next.actor,'UNKNOWN',w);
+  }
+});

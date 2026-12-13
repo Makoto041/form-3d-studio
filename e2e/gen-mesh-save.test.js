@@ -159,7 +159,7 @@ test('1. 新しい作品として保存: 本文はちょうど { token, workId: 
     assert.match(await page.locator('#mesh-work-list .mesh-row').filter({ hasText: `保存の試験 ${jobs}` }).first().innerText(), /最新 v1/);
     assert.equal(await page.locator('#work-list .work').count(), 1, '設計の作品は 1 件のまま');
     assert.match(await page.locator('#work-list .work .label').innerText(), /^no\. 001/i);
-    assert.equal(await page.locator('#collection-count').innerText(), '1 点');
+    assert.equal(await page.locator('#collection-count').count(), 0, '合計の件数は出さない（下の層の仕様。設計の作品の件数は 1 件のまま上で確かめた）');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -751,3 +751,57 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
     } finally { await context.close(); }
   });
 }
+
+test('18. 409 version_mismatch / 500 asset_broken / 500 version_broken: サーバーの文を出さず、固定の文と次の操作を示す。保存済みとは言わず、自動では送り直さない', async () => {
+  const assetId = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    const fail = async (status, code) => { await page.unroute('**/save'); await page.route('**/save', (route) => route.fulfill(json(status, { error: { code, message: 'サーバーの文 <b>x</b>' } }))); };
+    const press = async (re) => { await pressSave(page); await waitResult(page, re); };
+
+    await fail(409, 'version_mismatch');
+    await press(/保存済みの版と、いまの形の確認結果が一致しません。作品には保存していません。作品を開き直して確かめてください。$/);
+    assert.equal(saves.length, 1);
+    await page.waitForTimeout(300);
+    assert.equal(saves.length, 1, '自動では送り直さない');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|<b>|保存しました|保存されていました/);
+    assert.equal((await meshWorks(assetId)).length, 0);
+
+    await fail(500, 'asset_broken');
+    await press(/この形の元のデータが不正なため、保存できません。作品には保存していません。設計に戻って作り直してください。$/);
+    assert.equal(saves.length, 2);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|<b>|保存しました|保存されていました/);
+
+    await fail(500, 'version_broken');
+    await press(/作品の保存済みの版を読めませんでした。読み直したところ、作品には見当たりません。もう一度押せます。$/);
+    assert.equal(saves.length, 3);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|<b>|保存しました|保存されていました/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('19. 保存の待ち中にパネルを閉じて別の資産を開く: あとから届いた保存の応答で、別の資産の表示を書き換えない', async () => {
+  const first = await makeAsset();
+  const second = await makeAsset();
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, first);
+    const { reached, release } = await holdSaveResponse(page);
+    await saveButton(page).tap();
+    await reached;
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await openReady(page, second);
+    const before = await text(page);
+    assert.equal(before, '新しい作品として作品一覧に入ります。');
+    release();
+    await waitSaved(first);
+    await page.waitForTimeout(400);
+    assert.equal(await text(page), before, '別の資産の保存の欄は変わらない');
+    assert.doesNotMatch(await resultText(page), /保存しました|保存されていました/);
+    assert.equal((await meshWorks(second)).length, 0);
+    assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

@@ -19,6 +19,8 @@ export const TEXT = Object.freeze({
   opening: '開いています…',
   openFailed: '開けませんでした。',
   notFound: '作品が見つかりません。',
+  offline: 'サーバーに接続できません。',
+  timeout: 'サーバーの応答がタイムアウトしました。',
   notLoaded: '作品を読み込めませんでした。',
   badData: '作品のデータが想定と違います。',
   moreNote: (n) => `新しい ${n} 件を表示しています。それより古いものはここには出ません。`,
@@ -301,6 +303,9 @@ export function saveFailure(error) {
   if (code === 'not_confirmed' && status === 422) return { kind: 'not_confirmed', text: `書き出せることを確かめ直してから保存してください。${T.notSaved}` };
   if (code === 'not_exportable' && status === 422) return { kind: 'not_exportable', text: T.notSaved };
   if (code === 'not_found' && status === 404) return { kind: 'not_found', text: `保存先の作品か形が見つかりません。${T.notSaved}` };
+  if (code === 'version_mismatch' && status === 409) return { kind: 'version_mismatch', text: `保存済みの版と、いまの形の確認結果が一致しません。${T.notSaved}作品を開き直して確かめてください。` };
+  if (code === 'asset_broken' && status === 500) return { kind: 'asset_broken', text: `この形の元のデータが不正なため、保存できません。${T.notSaved}設計に戻って作り直してください。` };
+  if (code === 'version_broken' && status === 500) return { kind: 'server', text: '作品の保存済みの版を読めませんでした。' }; // 書いた後に読み直して失敗し得る: 作品を読み直して事実を言う
   if (Object.hasOwn(TASK_TEXT, code)) return { kind: 'task', text: `${TASK_TEXT[code]}${T.notSaved}` };
   if (code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
   if (code === 'offline') return { kind: 'unknown', text: T.unknownOutcome, cut: true }; // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）
@@ -309,12 +314,32 @@ export function saveFailure(error) {
   return { kind: 'failed', text: '作品に保存できませんでした。' };
 }
 
-/** 開けなかった理由の固定の文（サーバーの文は出さない）。 */
+/** 結果の表示から設計に戻るときの文。作品から開いた形は「保存していない」とは言わない（同じなら戻っただけ、違えば最新の版のあとの変更だけを伝える）。 */
+export function leaveText(work, token) {
+  const note = workNote(work, token);
+  if (note === null) return '設計に戻りました。模擬の形は作品に保存していません。';
+  if (note.kind === 'changed') return `設計に戻りました。v${work.seq} のあとの変更は作品に入っていません。`;
+  return '設計に戻りました。';
+}
+
+/** 開けなかった理由の固定の文。サーバーの文は出さない（code と status から、端末の側の固定の文を選ぶ）。 */
 export function openFailureText(error, name) {
   const code = error?.code;
   const status = error?.status;
-  const reason = code === 'offline' || code === 'timeout' ? error.message : status === 404 ? TEXT.notFound : TEXT.notLoaded;
+  const reason = code === 'offline' ? TEXT.offline : code === 'timeout' ? TEXT.timeout : status === 404 ? TEXT.notFound : TEXT.notLoaded;
   return `「${short(name)}」を開けませんでした。${reason}`;
+}
+
+/** 作品のデータが想定と違う（読めない・模擬でない）ときの文。 */
+export const badDataText = (name) => `「${short(name)}」を開けませんでした。${TEXT.badData}`;
+
+/**
+ * 資産を開き直す処理（gen.openAsset）の失敗に、作品名を前置きする。端末の側で作った文（fromServer が真でない）だけを使い、サーバーの文は固定の文に置き換える。
+ * 文が空（取り消された・古い）なら、何も出さない（null）。
+ */
+export function assetFailureText(result, name) {
+  if (!result || typeof result.message !== 'string' || result.message === '') return null;
+  return `「${short(name)}」を開けませんでした。${result.fromServer === true ? TEXT.notLoaded : result.message}`;
 }
 
 function el(tag, props = {}, ...children) {

@@ -139,6 +139,19 @@ test('saveFailure: 区分と固定の文（サーバーの文は出さない）'
   assert.equal(saveFailure(err('cancelled', undefined)).kind, 'cancelled');
 });
 
+test('saveFailure: version_mismatch / asset_broken / version_broken は固定の文と次の操作（保存済みとは言わず、サーバーの文を出さない）', () => {
+  const mismatch = saveFailure(err('version_mismatch', 409));
+  assert.deepEqual(mismatch, { kind: 'version_mismatch', text: '保存済みの版と、いまの形の確認結果が一致しません。作品には保存していません。作品を開き直して確かめてください。' });
+  const broken = saveFailure(err('asset_broken', 500));
+  assert.deepEqual(broken, { kind: 'asset_broken', text: 'この形の元のデータが不正なため、保存できません。作品には保存していません。設計に戻って作り直してください。' });
+  // version_broken は書いた後に読み直して失敗し得る: server 区分（作品を読み直して事実を言う）
+  assert.deepEqual(saveFailure(err('version_broken', 500)), { kind: 'server', text: '作品の保存済みの版を読めませんでした。' });
+  for (const f of [mismatch, broken, saveFailure(err('version_broken', 500)), saveFailure(err('work_exists', 409))]) assert.doesNotMatch(f.text, /サーバーの文|<b>|保存しました/);
+  // status が違えば、この区分にしない
+  assert.equal(saveFailure(err('version_mismatch', 500)).kind, 'server');
+  assert.equal(saveFailure(err('asset_broken', 409)).kind, 'failed');
+});
+
 test('saveFailure: 通信断・時間切れ・応答の形の違いは「保存できたか分からない」（成功とも失敗とも言わない）', () => {
   // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）。応答の形の違いは、サーバーが答えているので cut ではない
   assert.deepEqual(saveFailure(err('offline', undefined)), { kind: 'unknown', text: '通信が途切れたため、保存できたか分かりません。', cut: true });

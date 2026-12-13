@@ -2215,3 +2215,147 @@ test('54. 取得後の読み直しに失敗したら渡さない（確かめら�
     assert.deepEqual(problems.filter((p) => !/net::ERR_FAILED/.test(p)), []);
   } finally { await context.close(); }
 });
+
+// ---------------------------------------------------------------- 表示メッシュと版の結び付き（preview の token）
+
+const PREVIEW_URL = /\/api\/gen\/assets\/[0-9a-f-]{36}\/preview$/;
+const STALE_EXPORT = /形の表示を更新できていないため、書き出せません/;
+const putOps = async (id, operations) => {
+  const response = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Origin: server.url }, body: JSON.stringify({ operations }) });
+  assert.equal(response.status, 200, 'サーバー側の版の変更');
+};
+/** 適用（PUT）のあとの preview の取り直しを、変えた応答に差し替える。画面は、その直前の PUT の応答（版 A）を持っている。 */
+async function applyWithPreview(page, edit) {
+  await page.route(PREVIEW_URL, edit);
+  await addOrient(page, '+x');
+  await page.waitForFunction(() => /反映されましたが/.test(document.getElementById('ops-status').innerText));
+  await ready(page);
+}
+async function expectStale(page, files, genRequests, label) {
+  assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], `${label}: 書き出しの入口を出さない`);
+  assert.match(await page.locator('#ops-export-text').innerText(), STALE_EXPORT, label);
+  assert.equal(await page.locator('#ops-export-retry').isVisible(), true, `${label}: 読み直しの入口`);
+  await page.waitForTimeout(200);
+  assert.equal(files.length, 0, `${label}: ファイルは渡さない`);
+  assert.deepEqual(modelRequests(genRequests), [], `${label}: model も取りに行かない`);
+}
+
+test('55. A → B → A: 画面が A を持つ間に preview だけ B になっても、B を A として表示済みにしない。stale になり書き出せず、A に戻って読み直すと書き出せる', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const id = assetIdOf(genRequests);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const a = (await serverAsset(id)).asset.operations; // 画面が持つ版 A（PUT の直後）
+      await putOps(id, a.map((o) => (o.op === 'scale' ? { ...o, to: 95 } : o))); // 別の画面が B にする
+      const response = await route.fetch(); // preview は B で組み立てられる
+      await putOps(id, a); // その後 A に戻る
+      await route.fulfill({ response });
+    });
+    await expectStale(page, files, genRequests, 'A→B→A');
+    // サーバーは A に戻っているが、表示済みの形は B。token つきの書き出しで A を出させない
+    await page.unroute(PREVIEW_URL);
+    await page.locator('#ops-export-retry').tap();
+    await ready(page);
+    await page.waitForFunction(() => document.getElementById('ops-export-retry').getClientRects().length === 0);
+    const token = (await serverAsset(id)).version.token;
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(download)).length > 84);
+    assert.equal(modelRequests(genRequests).at(-1).search, `?token=${token}`);
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('56. 生成直後の表示で preview の版が違えば stale（パネルを開くと読み直す）。適用のあとに版だけ違う preview も stale', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    // 生成直後: 表示した preview の token が生成の応答の版と違う
+    await page.route(PREVIEW_URL, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = 'd'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    await enterResult(page);
+    const files = countDownloads(page);
+    assert.equal(await page.locator('#gen-dims-text').innerText(), '形の表示が古いままです', '生成直後: 版の違う preview は表示済みと扱わない');
+    assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /書き出せます/, '確かめられない表示は「書き出せます」と言わない');
+    await page.unroute(PREVIEW_URL);
+    await page.locator('#gen-ops').tap(); // 開くと、表示の版が違うので preview を取り直す（asset の updatedAt は変わっていない）
+    await ready(page);
+    assert.equal(genRequests.filter((r) => r.pathname.endsWith('/preview')).length, 2, '版が違うので取り直した');
+    await addScale(page, 100);
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
+    await ready(page);
+    // 適用のあと: preview の版だけ違う（同じ時刻で版が違う場合は、サーバーの単体テストが固定時刻で確かめる）
+    const id = assetIdOf(genRequests);
+    const before = (await serverAsset(id)).updatedAt;
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = 'b'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    assert.ok((await serverAsset(id)).updatedAt >= before);
+    await expectStale(page, files, genRequests, '版だけ違う');
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('57. preview に token が無い（欠落）: 確かめられない表示として stale。書き出せない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      delete body.token;
+      await route.fulfill({ response, json: body });
+    });
+    await expectStale(page, files, genRequests, 'token 欠落');
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('58. preview の token が、期待する版と違う（形式は正しい）: stale。書き出せない', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const files = countDownloads(page);
+    await applyWithPreview(page, async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.token = '0'.repeat(64);
+      await route.fulfill({ response, json: body });
+    });
+    await expectStale(page, files, genRequests, 'token 不一致');
+    await checkLayout(page, '58 stale panel');
+    if (process.env.FORM_SHOT_DIR) await page.screenshot({ path: `${process.env.FORM_SHOT_DIR}/stale-390.png` });
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('59. 通常の成功: preview の token が asset の version.token と一致し、表示と書き出しが従来どおり進む（stale にならない）', async () => {
+  const { context, page, problems, genRequests } = await openApp();
+  try {
+    await readyToExport(page);
+    const id = assetIdOf(genRequests);
+    const tokens = [];
+    await page.route(PREVIEW_URL, async (route) => {
+      const response = await route.fetch();
+      tokens.push((await response.json()).token);
+      await route.fulfill({ response });
+    });
+    await addOrient(page, '+x');
+    await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
+    await ready(page);
+    assert.deepEqual(tokens, [(await serverAsset(id)).version.token], '取り直した preview の版は、サーバーの版と同じ');
+    assert.equal(await page.locator('#ops-export-retry').isVisible(), false);
+    assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-stl').tap()]);
+    assert.ok((await readDownload(download)).length > 84);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

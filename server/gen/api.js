@@ -137,6 +137,9 @@ export function createGenApi({ jobs }) {
         json: {
           id: m[1],
           displayOnly: true,
+          // このメッシュを組み立てた snapshot（上の build が読んだ asset。読み直さない）の版。画面は、表示メッシュをこの版と一体で持ち、
+          // 期待する版（asset の GET の version.token）と違えば表示済みにしない（書き出しの X-Form-Asset-Token と同じ考え方）。
+          token: assetToken(asset),
           exportable: report.exportable,
           sized,
           // 大きさ未指定のメッシュの数値には単位が無い。mm と名乗れるのは、大きさ（scale）を指定済みのときだけ。

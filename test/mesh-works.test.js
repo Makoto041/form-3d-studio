@@ -12,7 +12,7 @@ const BACK_TO_V5 = 'DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN 
 const NEWER = SCHEMA_VERSION + 1;
 import { AppError } from '../server/errors.js';
 import { assetToken } from '../server/gen/token.js';
-import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, PRINTER_NAME_MAX, readMeshVersion } from '../server/gen/mesh-works.js';
+import { appendMeshVersion, meshSnapshot, meshVersionView, meshWorkView, MESH_VERSION_SNAPSHOT_MAX, PRINTER_NAME_MAX, readMeshVersion, restateKey, versionDifference } from '../server/gen/mesh-works.js';
 import { MATERIAL_IDS, defaultSpec } from '../shared/spec.js';
 import { startServer } from '../server/index.js';
 import { startTestApp } from './helpers.js';
@@ -443,4 +443,162 @@ test('追記: 再送は既存の版の中身を照合する（shape・printer・
   assert.equal(code(() => append(db)), '409 version_mismatch');
   assert.equal(code(() => append(db, { workId: first.workId, baseSeq: 1 })), '409 version_mismatch');
   assert.equal(dump(db), before);
+});
+
+// ---- 再保存（restate）: 版の違いの分類・照合キー・旧い版との互換（HTTP の通しは gen-save-restate.test.js）----
+
+// 現在の形式（form-mesh-version v1）の写しを固定した文字列。meshSnapshot の出力を貼ったもの（作り直さない。形式が変わったら、この試験が落ちる）
+const FIXED_TOKEN = '3cfaaa81afcac8fd85a0e5011823a16427127dd48fd3719cb9f2f5d4f344d6e9';
+const FIXED_SNAPSHOT = '{"format":"form-mesh-version","v":1,"assetId":"11111111-1111-4111-8111-111111111111","token":"3cfaaa81afcac8fd85a0e5011823a16427127dd48fd3719cb9f2f5d4f344d6e9","shape":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","asset":{"format":"form-mesh-asset","version":1,"name":"テスト像","material":"PLA","color":"#aabbcc","source":{"tier":"creative","provider":"mock-creative","model":"mock","mock":true,"prompt":"像","image":false,"jobId":"job-1","createdAt":"2026-12-12T00:00:00.000Z","costUsd":0,"license":null},"original":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","format":"stl","bytes":10,"vertices":8,"triangles":12,"size":[1,1,1]},"operations":[{"op":"scale","axis":"longest","to":90}]},"check":{"level":"warn","warnings":["filled_large"],"unverified":["印刷できるかどうか"],"dimensions":[90,90,90],"triangles":12,"vertices":8,"volumeMm3":1000,"meanThicknessMm":3,"selfIntersection":{"status":"clear","tested":12,"degenerate":0}},"printer":{"name":"X2D","build":[256,256,256]},"confirmedAt":"2026-12-12T00:00:00.000Z","savedAt":"2026-12-12T00:00:00.000Z"}';
+const TOP_KEYS_NOW = ['format', 'v', 'assetId', 'token', 'shape', 'asset', 'check', 'printer', 'confirmedAt', 'savedAt'];
+
+test('restate 24 旧い版との互換: 固定の写しを読める。その版の上で restate が通り、追記した写しのキー集合は変わらない', () => {
+  const db = setup();
+  assert.equal(assetToken(makeAsset()), FIXED_TOKEN, '前提: 固定の写しの token は、この資産から決まる値');
+  const workId = '22222222-2222-4222-8222-222222222222';
+  db.prepare("INSERT INTO works (id, name, created_at, updated_at, content) VALUES (?, 'テスト像', ?, ?, 'mesh')").run(workId, AT, AT);
+  db.prepare('INSERT INTO mesh_versions (id, work_id, seq, asset_id, original_sha256, token, shape, snapshot_json, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)')
+    .run('33333333-3333-4333-8333-333333333333', workId, ID, SHA, FIXED_TOKEN, SHAPE, FIXED_SNAPSHOT, AT);
+  const row = db.prepare('SELECT * FROM mesh_versions WHERE seq = 1').get();
+  const existing = readMeshVersion(row);
+  assert.ok(existing, '固定の写しを読める');
+  assert.deepEqual([existing.token, existing.check.level, existing.printer.name], [FIXED_TOKEN, 'warn', 'X2D']);
+  assert.deepEqual(Object.keys(JSON.parse(FIXED_SNAPSHOT)), TOP_KEYS_NOW);
+  // いまの写し（プリンターだけが違う）を作り、その版の上へ restate で積む
+  const at = '2026-12-13T00:00:00.000Z';
+  const asset = makeAsset();
+  const snapshotJson = meshSnapshot({ assetId: ID, asset, token: FIXED_TOKEN, shape: SHAPE, report: report(), printer: { name: '別機', build: [200, 200, 200] }, confirmedAt: at, savedAt: at });
+  const written = readMeshVersion({ id: 'x', seq: 1, asset_id: ID, original_sha256: SHA, token: FIXED_TOKEN, shape: SHAPE, snapshot_json: snapshotJson, created_at: at });
+  assert.deepEqual(versionDifference(existing, written), { kinds: ['printer'], checkFields: [], other: false });
+  const key = restateKey(workId, existing, written);
+  assert.match(key, /^[0-9a-f]{64}$/);
+  const args = { assetId: ID, expect: expectOf(db), workId, baseSeq: 1, token: FIXED_TOKEN, shape: SHAPE, originalSha256: SHA, snapshotJson, name: asset.name, at };
+  const before = dump(db);
+  assert.equal(code(() => appendMeshVersion(db, { ...args, restate: '0'.repeat(64) })), '409 restate_stale', '違うキーは通らない');
+  assert.equal(dump(db), before);
+  const done = appendMeshVersion(db, { ...args, restate: key });
+  assert.deepEqual([done.created, done.workId], [true, workId]);
+  const seq2 = db.prepare('SELECT * FROM mesh_versions WHERE seq = 2').get();
+  assert.deepEqual(Object.keys(JSON.parse(seq2.snapshot_json)), TOP_KEYS_NOW, '追記した写しのキー集合は変わらない');
+  assert.equal(db.prepare('SELECT snapshot_json FROM mesh_versions WHERE seq = 1').get().snapshot_json, FIXED_SNAPSHOT, '既存の行は書き換えない');
+  assert.equal(meshWorkView(db, workId).updatedAt, at);
+  // 同じ要求の再送は 200 相当（created: false）で、行は増えない
+  const again = appendMeshVersion(db, { ...args, restate: key });
+  assert.deepEqual([again.created, again.versionId], [false, done.versionId]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM mesh_versions').get().n, 2);
+});
+
+test('restate: 違いの分類（shape・check・printer と、それ以外＝other）とキーの性質（時刻に依らず、中身・最新の版・作品で変わる）', () => {
+  const asset = makeAsset();
+  const mk = (edit, at = AT) => {
+    const snap = JSON.parse(snapshotOf(asset, at));
+    edit(snap);
+    return readMeshVersion({ id: 'x', seq: 1, asset_id: ID, original_sha256: SHA, token: snap.token, shape: snap.shape, snapshot_json: JSON.stringify(snap), created_at: at });
+  };
+  const base = mk(() => {});
+  assert.deepEqual(versionDifference(base, mk(() => {}, '2027-01-01T00:00:00.000Z')), { kinds: [], checkFields: [], other: false }, '時刻（savedAt）は違いではない');
+  assert.deepEqual(versionDifference(base, mk((s) => { s.confirmedAt = '2027-01-01T00:00:00.000Z'; })), { kinds: [], checkFields: [], other: false }, 'confirmedAt は違いではない');
+  const shape = mk((s) => { s.shape = 'c'.repeat(64); });
+  assert.deepEqual(versionDifference(base, shape), { kinds: ['shape'], checkFields: [], other: false });
+  assert.deepEqual(versionDifference(base, mk((s) => { s.check.level = 'ok'; s.check.dimensions = [1, 2, 3]; })), { kinds: ['check'], checkFields: ['level', 'dimensions'], other: false });
+  assert.deepEqual(versionDifference(base, mk((s) => { s.printer.name = 'Y'; s.shape = 'c'.repeat(64); })).kinds, ['shape', 'printer'], '並びは shape・check・printer の順');
+  for (const [label, edit] of Object.entries({
+    name: (s) => { s.asset.name = '別名'; }, color: (s) => { s.asset.color = '#000000'; }, source: (s) => { s.asset.source.prompt = '別'; },
+  })) {
+    const d = versionDifference(base, mk(edit));
+    assert.equal(d.other, true, label);
+  }
+  assert.equal(versionDifference(base, mk((s) => { s.asset.name = '別名'; s.printer.name = 'Y'; })).other, true, 'other は 3 種類の違いと同時でも立つ');
+  // キー
+  const w = '22222222-2222-4222-8222-222222222222';
+  const k = restateKey(w, base, shape);
+  assert.equal(restateKey(w, base, mk((s) => { s.shape = 'c'.repeat(64); }, '2027-01-01T00:00:00.000Z')), k, '時刻が変わってもキーは同じ');
+  assert.notEqual(restateKey(w, base, mk((s) => { s.shape = 'd'.repeat(64); })), k, 'いまの形が変わればキーも変わる');
+  assert.notEqual(restateKey(w, mk((s) => { s.printer.name = 'Z'; }), shape), k, '最新の版が変わればキーも変わる');
+  assert.notEqual(restateKey('33333333-3333-4333-8333-333333333333', base, shape), k, '作品が変わればキーも変わる');
+  assert.notEqual(restateKey(w, { ...base, id: 'other', seq: 1 }, shape), k, '最新の版の id が変わればキーも変わる');
+  assert.notEqual(restateKey(w, { ...base, seq: 2 }, shape), k, '最新の版の seq が変わればキーも変わる');
+});
+
+// appendMeshVersion を直接呼ぶ（GenJobs の事前の断りを通らない経路。トランザクションの中の判定そのものを確かめる）
+const PB = { name: '別機 B', build: [200, 200, 200] };
+const PC = { name: '別機 C', build: [180, 180, 180] };
+const snapWith = (asset, p, at) => meshSnapshot({ assetId: ID, asset, token: assetToken(asset), shape: SHAPE, report: report(), printer: p, confirmedAt: AT, savedAt: at });
+const writtenWith = (asset, p, at) => readMeshVersion({ id: 'x', seq: 1, asset_id: ID, original_sha256: SHA, token: assetToken(asset), shape: SHAPE, snapshot_json: snapWith(asset, p, at), created_at: at });
+const headRow = (db, workId, seq) => db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? AND seq = ?').get(workId, seq);
+const keyFor = (db, workId, seq, asset, p, at) => restateKey(workId, readMeshVersion(headRow(db, workId, seq)), writtenWith(asset, p, at));
+const rArgs = (db, asset, workId, baseSeq, p, at, restate) => ({ assetId: ID, expect: expectOf(db), workId, baseSeq, token: assetToken(asset), shape: SHAPE, originalSha256: SHA, snapshotJson: snapWith(asset, p, at), name: asset.name, at, restate });
+const T2 = '2026-12-13T00:00:00.000Z';
+const T3 = '2026-12-14T00:00:00.000Z';
+const T4 = '2026-12-15T00:00:00.000Z';
+
+test('restate（直接）: 違いが無い・other・壊れた版・最新の token 違いは、正しいキーを持っていても書かない', () => {
+  // 守るもの: トランザクションの中の判定そのもの（事前の断りに頼らない）。正しいキーがあっても通さない条件を、1 つずつ確かめる
+  const asset = makeAsset();
+  const mk = () => { const db = setup(); const first = append(db); return { db, workId: first.workId }; };
+  { // 違いが無い（同じ printer）
+    const { db, workId } = mk();
+    const before = dump(db);
+    assert.equal(code(() => appendMeshVersion(db, rArgs(db, asset, workId, 1, printer, T2, keyFor(db, workId, 1, asset, printer, T2)))), '409 restate_stale');
+    assert.equal(dump(db), before);
+  }
+  { // other（資産の名前。token は名前に依らない）
+    const { db, workId } = mk();
+    const renamed = makeAsset(90, { name: '別の名前' });
+    const before = dump(db);
+    assert.equal(code(() => appendMeshVersion(db, rArgs(db, renamed, workId, 1, PB, T2, keyFor(db, workId, 1, renamed, PB, T2)))), '409 version_mismatch');
+    assert.equal(dump(db), before);
+  }
+  { // 最新の版が壊れている
+    const { db, workId } = mk();
+    const key = keyFor(db, workId, 1, asset, PB, T2);
+    db.prepare("UPDATE mesh_versions SET snapshot_json = '{broken'").run();
+    const before = dump(db);
+    assert.equal(code(() => appendMeshVersion(db, rArgs(db, asset, workId, 1, PB, T2, key))), '500 version_broken');
+    assert.equal(dump(db), before);
+  }
+  { // 最新の版の token が、いまの token と違う（別の形の版が最新）
+    const { db, workId } = mk();
+    const asset2 = makeAsset(70);
+    putAsset(db, ID, asset2, 't2');
+    const before = dump(db);
+    assert.equal(code(() => appendMeshVersion(db, rArgs(db, asset2, workId, 1, printer, T2, 'a'.repeat(64)))), '409 restate_stale');
+    assert.equal(dump(db), before);
+  }
+});
+
+test('restate（直接）: baseSeq+1 の再送の証明。prev・最新が壊れていれば 500、最新が中身違いなら 409、2 つ以上前の baseSeq は再送とみなさない', () => {
+  // 守るもの: 再送の証明（最新の版が、この要求の結果として書かれたものである）が、3 つ揃ったときだけ成り立つ
+  const asset = makeAsset();
+  const db = setup();
+  const workId = append(db).workId;
+  const kB = keyFor(db, workId, 1, asset, PB, T2);
+  const kC1 = keyFor(db, workId, 1, asset, PC, T2); // seq 1 から見た C のキー（あとで古い baseSeq のまま使う）
+  assert.equal(appendMeshVersion(db, rArgs(db, asset, workId, 1, PB, T2, kB)).created, true); // seq 2（B）
+  const ok = appendMeshVersion(db, rArgs(db, asset, workId, 1, PB, T3, kB));
+  assert.equal(ok.created, false, '再送の証明が成り立つ');
+  const before = dump(db);
+  // 最新（B）と中身が違う C の要求は、キーが C のもの（seq 1 → C）でも再送とみなさない
+  assert.equal(code(() => appendMeshVersion(db, rArgs(db, asset, workId, 1, PC, T3, kC1))), '409 conflict');
+  assert.equal(dump(db), before);
+  // seq 3（C）を積んだあとの、baseSeq 1 の要求は、最新の中身と同じでも再送とみなさない（2 つ以上前）
+  const kC2 = keyFor(db, workId, 2, asset, PC, T3);
+  assert.equal(appendMeshVersion(db, rArgs(db, asset, workId, 2, PC, T3, kC2)).created, true);
+  const before3 = dump(db);
+  assert.equal(code(() => appendMeshVersion(db, rArgs(db, asset, workId, 1, PC, T4, kC1))), '409 conflict');
+  assert.equal(dump(db), before3);
+  // 証明に使う最新が壊れている／prev が壊れている
+  const ok2 = rArgs(db, asset, workId, 2, PC, T4, kC2);
+  db.prepare("UPDATE mesh_versions SET snapshot_json = '{broken' WHERE seq = 3").run();
+  const b1 = dump(db);
+  assert.equal(code(() => appendMeshVersion(db, ok2)), '500 version_broken');
+  assert.equal(dump(db), b1);
+  const db2 = setup();
+  const w2 = append(db2).workId;
+  const k2 = keyFor(db2, w2, 1, asset, PB, T2);
+  appendMeshVersion(db2, rArgs(db2, asset, w2, 1, PB, T2, k2));
+  db2.prepare("UPDATE mesh_versions SET snapshot_json = '{broken' WHERE seq = 1").run();
+  const b2 = dump(db2);
+  assert.equal(code(() => appendMeshVersion(db2, rArgs(db2, asset, w2, 1, PB, T3, k2))), '500 version_broken');
+  assert.equal(dump(db2), b2);
 });

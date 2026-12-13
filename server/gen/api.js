@@ -12,7 +12,7 @@
 //                                        保存の失敗の後の確認）。前に失敗した組み立て・自己交差の検査はやり直さない
 //   GET  /api/gen/assets/:id?recheck=1   利用者が開き直す・もう一度確かめる明示的な操作。前に失敗した組み立て・検査をやり直す（メモリだけ。DB は書かない。確定版は書かない）
 //   POST /api/gen/assets/:id/confirm     確定版にする（本文 { token }。token は GET の応答の version.token。確かめた版と違えば 409）。検査をやり直し、関門を通れば確定版を書く（通らなければ 422 not_exportable）。別の保存が入っていれば 409 conflict。応答は GET と同じ { asset }
-//   POST /api/gen/assets/:id/save        確定版を作品の版として保存する（本文 { token, workId: null|uuid, baseSeq? }。新規 201・同じ内容の再送 200。確定版でなければ 422 not_confirmed、関門で拒否なら 422 not_exportable、token・baseSeq が古ければ 409）。1 資産 = 1 作品（その資産の作品が別の token で既にあれば、workId: null は 409 work_exists）
+//   POST /api/gen/assets/:id/save        確定版を作品の版として保存する（本文 { token, workId: null|uuid, baseSeq? }。新規 201・同じ内容の再送 200。確定版でなければ 422 not_confirmed、関門で拒否なら 422 not_exportable、token・baseSeq が古ければ 409）。1 資産 = 1 作品（その資産の作品が別の token で既にあれば、workId: null は 409 work_exists）。restate（任意。409 version_mismatch の error.details.restate.key をそのまま返す 64 桁の 16 進。workId と baseSeq が必須）で、同じ token の上に shape・check・printer だけが違う版を積む（201。再送は 200。合わなければ 409 restate_stale / conflict）
 //   GET  /api/gen/mesh-works?limit=N[&asset=<uuid>]  メッシュ作品の一覧（{ works, more }。limit は assets と同じ。asset は 0〜1 個の uuid）。読むだけ。asset（資産の文書）・shape は含めない。読めない行は { id, broken: true }
 //   GET  /api/gen/mesh-works/:id         メッシュ作品 1 件（版は seq の降順で最大 100 件の要約。読めない版は { id, seq, broken: true }）。設計の作品の id は 404
 //   GET  /api/gen/mesh-works/:id/versions/:vid  版 1 件（asset を含む。save の応答の version と同じ形）。別の作品の版は 404、読めなければ 500 version_broken
@@ -162,13 +162,21 @@ export function createGenApi({ jobs }) {
     if ((m = new RegExp(`^/api/gen/assets/${ID}/save$`).exec(pathname)) && method === 'POST') {
       // 本文は { token, workId, baseSeq? }。workId のキーは必須（null = 新しい作品）。uuid のときは baseSeq が必須、null のときは省くか null。
       const body = await readJson(MAX_BODY);
-      onlyKeys(body, ['token', 'workId', 'baseSeq']);
+      onlyKeys(body, ['token', 'workId', 'baseSeq', 'restate']);
       const bad = (message) => new AppError(400, 'invalid_request', message);
       if (typeof body.token !== 'string' || !/^[0-9a-f]{64}$/.test(body.token)) throw bad('token は GET の応答の version.token です。');
       if (!Object.hasOwn(body, 'workId') || (body.workId !== null && (typeof body.workId !== 'string' || !/^[0-9a-f-]{36}$/.test(body.workId)))) throw bad('workId は null（新しい作品）か作品の id です。');
       if (body.workId === null ? body.baseSeq !== undefined && body.baseSeq !== null : !Number.isSafeInteger(body.baseSeq) || body.baseSeq < 1) throw bad('baseSeq は、既存の作品に足すときだけ、見た最新の版の番号（1 以上の整数）で指定します。');
-      const saved = await jobs.save(m[1], { token: body.token, workId: body.workId, baseSeq: body.baseSeq ?? undefined });
-      return { status: saved.created ? 201 : 200, json: saved };
+      // restate（任意）: 明示の再保存。409 の error.details.restate.key をそのまま返す 64 桁の 16 進だけ（true・null・短い値は 400）。workId（既存の作品）が必須
+      if (Object.hasOwn(body, 'restate') && (typeof body.restate !== 'string' || !/^[0-9a-f]{64}$/.test(body.restate) || body.workId === null)) throw bad('restate は 409 で受け取った照合キー（64 桁の 16 進）で、既存の作品（workId）と baseSeq が必要です。');
+      try {
+        const saved = await jobs.save(m[1], { token: body.token, workId: body.workId, baseSeq: body.baseSeq ?? undefined, restate: body.restate });
+        return { status: saved.created ? 201 : 200, json: saved };
+      } catch (e) {
+        // 再保存の手がかり（error.details）を付けられるのは、この 409 だけ。app.js の共通のエラーの形は変えない
+        if (e instanceof AppError && e.status === 409 && e.extra?.details) return { status: 409, json: { error: { code: e.code, message: e.message, details: e.extra.details } } };
+        throw e;
+      }
     }
     if ((m = new RegExp(`^/api/gen/assets/${ID}/preview$`).exec(pathname)) && method === 'GET') {
       // 表示専用（書き出しではない）。検査で「問題」があっても、形を見るために返す。書き出せるかは exportable で別に伝える。

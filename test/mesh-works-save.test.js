@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -196,4 +196,306 @@ test('saveStanding: 保存の欄の状態を、書き出しの文のための 3 
   for (const over of [{ work: undefined, resolve: 'resolving' }, { work: undefined, resolve: 'failed' }, { work: workOf(), resolve: 'failed' }, { work: undefined }, { stale: true }, { token: null }, { sizing: { ...sizing(), confirmed: false } }, { sizing: sizing({ exportable: false }) }, { sizing: sizing({ sized: false }) }]) {
     assert.deepEqual(saveStanding({ ...base, ...over }), { kind: 'other' }, JSON.stringify(over));
   }
+});
+
+// ---- 409 version_mismatch のあとの読み直し（保存の画面の文）。サーバーの文は出さず、固定の文だけ
+const VID = '33333333-3333-4333-8333-333333333333';
+const rawWork = (versions, extra = {}) => ({ work: { id: WORK, name: '猫の置物', versionCount: versions.length, versions, ...extra } });
+const okVersion = (seq, token = HEAD, id = VID) => ({ id, seq, assetId: ASSET, token, source: { mock: true } });
+
+test('mismatchNote: 最新の版の token がいまの token と同じなら、「保存済み・新しい版にはしていない・残っている」の固定の文', () => {
+  const r = mismatchNote({ work: workOf({ seq: 2, token: NOW }), token: NOW, differs: ['printer'] });
+  assert.equal(r.kind, 'same');
+  assert.equal(r.text, 'この形は v2 として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v2 はそのまま残っています。');
+  assert.doesNotMatch(r.text, /サーバーの文|token|確定|下書き/);
+});
+
+test('mismatchNote: 形の計算結果（shape）の違いを含む・違いが分からない（案内が無い）ときは、「保存済み」「同じ形」と言わず理由も断定しない文', () => {
+  const OPS = 'v2 は同じ加工の版ですが、中身が違うため新しい版にはしていません。v2 は残っています。';
+  const w = workOf({ seq: 2, token: NOW });
+  for (const differs of [null, undefined, [], ['shape'], ['printer', 'shape'], ['check', 'printer', 'shape']]) {
+    const r = mismatchNote({ work: w, token: NOW, differs });
+    assert.deepEqual(r, { kind: 'ops', text: OPS }, JSON.stringify(differs));
+    assert.doesNotMatch(r.text, /保存済み|同じ形|確認結果/);
+  }
+  for (const differs of [['printer'], ['check'], ['check', 'printer']]) assert.equal(mismatchNote({ work: w, token: NOW, differs }).kind, 'same');
+  assert.deepEqual(mismatchNote({ work: w, token: PAST, differs: ['shape'] }), { kind: 'other', text: null }, 'token が違えば shape でも従来の文');
+});
+
+test('mismatchNote: token が違う・読めていない・形が違う作品は従来の文（text: null）。壊れていれば版を足せない旨（保存の可否は言わない）', () => {
+  for (const over of [{ token: PAST }, { token: null }, { token: 5 }, { work: null }, { work: workOf({ token: 'zz' }), token: 'zz' }, { work: workOf({ seq: 0, token: NOW }) }]) {
+    assert.deepEqual(mismatchNote({ work: workOf({ token: NOW }), token: NOW, ...over }), { kind: 'other', text: null }, JSON.stringify(over));
+  }
+  const broken = mismatchNote({ work: null, token: NOW, broken: true });
+  assert.deepEqual(broken, { kind: 'broken', text: 'この作品の最新の版を読めないため、版を足せません。修復には手作業が要ります。' });
+  assert.equal(broken.text, BROKEN_HEAD_TEXT);
+  assert.doesNotMatch(broken.text, /保存しました|保存されていました|保存されていません/, '保存できたかどうかは断定しない');
+});
+
+test('headState: 最新の版（seq が最大）が壊れていれば broken。古い版だけ壊れていれば ok。形が違う・別の作品は invalid', () => {
+  assert.equal(headState(rawWork([okVersion(2), okVersion(1)]), WORK), 'ok');
+  assert.equal(headState(rawWork([{ id: VID, seq: 2, broken: true }, okVersion(1)]), WORK), 'broken');
+  assert.equal(headState(rawWork([okVersion(1), { id: VID, seq: 2, broken: true }]), WORK), 'broken', '並び順は信用しない');
+  assert.equal(headState(rawWork([okVersion(2), { id: VID, seq: 1, broken: true }]), WORK), 'ok');
+  for (const raw of [null, {}, { work: null }, rawWork([]), rawWork([null]), rawWork([{ id: VID, seq: 0 }]), rawWork([okVersion(1)], { id: ASSET }), rawWork([okVersion(1)], { id: 'x' })]) assert.equal(headState(raw, WORK), 'invalid');
+});
+
+test('workFromRaw: 最新の版の id（headId）を持つ。UUID でなければ null。読めない・資産が違えば例外', () => {
+  const raw = rawWork([okVersion(2, NOW), { ...okVersion(1, PAST), operations: [], savedAt: '2026-01-01T00:00:00Z', name: 'a', check: { dimensions: [1, 2, 3] }, source: { mock: true, provider: 'mock-creative' } }]);
+  const w = workFromRaw(raw, WORK, ASSET);
+  assert.deepEqual([w.id, w.seq, w.token, w.headId], [WORK, 2, NOW, VID]);
+  assert.equal(workFromRaw(rawWork([{ ...okVersion(1), id: 'x' }]), WORK, ASSET).headId, null);
+  assert.throws(() => workFromRaw(raw, WORK, '99999999-9999-4999-8999-999999999999'), { code: 'invalid_response' });
+  assert.throws(() => workFromRaw(rawWork([{ id: VID, seq: 1, broken: true }]), WORK, ASSET), { code: 'invalid_response' });
+});
+
+// ---- 明示の再保存の案内（readRestateOffer・restateView・結果の文）
+const KEY = 'e'.repeat(64);
+const summary = (extra = {}) => ({ level: 'ok', dimensions: [100, 80, 60], warnings: [], unverified: ['自己交差'], selfIntersection: null, printer: { name: 'Bambu Lab X2D', build: [256, 256, 260] }, ...extra });
+const details = (extra = {}, over = {}) => ({ restate: { workId: WORK, versionId: VID, seq: 2, savedAt: '2026-12-12T10:00:00.000Z', differs: ['printer'], checkFields: [], saved: summary({ printer: { name: '古い設定', build: [200, 200, 200] } }), current: summary(), key: KEY, ...extra }, ...over });
+
+test('readRestateOffer: 項目と型が完全に一致するときだけ読む（正規化して返す）', () => {
+  const offer = readRestateOffer(details());
+  assert.deepEqual([offer.workId, offer.versionId, offer.seq, offer.differs, offer.checkFields, offer.key], [WORK, VID, 2, ['printer'], [], KEY]);
+  assert.equal(offer.saved.printer.name, '古い設定');
+  const all = readRestateOffer(details({ differs: ['shape', 'printer', 'check'], checkFields: ['triangles', 'level'] }));
+  assert.deepEqual(all.differs, ['check', 'printer', 'shape'], '決まった順に並べる');
+  assert.deepEqual(all.checkFields, ['level', 'triangles']);
+  assert.deepEqual(readRestateOffer(details({ differs: ['shape'] })).differs, ['shape']);
+  // 入力は書き換えない・参照を共有しない
+  const raw = details();
+  const read = readRestateOffer(raw);
+  read.saved.dimensions[0] = 1;
+  assert.equal(raw.restate.saved.dimensions[0], 100);
+});
+
+test('readRestateOffer: 型違い・余分な項目・欠落・空の differs・未知の種類・形の合わない違いは null（案内を出さない）', () => {
+  const bad = (extra, over) => assert.equal(readRestateOffer(details(extra, over)), null, JSON.stringify(extra).slice(0, 80));
+  for (const v of [null, undefined, 'x', 5, [], {}, { restate: null }, { restate: [] }, { restate: 'x' }]) assert.equal(readRestateOffer(v), null);
+  bad({}, { extra: 1 }); // details の余分な項目
+  bad({ extra: 1 }); // restate の余分な項目
+  for (const key of ['workId', 'versionId', 'seq', 'savedAt', 'differs', 'checkFields', 'saved', 'current', 'key']) {
+    const d = details();
+    delete d.restate[key];
+    assert.equal(readRestateOffer(d), null, `${key} の欠落`);
+  }
+  bad({ workId: 'x' }); bad({ workId: null }); bad({ versionId: 'x' }); bad({ versionId: 5 });
+  bad({ seq: 0 }); bad({ seq: 1.5 }); bad({ seq: '2' }); bad({ seq: -1 }); bad({ seq: Number.MAX_SAFE_INTEGER + 1 });
+  bad({ savedAt: 5 }); bad({ savedAt: 'いつか' }); bad({ savedAt: '' });
+  bad({ key: 'a'.repeat(63) }); bad({ key: 'A'.repeat(64) }); bad({ key: 'z'.repeat(64) }); bad({ key: 5 }); bad({ key: `${KEY} ` });
+  bad({ differs: [] }); bad({ differs: 'printer' }); bad({ differs: ['other'] }); bad({ differs: ['printer', 'printer'] }); bad({ differs: ['printer', 'x'] }); bad({ differs: [5] }); bad({ differs: null });
+  bad({ checkFields: ['level'] }, {}); // check が無いのに項目がある
+  bad({ differs: ['check'], checkFields: [] }); // check があるのに項目が無い
+  bad({ differs: ['check'], checkFields: ['unknown'] }); bad({ differs: ['check'], checkFields: ['level', 'level'] }); bad({ differs: ['check'], checkFields: 'level' });
+  bad({ saved: null }); bad({ current: [] }); bad({ saved: summary({ extra: 1 }) });
+  bad({ saved: summary({ level: 'bad' }) }); bad({ saved: summary({ dimensions: [1, 2] }) }); bad({ saved: summary({ dimensions: [1, 2, -3] }) }); bad({ saved: summary({ dimensions: [1, 2, '3'] }) }); bad({ saved: summary({ dimensions: [1, 2, Infinity] }) });
+  bad({ current: summary({ warnings: 'x' }) }); bad({ current: summary({ warnings: [5] }) }); bad({ current: summary({ unverified: [''] }) }); bad({ current: summary({ unverified: Array.from({ length: 17 }, () => 'a') }) }); bad({ current: summary({ unverified: ['あ'.repeat(201)] }) });
+  bad({ current: summary({ selfIntersection: 5 }) }); bad({ current: summary({ selfIntersection: '' }) });
+  bad({ current: summary({ printer: null }) }); bad({ current: summary({ printer: { name: 'a', build: [1, 2, 3], extra: 1 } }) }); bad({ current: summary({ printer: { name: '', build: [1, 2, 3] } }) }); bad({ current: summary({ printer: { name: 'あ'.repeat(81), build: [1, 2, 3] } }) }); bad({ current: summary({ printer: { name: 'a', build: [1, 2] } }) });
+  const missing = summary(); delete missing.printer; bad({ saved: missing });
+});
+
+const WORK_NOW = { id: WORK, name: '猫の置物', seq: 2, token: NOW, headId: VID, versionCount: 2, versions: [] };
+const NOW_OK = { level: 'ok', dimensions: [100, 80, 60], unverified: ['自己交差'] };
+const rview = (over = {}) => restateView({ offer: readRestateOffer(details()), work: WORK_NOW, token: NOW, now: NOW_OK, confirmed: true, ...over });
+
+test('restateView: 照合が通ったときだけ出す。文は相違の種類・版の番号・「残ります」を言い、違う行だけを示し、ボタンは「いまの確認結果で v{N+1} として保存」とやめる', () => {
+  const v = rview();
+  assert.equal(v.show, true);
+  assert.equal(v.text, 'v2 と同じ形ですが、保存したときのプリンターの設定がいまと違います。v2 は残ります。');
+  assert.deepEqual([v.button, v.cancel, v.needsRecheck, v.hint, v.shape, v.others, v.notice], [{ label: 'いまの確認結果で v3 として保存', disabled: false }, { label: 'やめる', disabled: false }, false, null, false, null, null]);
+  assert.deepEqual(v.rows, [{ label: 'プリンター', saved: '古い設定（200 × 200 × 200 mm）', now: 'Bambu Lab X2D（256 × 256 × 260 mm）' }], '違う行だけ');
+  assert.equal(v.sameText, 'ほかは同じ: 判定・寸法・未検証');
+  assert.equal(v.explain, null);
+  assert.deepEqual(v.titles, { saved: '保存したとき', now: 'いま' });
+  const warn = rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields: ['level', 'unverified'], saved: summary({ level: 'warn', unverified: ['自己交差', 'a'] }) })) });
+  assert.deepEqual(warn.rows.map((r) => [r.label, r.saved, r.now]), [['判定', '注意あり', '問題なし'], ['未検証', '自己交差・a', '自己交差']]);
+  assert.doesNotMatch(JSON.stringify(v), /確定|下書き|token|key/);
+});
+
+test('restateView: 種類の言い方と、要約に出さない違いの項目名。形の計算結果を含むときは「同じ形」と言わない', () => {
+  const kinds = (differs, checkFields = []) => rview({ offer: readRestateOffer(details({ differs, checkFields })), verified: true }).text;
+  assert.equal(kinds(['check'], ['level']), 'v2 と同じ形ですが、保存したときの検査の結果がいまと違います。v2 は残ります。');
+  assert.equal(kinds(['printer']), 'v2 と同じ形ですが、保存したときのプリンターの設定がいまと違います。v2 は残ります。');
+  assert.equal(kinds(['shape']), 'v2 は同じ加工の版ですが、保存したときの形の計算結果がいまと違います。v2 は残ります。');
+  assert.equal(kinds(['shape', 'check', 'printer'], ['level']), 'v2 は同じ加工の版ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。');
+  assert.doesNotMatch(kinds(['shape']), /同じ形/);
+  const others = (checkFields) => rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields })) }).others;
+  assert.equal(others(['level', 'dimensions', 'unverified']), null, '要約に出す項目は、項目名を足さない');
+  assert.equal(others(['triangles', 'vertices', 'volumeMm3', 'meanThicknessMm']), 'ほかにも違う項目: 面の数・頂点の数・体積・平均の肉厚');
+  assert.equal(others(['level', 'warnings', 'selfIntersection']), 'ほかにも違う項目: 注意の項目・自己交差の検査');
+  // 形の計算結果だけ違い、要約が全部同じ: 矛盾して読めないよう説明を出す（違う行は無い）
+  const shapeOnly = rview({ offer: readRestateOffer(details({ differs: ['shape'], saved: summary() })) });
+  assert.deepEqual([shapeOnly.rows, shapeOnly.sameText, shapeOnly.explain], [[], null, null]);
+  assert.equal(shapeOnly.text, 'v2 は同じ加工の版です。数値は同じですが、形のデータが保存したときと一致しません。v2 は残ります。', '案内の文と説明を 1 文にまとめる');
+  assert.match(rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields: ['triangles'], saved: summary() })) }).text, /^v2 と同じ形ですが/, '項目名で言える違いなら、説明は足さない');
+});
+
+test('restateView: 形の違いを含む・restate_stale で置き換わった案内は、確かめ直す（verified）までボタンを無効にして理由を言い、案内の中の「もう一度確かめる」を求める', () => {
+  const offer = readRestateOffer(details({ differs: ['shape'] }));
+  const locked = rview({ offer });
+  assert.deepEqual([locked.show, locked.shape, locked.button.disabled, locked.needsRecheck, locked.hint, locked.recheck], [true, true, true, true, RESTATE_TEXT.shapeFirst, { label: 'もう一度確かめる', show: true }]);
+  assert.equal(RESTATE_TEXT.shapeFirst, '先に「もう一度確かめる」で、いまの形を表示し直してください。');
+  const open = rview({ offer, verified: true });
+  assert.deepEqual([open.button.disabled, open.needsRecheck, open.hint, open.recheck.show], [false, false, 'いまの形を表示し直しました。v3 として保存できます。', false], '確かめ直した後は、案内の中にも確認の文を出す');
+  // 形の違いが無くても、restate_stale で置き換わった案内は同じ（違いの種類に関係なく、確かめ直しが済むまで無効）
+  const stale = rview({ requireRecheck: true, notice: '確認結果が変わりました。' });
+  assert.deepEqual([stale.button.disabled, stale.needsRecheck, stale.hint, stale.recheck.show, stale.notice], [true, true, '「もう一度確かめる」を押してから保存できます。', true, '確認結果が変わりました。']);
+  assert.equal(rview({ requireRecheck: true, verified: true }).button.disabled, false);
+  assert.equal(rview({ requireRecheck: true, verified: true }).hint, 'いまの形を表示し直しました。v3 として保存できます。');
+  // 形の違いも restate_stale も無ければ、最初から有効
+  assert.deepEqual([rview().button.disabled, rview().needsRecheck], [false, false]);
+});
+
+test('restateView: 送信中はボタンもやめるも無効（二重に押せない）。「保存しています…」を言い、確かめ直しは求めない', () => {
+  const sending = rview({ sending: true });
+  assert.deepEqual([sending.show, sending.button.disabled, sending.cancel.disabled, sending.needsRecheck, sending.hint, sending.recheck.show], [true, true, true, false, '保存しています…', false]);
+  const shape = rview({ offer: readRestateOffer(details({ differs: ['shape'] })), sending: true, verified: true });
+  assert.deepEqual([shape.button.disabled, shape.hint], [true, '保存しています…']);
+});
+
+test('restateView: 照合が 1 つでも外れたら出さない（作品・seq・版の id・token・確定・表示・書き出せるか・読めていない案内・画面の確認結果との食い違い）', () => {
+  const OTHER = '99999999-9999-4999-8999-999999999999';
+  const cases = [
+    ['作品が違う', { work: { ...WORK_NOW, id: OTHER } }],
+    ['seq が違う（版が進んだ）', { work: { ...WORK_NOW, seq: 3 } }],
+    ['seq が違う（古い）', { work: { ...WORK_NOW, seq: 1 } }],
+    ['版の id が違う', { work: { ...WORK_NOW, headId: OTHER } }],
+    ['版の id が分からない', { work: { ...WORK_NOW, headId: null } }],
+    ['版の id が無い', { work: { id: WORK, seq: 2, token: NOW } }],
+    ['いまの token が最新の版と違う', { token: PAST }],
+    ['最新の版の token が違う', { work: { ...WORK_NOW, token: PAST } }],
+    ['token が読めない', { token: null }],
+    ['token が 16 進でない', { token: 'zz', work: { ...WORK_NOW, token: 'zz' } }],
+    ['確定していない', { confirmed: false }],
+    ['確定の指定が真偽値でない', { confirmed: 'yes' }],
+    ['表示が古い', { stale: true }],
+    ['書き出せない', { exportable: false }],
+    ['作品が無い', { work: null }],
+    ['作品が未解決', { work: undefined }],
+    ['案内が読めていない', { offer: null }],
+    ['案内が読めていない（生の details）', { offer: details() }],
+    ['画面の確認結果が無い', { now: null }],
+    ['画面の判定が違う', { now: { ...NOW_OK, level: 'warn' } }],
+    ['画面の寸法が違う', { now: { ...NOW_OK, dimensions: [100, 80, 61] } }],
+    ['画面の寸法が読めない', { now: { ...NOW_OK, dimensions: null } }],
+    ['画面の未検証が違う（増えた）', { now: { ...NOW_OK, unverified: ['自己交差', 'b'] } }],
+    ['画面の未検証が違う（減った）', { now: { ...NOW_OK, unverified: [] } }],
+    ['画面の未検証の順が違う', { offer: readRestateOffer(details({ current: summary({ unverified: ['a', 'b'] }) })), now: { ...NOW_OK, unverified: ['b', 'a'] } }],
+  ];
+  for (const [label, over] of cases) assert.deepEqual(rview(over), { show: false }, label);
+  assert.equal(rview().show, true);
+});
+
+test('staleNotice: restate_stale で案内が置き換わったとき、何が変わったかを言う（変わった項目・次の操作）', () => {
+  const prev = readRestateOffer(details());
+  const next = readRestateOffer(details({ saved: summary({ printer: { name: '別の設定', build: [150, 150, 150] } }), current: summary({ printer: { name: '新しい設定', build: [256, 256, 260] } }) }));
+  assert.equal(staleNotice(prev, next), '確認結果が変わりました（変わった項目: プリンター）。');
+  assert.equal(staleNotice(prev, next, true), '確認結果が変わりました（変わった項目: プリンター）。内容を確かめてから保存してください。', '確かめ直した後は、ボタンの無い指示を残さない');
+  const lvl = readRestateOffer(details({ current: summary({ level: 'warn', unverified: [] }) }));
+  // 保存した版の側（saved）が変わった場合も、その行を言う
+  const savedChanged = readRestateOffer(details({ saved: summary({ printer: { name: '別の設定', build: [150, 150, 150] } }) }));
+  assert.match(staleNotice(prev, savedChanged), /変わった項目: プリンター）/);
+  assert.match(staleNotice(prev, lvl), /変わった項目: 判定・未検証）/);
+  assert.equal(staleNotice(null, next), '確認結果が変わりました。', '前の案内が無ければ項目は言わない');
+});
+
+test('restateSavedText: 201 は「v{N+1} として保存しました（v{N} は残っています）」、200 は「すでに v{n} として保存されています」。作品・seq が合わなければ null（保存したとは言わない）', () => {
+  const offer = readRestateOffer(details());
+  const saved = (over = {}) => ({ workId: WORK, name: '猫の置物', seq: 3, token: NOW, assetId: ASSET, versionCount: 3, created: true, ...over });
+  assert.equal(restateSavedText(offer, saved()), 'v3 として保存しました（v2 は残っています）。');
+  assert.equal(restateSavedText(offer, saved({ created: false })), 'すでに v3 として保存されています。');
+  for (const over of [{ seq: 2 }, { seq: 4 }, { seq: 1 }, { workId: '99999999-9999-4999-8999-999999999999' }]) { assert.equal(restateSavedText(offer, saved(over)), null, JSON.stringify(over)); assert.equal(restateSavedText(offer, saved({ ...over, created: false })), null); }
+  assert.equal(restateSavedText(null, saved()), null);
+  assert.equal(restateSavedText(offer, null), null);
+});
+
+test('restateReread: 通信断のあとは、token ではなく最新の版の seq と id だけで事実を言う（N と N+1 は同じ token）', () => {
+  const offer = readRestateOffer(details());
+  const NEW = '44444444-4444-4444-8444-444444444444';
+  const w = (over = {}) => ({ id: WORK, seq: 2, token: NOW, headId: VID, ...over });
+  assert.deepEqual(restateReread({ offer, work: w() }), { kind: 'unchanged', text: 'v2 のままです。もう一度押せます。' });
+  assert.deepEqual(restateReread({ offer, work: w(), cut: true }), { kind: 'unchanged', text: 'いまのところ v2 のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。' });
+  // 同じ token の v3 ができていても、「保存されていました」とは言わず、v3 があるという事実だけ
+  const added = restateReread({ offer, work: w({ seq: 3, headId: NEW }) });
+  assert.deepEqual(added, { kind: 'added', text: '作品には v3 があります（v2 は残っています）。' });
+  assert.doesNotMatch(added.text, /保存されていました|保存しました/);
+  assert.equal(restateReread({ offer, work: w({ seq: 3, headId: VID }) }).kind, 'other', 'seq が進んだのに id が同じは、断定しない');
+  assert.equal(restateReread({ offer, work: w({ seq: 2, headId: NEW }) }).kind, 'other', 'seq が同じで id が違うは、断定しない');
+  assert.equal(restateReread({ offer, work: w({ seq: 5, headId: NEW }) }).text, '作品の最新は v5 です。');
+  assert.equal(restateReread({ offer, work: w({ seq: 2, headId: null }) }).kind, 'other');
+  assert.equal(restateReread({ offer, work: w({ id: '99999999-9999-4999-8999-999999999999' }) }).kind, 'unknown');
+  assert.equal(restateReread({ offer, work: null }).kind, 'unknown');
+  assert.deepEqual(restateReread({ offer, work: null, broken: true }), { kind: 'broken', text: BROKEN_HEAD_TEXT });
+});
+
+test('api: ApiError は details（既定 null）を持ち、request() は error.details を渡す。genSave は restate を検証して送る', async () => {
+  const { api } = await import('../web/js/api.js');
+  assert.equal(new ApiError('x', 'y').details, null);
+  assert.equal(new ApiError('x', 'y', 409, { a: 1 }).details.a, 1);
+  const original = globalThis.fetch;
+  const calls = [];
+  const reply = (status, body) => async (path, init) => { calls.push([path, JSON.parse(init.body ?? 'null')]); return { ok: status < 400, status, json: async () => body, headers: new Map() }; };
+  try {
+    globalThis.fetch = reply(409, { error: { code: 'version_mismatch', message: 'm', details: { restate: { x: 1 } } } });
+    await assert.rejects(api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 1 }), (e) => e.code === 'version_mismatch' && e.status === 409 && e.details.restate.x === 1);
+    globalThis.fetch = reply(409, { error: { code: 'conflict', message: 'm' } });
+    await assert.rejects(api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 1 }), (e) => e.details === null);
+    globalThis.fetch = reply(500, { error: { code: 'internal', message: 'm', details: undefined } });
+    await assert.rejects(api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 1 }), (e) => e.details === null);
+    calls.length = 0;
+    globalThis.fetch = reply(201, { ok: 1 });
+    await api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 2, restate: KEY });
+    await api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 2 });
+    assert.deepEqual(calls.map((c) => c[1]), [{ token: NOW, workId: WORK, baseSeq: 2, restate: KEY }, { token: NOW, workId: WORK, baseSeq: 2 }]);
+    for (const restate of ['x', 'A'.repeat(64), 5, null, true]) await assert.rejects(api.genSave(ASSET, { token: NOW, workId: WORK, baseSeq: 2, restate }), { code: 'invalid_request' });
+    await assert.rejects(api.genSave(ASSET, { token: NOW, workId: null, restate: KEY }), { code: 'invalid_request' }, '新しい作品への再保存は送らない');
+    assert.equal(calls.length, 2, '拒否したものは送っていない');
+  } finally { globalThis.fetch = original; }
+});
+
+test('saveFailure: restate_stale（409）は固定の文。別の status は一般の失敗', () => {
+  assert.deepEqual(saveFailure(err('restate_stale', 409)), { kind: 'restate_stale', text: '確かめたあとに状態が変わりました。作品には保存していません。' });
+  assert.equal(saveFailure(err('restate_stale', 400)).kind, 'failed');
+});
+
+test('壊れた最新の版: 保存先の欄は壊れた版の文だけ（保存のボタンも「もう一度確かめる」も出さない）。作品の名前の行は残す', () => {
+  const broken = { broken: true, id: WORK, name: '猫の置物' };
+  assert.deepEqual(workContext(broken), { status: 'broken' });
+  const r = sv({ work: workContext(broken) });
+  assert.deepEqual([r.text, r.button, r.send], [BROKEN_HEAD_TEXT, null, null]);
+  assert.deepEqual(saveStanding({ sizing: { ...sizing(), confirmed: true }, work: broken, token: NOW }), { kind: 'other' });
+  const note = workNote(broken, NOW);
+  assert.deepEqual([note.kind, note.title, note.warning, note.subtitle], ['unknown', '猫の置物', null, '作品: 猫の置物'], '版の番号は言わない');
+  assert.equal(workNote({ broken: true, id: WORK, name: null }, NOW), null);
+});
+
+test('historyView: 直前の版と token が同じ版に「確認結果を記録し直した版」の札（保存した値からの表示）。違う token・間の欠けた版・壊れた版には付けない', () => {
+  const v = (seq, token) => ({ seq, token, broken: false, savedAt: '2026-12-12T10:00:00.000Z', name: 'a', operations: [], provider: 'mock-creative', dimensions: [1, 2, 3] });
+  const rows = (versions, seq) => historyView({ seq, versionCount: versions.length, versions }, NOW, 'a').rows.map((r) => [r.seq, r.rewritten]);
+  assert.deepEqual(rows([v(3, NOW), v(2, NOW), v(1, PAST)], 3), [[3, true], [2, false], [1, false]], 'v3 は v2 と同じ token');
+  assert.deepEqual(rows([v(3, NOW), v(2, PAST), v(1, PAST)], 3), [[3, false], [2, true], [1, false]]);
+  assert.deepEqual(rows([v(3, NOW), v(1, NOW)], 3), [[3, false], [1, false]], '直前（seq - 1）が無ければ付けない');
+  assert.deepEqual(rows([v(3, NOW), { seq: 2, broken: true }, v(1, NOW)], 3).map(([q, r]) => [q, Boolean(r)]), [[3, false], [2, false], [1, false]]);
+});
+
+test('restateView: 長い未検証の事項は先頭と件数だけにする（違いの判定は省く前の値で行う）', () => {
+  const long = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その二', 'とても長い名前の未検証の事項その三'];
+  const v = rview({ offer: readRestateOffer(details({ saved: summary({ unverified: long }), current: summary({ unverified: ['自己交差'] }) })) });
+  assert.deepEqual(v.rows.map((r) => [r.label, r.saved, r.now]), [['未検証', 'とても長い名前の未検証の事項その一 ほか 2 件', '自己交差']]);
+  // 先頭と件数が同じでも、中身が違えば違う行（省いた表示で同じに見せない）
+  const a = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その二'];
+  const b = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その三'];
+  const same = rview({ offer: readRestateOffer(details({ saved: summary({ unverified: a }), current: summary({ unverified: b }) })), now: { ...NOW_OK, unverified: b } });
+  assert.ok(same.rows.some((r) => r.label === '未検証'));
+});
+
+test('saveView / saveStanding: 409 で中身が違うと分かっている間は「同じ形」「保存済み」と言わない。通常の文は変えない', () => {
+  const w = workContext(workOf({ token: NOW }));
+  assert.equal(sv({ work: w }).text, '作品「猫の置物」の v3 と同じ形です。');
+  assert.equal(sv({ work: w, differs: true }).text, '作品「猫の置物」の v3 と同じ加工です（中身は保存したときと違います）。');
+  assert.equal(sv({ work: w, differs: true }).button, null);
+  const base = { sizing: { ...sizing(), confirmed: true }, work: workOf({ token: NOW }), token: NOW };
+  assert.deepEqual(saveStanding(base), { kind: 'saved', seq: 3 });
+  assert.deepEqual(saveStanding({ ...base, differs: true }), { kind: 'other' });
 });

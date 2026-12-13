@@ -21,7 +21,7 @@ import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
-import { appendMeshVersion, assertNoOtherMeshWork, listMeshWorks, meshSnapshot, meshVersionView, meshWorkView, readMeshWork, readMeshWorkVersion } from './mesh-works.js';
+import { appendMeshVersion, assertNoOtherMeshWork, assertRestateCandidate, listMeshWorks, meshSnapshot, meshVersionView, meshWorkView, readMeshWork, readMeshWorkVersion } from './mesh-works.js';
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -794,9 +794,10 @@ export class GenJobs {
    * 順序: token の照合（409。組み立ての前）→ 確定版であること（422 not_confirmed。組み立ての前）→ 保存先の事前確認（読むだけ）→
    * 組み立て → 書き出しと同じ関門 → 写しを作る → 比較つきの追記（同期。待っている間に資産が変わっていれば 409）。
    * 同じ token の再送は新しい版を作らず既存の版を返す（created: false）が、関門は必ず通す。課金・生成・外部通信には触れない。
-   * @param {{token: string, workId: string|null, baseSeq?: number}} input api.js が検証済み
+   * restate（64 桁の 16 進。任意）: 明示の再保存。409 で渡した照合キー。判定と書き込みは appendMeshVersion の中（mesh-works.js の appendRestated）。
+   * @param {{token: string, workId: string|null, baseSeq?: number, restate?: string}} input api.js が検証済み
    */
-  async save(id, { token, workId, baseSeq }) {
+  async save(id, { token, workId, baseSeq, restate }) {
     const { row, asset } = this.#assetRow(id);
     if (token !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
     const confirmed = readConfirmed(row.confirmed_json);
@@ -809,6 +810,7 @@ export class GenJobs {
       const head = this.db.prepare('SELECT asset_id FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
       if (head && head.asset_id !== id) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
     }
+    if (restate !== undefined) assertRestateCandidate(this.db, { assetId: id, workId, baseSeq, token }); // 読むだけの事前の断り（組み立ての前）
     const entry = await this.#built(asset, true);
     const refusal = exportRefusal(entry.report);
     if (refusal) throw new AppError(422, 'not_exportable', refusal.message, { blocking: refusal.blocking });
@@ -821,7 +823,7 @@ export class GenJobs {
     const snapshotJson = meshSnapshot({ assetId: id, asset, token, shape: entry.digest, report: entry.report, printer: this.printer, confirmedAt: confirmed.savedAt, savedAt: at });
     const done = appendMeshVersion(this.db, {
       assetId: id, expect: { doc_json: row.doc_json, updated_at: row.updated_at, confirmed_json: row.confirmed_json },
-      workId, baseSeq, token, shape: entry.digest, originalSha256: asset.original.sha256, snapshotJson, name: asset.name, at,
+      workId, baseSeq, token, shape: entry.digest, originalSha256: asset.original.sha256, snapshotJson, name: asset.name, at, restate,
     });
     const versionRow = this.db.prepare('SELECT * FROM mesh_versions WHERE id = ?').get(done.versionId);
     return { work: meshWorkView(this.db, done.workId), version: meshVersionView(versionRow), created: done.created };

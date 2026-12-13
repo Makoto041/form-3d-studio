@@ -783,6 +783,21 @@ dialog.sheet {
 .ops-export-result[hidden] { display: none; }
 #ops-export-box .ops-actions .link, #ops-work-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-work-text { margin: 0 0 4px; overflow-wrap: anywhere; }
+/* 明示の再保存の案内: 既存の保存の欄の中に、細い線で区切って出す。保存時といまの要約は並べ、狭い幅では縦に積む */
+.ops-restate { margin: 8px 0 4px; padding: 8px 0 0; border-top: 1px solid var(--line); }
+.ops-restate[hidden] { display: none; }
+.ops-restate p { margin: 0 0 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.ops-restate .ops-restate-text { font-size: 14px; color: var(--ink); }
+.ops-restate .ops-restate-notice { font-size: 13px; font-weight: 600; color: var(--ink); padding-left: 12px; border-left: 3px solid var(--ink); }
+.ops-restate-rows { margin: 2px 0 4px; font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.ops-restate-rows[hidden] { display: none; }
+.ops-restate-rows .rr { display: grid; grid-template-columns: 4.6em minmax(0, 1fr); column-gap: 6px; padding: 3px 0; border-top: 1px solid var(--line); }
+.ops-restate-rows .rr b { grid-row: 1 / span 2; font-weight: 600; }
+.ops-restate-rows .rr span { overflow-wrap: anywhere; }
+.ops-restate-rows .rr i { font-style: normal; font-size: 12px; color: var(--muted); }
+.ops-restate .fine { margin-bottom: 4px; }
+.ops-restate .ops-actions + .ops-actions { margin-top: 0; }
+#ops-restate-hint { color: var(--ink); }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
 /* 版の履歴（既定は畳む）。行は縦に積み、長い名前・要約は折り返す */

@@ -41,16 +41,22 @@ PM が 1〜2 回の取得で判断対象を特定できるよう、収集結果�
 - 競合: mergeable true `PASS`、false `FAIL`、null `UNKNOWN`。
 
 ### 判断依頼と回答
-- 対象は `author_association` が `OWNER` のコメントだけ。依頼は本文の先頭 300 文字に `PM_REQUEST` と ID（`FORM-…`）、回答は `PM_DECISION <ID>: APPROVE|REVISE|REJECT|HOLD`（それ以外は `UNKNOWN`。JSON ブロックの `decision` が見出しと食い違えば `UNKNOWN`）。JSON ブロックの無い従来の書式（見出しだけ）の回答も同じ ID の依頼に対応づける（head が取れないので `validity` は `UNKNOWN`、回答済みとして扱い、PM 宛ての再依頼は出さない）。新旧の書式が混在するときは最後の 1 件だけを採る。本文の ```json ブロック（`pm_request` / `pm_decision`）から `head`（40 桁 hex）と `request_comment` を読む。壊れていれば項目は null。
+- 対象は `author_association` が `OWNER` のコメントだけ。コメントの**最初の空でない行**が `#`〜`######` の見出しで `PM_REQUEST` / `PM_DECISION` から始まるときだけ、依頼・回答として扱う（本文の途中・引用・コードブロック内は数えない）。ID（`FORM-…`）はその行から取り、直後が区切り（空白・`:`・`：`・`（`・`(`・行末）でなければそのコメントは無視する。回答は `PM_DECISION <ID>: APPROVE|REVISE|REJECT|HOLD`（それ以外は `UNKNOWN`。JSON ブロックの `decision` が見出しと食い違えば `UNKNOWN`）。
+- 本文の最初の ```json ブロック 1 つだけを読む（`pm_request` / `pm_decision`）。依頼からは `head`（40 桁 hex）・`type`・`pr`、回答からは `head`・`request_comment` を読む。型が違う・壊れていれば項目は null。
+- JSON ブロックの無い従来の書式（見出しだけ）の回答も、同じ ID の依頼に対応づける（head が取れないので `validity` は `UNKNOWN`、回答済みとして扱い、PM 宛ての再依頼は出さない）。新旧の書式が混在するときは最後の 1 件だけを採る。
 - 同じ ID の依頼は最後のもの。回答は依頼よりコメント ID が大きいものだけを対応づけ、複数あれば最後のもの。`request_comment` が別の依頼を指す回答は対応づけない。コメントが 100 件以上、または配列でないときは `UNKNOWN`。
 - 回答ごとに `validity`: 回答の `head` が PR の現在の head と一致で `CURRENT`、違えば `STALE`、head が無ければ `UNKNOWN`。古い head への承認を有効に見せない。
 
 ### gates と mergeCandidate
-`gates` は `ci`、`codex`、`threads`、`conflict`、`mainCi`、`notDraft`、`independentReview`、`decisionCurrent`。`decisionCurrent` は最新の依頼への回答が APPROVE かつ `CURRENT` のときだけ `PASS`（依頼なし・不明は `UNKNOWN`、未回答は `PENDING`、REJECT/HOLD/`STALE` は `FAIL`）。`mergeCandidate` はすべて `PASS` のときだけ `true`。**これは機械的に分かる条件がそろったという印で、統合の許可ではない。** 統合の前に、第7章の手順で最新の実物を取り直す。
+`gates` は `ci`、`codex`、`threads`、`conflict`、`mainCi`、`notDraft`、`independentReview`、`decisionCurrent`。
+- `decisionCurrent`: 最新の依頼が `type: "merge"` かつ `pr` がその PR の番号で、回答が APPROVE かつ `CURRENT` のときだけ `PASS`。依頼なし・旧書式（`type` なし）・不明は `UNKNOWN`、未回答は `PENDING`、REVISE・REJECT・HOLD・別件の依頼・`STALE` は `FAIL`。
+- `independentReview`: 独立レビューは機械では確かめられない。overlay の PASS（head が PR の現在の head と一致）は `CLAIMED` という値になり、`PASS` にはならない。PR の head が取れないときは `UNKNOWN`。
+- `mergeCandidate`: `independentReview` が `CLAIMED`、ほかの gate がすべて `PASS`、かつ `candidateBlockers` が空のときだけ `true`。`candidateBlockers` の語は `owner_stop`（ownerStop が NOT_OBSERVED 以外）、`main_changed`（読み取り中に main が変わった・不明）、`risk_high`（H/C）、`risk_unknown`、`ux_fail`、`blocked`、`depends`。
+- **`mergeCandidate` は機械的に分かる条件がそろったという印で、統合の許可ではない。`true` でも、独立レビューは PM が実物で確かめる。** 統合の前に、第7章の手順で最新の実物を取り直す。
 
 ### 注意
 - キューはキャッシュで、承認や権限の正本ではない。`generatedAt` と head が実物と違えば捨てる。
-- overlay は実装者側が書く主張（`claimed`）で、独立した証拠ではない。許可したキーだけを通し、未知のキー・型違い・長すぎる値（300 文字、配列は 30 件まで）は捨てて `overlayIssues` に数える。CI・Codex・スレッド・競合・head は overlay で上書きできない。`independentReview.head` が PR の現在の head と違えば `UNKNOWN` + `staleHead: true` に落とす。
+- overlay は実装者側が書く主張（`claimed`）で、独立した証拠ではない。許可したキーだけを通し、未知のキー・型違い・長すぎる値（300 文字、配列は 30 件まで）は捨てて `overlayIssues` に数える。CI・Codex・スレッド・競合・head は overlay で上書きできない。`independentReview.head` が PR の現在の head と違えば（PR の head が取れないときも）`UNKNOWN` + `staleHead: true`（head 欠落は `headMissing: true`）に落とす。`next` は、未回答の依頼があれば計算結果（PM が回答する）を優先し、overlay の `next` は `claimedNext` として別に出す。`--overlay` の直後にパスが無ければ `overlayIssues` に 1 を数える。`prs` のキーは `^[1-9][0-9]{0,6}$` のみ。`title` は制御文字・双方向制御文字・バッククォート・`@` を取り除いて 120 文字で切る。
 - PM・Claude・本人は同じアカウントで投稿するため、コメントの投稿者だけでは PM の承認を認証できない。JSON ブロックは対応づけの目印で、承認の証明ではない。
 - スレッドは従来どおり GraphQL。使えない環境では `UNKNOWN` になる（正しい動作）。
 

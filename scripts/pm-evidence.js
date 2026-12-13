@@ -90,24 +90,27 @@ const RISKS = ['L', 'M', 'H', 'C'];
 const MERGEABLE_STATES = ['clean', 'dirty', 'unstable', 'blocked', 'behind', 'draft', 'has_hooks', 'unknown'];
 const BRANCH = /^[A-Za-z0-9._/-]+$/;
 const DECISIONS = ['APPROVE', 'REVISE', 'REJECT', 'HOLD'];
-const REQ_RE = /PM_REQUEST[^\n]*?(FORM-[A-Z0-9-]+)/;
-const DEC_RE = /PM_DECISION[^\n]*?(FORM-[A-Z0-9-]+)\s*[:：]\s*([A-Z_]+)/;
+// Only the first non-empty line may mark a request/answer; the ID must end at a delimiter.
+const HEAD_RE = /^#{1,6}\s*PM_(REQUEST|DECISION)\b[^\n]*?(FORM-[A-Z0-9-]+)(?=$|[\s:：（(])/;
+const AFTER_ID_RE = /^\s*[:：]\s*([A-Z_]+)/;
+const PR_KEY = /^[1-9][0-9]{0,6}$/;
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function prMeta(p) {
   return {
-    title: typeof p?.title === 'string' ? p.title.slice(0, 120) : null,
+    // Safe to paste into a public Issue: no control/bidi characters, backticks or @.
+    title: typeof p?.title === 'string' ? p.title.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069`@]/g, '').slice(0, 120) : null,
     branch: typeof p?.head?.ref === 'string' && BRANCH.test(p.head.ref) ? p.head.ref : null,
     mergeableState: MERGEABLE_STATES.includes(p?.mergeable_state) ? p.mergeable_state : null
   };
 }
 function jsonBlock(body, key, id) {
-  for (const m of body.slice(0, 20000).matchAll(/```json\s*\n([\s\S]*?)```/g)) {
-    try {
-      const o = JSON.parse(m[1]);
-      if (isObj(o) && o[key] === 1 && (o.id === undefined || o.id === id)) return o;
-    } catch { /* broken block: that block yields nothing */ }
-  }
-  return null;
+  // Only the first block is read; a broken or foreign block yields nothing.
+  const m = body.slice(0, 20000).match(/```json\s*\n([\s\S]*?)```/);
+  if (!m) return null;
+  try {
+    const o = JSON.parse(m[1]);
+    return isObj(o) && o[key] === 1 && (o.id === undefined || o.id === id) ? o : null;
+  } catch { return null; }
 }
 // Pairs owner-authored requests with answers. Raw comment text is never returned.
 export function pmPairing(comments) {
@@ -116,8 +119,12 @@ export function pmPairing(comments) {
   for (const c of [...comments].filter(x => validId(x?.id)).sort((a, b) => a.id - b.id)) {
     if (c.author_association !== 'OWNER' || typeof c.body !== 'string') continue;
     const at = typeof c.created_at === 'string' && c.created_at.length <= 40 ? c.created_at : null;
-    const top = c.body.slice(0, 300);
-    const d = top.match(DEC_RE); const r = d ? null : top.match(REQ_RE);
+    const first = (c.body.split('\n').find(l => l.trim() !== '') ?? '').trim().slice(0, 300);
+    const h = first.match(HEAD_RE);
+    if (!h) continue;
+    const d = h[1] === 'DECISION' ? [h[0], h[2], first.slice(h.index + h[0].length).match(AFTER_ID_RE)?.[1]] : null;
+    const r = h[1] === 'REQUEST' ? [h[0], h[2]] : null;
+    if (d && d[2] === undefined) continue;
     if (d) {
       const j = jsonBlock(c.body, 'pm_decision', d[1]);
       const head = SHA.test(j?.head) ? j.head : null;
@@ -126,7 +133,8 @@ export function pmPairing(comments) {
       decs.set(d[1], list);
     } else if (r) {
       const j = jsonBlock(c.body, 'pm_request', r[1]);
-      reqs.set(r[1], { id: r[1], commentId: c.id, at, head: SHA.test(j?.head) ? j.head : null });
+      reqs.set(r[1], { id: r[1], commentId: c.id, at, head: SHA.test(j?.head) ? j.head : null,
+        type: typeof j?.type === 'string' && /^[a-z_]{1,40}$/.test(j.type) ? j.type : null, pr: validId(j?.pr) ? j.pr : null });
     }
   }
   const requests = [...reqs.values()].sort((a, b) => a.commentId - b.commentId).map(q => {
@@ -162,9 +170,9 @@ export function validateOverlay(value) {
   pick(value, ['ownerStop', 'prs', 'otherRequests', 'pipeline', 'ownerActions']);
   if ('ownerStop' in value) out.ownerStop = sub(value.ownerStop, ['state', 'note'], o => ({
     state: ['OBSERVED', 'NOT_OBSERVED', 'UNKNOWN'].includes(o.state) ? o.state : (bad(), 'UNKNOWN'), note: 'note' in o ? str(o.note) ?? null : null }));
-  if ('prs' in value) out.prs = sub(value.prs, Object.keys(value.prs ?? {}).filter(k => /^[1-9]\d{0,8}$/.test(k)), prs => {
-    const r = {};
-    for (const [k, p] of Object.entries(prs).slice(0, 30)) {
+  if ('prs' in value) out.prs = sub(value.prs, Object.keys(value.prs ?? {}).filter(k => PR_KEY.test(k)), prs => {
+    const r = Object.create(null);
+    for (const [k, p] of Object.entries(prs).filter(([k]) => PR_KEY.test(k)).slice(0, 30)) {
       r[k] = sub(p, ['risk', 'riskBasis', 'independentReview', 'uxReview', 'dependsOn', 'next', 'blocked'], o => {
         const e = {};
         if ('risk' in o) { e.risk = RISKS.includes(o.risk) ? o.risk : (bad(), 'UNKNOWN'); }
@@ -193,14 +201,17 @@ export function validateOverlay(value) {
   return { overlay: out, overlayIssues: issues };
 }
 
-const AUTHORITY = 'CACHE_ONLY — 承認や権限の正本ではない。統合の前に、最新の main・対象 head・必須条件を必ず取り直す。mergeCandidate は機械的に分かる条件がそろったという印で、統合の許可ではない。overlay 由来の項目は実装者側の主張（claimed）であり、独立した証拠ではない';
+const AUTHORITY = 'CACHE_ONLY — 承認や権限の正本ではない。統合の前に、最新の main・対象 head・必須条件を必ず取り直す。mergeCandidate は機械的に分かる条件がそろったという印で、統合の許可ではない。mergeCandidate が true でも、独立レビューは機械では確かめられず（gate は CLAIMED）、PM が実物で確かめる。overlay 由来の項目は実装者側の主張（claimed）であり、独立した証拠ではない';
 const CLAIMED = ['risk', 'riskBasis', 'independentReview', 'uxReview', 'dependsOn', 'next', 'blocked'];
-function decisionGate(pm, head) {
+function decisionGate(pm, head, number) {
   if (pm?.state !== 'OBSERVED' || !pm.requests.length) return 'UNKNOWN';
   const q = pm.requests[pm.requests.length - 1];
   if (!q.decision) return 'PENDING';
   if (q.decision.decision === 'UNKNOWN') return 'UNKNOWN';
   if (q.decision.decision !== 'APPROVE') return 'FAIL';
+  // The approved request must be a merge request for this very PR (legacy requests carry no type: UNKNOWN).
+  if (q.type === null || q.type === undefined || q.pr === null || q.pr === undefined) return 'UNKNOWN';
+  if (q.type !== 'merge' || q.pr !== number) return 'FAIL';
   const v = decisionValidity(q, head);
   return v === 'CURRENT' ? 'PASS' : v === 'STALE' ? 'FAIL' : 'UNKNOWN';
 }
@@ -220,19 +231,31 @@ export function buildQueue(snapshot, { overlay = null, pairings = {}, bridge = n
       : { state: 'UNKNOWN' };
     const open = pm.state === 'OBSERVED' ? pm.requests.filter(q => !q.decision) : [];
     let ir = o.independentReview ?? { state: 'UNKNOWN' };
-    if (['PASS', 'FAIL', 'PENDING'].includes(ir.state) && ir.head !== head) ir = { ...ir, state: 'UNKNOWN', ...(ir.head ? { staleHead: true } : { headMissing: true }) };
+    if (['PASS', 'FAIL', 'PENDING'].includes(ir.state) && (head === null || ir.head !== head)) ir = { ...ir, state: 'UNKNOWN', ...(ir.head ? { staleHead: true } : { headMissing: true }) };
     const ci = ciStatus(p.ci); const codex = codexStatus(p.codex); const threads = threadStatus(p.threads); const conflict = conflictStatus(p.mergeable);
     const gates = { ci, codex, threads: threads === 0 ? 'PASS' : threads === 'UNKNOWN' ? 'UNKNOWN' : 'FAIL', conflict, mainCi,
-      notDraft: p.draft === false ? 'PASS' : p.draft === true ? 'FAIL' : 'UNKNOWN', independentReview: ir.state, decisionCurrent: decisionGate(pm, head) };
+      notDraft: p.draft === false ? 'PASS' : p.draft === true ? 'FAIL' : 'UNKNOWN', // An overlay PASS is only a claim; it can never be a machine PASS.
+      independentReview: ir.state === 'PASS' ? 'CLAIMED' : ir.state, decisionCurrent: decisionGate(pm, head, p.number) };
+    const blockers = [];
+    if (ov.ownerStop?.state !== 'NOT_OBSERVED') blockers.push('owner_stop');
+    if (snapshot?.mainChangedDuringRead !== false) blockers.push('main_changed');
+    if (o.risk === 'H' || o.risk === 'C') blockers.push('risk_high'); else if (!RISKS.includes(o.risk)) blockers.push('risk_unknown');
+    if (o.uxReview?.state === 'FAIL') blockers.push('ux_fail');
+    if (o.blocked) blockers.push('blocked');
+    if (o.dependsOn?.length) blockers.push('depends');
     return {
       number: p.number, title: m.title ?? null, branch: m.branch ?? null, head, base: SHA.test(p.base) ? p.base : null, draft: typeof p.draft === 'boolean' ? p.draft : null,
       conflict, mergeableState: m.mergeableState ?? null, risk: o.risk ?? 'UNKNOWN', riskBasis: o.riskBasis ?? null,
       ci, ciRunId: p.ci?.runId ?? null, codex, codexCommentId: p.codex?.commentId ?? null, unresolvedThreads: threads,
       independentReview: ir, uxReview: o.uxReview ?? { state: 'UNKNOWN' }, dependsOn: o.dependsOn ?? [], pm,
-      next: o.next ?? (open.length ? { actor: 'PM', action: open[0].id + ' に回答（コメント ' + open[0].commentId + '）' } : { actor: 'UNKNOWN', action: null }),
+      // A computed "PM must answer" is never replaced by the implementer's claim.
+      next: open.length ? { actor: 'PM', action: open[0].id + ' に回答（コメント ' + open[0].commentId + '）' } : o.next ?? { actor: 'UNKNOWN', action: null },
+      ...(open.length && o.next ? { claimedNext: o.next } : {}),
       blocked: o.blocked ?? null,
       claimed: CLAIMED.filter(k => k in o),
-      gates, mergeCandidate: Object.values(gates).every(x => x === 'PASS') // never a permission to merge
+      gates, candidateBlockers: blockers,
+      // Never a permission to merge; independentReview is CLAIMED (unverifiable by machine) and PM checks it.
+      mergeCandidate: blockers.length === 0 && gates.independentReview === 'CLAIMED' && Object.entries(gates).every(([k, x]) => k === 'independentReview' || x === 'PASS')
     };
   }) : 'UNKNOWN';
   return {
@@ -260,8 +283,8 @@ export function run(observe=null) {
     undefined, observe
   );
 }
-export function runQueue(overlayPath) {
-  let overlay=null, extra=0;
+export function runQueue(overlayPath, overlayArgMissing=false) {
+  let overlay=null, extra=overlayArgMissing?1:0;
   if (overlayPath!==undefined) {
     try { overlay=JSON.parse(readFileSync(overlayPath,'utf8')); } catch { extra=1; }
   }
@@ -272,6 +295,7 @@ export function runQueue(overlayPath) {
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   // No raw comments, tokens, arbitrary user input, or API errors are printed.
   const args=process.argv.slice(2), oi=args.indexOf('--overlay');
-  const out=args.includes('--queue')?runQueue(oi>=0?args[oi+1]:undefined):run();
+  const pathArg=oi>=0?args[oi+1]:undefined, missing=oi>=0&&(pathArg===undefined||pathArg.startsWith('--'));
+  const out=args.includes('--queue')?runQueue(missing?undefined:pathArg,missing):run();
   process.stdout.write(JSON.stringify(out,null,2)+'\n');
 }

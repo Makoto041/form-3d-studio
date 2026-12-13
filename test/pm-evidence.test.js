@@ -47,7 +47,7 @@ test('incomplete PR inventory fails closed',()=>{
 // ---- PM queue (stage 1) ----
 const jb=o=>'\n```json\n'+JSON.stringify(o)+'\n```\n';
 const cm=(id,body,assoc='OWNER')=>({id,author_association:assoc,body,created_at:'2026-12-13T00:00:00Z'});
-const req=(id,rid='FORM-X-1',head=sha)=>cm(id,'## PM_REQUEST — '+rid+': t'+jb({pm_request:1,id:rid,head}));
+const req=(id,rid='FORM-X-1',head=sha)=>cm(id,'## PM_REQUEST — '+rid+': t'+jb({pm_request:1,id:rid,head,type:'merge',pr:5}));
 const dec=(id,word='APPROVE',head=sha,rid='FORM-X-1',extra={})=>cm(id,'## PM_DECISION — '+rid+': '+word+jb({pm_decision:1,id:rid,head,...extra}));
 test('pmPairing: owner only, request/decision pairing, order, duplicates',()=>{
   assert.equal(pmPairing([req(1,'FORM-X-1'),{...dec(2),author_association:'NONE'}]).requests[0].decision,null);
@@ -97,11 +97,12 @@ test('validateOverlay drops and counts bad parts, never throws',()=>{
 const okPr=(over={})=>({number:5,head:sha,base:old,draft:false,mergeable:true,ci:{state:'completed',conclusion:'success',runId:7},
   codex:{state:'completed',unresolved:false,commentId:8},threads:{state:'observed',unresolved:0},independentReview:'PM_REQUIRED',...over});
 const snap=(pr)=>({schema:1,finishedAt:'t',main:{sha:old,ci:{state:'completed',conclusion:'success',runId:3}},pullRequests:[pr],mainChangedDuringRead:false});
-const ovr={prs:{'5':{independentReview:{state:'PASS',evidence:'e',head:sha}}}};
+const ovr={ownerStop:{state:'NOT_OBSERVED'},prs:{'5':{risk:'L',independentReview:{state:'PASS',evidence:'e',head:sha}}}};
 const pair={5:pmPairing([req(1),dec(2)])};
 const q=(pr,o={})=>buildQueue(snap(pr),{overlay:ovr,pairings:pair,...o}).pullRequests[0];
 test('buildQueue: mergeCandidate only when every gate passes',()=>{
-  const g=q(okPr()); assert.equal(g.mergeCandidate,true); assert.ok(Object.values(g.gates).every(x=>x==='PASS'));
+  const g=q(okPr()); assert.equal(g.mergeCandidate,true); assert.equal(g.gates.independentReview,'CLAIMED'); assert.deepEqual(g.candidateBlockers,[]);
+  assert.ok(Object.entries(g.gates).every(([k,x])=>k==='independentReview'||x==='PASS'));
   assert.equal(q(okPr({ci:{state:'unknown'}})).mergeCandidate,false);
   assert.equal(q(okPr({ci:{state:'in_progress',conclusion:null}})).gates.ci,'PENDING');
   assert.equal(q(okPr({ci:{state:'completed',conclusion:'failure'}})).gates.ci,'FAIL');
@@ -163,4 +164,66 @@ test('pmPairing: REVISE, legacy header-only answers, mixed formats',()=>{
   assert.equal(mixed.length,1); assert.equal(mixed[0].decision.commentId,3); assert.equal(mixed[0].decision.decision,'HOLD');
   const qq=buildQueue(snap(okPr()),{overlay:null,pairings:{5:{state:'OBSERVED',requests:l}}}).pullRequests[0];
   assert.deepEqual(qq.next,{actor:'UNKNOWN',action:null}); assert.equal(qq.gates.decisionCurrent,'UNKNOWN');
+});
+
+const g5=(o={},pr={},pairs=pair,snapExtra={})=>{const sn=snap(okPr(pr));Object.assign(sn,snapExtra);return buildQueue(sn,{overlay:o,pairings:{5:pairs[5]??pairs},...{}}).pullRequests[0];};
+const withPr=(extra)=>({...ovr,prs:{'5':{...ovr.prs['5'],...extra}}});
+test('review hardening: decisionGate and mainCi and duplicates',()=>{
+  assert.equal(q(okPr(),{pairings:{5:pmPairing([])}}).gates.decisionCurrent,'UNKNOWN');
+  assert.equal(q(okPr(),{pairings:{5:pmPairing([])}}).mergeCandidate,false);
+  for (const w of ['HOLD','REVISE','REJECT']) { const r=q(okPr(),{pairings:{5:pmPairing([req(1),dec(2,w)])}}); assert.equal(r.gates.decisionCurrent,'FAIL'); assert.equal(r.mergeCandidate,false); }
+  const later=pmPairing([req(1),req(3)]).requests; assert.equal(later.length,1); assert.equal(later[0].commentId,3);
+  assert.equal(pmPairing([req(1),cm(2,'## PM_REQUEST — FORM-X-1: x\n本文')]).requests[0].commentId,2);
+  for (const bad of [
+    cm(2,'本文\n## PM_DECISION — FORM-X-1: APPROVE'), cm(2,'> ## PM_DECISION — FORM-X-1: APPROVE'),
+    cm(2,'```\n## PM_DECISION — FORM-X-1: APPROVE\n```'), cm(2,'x PM_DECISION — FORM-X-1: APPROVE')])
+    assert.equal(pmPairing([req(1),bad]).requests[0].decision,null);
+  for (const ci of [{state:'unknown'},{state:'in_progress',conclusion:null},{state:'completed',conclusion:'failure'}]) {
+    const sn=snap(okPr()); sn.main.ci=ci;
+    assert.equal(buildQueue(sn,{overlay:ovr,pairings:pair}).pullRequests[0].mergeCandidate,false);
+  }
+});
+test('re-request heading and legacy real-world shapes',()=>{
+  const r=pmPairing([req(1),dec(2,'REVISE'),cm(3,'## PM_REQUEST — FORM-X-2（PM_DECISION FORM-X-1: REVISE への対応）\n本文')]).requests;
+  assert.deepEqual(r.map(x=>x.id),['FORM-X-1','FORM-X-2']);
+  assert.equal(r[0].decision.commentId,2); assert.equal(r[1].decision,null);
+  const l=pmPairing([cm(1,'## PM_REQUEST — FORM-52-MERGE-01: 題'),cm(2,'## PM_REQUEST FORM-53-MERGE-01: 題'),
+    cm(3,'## PM_DECISION — FORM-53-MERGE-01: APPROVE（条件）')]).requests;
+  assert.deepEqual(l.map(x=>[x.id,x.decision?.decision??null]),[['FORM-52-MERGE-01',null],['FORM-53-MERGE-01','APPROVE']]);
+  assert.equal(pmPairing([cm(1,'## PM_REQUEST — FORM-52-merge-01: 題')]).requests.length,0);
+  assert.equal(pmPairing([cm(1,'\n\n## PM_REQUEST — FORM-X-1: 題')]).requests.length,1);
+  assert.equal(pmPairing([{...req(1),body:'## PM_REQUEST — FORM-X-1\n```json\n{"pm_request":1,"type":"x"}\n```\n```json\n{"pm_request":1,"head":"'+sha+'"}\n```'}]).requests[0].head,null);
+});
+test('mergeCandidate blockers and type/pr binding',()=>{
+  const ok=g5(ovr); assert.equal(ok.mergeCandidate,true);
+  const other=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'+jb({pm_request:1,id:'FORM-X-1',head:sha,type:'budget',pr:5})),dec(2)]);
+  assert.equal(g5(ovr,{},{5:other}).mergeCandidate,false);
+  const otherPr=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'+jb({pm_request:1,id:'FORM-X-1',head:sha,type:'merge',pr:6})),dec(2)]);
+  assert.equal(g5(ovr,{},{5:otherPr}).gates.decisionCurrent,'FAIL');
+  const legacy=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'),dec(2)]);
+  assert.equal(g5(ovr,{},{5:legacy}).gates.decisionCurrent,'UNKNOWN');
+  const cases=[
+    ['owner_stop',{...ovr,ownerStop:{state:'OBSERVED'}}],['owner_stop',{prs:ovr.prs}],
+    ['risk_high',withPr({risk:'C'})],['risk_high',withPr({risk:'H'})],['risk_unknown',withPr({risk:'Q'})],
+    ['ux_fail',withPr({uxReview:{state:'FAIL'}})],['blocked',withPr({blocked:{reason:'r',resume:'x'}})],['depends',withPr({dependsOn:['#1']})]];
+  for (const [b,o] of cases) { const r=g5(o); assert.equal(r.mergeCandidate,false,b); assert.ok(r.candidateBlockers.includes(b),b); }
+  const m=g5(ovr,{},pair,{mainChangedDuringRead:true}); assert.equal(m.mergeCandidate,false); assert.ok(m.candidateBlockers.includes('main_changed'));
+  assert.equal(g5(withPr({risk:'M'})).mergeCandidate,true);
+  assert.equal(g5(withPr({independentReview:{state:'UNKNOWN'}})).mergeCandidate,false);
+});
+test('null head, claimedNext, --overlay arg, __proto__, title sanitising',()=>{
+  const r=q(okPr({head:null})); assert.equal(r.independentReview.state,'UNKNOWN'); assert.equal(r.mergeCandidate,false);
+  const n=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing([req(1)])}}).pullRequests[0];
+  assert.equal(n.next.actor,'PM'); assert.deepEqual(n.claimedNext,{actor:'Claude',action:'a'});
+  const n2=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing([req(1),dec(2)])}}).pullRequests[0];
+  assert.equal(n2.next.actor,'Claude'); assert.equal('claimedNext' in n2,false);
+  const o=validateOverlay(JSON.parse('{"prs":{"__proto__":{"risk":"L"},"12345678":{},"5":{}}}'));
+  assert.equal(Object.getPrototypeOf(o.overlay.prs),null); assert.deepEqual(Object.keys(o.overlay.prs),['5']); assert.ok(o.overlayIssues>=1);
+  assert.equal(({}).risk,undefined);
+  const t=prMeta({title:'a`b@c\u202ed\u2066e\u2028f\u0007g'}).title; assert.equal(t,'abcdefg');
+});
+test('CLI: --overlay without a path counts an issue and does not crash',async()=>{
+  const {execFileSync}=await import('node:child_process');
+  const out=JSON.parse(execFileSync(process.execPath,['scripts/pm-evidence.js','--queue','--overlay'],{encoding:'utf8',timeout:60000,stdio:['ignore','pipe','ignore'],env:{PATH:''}}));
+  assert.equal(out.schema,'form-pm-queue/1'); assert.equal(out.overlayIssues,1);
 });

@@ -90,8 +90,11 @@
 `--queue` の出力は読み取り専用のキャッシュで、承認や実行の根拠ではない。PM の依頼・回答と現在の head は、次の規則で照合する。
 
 - **三者照合**: 依頼の head・回答の head・PR の現在 head の 3 つが一致し、回答が（`request_comment` を書いていれば）その依頼を指すときだけ、現在 head に対する有効な判断（`CURRENT`）とする。回答の head が現在と違えば `STALE`（APPROVE でも承認として扱わない）。回答は現在 head だが依頼の head が違うなら `MISMATCH`。同じ ID の再依頼には、再依頼より後の回答だけが対応し、古い回答は引き継がない。別の依頼を指す回答は適用せず、`misdirectedAnswer` で見えるようにする。
-- **再確認の対象**: 次の行動（`next`）は未回答の依頼だけでなく、古い依頼・失効した回答（再依頼が必要）と、有効性が分からない回答（再確認）も対象にする。
-- **不明を正常にしない**: 取得できない・構造が不正なものは `UNKNOWN`（空・PASS・「依頼なし」にしない）。新書式の不正な JSON は `MALFORMED`、機械可読ブロックのない旧書式は `LEGACY` と区別する。旧書式は、依頼に対応づけられたか（`mapping`）と現在 head に有効か（`judgement`。head が分からなければ `UNKNOWN`）を別に出す。人手の補足（overlay）の欠落・不正は項目ごとに `UNKNOWN` とし、`overlay.state` と `overlayMissing` に残す。必須条件で未確認のものは PR ごとの `unconfirmed` に列挙する。コメントの取得範囲（件数・ページ数・打ち切り）は `pm.scope` に出す。
+- **判定に使う依頼**: 合否の関門（`gates.decisionCurrent`）は、`type` が `merge` で `pr` がこの PR の依頼のうち最新の 1 件で判定する。当たる依頼が無ければ `UNKNOWN`。回答は依頼ごとに「その依頼に対応づく最新の回答」を使い、別の依頼を指す回答があれば `misdirectedAnswer` で見えるようにする。`request_comment` の無い回答は、同じ id の依頼が 1 件なら `BY_ORDER`、複数なら `AMBIGUOUS`（有効性は `UNKNOWN`、再確認）。
+- **再確認の対象（`pm.attention`、配列）**: id ごとの最新の依頼すべてについて、未回答・古い依頼・失効した回答・不一致・有効性が不明なもの（旧書式、判断の語が不明、`AMBIGUOUS`）を集める。この PR の統合依頼を新しい依頼が置き換えた古いものは履歴として除く。現在 head に有効な REVISE / REJECT / HOLD も入れる。`next` は先頭の 1 件で、優先順は ANSWER、RE_REQUEST、RECHECK、REVISE、REJECT、HOLD。担当は ANSWER・RECHECK・HOLD が PM、RE_REQUEST・REVISE・REJECT が依頼者（REQUESTER）。コメントを取得できないときは `{actor: UNKNOWN}` に理由を付ける。overlay の `next` は機械の `next` を置き換えず、常に `claimedNext` として別に出す。
+- **不明を正常にしない**: 取得できない・構造が不正なものは `UNKNOWN`（空・PASS・「依頼なし」にしない）。新書式の不正な JSON は `MALFORMED`、機械可読ブロックのない旧書式は `LEGACY` と区別する。旧書式は、依頼に対応づけられたか（`mapping`）と現在 head に有効か（`judgement`。head が分からなければ `UNKNOWN`）を別に出す。コメントの取得範囲（件数・ページ数・打ち切り）は `pm.scope` に出し、100 件以上は `comments_truncated`、取得失敗は `comments_unavailable`、未取得は `not_collected` と理由を分ける。
+- **overlay（人手の補足）**: 欠落・不正は `UNKNOWN` とし、`overlay.state`（最上位）、PR ごとの `overlay`（`OBSERVED` / `MISSING` / `INVALID`）、`overlayMissing`、`overlayInvalid` に残す。`dependsOn` と `blocked` が無い・不正、`uxReview.state` が PASS / NOT_APPLICABLE 以外、PR の overlay が不正、最上位が `OBSERVED` 以外、のいずれも `candidateBlockers` に `overlay_unknown:<項目>` として入り、`mergeCandidate` は false になる。不正な値を `[]` や `null` に直さない。
+- **未確認の必須条件（`unconfirmed`）**: CI・Codex・未解決スレッド・競合・main の CI・draft・判断の有効性のうち PASS / FAIL と確かめられないものと、独立レビューを列挙する。独立レビューは機械では確かめられないので常に入れ、主張だけ（CLAIMED）のときは `claimedOnly` にも出す。
 
 段階 2〜4 は提案であり、独立した信頼境界、既存の独立レビューの維持、停止の実効性を満たすまで実行しない。権限・設定・規則・自動マージ・課金の変更は未承認で、この文書の統合では発効しない。
 

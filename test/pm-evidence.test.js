@@ -89,7 +89,7 @@ test('validateOverlay drops and counts bad parts, never throws',()=>{
   assert.equal(r.overlay.prs['49'].independentReview.head,null);
   assert.equal('ci' in r.overlay.prs['49'],false); assert.equal('head' in r.overlay.prs['49'],false);
   assert.equal(r.overlay.ownerStop.note,null);
-  assert.deepEqual(r.overlay.prs['49'].dependsOn,[]);
+  assert.equal(r.overlay.prs['49'].dependsOn,undefined); assert.ok(r.overlay.prs['49'].invalid.includes('dependsOn'));
   assert.equal(validateOverlay(null).overlayIssues,0);
   assert.equal(validateOverlay([1]).overlayIssues,1);
   assert.equal(validateOverlay({prs:{'1':{independentReview:{state:'MAYBE'}}}}).overlay.prs['1'].independentReview.state,'UNKNOWN');
@@ -97,7 +97,7 @@ test('validateOverlay drops and counts bad parts, never throws',()=>{
 const okPr=(over={})=>({number:5,head:sha,base:old,draft:false,mergeable:true,ci:{state:'completed',conclusion:'success',runId:7},
   codex:{state:'completed',unresolved:false,commentId:8},threads:{state:'observed',unresolved:0},independentReview:'PM_REQUIRED',...over});
 const snap=(pr)=>({schema:1,finishedAt:'t',main:{sha:old,ci:{state:'completed',conclusion:'success',runId:3}},pullRequests:[pr],mainChangedDuringRead:false});
-const ovr={ownerStop:{state:'NOT_OBSERVED'},prs:{'5':{risk:'L',independentReview:{state:'PASS',evidence:'e',head:sha}}}};
+const ovr={ownerStop:{state:'NOT_OBSERVED'},prs:{'5':{risk:'L',independentReview:{state:'PASS',evidence:'e',head:sha},dependsOn:[],blocked:null,uxReview:{state:'NOT_APPLICABLE'}}}};
 const pair={5:pmPairing([req(1),dec(2)])};
 const q=(pr,o={})=>buildQueue(snap(pr),{overlay:ovr,pairings:pair,...o}).pullRequests[0];
 test('buildQueue: mergeCandidate only when every gate passes',()=>{
@@ -131,7 +131,7 @@ test('buildQueue: unknown inventory, next action, authority, bridge, meta',()=>{
   assert.equal(u.pullRequests,'UNKNOWN'); assert.equal(u.wip.openClaudePrs,'UNKNOWN'); assert.equal(u.main.ci,'UNKNOWN'); assert.equal(u.main.sha,null);
   assert.deepEqual(u.bridge,{state:'UNKNOWN',reason:'not_collected'}); assert.match(u.authority,/統合の許可ではない/); assert.equal(u.schema,'form-pm-queue/1');
   const n=q(okPr(),{overlay:null,pairings:{5:pmPairing([req(1)])}}).next; assert.deepEqual(n,{actor:'PM',action:'FORM-X-1 に回答（コメント 1）'});
-  assert.deepEqual(q(okPr(),{overlay:null,pairings:{}}).next,{actor:'UNKNOWN',action:null});
+  assert.deepEqual(q(okPr(),{overlay:null,pairings:{}}).next,{actor:'UNKNOWN',action:'PM コメントを取得できない（not_collected）。取り直す'});
   const m=prMeta({title:'t'.repeat(200),head:{ref:'bad branch'},mergeable_state:'weird'});
   assert.equal(m.title.length,120); assert.equal(m.branch,null); assert.equal(m.mergeableState,null);
   assert.equal(prMeta({head:{ref:'claude/a-b_1.x'}}).branch,'claude/a-b_1.x');
@@ -200,7 +200,8 @@ test('mergeCandidate blockers and type/pr binding',()=>{
   const other=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'+jb({pm_request:1,id:'FORM-X-1',head:sha,type:'budget',pr:5})),dec(2)]);
   assert.equal(g5(ovr,{},{5:other}).mergeCandidate,false);
   const otherPr=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'+jb({pm_request:1,id:'FORM-X-1',head:sha,type:'merge',pr:6})),dec(2)]);
-  assert.equal(g5(ovr,{},{5:otherPr}).gates.decisionCurrent,'FAIL');
+  // no request names this PR's merge: unconfirmed (was FAIL when only the last request was looked at)
+  assert.equal(g5(ovr,{},{5:otherPr}).gates.decisionCurrent,'UNKNOWN');
   const legacy=pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: t'),dec(2)]);
   assert.equal(g5(ovr,{},{5:legacy}).gates.decisionCurrent,'UNKNOWN');
   const cases=[
@@ -217,7 +218,7 @@ test('null head, claimedNext, --overlay arg, __proto__, title sanitising',()=>{
   const n=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing([req(1)])}}).pullRequests[0];
   assert.equal(n.next.actor,'PM'); assert.deepEqual(n.claimedNext,{actor:'Claude',action:'a'});
   const n2=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing([req(1),dec(2)])}}).pullRequests[0];
-  assert.equal(n2.next.actor,'Claude'); assert.equal('claimedNext' in n2,false);
+  assert.equal(n2.next.actor,'UNKNOWN'); assert.deepEqual(n2.claimedNext,{actor:'Claude',action:'a'}); // the claim never becomes the machine next
   const o=validateOverlay(JSON.parse('{"prs":{"__proto__":{"risk":"L"},"12345678":{},"5":{}}}'));
   assert.equal(Object.getPrototypeOf(o.overlay.prs),null); assert.deepEqual(Object.keys(o.overlay.prs),['5']); assert.ok(o.overlayIssues>=1);
   assert.equal(({}).risk,undefined);
@@ -238,10 +239,10 @@ test('head A answered, then pushed to B: the answer is STALE and the next step i
   const r=bq([req(1,'FORM-X-1',sha),dec(2,'APPROVE',sha)],{head:B});
   assert.equal(r.pm.requests[0].decision.validity,'STALE'); assert.equal(r.pm.requests[0].judgement,'STALE'); assert.equal(r.pm.requests[0].requestValidity,'STALE');
   assert.equal(r.gates.decisionCurrent,'STALE'); assert.equal(r.mergeCandidate,false);
-  assert.equal(r.next.actor,'REQUESTER'); assert.match(r.next.action,/FORM-X-1/); assert.equal(r.pm.attention.kind,'RE_REQUEST');
+  assert.equal(r.next.actor,'REQUESTER'); assert.match(r.next.action,/FORM-X-1/); assert.equal(r.pm.attention[0].kind,'RE_REQUEST');
   assert.ok(r.unconfirmed.includes('decisionCurrent'));
   // the same pair is CURRENT on the head it was written for
-  const ok=bq([req(1),dec(2)]); assert.equal(ok.pm.requests[0].judgement,'CURRENT'); assert.equal(ok.pm.attention,null); assert.equal(ok.gates.decisionCurrent,'PASS');
+  const ok=bq([req(1),dec(2)]); assert.equal(ok.pm.requests[0].judgement,'CURRENT'); assert.deepEqual(ok.pm.attention,[]); assert.equal(ok.gates.decisionCurrent,'PASS');
   // a REVISE for an old head is not "still failing": it also needs a fresh request
   assert.equal(bq([req(1),dec(2,'REVISE')],{head:B}).gates.decisionCurrent,'STALE');
 });
@@ -267,7 +268,7 @@ test('request / answer / head disagreements: only the three-way match is CURRENT
     assert.equal(r.gates.decisionCurrent,j==='CURRENT'?'PASS':'STALE'); assert.equal(r.mergeCandidate,j==='CURRENT');
   }
   // an unanswered request for an old head must be re-issued, not answered
-  const open=bq([req(1,'FORM-X-1',old)]); assert.equal(open.gates.decisionCurrent,'STALE'); assert.equal(open.next.actor,'REQUESTER'); assert.equal(open.pm.attention.kind,'RE_REQUEST');
+  const open=bq([req(1,'FORM-X-1',old)]); assert.equal(open.gates.decisionCurrent,'STALE'); assert.equal(open.next.actor,'REQUESTER'); assert.equal(open.pm.attention[0].kind,'RE_REQUEST');
 });
 test('a malformed structured block is MALFORMED, not LEGACY and not a quiet pass',()=>{
   const badJson=cm(2,'## PM_DECISION — FORM-X-1: APPROVE\n```json\n{"pm_decision":1,\n```');
@@ -275,7 +276,7 @@ test('a malformed structured block is MALFORMED, not LEGACY and not a quiet pass
   const wrongId=cm(2,'## PM_DECISION — FORM-X-1: APPROVE'+jb({pm_decision:1,id:'FORM-X-9',head:sha}));
   for (const bad of [badJson,noHead,wrongId]) {
     const r=bq([req(1),bad]); assert.equal(r.pm.requests[0].decision.format,'MALFORMED'); assert.equal(r.pm.requests[0].decision.head,null);
-    assert.equal(r.pm.requests[0].judgement,'UNKNOWN'); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false); assert.equal(r.pm.attention.kind,'RECHECK');
+    assert.equal(r.pm.requests[0].judgement,'UNKNOWN'); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false); assert.equal(r.pm.attention[0].kind,'RECHECK');
   }
   const badReq=cm(1,'## PM_REQUEST — FORM-X-1: t\n```json\n{"pm_request":1,"type":"merge","pr":5}\n```');
   const r=bq([badReq,dec(2)]); assert.equal(r.pm.requests[0].format,'MALFORMED'); assert.equal(r.pm.requests[0].requestValidity,'UNKNOWN'); assert.equal(r.mergeCandidate,false);
@@ -285,7 +286,7 @@ test('legacy answers: mapping and validity are separate, and one answer counts o
   const r=bq([legacyReq(1),legacyAns(2)]); const x=r.pm.requests[0];
   assert.equal(x.format,'LEGACY'); assert.equal(x.decision.format,'LEGACY'); assert.equal(x.decision.mapping,'BY_ORDER');
   assert.equal(x.decision.validity,'UNKNOWN'); assert.equal(x.judgement,'UNKNOWN'); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false);
-  assert.equal(r.pm.attention.kind,'RECHECK');
+  assert.equal(r.pm.attention[0].kind,'RECHECK');
   // two answers to one request are one decision (the last), never two
   const twice=bq([legacyReq(1),legacyAns(2,'HOLD'),legacyAns(3,'APPROVE')]);
   assert.equal(twice.pm.requests.length,1); assert.equal(twice.pm.requests[0].decision.commentId,3);
@@ -324,11 +325,83 @@ test('overlay missing or invalid is UNKNOWN and listed; unconfirmed required gat
   // a PR the overlay does not mention is MISSING even when the overlay itself is fine
   assert.equal(buildQueue(snap(okPr({number:6})),{overlay:ovr,pairings:{}}).pullRequests[0].overlay,'MISSING');
   const bad=buildQueue(snap(okPr({ci:{state:'unknown'},codex:{state:'unknown'},threads:{state:'unknown'},mergeable:null})),{overlay:ovr,pairings:{}}).pullRequests[0];
-  assert.deepEqual(bad.unconfirmed,['ci','codex','threads','conflict','decisionCurrent']);
-  assert.deepEqual(q(okPr()).unconfirmed,[]);
+  assert.deepEqual(bad.unconfirmed,['ci','codex','threads','conflict','independentReview','decisionCurrent']);
+  assert.deepEqual(q(okPr()).unconfirmed,['independentReview']); assert.deepEqual(q(okPr()).claimedOnly,['independentReview']);
   assert.deepEqual(q(okPr(),{overlay:null}).unconfirmed,['independentReview']);
 });
 test('queue keeps its CACHE_ONLY authority and stays free of raw comment text',()=>{
   const out=buildQueue(snap(okPr()),{overlay:ovr,pairings:{5:pmPairing([cm(1,'## PM_REQUEST — FORM-X-1: secret-token-1\n本文'+jb({pm_request:1,id:'FORM-X-1',head:sha,type:'merge',pr:5})),dec(2)])}});
   assert.match(out.authority,/CACHE_ONLY/); assert.ok(!JSON.stringify(out).includes('secret-token'));
+});
+
+// ---- Second round: overlay gaps block, attention over all requests, ambiguity, truncation ----
+const cand=(o,pairs=pair[5])=>buildQueue(snap(okPr()),{overlay:o,pairings:{5:pairs}}).pullRequests[0];
+const minus=k=>{const e={...ovr.prs['5']}; delete e[k]; return {...ovr,prs:{'5':e}};};
+test('overlay gaps and bad values block the merge candidate and are reported as UNKNOWN / INVALID',()=>{
+  assert.equal(cand(ovr).mergeCandidate,true);
+  for (const k of ['dependsOn','blocked','uxReview']) { const r=cand(minus(k)); assert.equal(r.mergeCandidate,false,k); assert.ok(r.candidateBlockers.includes('overlay_unknown:'+k),k); assert.ok(r.overlayMissing.includes(k)); }
+  for (const st of ['UNKNOWN','PENDING','FAIL']) { const r=cand(withPr({uxReview:{state:st}})); assert.equal(r.mergeCandidate,false,st); }
+  assert.equal(cand(withPr({uxReview:{state:'PASS'}})).mergeCandidate,true);
+  // a per-PR overlay that is not an object
+  const bad=cand({...ovr,prs:{'5':'x'}}); assert.equal(bad.overlay,'INVALID'); assert.equal(bad.mergeCandidate,false); assert.ok(bad.candidateBlockers.includes('overlay_unknown:pr'));
+  // bad values are never turned into "nothing"
+  for (const [k,v] of [['dependsOn','x'],['dependsOn',Array(31).fill('a')],['dependsOn',[1]],['blocked','yes'],['uxReview','bad']]) {
+    const r=cand(withPr({[k]:v})); assert.equal(r.mergeCandidate,false,k+JSON.stringify(v).slice(0,20)); assert.equal(r.overlay,'INVALID'); assert.ok(r.overlayInvalid.includes(k));
+    if (k==='dependsOn') assert.equal(r.dependsOn,'UNKNOWN'); if (k==='blocked') assert.equal(r.blocked,'UNKNOWN');
+  }
+  // the top-level overlay state must be OBSERVED
+  const extra=buildQueue(snap(okPr()),{overlay:ovr,pairings:pair,extraOverlayIssues:1}).pullRequests[0]; assert.equal(extra.mergeCandidate,false); assert.ok(extra.candidateBlockers.includes('overlay_unknown:overlay'));
+  assert.equal(cand({...ovr,evil:1}).mergeCandidate,false);
+});
+test('next for a current decision: REVISE / REJECT / HOLD / unknown word, and the claim never overrides',()=>{
+  const nx=w=>bq([req(1),w]).next;
+  assert.equal(nx(dec(2,'REVISE')).actor,'REQUESTER'); assert.match(nx(dec(2,'REVISE')).action,/REVISE.*再依頼/);
+  assert.equal(nx(dec(2,'REJECT')).actor,'REQUESTER'); assert.match(nx(dec(2,'REJECT')).action,/REJECT/);
+  assert.deepEqual([nx(dec(2,'HOLD')).actor,/HOLD/.test(nx(dec(2,'HOLD')).action)],['PM',true]);
+  for (const w of [dec(2,'MAYBE'),dec(2,'REVISE',sha,'FORM-X-1',{decision:'APPROVE'})]) { const r=bq([req(1),w]); assert.equal(r.next.actor,'PM'); assert.equal(r.pm.attention[0].kind,'RECHECK'); assert.equal(r.pm.attention[0].reason,'decision_word_unknown'); assert.equal(r.gates.decisionCurrent,'UNKNOWN'); }
+  const lost=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing({state:'unknown'})}}).pullRequests[0];
+  assert.equal(lost.next.actor,'UNKNOWN'); assert.match(lost.next.action,/comments_unavailable/); assert.deepEqual(lost.claimedNext,{actor:'Claude',action:'a'});
+  const over=buildQueue(snap(okPr()),{overlay:withPr({next:{actor:'Claude',action:'a'}}),pairings:{5:pmPairing([req(1),dec(2,'REVISE')])}}).pullRequests[0];
+  assert.equal(over.next.actor,'REQUESTER'); assert.deepEqual(over.claimedNext,{actor:'Claude',action:'a'});
+  assert.equal(bq([req(1),dec(2)]).next.actor,'UNKNOWN'); // nothing for the machine to ask
+});
+test('the merge gate follows the latest merge request for this PR, not just the last request',()=>{
+  const other=(id,rid)=>cm(id,'## PM_REQUEST — '+rid+': t'+jb({pm_request:1,id:rid,head:sha,type:'budget',pr:5}));
+  const r=bq([req(1),dec(2),other(3,'FORM-Y-1')]);
+  assert.equal(r.gates.decisionCurrent,'PASS'); assert.equal(r.mergeCandidate,true);
+  assert.equal(r.pm.attention[0].id,'FORM-Y-1'); assert.equal(r.pm.attention[0].kind,'ANSWER'); // the other request still needs an answer
+  const noneFor=bq([other(1,'FORM-Y-1')]); assert.equal(noneFor.gates.decisionCurrent,'UNKNOWN');
+  // every request is collected, highest priority first; a replaced merge request is history
+  const many=bq([req(1,'FORM-A-1',old),dec(2,'APPROVE',old,'FORM-A-1'),other(3,'FORM-Y-1'),legacyReq(4)],{head:sha});
+  const kinds=many.pm.attention.map(x=>x.kind+':'+x.id);
+  assert.ok(kinds.includes('RE_REQUEST:FORM-A-1')); assert.ok(kinds.includes('ANSWER:FORM-Y-1')); assert.ok(kinds.indexOf('ANSWER:FORM-Y-1')<kinds.indexOf('RE_REQUEST:FORM-A-1'));
+});
+test('unconfirmed lists the claimed-only review and an unknown draft state',()=>{
+  const r=q(okPr()); assert.ok(r.unconfirmed.includes('independentReview')); assert.deepEqual(r.claimedOnly,['independentReview']); assert.equal(r.mergeCandidate,true);
+  const d=q(okPr({draft:null})); assert.ok(d.unconfirmed.includes('notDraft')); assert.equal(d.mergeCandidate,false);
+  assert.deepEqual(q(okPr(),{overlay:null}).claimedOnly,[]);
+});
+test('collectSnapshot: a 100-comment cut-off is its own reason, not "unavailable"',()=>{
+  const full=Array.from({length:100},(_,i)=>cm(i+1,'x')); const seen={};
+  const read=path=>{ if (path.includes('/comments')) return full; if (path.endsWith('/commits/main')) return {sha:old};
+    if (path.includes('/pulls?')) return [{number:5}];
+    if (path.includes('/pulls/5')) return {number:5,state:'open',draft:false,mergeable:true,head:{sha,ref:'a',repo:{full_name:REPO}},base:{sha:old,ref:'main'}};
+    return {total_count:0,workflow_runs:[]}; };
+  const snapshot=collectSnapshot(read,()=>null,undefined,(n,info)=>{seen[n]=pmPairing(info.comments);});
+  assert.equal(seen[5].state,'UNKNOWN'); assert.equal(seen[5].reason,'comments_truncated'); assert.deepEqual(seen[5].scope,{commentsRead:100,pagesRead:1,perPage:100,truncated:true});
+  assert.equal(snapshot.pullRequests[0].codex.state,'unknown'); // closed side is kept
+  const r=buildQueue(snapshot,{overlay:ovr,pairings:seen}).pullRequests[0]; assert.equal(r.pm.reason,'comments_truncated'); assert.equal(r.mergeCandidate,false);
+});
+test('each request keeps the latest answer that maps to it (a stray answer does not erase it)',()=>{
+  const r=bq([req(1,'FORM-X-1',sha),dec(2,'REJECT',sha,'FORM-X-1',{request_comment:1}),dec(3,'APPROVE',sha,'FORM-X-1',{request_comment:99})]);
+  assert.equal(r.pm.requests[0].decision.decision,'REJECT'); assert.equal(r.pm.requests[0].decision.commentId,2); assert.equal(r.pm.requests[0].misdirectedAnswer,true);
+  assert.equal(r.gates.decisionCurrent,'FAIL'); assert.equal(r.mergeCandidate,false);
+});
+test('an answer without request_comment is AMBIGUOUS when the id has several requests',()=>{
+  const r=bq([req(1,'FORM-X-1',old),req(3,'FORM-X-1',sha),dec(4,'APPROVE',sha)]);
+  assert.equal(r.pm.requests[0].decision.mapping,'AMBIGUOUS'); assert.equal(r.pm.requests[0].decision.validity,'UNKNOWN'); assert.equal(r.pm.requests[0].judgement,'UNKNOWN');
+  assert.equal(r.gates.decisionCurrent,'UNKNOWN'); assert.equal(r.mergeCandidate,false); assert.equal(r.pm.attention[0].kind,'RECHECK'); assert.equal(r.pm.attention[0].reason,'mapping_ambiguous');
+  // with request_comment it is explicit, and a single request stays BY_ORDER
+  assert.equal(bq([req(1,'FORM-X-1',old),req(3),dec(4,'APPROVE',sha,'FORM-X-1',{request_comment:3})]).mergeCandidate,true);
+  assert.equal(bq([req(1),dec(2)]).pm.requests[0].decision.mapping,'BY_ORDER');
 });

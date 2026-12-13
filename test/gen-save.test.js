@@ -387,3 +387,23 @@ test('17 同じ形を確かめ直してからの再送（確定の時刻だけ�
     assert.equal(JSON.stringify(app.db.prepare('SELECT * FROM mesh_versions ORDER BY rowid').all()), versions);
   } finally { await app.close(); }
 });
+
+test('18 確定の後に元のメッシュが壊れた（組み立てのキャッシュは残っている）: 500 asset_broken。新規・追記・再送のどれも行を変えない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 18);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const a = await save(app, id, { token, workId: null });
+    assert.equal(a.status, 201);
+    await put(app, id, scale(80));
+    const token2 = await tokenOf(app, id);
+    assert.ok(app.jobs.builds.size > 0, '前提: 組み立てのキャッシュが残っている');
+    const sha = app.db.prepare('SELECT sha256 FROM mesh_originals').get().sha256;
+    app.db.prepare('UPDATE mesh_originals SET data = ? WHERE sha256 = ?').run(new Uint8Array([1, 2, 3]), sha);
+    const before = dump(app);
+    err(await save(app, id, { token: token2, workId: null }), 500, 'asset_broken');
+    err(await save(app, id, { token: token2, workId: a.data.work.id, baseSeq: 1 }), 500, 'asset_broken');
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});

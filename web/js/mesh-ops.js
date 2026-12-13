@@ -1108,7 +1108,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live()) return false;
       captured.work = found;
       resolve = null;
-      if (unsureShown === captured && found?.id != null && found.token === confirmed?.version.token) unsureShown = null; // 保存されていたと分かった
+      if (unsureShown === captured) unsureShown = null; // 読み直せて、欄が事実（保存されていた・作品なし）を言うので、印を外す
       onShown(captured); // 副題（作品名と版）を描き直す
       render();
       return true;
@@ -1182,9 +1182,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         let after = null;
         try { after = send.workId === null ? await works.findFor(api, assetId, signal) : await works.loadById(api, send.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
         if (!live()) return;
-        // 確かめられなかった（読み直せない・最新の版が送った版と違う）間は、設計に戻るときも「保存していません」と言い切らない
+        // 確かめられなかった（読み直せない・通信断のあと最新の版が送った版と違う）間は、設計に戻るときも「保存していません」と言い切らない
         const verified = after !== null && after.id !== null && after.token === send.token;
-        if (verified) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; }
+        // 欄が「保存されていませんでした」と確定して言う場合（応答の形の違い・5xx のあと読み直して見当たらない）は、印を立てない（戻る通知と揃える）
+        const definite = after !== null && !verified && !failed.cut;
+        if (verified || definite) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; }
         if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
@@ -1544,9 +1546,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     resolve = null;
     // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
     if ((shown.work && shown.work.id === null) || unsureShown === shown) shown.work = undefined;
-    unsureShown = null;
-    unsureWhy = null;
-    clearErrors();
+    clearErrors(); // 「不確か」の印は、ここでは外さない（保存先を読めて事実が分かったときだけ外す）
     root.hidden = false;
     onOpen();
     render();

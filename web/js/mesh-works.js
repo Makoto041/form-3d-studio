@@ -184,6 +184,7 @@ export const SAVE_TEXT_SET = Object.freeze({
   notThere: '保存されていませんでした。もう一度押せます。',
   notYet: 'いまのところ作品には見当たりません（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。',
   serverError: '作品に保存できませんでした。',
+  serverReplied: 'サーバーがエラーを返しました。',
   serverNotThere: '読み直したところ、作品には見当たりません。もう一度押せます。',
   serverButSaved: '応答はエラーでしたが、読み直したところ、',
 });
@@ -408,7 +409,7 @@ export function assetFailureText(result, name) {
 const DIFF_ORDER = ['check', 'printer', 'shape'];
 const CHECK_FIELDS = ['level', 'warnings', 'unverified', 'dimensions', 'triangles', 'vertices', 'volumeMm3', 'meanThicknessMm', 'selfIntersection'];
 const SHOWN_FIELDS = ['level', 'dimensions', 'unverified']; // 要約の行に出す項目。それ以外の違いは項目名で示す
-const KIND_LABEL = { check: '検査の結果', printer: 'プリンターの設定', shape: '形の計算結果' };
+const KIND_LABEL = { check: '検査の結果', printer: 'プリンターの設定', shape: '形のデータ' };
 const FIELD_LABEL = { level: '判定', warnings: '注意の項目', unverified: '未検証の事項', dimensions: '寸法', triangles: '面の数', vertices: '頂点の数', volumeMm3: '体積', meanThicknessMm: '平均の肉厚', selfIntersection: '自己交差の検査' };
 const exactKeys = (v, keys) => isObject(v) && Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
 const triple = (v) => Array.isArray(v) && v.length === 3 && v.every(isDim);
@@ -462,10 +463,12 @@ export const RESTATE_TEXT = Object.freeze({
   nowTitle: 'いま',
   shapeFirst: '先に「もう一度確かめる」で、いまの形を表示し直してください。',
   sending: '保存しています…',
-  verified: (seq) => `いまの形を表示し直しました。v${seq} として保存できます。`,
+  verified: (seq, shape = true) => (shape ? `いまの形を表示し直しました。v${seq} として保存できます。` : `いまの確認結果を読み直しました。v${seq} として保存できます。`),
   offered: (seq, locked) => (locked ? '下の案内で内容を確かめてください。' : `下の案内から v${seq} として保存できます。`),
   shapeOnly: '数値は同じですが、形のデータが保存したときと一致しません。',
   recheckFirst: '「もう一度確かめる」を押してから保存できます。',
+  staleFirst: '確認結果が変わったため保存していません。「もう一度確かめる」を押してから保存できます。',
+  staleShapeFirst: '確認結果が変わったため保存していません。先に「もう一度確かめる」で、いまの形を表示し直してください。',
   pressAgain: 'もう一度押すと保存します。',
   dropped: (seq) => `新しい版にはしていません。v${seq} のまま使えます。`,
   noOffer: '書き出しはできます。',
@@ -521,7 +524,7 @@ export function restateView({ offer, work, token, now = null, confirmed = false,
     explain: null,
     others: others.length ? `ほかにも違う項目: ${others.join('・')}` : null,
     needsRecheck: locked && !sending,
-    hint: sending ? RESTATE_TEXT.sending : locked ? (shape ? RESTATE_TEXT.shapeFirst : RESTATE_TEXT.recheckFirst) : (shape || requireRecheck === true) && verified ? RESTATE_TEXT.verified(offer.seq + 1) : null,
+    hint: sending ? RESTATE_TEXT.sending : locked ? (requireRecheck === true ? (shape ? RESTATE_TEXT.staleShapeFirst : RESTATE_TEXT.staleFirst) : shape ? RESTATE_TEXT.shapeFirst : RESTATE_TEXT.recheckFirst) : (shape || requireRecheck === true) && verified ? RESTATE_TEXT.verified(offer.seq + 1, shape) : null,
     recheck: { label: RESTATE_TEXT.recheck, show: locked && !sending },
     button: { label: RESTATE_TEXT.go(offer.seq + 1), disabled: sending || locked },
     cancel: { label: RESTATE_TEXT.cancel, disabled: sending },

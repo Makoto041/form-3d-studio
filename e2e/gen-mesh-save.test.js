@@ -856,7 +856,7 @@ test('20. 409 version_mismatch（最新の版は同じ形・確認結果だけ�
     await pressSave(page);
     await waitResult(page, /新しい版にはしていません/);
     assert.deepEqual(saves.at(-1), { token: t2, workId, baseSeq: 1 });
-    assert.equal(await resultText(page), '注意この形は v2 として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v2 はそのまま残っています。');
+    assert.equal(await resultText(page), '注意この形は v2 として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v2 はそのまま残っています。下の案内から v3 として保存できます。');
     assert.ok(requests.some((r) => r === `GET /api/gen/assets/${assetId}`), '資産を（recheck なしで）読み直した');
     assert.ok(requests.some((r) => r === `GET /api/gen/mesh-works/${workId}`), '作品を読み直した');
     assert.ok(!requests.some((r) => r.includes('recheck')), 'recheck は付けない');
@@ -901,7 +901,10 @@ test('21. 最新の版が壊れた作品: 500 version_broken（書いた後で�
     assert.equal(await saveButton(page).isVisible(), false);
     assert.equal(await page.locator('#ops-restate').isVisible(), false, '壊れた版には案内を出さない');
     assert.equal(await page.locator('#ops-restate-go').isVisible(), false);
-    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存しました|保存されていました|保存されていません|見当たりません|もう一度押せます/);
+    assert.equal(await text(page), BROKEN, '欄の本文も壊れた版の文（「保存先を確かめられませんでした」ではない）');
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), false, '押しても同じ表示に戻るだけの「もう一度確かめる」は出さない');
+    assert.match(await page.locator('#ops-work').innerText(), /^保存の試験 \d+$/, '作品の行（名前）は残す。版の番号は言わない');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存しました|保存されていました|保存されていません|見当たりません|もう一度押せます|確かめられませんでした/);
     await page.waitForTimeout(300);
     assert.equal(saves.length, 1, '自動の再送はしない（画面の POST は 1 回）');
     await page.locator('#close-ops').tap();
@@ -935,15 +938,18 @@ test('22. 409 のあと、相違の種類・対象の版・保存時といまの
     await pressSave(page);
     await offerShown(page);
     assert.equal(await page.locator('#ops-restate-text').innerText(), 'v2 と同じ形ですが、保存したときのプリンターの設定がいまと違います。v2 は残ります。');
-    const cols = await page.locator('#ops-restate-cols').innerText();
-    assert.match(cols, /保存したとき[\s\S]*プリンター: 別のプリンター B（200 × 200 × 200 mm）/);
-    assert.match(cols, /いま[\s\S]*プリンター: Bambu Lab X2D（256 × 256 × 260 mm）/);
-    assert.match(cols, /判定: 問題なし/);
-    assert.match(cols, /寸法: .* mm/);
-    assert.match(cols, /未検証: /);
+    const rows = await page.locator('#ops-restate-rows').innerText();
+    assert.match(rows, /プリンター[\s\S]*保存したとき\s*別のプリンター B（200 × 200 × 200 mm）[\s\S]*いま\s*Bambu Lab X2D（256 × 256 × 260 mm）/);
+    assert.doesNotMatch(rows, /判定|寸法|未検証/, '違う行だけを出す');
+    assert.equal(await page.locator('#ops-restate-same').innerText(), 'ほかは同じ: 判定・寸法・未検証');
+    assert.equal(await page.locator('#ops-work-text').isVisible(), false, '案内があるときは、同じ意味の欄の本文を重ねない');
+    assert.equal(await page.locator('#ops-work-result').isVisible(), false, '案内があるときは、結果の複写を重ねない');
+    assert.equal(await page.locator('#ops-restate').getAttribute('role'), 'group');
+    assert.equal(await goButton(page).getAttribute('aria-describedby'), 'ops-restate-hint');
     assert.equal(await goButton(page).innerText(), GO3);
     assert.equal(await goButton(page).getAttribute('aria-disabled'), null, '形の違いが無いので、最初から押せる');
     assert.equal(await cancelButton(page).innerText(), 'やめる');
+    assert.match(await cancelButton(page).getAttribute('class'), /\bminor\b/, '「やめる」は主のボタンより軽い様式');
     assert.equal(await page.locator('#ops-restate-hint').isVisible(), false);
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), FORBIDDEN);
     await page.waitForTimeout(400);
@@ -1007,18 +1013,31 @@ test('25. restate_stale（案内のあとに確認結果が変わった）: 案�
     const { workId } = await mismatchScene(page, withPrinter);
     await pressSave(page);
     await offerShown(page);
-    assert.match(await page.locator('#ops-restate-cols').innerText(), /別のプリンター B/);
+    assert.match(await page.locator('#ops-restate-rows').innerText(), /別のプリンター B/);
     rewrite(workId, 2, withPrinterC); // 案内を見ている間に、保存済みの版の確認結果が変わった
     await goButton(page).tap();
-    await waitResult(page, /確認結果が変わりました。内容を確かめてからもう一度押してください。/);
-    assert.equal(await resultText(page), '注意確認結果が変わりました。内容を確かめてからもう一度押してください。');
+    const NOTICE = '確認結果が変わりました（変わった項目: プリンター）。「もう一度確かめる」でいまの形を表示し直してから、v3 として保存できます。';
+    await waitResult(page, /確認結果が変わりました/);
+    assert.equal(await resultText(page), `注意${NOTICE}`);
+    assert.equal(await page.locator('#ops-restate-notice').innerText(), NOTICE, '知らせは案内の先頭に出る');
     assert.equal(saves.length, 2, '送ったのは 1 回だけ（押した分）。断られたあと自動では送らない');
-    await page.waitForTimeout(400);
-    assert.equal(saves.length, 2);
     assert.deepEqual(await versionsOf(workId), [1, 2]);
     assert.equal(await page.locator('#ops-restate').isVisible(), true, '新しい案内に置き換わった');
-    assert.match(await page.locator('#ops-restate-cols').innerText(), /別のプリンター C/);
-    assert.doesNotMatch(await page.locator('#ops-restate-cols').innerText(), /別のプリンター B/);
+    assert.match(await page.locator('#ops-restate-rows').innerText(), /別のプリンター C/);
+    assert.doesNotMatch(await page.locator('#ops-restate-rows').innerText(), /別のプリンター B/);
+    // 違いの種類（プリンター）に関係なく、確かめ直しが済むまで押せない。直後に押しても（二度押し）何も送らない
+    assert.equal(await goButton(page).getAttribute('aria-disabled'), 'true');
+    assert.equal(await page.locator('#ops-restate-hint').innerText(), '先に「もう一度確かめる」で、いまの形を表示し直してください。');
+    await goButton(page).dispatchEvent('click');
+    await goButton(page).dispatchEvent('click');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(400);
+    assert.equal(saves.length, 2, '状態が変わった直後のもう一度の click で POST が増えない');
+    assert.deepEqual(await versionsOf(workId), [1, 2]);
+    await page.locator('#ops-restate-recheck').tap();
+    await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null);
+    assert.equal(saves.length, 2, '確かめ直しでは送らない');
+    await page.waitForTimeout(800);
     await goButton(page).tap();
     await waitResult(page, /v3 として保存しました（v2 は残っています）。/);
     assert.equal(saves.length, 3);
@@ -1033,16 +1052,22 @@ test('26. 形の計算結果の違いを含む案内: ボタンは無効のま�
     const a = await mismatchScene(page, withShape);
     await pressSave(page);
     await offerShown(page);
-    assert.equal(await page.locator('#ops-restate-text').innerText(), 'v2 と同じ形ですが、保存したときの形の計算結果がいまと違います。v2 は残ります。');
+    assert.equal(await page.locator('#ops-restate-text').innerText(), 'v2 は同じ操作から作った版ですが、保存したときの形の計算結果がいまと違います。v2 は残ります。');
+    assert.equal(await page.locator('#ops-restate-explain').innerText(), '要約の数値は同じですが、形の計算をやり直した結果が保存したときと違います。');
+    assert.equal(await page.locator('#ops-restate-rows').isVisible(), false, '違う行は無い');
+    assert.doesNotMatch(await resultText(page), /同じ形|保存済み/, '形の計算結果が違うのに「同じ形」「保存済み」と言わない');
+    assert.equal(await resultText(page), '注意v2 は同じ操作から作った版ですが、中身が違うため新しい版にはしていません。v2 は残っています。下の案内で内容を確かめてください。');
     assert.equal(await goButton(page).getAttribute('aria-disabled'), 'true');
     assert.equal(await page.locator('#ops-restate-hint').innerText(), '先に「もう一度確かめる」で、いまの形を表示し直してください。');
-    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true);
+    assert.equal(await page.locator('#ops-restate-recheck').isVisible(), true, '無効のボタンの近く（案内の中）から確かめ直せる');
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), false, '同じボタンを二重に出さない');
     await goButton(page).dispatchEvent('click'); // 無効のボタンは何も送らない
     await page.waitForTimeout(300);
     assert.equal(saves.length, 1);
     requests.length = 0;
-    await page.locator('#ops-work-recheck').tap();
+    await page.locator('#ops-restate-recheck').tap();
     await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null && !document.getElementById('ops-restate').hidden);
+    await page.waitForTimeout(800);
     assert.ok(requests.some((r) => r.startsWith(`GET /api/gen/assets/${a.assetId}?recheck=1`)), '確かめ直した');
     assert.ok(requests.some((r) => r.startsWith(`GET /api/gen/assets/${a.assetId}/preview`)), '形を表示し直した');
     assert.equal(await page.locator('#ops-restate-hint').isVisible(), false);
@@ -1059,7 +1084,7 @@ test('26. 形の計算結果の違いを含む案内: ボタンは無効のま�
     await pressSave(page);
     await offerShown(page);
     await putOps(b.assetId, [...SCALE, { op: 'orient', up: '+y' }]); // 別の画面が形を変えた
-    await page.locator('#ops-work-recheck').tap();
+    await page.locator('#ops-restate-recheck').tap();
     await page.waitForSelector('#ops-restate', { state: 'hidden' });
     await page.waitForTimeout(300);
     assert.equal(await goButton(page).isVisible(), false);
@@ -1096,8 +1121,8 @@ test('27. 再保存の通信断: token が同じでも「保存されていま�
     await offerShown(page);
     await page.route('**/save', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
     await goButton(page).tap();
-    await waitResult(page, /作品には v3 があります。/);
-    assert.equal(await resultText(page), '通信が途切れたため、保存できたか分かりません。読み直したところ、作品には v3 があります。');
+    await waitResult(page, /作品には v3 があります/);
+    assert.equal(await resultText(page), '通信が途切れたため、保存できたか分かりません。読み直したところ、作品には v3 があります（v2 は残っています）。');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存されていました|保存しました/);
     assert.deepEqual(await versionsOf(b.workId), [1, 2, 3]);
     assert.equal(await goButton(page).isVisible(), false, '最新が v3 になったので、案内は出さない');
@@ -1138,6 +1163,195 @@ test('28. 送信の待ち中にパネルを閉じて別の作品を開く: あ�
   } finally { await context.close(); }
 });
 
+test('30. 形の違いの確かめ直しが通ったら、案内の位置へ戻り、有効になったボタンにフォーカスが移り、結果の文が出る。Enter の連打・押しっぱなしでは送られない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const { workId } = await mismatchScene(page, withShape);
+    await pressSave(page);
+    await offerShown(page);
+    await page.locator('#ops-restate-recheck').focus();
+    await page.keyboard.press('Enter'); // キーボードで確かめ直す
+    await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null && !document.getElementById('ops-restate').hidden);
+    assert.equal(await resultText(page), 'いまの形を表示し直しました。v3 として保存できます。');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-restate-go', 'フォーカスは有効になったボタン');
+    const inside = await page.evaluate(() => { const b = document.getElementById('ops-restate-go').getBoundingClientRect(); const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return { top: b.top, bottom: b.bottom, bodyTop: body.top, bodyBottom: body.bottom }; });
+    assert.ok(inside.top >= inside.bodyTop - 1 && inside.bottom <= inside.bodyBottom + 1, `ボタンが見える範囲にある ${JSON.stringify(inside)}`);
+    // 押しっぱなし・連打の Enter（フォーカスが移った直後）では送られない
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(300);
+    assert.equal(saves.length, 1, 'Enter の連打で送られていない');
+    assert.deepEqual(await versionsOf(workId), [1, 2]);
+    await page.waitForTimeout(700);
+    await page.keyboard.press('Enter'); // 落ち着いてからの明示の操作は通る
+    await waitResult(page, /v3 として保存しました（v2 は残っています）。/);
+    assert.equal(saves.length, 2);
+    assert.deepEqual(await versionsOf(workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('31. 送信中は「保存しています…」が案内の中と読み上げ（結果の文）に出る。応答が来ると保存した旨に替わる', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const { workId } = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    const { reached, release } = await holdSaveResponse(page);
+    await goButton(page).tap();
+    await reached;
+    assert.equal(await page.locator('#ops-restate-hint').innerText(), '保存しています…');
+    assert.equal(await goButton(page).getAttribute('aria-disabled'), 'true');
+    assert.equal(await cancelButton(page).getAttribute('aria-disabled'), 'true');
+    assert.equal(await resultText(page), '保存しています…', '読み上げ（live 領域）にも言う');
+    release();
+    await waitResult(page, /v3 として保存しました（v2 は残っています）。/);
+    assert.deepEqual(await versionsOf(workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('32. 案内を捨てる条件: 閉じて開き直す・別の読み直し・別の資産に切り替えると消える。開き直しは形の確かめ直しとして数えない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    // (a) 形の違いの案内を出したまま閉じて開き直す: 案内は消え、有効にもならない（開き直しの読み込みは「確かめ直し」ではない）
+    const a = await mismatchScene(page, withShape);
+    await pressSave(page);
+    await offerShown(page);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false, '閉じて開き直すと案内は消える');
+    assert.equal(await goButton(page).isVisible(), false);
+    assert.equal(saves.length, 1);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2]);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    // (b) 案内を出したまま、通信断で終わった操作の確認（recheck でない読み直し）が走る: 案内は消える
+    const b = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/operations', (route) => route.abort('connectionreset'));
+    await page.locator('#ops-undo').tap();
+    await page.waitForFunction(() => /適用/.test(document.getElementById('ops-result').innerText));
+    await page.unroute('**/operations');
+    assert.equal(await page.locator('#ops-restate').isVisible(), false, 'ほかの読み直しの後は案内を捨てる');
+    assert.equal(saves.length, 2);
+    assert.deepEqual(await versionsOf(b.workId), [1, 2]);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    // (c) 案内を出したまま別の資産に切り替える: 別の資産の欄に案内は出ない。元の資産を開き直しても出ない
+    const c = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    const other = await makeAsset();
+    await openReady(page, other);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false);
+    assert.equal(await text(page), '新しい作品として作品一覧に入ります。');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await openReady(page, c.assetId);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false);
+    assert.equal(saves.length, 3);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('33. 保存の欄が隠れる・形が変わる間に、案内を捨てる。元の形に戻っても、確かめた状態のまま再び出ない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    // (a) 大きさを外して（保存の欄が隠れる）同じ大きさを足し直す: 操作を [向き, 大きさ] にして案内 → 確かめ直し → 取り消し → 同じ大きさを足す
+    const assetId = await makeAsset({ ops: [{ op: 'orient', up: '+x' }, ...SCALE] });
+    const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+    assert.equal(first.status, 201);
+    const workId = first.data.work.id;
+    await openReady(page, assetId);
+    await page.locator('#ops-undo').tap(); // 大きさを外す
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'ready' && !document.getElementById('mesh-ops').hasAttribute('aria-busy'));
+    const addScale = async (to) => {
+      await page.locator('#ops-kind').selectOption('scale');
+      await page.locator('#ops-axis').selectOption('z');
+      await page.locator('#ops-to').fill(String(to));
+      await page.locator('#ops-add-scale').tap();
+      await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'ready' && !document.getElementById('mesh-ops').hasAttribute('aria-busy'));
+    };
+    await addScale(90);
+    await settled(page);
+    const t2 = await tokenOf(assetId);
+    const second = await post(`/api/gen/assets/${assetId}/save`, { token: t2, workId, baseSeq: 1 });
+    assert.equal(second.status, 201);
+    rewrite(workId, 2, withShape);
+    await pressSave(page);
+    await offerShown(page);
+    await page.locator('#ops-restate-recheck').tap();
+    await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null);
+    await page.locator('#ops-undo').tap(); // 大きさを外す（保存の欄が隠れる）
+    await page.waitForFunction(() => document.getElementById('ops-work-box').hidden);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false);
+    await addScale(90); // 同じ大きさを足す: 形（token）は案内のときと同じに戻る
+    await settled(page);
+    assert.equal(await tokenOf(assetId), t2);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false, '確かめた状態のまま再び出ない');
+    assert.equal(await goButton(page).isVisible(), false);
+    assert.equal(saves.length, 1);
+    assert.deepEqual(await versionsOf(workId), [1, 2]);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+
+    // (b) 大きさは残したまま形（token）だけ変わって元に戻る: 取り消して向きを足し直す
+    const b = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.locator('#ops-undo').tap(); // 向きを外す（token が変わる。保存の欄は「v1 と同じ形」）
+    await page.waitForFunction(() => document.getElementById('ops-restate').hidden);
+    await addOrient(page, '+x'); // 同じ向きを足し直す（token は案内のときに戻る）
+    await settled(page);
+    assert.equal(await tokenOf(b.assetId), b.t2);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false, 'token が変わった間に案内を捨てた');
+    assert.equal(saves.length, 2);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('34. 案内を出さない 409（details が無い）: 「同じ形」とも理由とも言わない文に、次にできること（書き出し）を添える', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await mismatchScene(page, withPrinter);
+    await page.route('**/save', (route) => route.fulfill(json(409, { error: { code: 'version_mismatch', message: 'サーバーの文' } })));
+    await pressSave(page);
+    await waitResult(page, /新しい版にはしていません/);
+    assert.equal(await resultText(page), '注意v2 は同じ操作から作った版ですが、中身が違うため新しい版にはしていません。v2 は残っています。書き出しはできます。');
+    assert.doesNotMatch(`${await resultText(page)}${await page.locator('#ops-work-result').innerText()}`, /保存済みです|同じ形ですが|サーバーの文/);
+    assert.equal(await page.locator('#ops-restate').isVisible(), false);
+    assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('35. 履歴: 直前の版と token が同じ版に「確認結果を記録し直した版」の札が付く（再保存のあと）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await goButton(page).tap();
+    await waitResult(page, /v3 として保存しました/);
+    await page.locator('#ops-history-title').tap();
+    const rows = page.locator('#ops-history-list .ops-version');
+    assert.equal(await rows.count(), 3);
+    assert.match(await rows.nth(0).innerText(), /v3[\s\S]*確認結果を記録し直した版/, 'v3 は v2 と同じ token');
+    assert.doesNotMatch(await rows.nth(1).innerText(), /確認結果を記録し直した版/, 'v2 は v1 と token が違う');
+    assert.doesNotMatch(await rows.nth(2).innerText(), /確認結果を記録し直した版/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
   test(`29. ${label}: 再保存の案内（形の違いを含む・長い要約）が横にはみ出さず、ボタンは 44px 以上`, async () => {
     const { context, page, problems } = await openApp(viewport);
@@ -1152,12 +1366,12 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       await pressSave(page);
       await offerShown(page);
       const text = await page.locator('#ops-restate-text').innerText();
-      assert.match(text, /^v2 と同じ形ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。$/);
+      assert.match(text, /^v2 は同じ操作から作った版ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。$/);
       assert.match(await page.locator('#ops-restate-more').innerText(), /^ほかにも違う項目: 面の数$/);
       await page.locator('#ops-restate').scrollIntoViewIfNeeded();
       const measure = () => page.evaluate(() => {
         const out = [];
-        for (const sel of ['#ops-restate-go', '#ops-restate-cancel', '#ops-work-recheck']) {
+        for (const sel of ['#ops-restate-go', '#ops-restate-cancel', '#ops-restate-recheck']) {
           const el = document.querySelector(sel);
           if (!el || el.offsetParent === null) continue;
           const r = el.getBoundingClientRect();
@@ -1171,7 +1385,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       assert.equal(m.out.length, 3, '3 つのボタンが見える');
       for (const [sel, height, left, right] of m.out) { assert.ok(height >= 44, `${sel} の高さ ${height}`); assert.ok(left >= 0 && right <= m.client, `${sel} が画面の中 ${left}-${right}`); }
       assert.ok(m.scroll <= m.client && m.bodyScroll <= m.bodyClient + 1 && m.boxRight <= m.client, `横スクロールなし ${JSON.stringify(m)}`);
-      await page.locator('#ops-work-recheck').tap();
+      await page.locator('#ops-restate-recheck').tap();
       await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null);
       m = await measure();
       assert.ok(m.scroll <= m.client && m.bodyScroll <= m.bodyClient + 1, `確かめ直しのあとも横スクロールなし ${JSON.stringify(m)}`);

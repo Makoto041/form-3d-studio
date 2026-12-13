@@ -2,8 +2,12 @@
 // 実サーバー（一時ポート・メモリ上の DB・モック）に対して行い、失敗の再現にだけ route を使う。鍵・外部通信なし。Chromium による模擬で、実機 Safari の確認ではない。
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { startServer } from '../server/index.js';
+import { openDb } from '../server/db.js';
 import { defaultSpec } from '../shared/spec.js';
 
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
@@ -12,13 +16,20 @@ const SMALL = { width: 320, height: 568 };
 
 let server;
 let browser;
+let dir;
+let rdb; // 試験が「違う確認結果で保存された版」を作るために、同じ DB ファイルを書き換える（サーバーと別の接続）
 before(async () => {
-  server = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:' }, { log: () => {} });
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'form-save-e2e-'));
+  const file = path.join(dir, 'form.sqlite');
+  server = await startServer({ FORM_PORT: '0', FORM_DB_FILE: file }, { log: () => {} });
+  rdb = openDb(file);
   browser = await chromium.launch();
 });
 after(async () => {
   await browser?.close();
+  rdb?.close();
   await server?.close();
+  if (dir) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 const FORBIDDEN = /確定|下書き|token/i;
@@ -802,6 +813,103 @@ test('19. 保存の待ち中にパネルを閉じて別の資産を開く: あ�
     assert.doesNotMatch(await resultText(page), /保存しました|保存されていました/);
     assert.equal((await meshWorks(second)).length, 0);
     assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+/** 作品 workId の版 seq の確認結果（写し）を書き換える（列の shape も写しと揃える）。「違う確認結果で保存された版」を作る。 */
+const rewrite = (workId, seq, edit) => {
+  const row = rdb.prepare('SELECT id, snapshot_json FROM mesh_versions WHERE work_id = ? AND seq = ?').get(workId, seq);
+  const snap = JSON.parse(row.snapshot_json);
+  edit(snap);
+  rdb.prepare('UPDATE mesh_versions SET snapshot_json = ?, shape = ? WHERE id = ?').run(JSON.stringify(snap), snap.shape, row.id);
+};
+const breakVersion = (workId, seq) => rdb.prepare("UPDATE mesh_versions SET snapshot_json = '{broken' WHERE work_id = ? AND seq = ?").run(workId, seq);
+const PRINTER_B = { name: '別のプリンター B', build: [200, 200, 200] };
+const withPrinter = (snap) => { snap.printer = PRINTER_B; };
+
+/**
+ * 食い違いの場面を作る。v1（T1）のある資産を開き、向きを足して T2 にする（「v2 として保存」が出ている）。
+ * そのあと別の画面が v2 を T2 で保存し（作品に v2 ができる）、その版の確認結果を edit で書き換える（保存したときの確認結果といまが違う）。
+ * このあと保存を押すと、サーバーは 409 version_mismatch を返す（同じ token の最新の版がある）。
+ */
+async function mismatchScene(page, edit) {
+  const assetId = await makeAsset();
+  const t1 = await tokenOf(assetId);
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: t1, workId: null });
+  assert.equal(first.status, 201);
+  const workId = first.data.work.id;
+  await openReady(page, assetId);
+  await addOrient(page, '+x');
+  const t2 = await tokenOf(assetId);
+  const second = await post(`/api/gen/assets/${assetId}/save`, { token: t2, workId, baseSeq: 1 });
+  assert.equal(second.status, 201);
+  if (edit) rewrite(workId, 2, edit);
+  return { assetId, workId, t1, t2, v2: second.data.version.id };
+}
+
+test('20. 409 version_mismatch（最新の版は同じ形・確認結果だけ違う）: 資産と作品を読み直し、「保存済み・新しい版にはしていない・残っている」の固定の文を出す。自動では送らず、サーバーの文は出さない', async () => {
+  const { context, page, problems, saves, requests } = await openApp();
+  try {
+    const { assetId, workId, t2 } = await mismatchScene(page, withPrinter);
+    requests.length = 0;
+    await pressSave(page);
+    await waitResult(page, /新しい版にはしていません/);
+    assert.deepEqual(saves.at(-1), { token: t2, workId, baseSeq: 1 });
+    assert.equal(await resultText(page), '注意この形は v2 として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v2 はそのまま残っています。');
+    assert.ok(requests.some((r) => r === `GET /api/gen/assets/${assetId}`), '資産を（recheck なしで）読み直した');
+    assert.ok(requests.some((r) => r === `GET /api/gen/mesh-works/${workId}`), '作品を読み直した');
+    assert.ok(!requests.some((r) => r.includes('recheck')), 'recheck は付けない');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /サーバーの文|一致しません|保存しました|保存されていました/);
+    assert.equal(await saveButton(page).isVisible(), false, '同じ形なので保存のボタンは出ない');
+    await page.waitForTimeout(400);
+    assert.equal(saves.length, 1, '画面の POST は 1 回だけ（自動の再送はしない。v2 を作った試験側の POST は画面の外）');
+    assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 2, '版は増えていない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('20b. 409 version_mismatch でも、読み直した最新の版の形がいまと違えば従来の文（「保存済み」とは言わない）', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await addOrient(page, '+x');
+    await page.route('**/save', (route) => route.fulfill(json(409, { error: { code: 'version_mismatch', message: 'サーバーの文 <b>x</b>' } })));
+    await pressSave(page);
+    await waitResult(page, /一致しません/);
+    assert.match(await resultText(page), /保存済みの版と、いまの形の確認結果が一致しません。作品には保存していません。作品を開き直して確かめてください。$/);
+    assert.doesNotMatch(await resultText(page), /として保存済みです|サーバーの文|<b>/);
+    assert.equal(saves.length, 1);
+    assert.equal((await getJson(`/api/gen/mesh-works/${first.data.work.id}`)).work.versionCount, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('21. 最新の版が壊れた作品: 500 version_broken（書いた後ではなく壊れた版）でも、409 のあとの読み直しで壊れていると分かっても、「版を足せない」旨だけを言い、保存のボタンを出さない。保存できたかは断定しない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    // (a) サーバーが 500 version_broken を返す（最新の版は同じ token で壊れている）
+    const a = await mismatchScene(page, null);
+    breakVersion(a.workId, 2);
+    await pressSave(page);
+    await waitResult(page, /版を足せません/);
+    const BROKEN = 'この作品の最新の版を読めないため、版を足せません。修復には手作業が要ります。';
+    assert.equal(await resultText(page), `注意${BROKEN}`);
+    assert.equal(await saveButton(page).isVisible(), false);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /保存しました|保存されていました|保存されていません|見当たりません|もう一度押せます/);
+    await page.waitForTimeout(300);
+    assert.equal(saves.length, 1, '自動の再送はしない（画面の POST は 1 回）');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    // (b) 409 を受け、読み直したら最新の版が壊れていた
+    const b = await mismatchScene(page, withPrinter);
+    await page.route('**/save', (route) => { breakVersion(b.workId, 2); return route.fulfill(json(409, { error: { code: 'version_mismatch', message: 'x' } })); });
+    await pressSave(page);
+    await waitResult(page, /版を足せません/);
+    assert.equal(await resultText(page), `注意${BROKEN}`);
+    assert.equal(await saveButton(page).isVisible(), false);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

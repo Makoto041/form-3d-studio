@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, assetFailureText, badDataText, findWorkFor, historyView, leaveText, loadWorkById, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -2294,7 +2294,7 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
-    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET },
+    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw },
     notify: (text) => toast(text),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

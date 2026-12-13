@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -196,4 +196,43 @@ test('saveStanding: 保存の欄の状態を、書き出しの文のための 3 
   for (const over of [{ work: undefined, resolve: 'resolving' }, { work: undefined, resolve: 'failed' }, { work: workOf(), resolve: 'failed' }, { work: undefined }, { stale: true }, { token: null }, { sizing: { ...sizing(), confirmed: false } }, { sizing: sizing({ exportable: false }) }, { sizing: sizing({ sized: false }) }]) {
     assert.deepEqual(saveStanding({ ...base, ...over }), { kind: 'other' }, JSON.stringify(over));
   }
+});
+
+// ---- 409 version_mismatch のあとの読み直し（保存の画面の文）。サーバーの文は出さず、固定の文だけ
+const VID = '33333333-3333-4333-8333-333333333333';
+const rawWork = (versions, extra = {}) => ({ work: { id: WORK, name: '猫の置物', versionCount: versions.length, versions, ...extra } });
+const okVersion = (seq, token = HEAD, id = VID) => ({ id, seq, assetId: ASSET, token, source: { mock: true } });
+
+test('mismatchNote: 最新の版の token がいまの token と同じなら、「保存済み・新しい版にはしていない・残っている」の固定の文', () => {
+  const r = mismatchNote({ work: workOf({ seq: 2, token: NOW }), token: NOW });
+  assert.equal(r.kind, 'same');
+  assert.equal(r.text, 'この形は v2 として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v2 はそのまま残っています。');
+  assert.doesNotMatch(r.text, /サーバーの文|token|確定|下書き/);
+});
+
+test('mismatchNote: token が違う・読めていない・形が違う作品は従来の文（text: null）。壊れていれば版を足せない旨（保存の可否は言わない）', () => {
+  for (const over of [{ token: PAST }, { token: null }, { token: 5 }, { work: null }, { work: workOf({ token: 'zz' }), token: 'zz' }, { work: workOf({ seq: 0, token: NOW }) }]) {
+    assert.deepEqual(mismatchNote({ work: workOf({ token: NOW }), token: NOW, ...over }), { kind: 'other', text: null }, JSON.stringify(over));
+  }
+  const broken = mismatchNote({ work: null, token: NOW, broken: true });
+  assert.deepEqual(broken, { kind: 'broken', text: 'この作品の最新の版を読めないため、版を足せません。修復には手作業が要ります。' });
+  assert.equal(broken.text, BROKEN_HEAD_TEXT);
+  assert.doesNotMatch(broken.text, /保存しました|保存されていました|保存されていません/, '保存できたかどうかは断定しない');
+});
+
+test('headState: 最新の版（seq が最大）が壊れていれば broken。古い版だけ壊れていれば ok。形が違う・別の作品は invalid', () => {
+  assert.equal(headState(rawWork([okVersion(2), okVersion(1)]), WORK), 'ok');
+  assert.equal(headState(rawWork([{ id: VID, seq: 2, broken: true }, okVersion(1)]), WORK), 'broken');
+  assert.equal(headState(rawWork([okVersion(1), { id: VID, seq: 2, broken: true }]), WORK), 'broken', '並び順は信用しない');
+  assert.equal(headState(rawWork([okVersion(2), { id: VID, seq: 1, broken: true }]), WORK), 'ok');
+  for (const raw of [null, {}, { work: null }, rawWork([]), rawWork([null]), rawWork([{ id: VID, seq: 0 }]), rawWork([okVersion(1)], { id: ASSET }), rawWork([okVersion(1)], { id: 'x' })]) assert.equal(headState(raw, WORK), 'invalid');
+});
+
+test('workFromRaw: 最新の版の id（headId）を持つ。UUID でなければ null。読めない・資産が違えば例外', () => {
+  const raw = rawWork([okVersion(2, NOW), { ...okVersion(1, PAST), operations: [], savedAt: '2026-01-01T00:00:00Z', name: 'a', check: { dimensions: [1, 2, 3] }, source: { mock: true, provider: 'mock-creative' } }]);
+  const w = workFromRaw(raw, WORK, ASSET);
+  assert.deepEqual([w.id, w.seq, w.token, w.headId], [WORK, 2, NOW, VID]);
+  assert.equal(workFromRaw(rawWork([{ ...okVersion(1), id: 'x' }]), WORK, ASSET).headId, null);
+  assert.throws(() => workFromRaw(raw, WORK, '99999999-9999-4999-8999-999999999999'), { code: 'invalid_response' });
+  assert.throws(() => workFromRaw(rawWork([{ id: VID, seq: 1, broken: true }]), WORK, ASSET), { code: 'invalid_response' });
 });

@@ -264,13 +264,21 @@ export function readSaved(raw) {
   return { workId: work.id, name: work.name, seq: version.seq, token: version.token, assetId: version.assetId, versionCount: work.versionCount, created: raw.created };
 }
 
-/** 作品 1 件を読んで、パネルが持つ形（shown.work）にする。読めない・別の作品・最新の版の資産が違う（assetId を渡したとき）なら例外（呼び出し側は fail closed）。 */
-export async function loadWorkById(api, id, assetId, signal) {
-  const raw = await api.genMeshWork(id, signal);
+/**
+ * 作品 1 件の応答を、パネルが持つ形（shown.work）にする。読めない・別の作品・最新の版の資産が違う（assetId を渡したとき）なら例外（呼び出し側は fail closed）。
+ * headId は最新の版の id（再保存の案内を、サーバーが言う版と照合するため。UUID でなければ null）。
+ */
+export function workFromRaw(raw, id, assetId) {
   const work = readMeshWork(raw, id);
   const versions = work ? readMeshVersions(raw, id) : null;
   if (!work || !work.head.mock || versions === null || (assetId && work.head.assetId !== assetId)) throw new ApiError('invalid_response', '作品の応答の形が想定と違います。');
-  return { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount, versions };
+  const headId = raw.work.versions.find((v) => v.seq === work.head.seq)?.id;
+  return { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, headId: isUuid(headId) ? headId : null, versionCount: work.versionCount, versions };
+}
+
+/** 作品 1 件を読んで、パネルが持つ形（shown.work）にする（workFromRaw と同じ。読めなければ例外）。 */
+export async function loadWorkById(api, id, assetId, signal) {
+  return workFromRaw(await api.genMeshWork(id, signal), id, assetId);
 }
 
 /** 資産の保存先を探す: その資産の作品があれば読んだ作品、無ければ { id: null }。複数・読めない行・通信の失敗は例外（どれも保存先を決めない）。 */
@@ -286,6 +294,40 @@ export const savedText = (saved) => (saved.created ? savedAs(saved.name, saved.s
 
 /** 通信断の後に作品を読み直した結果の文。作品の最新の版の token が送った token と同じなら保存されていた。 */
 export const verifiedText = (seq) => `保存されていました（v${seq}）。`;
+
+/** 保存先の作品の最新の版が、保存したときと同じ形なのに確認結果だけ違う（409 version_mismatch のあとの読み直し）。新しい版は作っていない。 */
+export const mismatchSavedText = (seq) => `この形は v${seq} として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v${seq} はそのまま残っています。`;
+/** 最新の版を読めない作品には版を足さない（保存できたかどうかは言わない）。 */
+export const BROKEN_HEAD_TEXT = 'この作品の最新の版を読めないため、版を足せません。修復には手作業が要ります。';
+
+/**
+ * 作品の応答（GET /mesh-works/:id）の最新の版（seq が最大）の状態: 'ok'（読める）/ 'broken'（読めない版と印がある）/ 'invalid'（応答の形が違う・別の作品）。
+ * 版の中身の検証は readMeshWork / workFromRaw が行う。ここは「最新の版が壊れている」と分かるかだけ。
+ */
+export function headState(raw, expectedId) {
+  if (!isObject(raw) || !isObject(raw.work)) return 'invalid';
+  const w = raw.work;
+  if (!isUuid(w.id) || w.id !== expectedId || !Array.isArray(w.versions) || w.versions.length === 0 || w.versions.length > VERSIONS_MAX) return 'invalid';
+  let head = null;
+  for (const v of w.versions) {
+    if (!isObject(v) || !isSeq(v.seq)) return 'invalid';
+    if (head === null || v.seq > head.seq) head = v;
+  }
+  return head.broken === true ? 'broken' : 'ok';
+}
+
+/**
+ * 409 version_mismatch のあとの読み直しの結果から、出す文を決める。
+ *  - broken: 最新の版を読めない（版を足せない。保存できたかどうかは言わない）
+ *  - same: 作品の最新の版の token がいまの token と同じ（この形は保存済み。新しい版にはしていない）
+ *  - other: それ以外（従来の文: saveFailure の version_mismatch）。text は null
+ * token は、読み直した資産のいまの token（読めていなければ null → other）。
+ */
+export function mismatchNote({ work, token, broken = false }) {
+  if (broken) return { kind: 'broken', text: BROKEN_HEAD_TEXT };
+  if (isObject(work) && isSeq(work.seq) && typeof work.token === 'string' && HEX64.test(work.token) && typeof token === 'string' && token === work.token) return { kind: 'same', text: mismatchSavedText(work.seq) };
+  return { kind: 'other', text: null };
+}
 
 /**
  * 保存の失敗の区分（サーバーの文は出さず、決まった文にする）。どれも成功とは言わない。

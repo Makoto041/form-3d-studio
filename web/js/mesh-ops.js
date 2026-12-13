@@ -1129,6 +1129,21 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         return { error: e };
       }
     };
+    /** 保存先の作品を読み直す（資産とは別。recheck なし）。{ work } | { broken: true }（最新の版を読めない） | { gone: true }（取り消し・古い） | { failed: true }（通信・形の失敗） */
+    const rereadWork = async (workId) => {
+      try {
+        const raw = await api.genMeshWork(workId, signal);
+        if (!live()) return { gone: true };
+        if (works.headState(raw, workId) === 'broken') return { broken: true };
+        return { work: works.workFromRaw(raw, workId, assetId) };
+      } catch (e) {
+        if (aborted(e)) return { gone: true };
+        if (!(e instanceof ApiError)) console.error(e);
+        return { failed: true };
+      }
+    };
+    /** 最新の版を読めない作品: 保存先を出さず（保存のボタンを出さない）、版を足せない旨だけを言う。保存できたかどうかは言わない */
+    const closeBroken = () => { captured.work = undefined; resolve = 'failed'; say(works.BROKEN_HEAD_TEXT, 'warn'); };
     try {
       const raw = await api.genSave(assetId, send, signal);
       if (!live()) return;
@@ -1151,9 +1166,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
         const T = works.SAVE_TEXT_SET;
         let after = null;
-        try { after = send.workId === null ? await works.findFor(api, assetId, signal) : await works.loadById(api, send.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+        let broke = false;
+        if (send.workId === null) {
+          try { after = await works.findFor(api, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+        } else {
+          const again = await rereadWork(send.workId);
+          if (again.gone) return;
+          broke = again.broken === true;
+          after = again.work ?? null;
+        }
         if (!live()) return;
-        if (after === null) {
+        if (broke) {
+          closeBroken();
+        } else if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
           say(`${failed.text}${T.verifyFailed}`, 'warn');
@@ -1168,6 +1193,30 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           } else {
             // 通信が途切れた・時間切れのときは、サーバーが処理を続けている場合がある: 「保存されていません」と言い切らない
             say(`${failed.text}読み直したところ、${failed.cut ? T.notYet : T.notThere}`, 'warn');
+          }
+        }
+      } else if (failed.kind === 'version_mismatch') {
+        // 保存済みの版（同じ形）と、いまの確認結果が違う。資産（recheck なし）と保存先の作品を読み直して事実を言う。自動では送らない
+        const seen = await refreshAsset();
+        if (seen.gone) return;
+        if (send.workId === null) {
+          await resolveWork({ force: true });
+          if (!live()) return;
+          say(failed.text, 'error');
+        } else {
+          const again = await rereadWork(send.workId);
+          if (again.gone || !live()) return;
+          if (again.broken) closeBroken();
+          else if (again.work) {
+            captured.work = again.work;
+            resolve = null;
+            onShown(captured);
+            const noted = works.mismatchNote({ work: again.work, token: seen.latest?.version.token ?? null });
+            say(noted.kind === 'same' ? noted.text : failed.text, noted.kind === 'same' ? 'warn' : 'error');
+          } else {
+            captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
+            resolve = 'failed';
+            say(`${failed.text}${works.SAVE_TEXT_SET.verifyFailed}`, 'warn');
           }
         }
       } else if (failed.kind === 'conflict' || failed.kind === 'work_exists' || failed.kind === 'asset_mismatch') {

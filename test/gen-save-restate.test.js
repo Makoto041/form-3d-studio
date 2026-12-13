@@ -99,7 +99,7 @@ test('2 通常の 409 の付加情報は決めた項目だけ（形の指紋・a
     const r = await again(s);
     err(r, 409, 'version_mismatch');
     const v = s.first.data.version;
-    const summary = (printer) => ({ level: v.check.level, dimensions: v.check.dimensions, warnings: v.check.warnings, selfIntersection: v.check.selfIntersection?.status ?? null, printer });
+    const summary = (printer) => ({ level: v.check.level, dimensions: v.check.dimensions, warnings: v.check.warnings, unverified: v.check.unverified, selfIntersection: v.check.selfIntersection?.status ?? null, printer });
     const { key, ...rest } = r.data.error.details.restate;
     assert.deepEqual(r.data.error.details, { restate: { ...rest, key } });
     assert.deepEqual(rest, { workId: s.workId, versionId: v.id, seq: 1, savedAt: v.savedAt, differs: ['printer'], checkFields: [], saved: summary(v.printer), current: summary(PRINTER_B) });
@@ -309,10 +309,15 @@ test('16 同じキーの restate を同時に 2 本: 201 と 200 が 1 つずつ
     s.state.hold = gate.promise;
     s.state.held = reached.open;
     const both = [again(s, { restate: detail.key }), again(s, { restate: detail.key })];
-    await reached.promise; // 先の要求が組み立てで止まっている。もう 1 本は、その組み立てに合流するか、続けて通る
+    await reached.promise; // 先の要求が組み立てで止まっている（事前の断りは最新 = N を見て通過済み）
+    // 2 本目も事前の断りを通り、同じ組み立てに合流したことを確かめてから開く（合流すると recheckWanted に再び載る。待ち時間は固定しない）
+    s.app.jobs.recheckWanted.clear();
+    while (s.app.jobs.recheckWanted.size === 0) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(count(s.app, 'mesh_versions'), 1, '開く前: まだどちらも書いていない（2 本とも最新 = N を見ている）');
     gate.open();
     const rs = await Promise.all(both);
     assert.deepEqual(rs.map((r) => r.status).sort(), [200, 201], rs.map((r) => JSON.stringify(r.data).slice(0, 200)).join());
+    assert.deepEqual(rs.map((r) => r.data.created).sort(), [false, true], '後に書き込み側へ入った方は最新 = N+1 を見て、再送の証明で 200');
     assert.equal(rs[0].data.version.id, rs[1].data.version.id);
     assert.deepEqual(s.app.db.prepare('SELECT seq FROM mesh_versions ORDER BY seq').all().map((r) => r.seq), [1, 2]);
   } finally { await s.app.close(); }
@@ -416,5 +421,40 @@ test('20 入力: restate が true・null・短い・大文字・workId が null�
     ]) err(await save(s.app, s.id, body), 400, 'invalid_request');
     assert.equal(s.calls.length, calls);
     assert.equal(dump(s.app), before);
+  } finally { await s.app.close(); }
+});
+
+test('21 再保存でも確定版の確認は同じ: 確定版が無い／確定版と操作が食い違う → 422 not_confirmed・全テーブル不変', async () => {
+  // 守るもの: 確定版でない形を、restate で保存させない（not_confirmed の判定は通常の保存と同じ 1 本の経路）
+  for (const [label, change] of Object.entries({
+    '確定版が無い（confirmed_json が null）': (app) => app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL').run(),
+    '確定版と操作が食い違う': (app) => {
+      const row = app.db.prepare('SELECT confirmed_json FROM mesh_assets').get();
+      app.db.prepare('UPDATE mesh_assets SET confirmed_json = ?').run(JSON.stringify({ ...JSON.parse(row.confirmed_json), operations: scale(33) }));
+    },
+  })) {
+    const s = await saved(24);
+    try {
+      s.app.jobs.printer = PRINTER_B;
+      const detail = await offered(s);
+      change(s.app);
+      const before = dump(s.app);
+      const r = await again(s, { restate: detail.key });
+      assert.deepEqual([label, r.status, r.data.error?.code], [label, 422, 'not_confirmed']);
+      assert.equal(dump(s.app), before, label);
+    } finally { await s.app.close(); }
+  }
+});
+
+test('22 unverified（未検証の事項）だけが違う: differs は check・checkFields は unverified。要約に両方の値が出て、キーで 201', async () => {
+  // 守るもの: checkFields に出た項目の値を、利用者が要約で見られる
+  const s = await saved(25);
+  try {
+    rewrite(s.app, 1, (snap) => { snap.check.unverified = ['古い未検証の事項']; });
+    const d = await offered(s);
+    assert.deepEqual([d.differs, d.checkFields, d.saved.unverified], [['check'], ['unverified'], ['古い未検証の事項']]);
+    assert.deepEqual(d.current.unverified, s.first.data.version.check.unverified);
+    assert.notDeepEqual(d.current.unverified, d.saved.unverified);
+    assert.equal((await again(s, { restate: d.key })).status, 201);
   } finally { await s.app.close(); }
 });

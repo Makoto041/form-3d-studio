@@ -506,6 +506,10 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
     **既知の制約（C-3）**: 1 つの資産に作品が 2 つある古いデータでは、保存先が一意に決まらないため保存を出さない（`findWorkFor` は複数を断る）。通信断のあとは断定しない（上記）。ブラウザ（Chromium の模擬）での確認であり、実機の iPhone Safari は未検証。
     **明示の再保存（`restate`。サーバー側のみ。画面は別の PR）**: 同じ token の最新の版と、いまの確認結果（shape・check・printer）が違うとき、通常の保存は 409 `version_mismatch` で止まる。違いが shape・check・printer の 3 種類だけなら、その 409 の `error.details.restate` に要約（`saved` / `current`・`differs`・`checkFields`）と照合キー `key` を付ける（形の指紋・asset・原本の sha256・token・確定の時刻は出さない）。`POST /save` に `restate: <key>`（64 桁の 16 進。`workId` と `baseSeq` が必須）を付けて送ると、`appendMeshVersion` のトランザクションの中で、最新の版が `baseSeq`・token が同じ・違いが 3 種類の中だけ・キーが一致、のときだけ seq+1 を積む（201）。通常の保存と同じ関門・原本の確認・確定版の確認を通す。キーは最新の版（id・seq）と、いま作る版の写しを、時刻（`savedAt`・`confirmedAt`）を除いて正規化したハッシュ。サーバーは何も保存せず、実行時に計算し直す（テーブル・列・秘密鍵を増やさない）。再送は、最新が `baseSeq + 1` で、token・中身・キー（`baseSeq` の版から計算）の 3 つが揃うときだけ 200（`created: false`）。それ以外は 409（`restate_stale` / `conflict` / `version_mismatch`）で何も書かない。既存の版・写しの形式・DB は変えない（INSERT と `works.updated_at` のみ）。
     **再保存の設計上の注意**: キーは秘密ではない。目的は「古い承認を通さない」ことで、偽造の防止ではない。「利用者が形を表示し直した」ことはサーバーでは証明できず、サーバーが保証するのは、確定と関門を通っていること、表示した要約とキーが一致することまで。画面は token が最新の版と同じなら保存を送らないため、この経路の入口は当面 409 を受けたときだけ。
+    - 再保存では版 N と N+1 が同じ token をもつ。**再保存の成否の確認を token の一致で行ってはいけない**（通信断のあとに「保存されていました」と誤る）。同じ要求（同じ `restate`・`baseSeq`）を明示の操作で再送して 200 の証明を受けるか、版の id・seq で照合する。画面の PR の必須の条件。
+    - 通常の 409 の `details` は、送った `baseSeq` ではなく**最新の版**について出る。画面は `details.versionId`・`seq` を必ず示し、手元の `baseSeq` と違えば作品を読み直す。
+    - `checkFields` に要約（`level`・`dimensions`・`warnings`・`unverified`・`selfIntersection`・`printer`）に無い項目が出たときは、画面は版の GET と資産の GET から値を読んで示す。
+    - キーには `workId` も含まれる。失敗の応答には 409 のほかに 400・422・500 がある。
     **古いコードへ戻すときの注意**: メッシュ作品を保存した後に版 5 以前のコードへ戻すと、`GET /api/works` が失敗し、メッシュ作品に設計の版を足せてしまう。戻すときは、保存前のバックアップから DB を復元すること（旧コードには DB の版の拒否処理が無く、そのままでは防げない。手順と未検証の範囲は docs/deploy.md の 6 章）。古いコードはメッシュ作品を消せてしまい（`DELETE FROM works` が種類を見ない）、その版（`mesh_versions`）も一緒に消える。
   - 上限（40 万面・計算量 6,400 万）と既定値は変えていない。タスクの制限時間・ヒープ・同時数・待ち行列の既定も変えていない。
   - issue は `id` / `level` / `text` の 3 項目だけ（画面がこの 3 項目で受ける）。詳しい結果は `report.selfIntersection`

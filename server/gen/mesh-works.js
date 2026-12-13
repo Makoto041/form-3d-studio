@@ -150,7 +150,7 @@ export function restateKey(workId, from, written) {
 /** 409 に付ける版の要約（公開してよい項目だけ。形の指紋・asset・原本の sha256・token・confirmedAt・面と頂点の数・体積は出さない）。 */
 function restateSummary(v) {
   return {
-    level: v.check.level, dimensions: [...v.check.dimensions], warnings: [...v.check.warnings],
+    level: v.check.level, dimensions: [...v.check.dimensions], warnings: [...v.check.warnings], unverified: [...v.check.unverified],
     selfIntersection: v.check.selfIntersection ? v.check.selfIntersection.status : null,
     printer: { name: v.printer.name, build: [...v.printer.build] },
   };

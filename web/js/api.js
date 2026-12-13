@@ -95,7 +95,7 @@ const server = {
     return request('POST', `/api/gen/assets/${assetId}/save`, workId === null ? { token, workId: null } : { token, workId, baseSeq }, 60000, cancel);
   },
   listWorks: () => request('GET', '/api/works'),
-  getWork: (id) => request('GET', `/api/works/${id}`),
+  getWork: (id, cancel) => request('GET', `/api/works/${id}`, undefined, 20000, cancel),
   createWork: (version) => request('POST', '/api/works', version),
   addVersion: (id, version) => request('POST', `/api/works/${id}/versions`, version),
   deleteWork: (id) => request('DELETE', `/api/works/${id}`),

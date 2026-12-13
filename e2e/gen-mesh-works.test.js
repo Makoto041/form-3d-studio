@@ -37,7 +37,7 @@ async function prepare() {
   const workId = (await (await fetch(`${server.url}/api/gen/mesh-works?limit=50`)).json()).works[0].id;
   const design = await post('/api/works', { spec: defaultSpec(), source: 'manual', prompt: null, reply: null });
   assert.ok(design.work?.id, JSON.stringify(design).slice(0, 200));
-  prepared = { assetId, workId };
+  prepared = { assetId, workId, designId: design.work.id };
   return prepared;
 }
 
@@ -371,6 +371,8 @@ test('10. 作品から開くと「版の履歴」が畳んで置かれ、開く�
     assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（2 件）');
     await expandHistory(page);
     assert.equal(await page.locator('#ops-history-list .ops-version').count(), 2);
+    assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
+    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻しても、保存した版は消えず、新しい版も増えません。いまの形だけが、その版の形に変わります。', '戻す前に、何が起きるかを言う');
     const v2 = await rowOf(page, 2).innerText();
     assert.match(v2, /最新/);
     assert.match(v2, /いまの形/);
@@ -613,6 +615,15 @@ const inView = (page, selector) => page.evaluate((sel) => {
   return { ok: r.height > 0 && r.top >= body.top - 1 && r.bottom <= body.bottom + 1, r: [r.top, r.bottom], body: [body.top, body.bottom] };
 }, selector);
 
+/** 要素が .ops-body の見える範囲に入るまで待つ（固定の待ちは使わない。入らなければ待ちが切れて落ちる）。 */
+const inViewSettled = (page, selector) => page.waitForFunction((sel) => {
+  const node = document.querySelector(sel);
+  if (!node) return false;
+  const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+  const r = node.getBoundingClientRect();
+  return r.height > 0 && r.top >= body.top - 1 && r.bottom <= body.bottom + 1;
+}, selector);
+
 test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行が .ops-body の見える範囲に入る（成功・失敗とも）。「操作を足す」の欄へはスクロールしない', async () => {
   const { assetId, workId } = await prepareHistory();
   const { context, page, problems } = await openApp({ width: 320, height: 568 });
@@ -623,7 +634,7 @@ test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行�
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /v1 の形に戻しました。/.test((document.getElementById('ops-history-result')?.innerText ?? '')));
     await settled(page);
-    await page.waitForTimeout(200);
+    await inViewSettled(page, '#ops-history-result'); // スクロールが落ち着くまで、条件で待つ
     const ok1 = await inView(page, '#ops-history-result');
     const ok2 = await inView(page, '#ops-history-list .ops-version[data-seq="1"]');
     assert.ok(ok1.ok, `結果の文が見える ${JSON.stringify(ok1)}`);
@@ -636,7 +647,7 @@ test('17. 320×568 で戻したあと: 結果の文と「いまの形」の行�
     await rowOf(page, 2).locator('button').scrollIntoViewIfNeeded();
     await rowOf(page, 2).locator('button').tap();
     await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'rejected');
-    await page.waitForTimeout(200);
+    await inViewSettled(page, '#ops-history-result');
     const bad = await inView(page, '#ops-history-result');
     assert.ok(bad.ok, `失敗の文も見える ${JSON.stringify(bad)}`);
     assert.match(await page.locator('#ops-history-result').innerText(), /v2 の形に戻せませんでした（サーバーが受け付けませんでした）。/);
@@ -704,6 +715,9 @@ const watchAsset = (page, assetId) => { const seen = []; page.on('request', (req
 const rowButton = (page, workId) => page.locator(`#mesh-work-list .mesh-row[data-id="${workId}"] button.open`);
 // 通信が止まるまで待つ（遅れて届いた応答のあとに続く GET の連鎖が終わるまで。固定の待ちには頼らない）
 const settle = async (page) => { await page.waitForLoadState('networkidle'); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); };
+/** 取り消された（クライアント側で中断された）要求を数える。待たせている要求は、取り消した時点で失敗として届く。 */
+const watchFailed = (page, pattern) => { const failed = []; page.on('requestfailed', (request) => { if (pattern.test(request.url())) failed.push(request.url()); }); return failed; };
+const aborted = async (failed, label) => { for (let i = 0; i < 150 && failed.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(failed.length, 1, `${label}: 待たせた要求が取り消されている`); };
 const notEntered = async (page) => {
   assert.equal(await page.evaluate(() => window.__form.state().genResult), false, '結果の画面に入らない');
   assert.equal(await page.locator('#mesh-ops').isVisible(), false, '大きさ・加工のパネルも開かない');
@@ -715,6 +729,8 @@ for (const stage of ['作品の GET', '資産の再検査']) {
     const { context, page, problems } = await openApp();
     try {
       const gate = await hold(page, stage === '作品の GET' ? new RegExp(`/api/gen/mesh-works/${workId}$`) : new RegExp(`/api/gen/assets/${assetId}\\?recheck=1`));
+      const seen = watchAsset(page, assetId);
+      const failed = watchFailed(page, stage === '作品の GET' ? new RegExp(`/api/gen/mesh-works/${workId}$`) : new RegExp(`/api/gen/assets/${assetId}\\?recheck=1`));
       await openCollection(page);
       await page.waitForSelector('#mesh-work-list .mesh-row');
       await rowButton(page, workId).tap();
@@ -724,9 +740,14 @@ for (const stage of ['作品の GET', '資産の再検査']) {
       assert.equal(gate.arrived(), true, '待たせた GET に届いている');
       await page.locator('#close-collection').tap();
       assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+      await aborted(failed, stage); // 解放の前に、すでに取り消されている
       gate.release();
       await settle(page);
       await notEntered(page);
+      // 通信も見る: 遅れて届いた応答のあとに、資産を開く続きの GET（preview・再検査）を送らない
+      assert.deepEqual(seen.filter((url) => url.endsWith('/preview')), [], '遅れた応答のあと、preview を取りに行かない');
+      if (stage === '作品の GET') assert.deepEqual(seen, [], '作品の応答を捨てたので、資産には触れない');
+      else assert.equal(seen.length, 1, '資産の再検査は 1 回だけ（待たせた 1 回）');
       assert.deepEqual(problems, []);
     } finally { await context.close(); }
   });
@@ -739,11 +760,13 @@ test('20. 作品 A の GET の待ち中に閉じて開き直し、B を開く。
   try {
     const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
     const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
     await openCollection(page);
     await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"]`);
     await rowButton(page, a.workId).tap();
     for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
     await page.locator('#close-collection').tap();
+    await aborted(failedA, '閉じた時点');
     await page.locator('#open-collection').tap();
     await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"] button.open:not([disabled])`);
     await rowButton(page, b.workId).tap();
@@ -769,6 +792,7 @@ test('21. 作品の GET の待ち中に、生成物の一覧から別の資産�
   try {
     const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
     const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
     await openCollection(page);
     await page.waitForSelector('#mesh-work-list .mesh-row');
     await rowButton(page, a.workId).tap();
@@ -776,6 +800,7 @@ test('21. 作品の GET の待ち中に、生成物の一覧から別の資産�
     await page.locator('#open-assets').tap();
     await page.waitForSelector(`#assets .asset-row[data-id="${b.assetId}"] button.open`);
     await page.locator(`#assets .asset-row[data-id="${b.assetId}"] button.open`).tap();
+    await aborted(failedA, '別の資産を開いた時点');
     await page.waitForSelector('#mesh-ops[data-state=ready]');
     await page.waitForFunction(() => /^形\d+ ・ v1/.test(document.getElementById('ops-work').innerText));
     assert.doesNotMatch(await page.locator('#ops-work').innerText(), /猫の置物/, '生成物から開いた形の作品の行は、その資産の作品（B）で、作品 A ではない');
@@ -791,21 +816,32 @@ test('21. 作品の GET の待ち中に、生成物の一覧から別の資産�
   } finally { await context.close(); }
 });
 
-test('22. 一覧から生成物の一覧を開いても、作品の行から開く操作は取り消されない（一覧の close は発火しない）', async () => {
-  const { workId } = await prepare();
+test('22. 一覧から生成物の一覧を開くのも別の操作。作品の行から開く途中の A は取り消され、生成物の一覧を閉じても A は開かない（一覧は開いたまま。もう一度押せば開く）', async () => {
+  const { assetId, workId } = await prepare();
   const { context, page, problems } = await openApp();
   try {
     const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
+    const seenA = watchAsset(page, assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
     await openCollection(page);
     await page.waitForSelector('#mesh-work-list .mesh-row');
     await rowButton(page, workId).tap();
-    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    await reach(page, gate);
+    const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
     await page.locator('#open-assets').tap();
+    await aborted(failedA, '生成物の一覧を開いた時点');
     await page.locator('#close-assets').tap();
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '作品一覧は開いたまま');
     gate.release();
+    await doneA;
+    await settle(page);
+    await noResult(page, seenA, '生成物の一覧を閉じたあと');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, 'A の結果で一覧が閉じない');
+    assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0, '「開いています…」は残らない');
+    assert.equal(await page.locator('#mesh-works-status').isVisible(), false, '取り消しの文は出さない');
+    await rowButton(page, workId).tap();
     await page.waitForSelector('#mesh-ops[data-state=ready]');
-    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1');
+    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1', 'もう一度押せば開く');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -919,5 +955,634 @@ test('27. 設計の見出し（Design · N）が出ているとき、見出し�
     assert.equal(gaps.design, gaps.mesh, `Design の節も Mesh と同じ: ${JSON.stringify(gaps)}`);
     assert.equal(gaps.samples, gaps.mesh, `Samples とも同じ: ${JSON.stringify(gaps)}`);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 一覧の中のほかの操作・描き直しと、開く操作の取り消し（P2-1・P2-2）
+
+/** 条件を満たすまで待たせ、あとから解放できる GET。arm() を呼んだあとの最初の 1 件だけを待たせる（サムネイルなどの先行する GET を巻き込まない）。 */
+async function holdArmed(page, pattern, { armed = false } = {}) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let isArmed = armed;
+  let held = false;
+  await page.route(pattern, async (route) => {
+    if (isArmed && !held) { held = true; await gate; }
+    try { await route.continue(); } catch { /* 取り消されて、すでに閉じた要求 */ }
+  });
+  return { arm: () => { isArmed = true; }, release: () => release(), arrived: () => held };
+}
+const reach = async (page, gate) => { for (let i = 0; i < 150 && !gate.arrived(); i += 1) await page.waitForTimeout(20); assert.equal(gate.arrived(), true, '待たせた要求に届いている'); };
+/** 指定した要求が終わった（成功でも取り消しでも）ことを待つ。解放の前に呼んで、解放のあとに await する。 */
+const requestDone = (page, pattern) => new Promise((resolve) => {
+  const done = (request) => { if (pattern.test(request.url())) { page.off('requestfinished', done); page.off('requestfailed', done); resolve(); } };
+  page.on('requestfinished', done);
+  page.on('requestfailed', done);
+});
+const workName = async (workId) => (await (await fetch(`${server.url}/api/gen/mesh-works/${workId}`)).json()).work.name;
+const idle = (page) => page.waitForFunction(() => !document.querySelector('#mesh-work-list .mesh-row[aria-busy=true]'));
+const formState = (page) => page.evaluate(() => window.__form.state());
+/** 設計に保存していない変更を作る（名前を変える）。一覧には「下書き」の行が出て、設計の作品・サンプル・新しい作品は破棄の確認が出る。 */
+async function makeDirty(page) {
+  await page.locator('#work-name').tap();
+  await page.locator('#rename-input').fill('Edited 01');
+  await page.locator('#rename-form button[type=submit]').tap();
+  await page.waitForFunction(() => /Edited 01/.test(document.getElementById('work-name').innerText));
+}
+const noResult = async (page, seenA, label) => {
+  assert.equal(await page.evaluate(() => window.__form.state().genResult), false, `${label}: 結果の画面に入らない`);
+  assert.equal(await page.locator('#mesh-ops').isVisible(), false, `${label}: 大きさ・加工のパネルも開かない`);
+  assert.deepEqual(seenA, [], `${label}: A の資産には触れない`);
+};
+
+test('28. A を押して待つ間に、設計の作品 D を開く（D の GET も待たせる）。A の応答が先に届いても A は開かず、D が開く', async () => {
+  const a = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const gD = await holdArmed(page, new RegExp(`/api/works/${a.designId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+    await settle(page);
+    await rowButton(page, a.workId).tap();
+    await reach(page, gA);
+    const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`)); // 取り消しで先に終わっても、解放で終わってもよい
+    gD.arm();
+    await page.locator('#work-list .work button.open').first().tap();
+    await reach(page, gD);
+    await aborted(failedA, 'D を押した時点');
+    gA.release();
+    await doneA;
+    await idle(page);
+    await noResult(page, seenA, 'D の応答の前');
+    assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0, 'A の行に「開いています…」は残らない');
+    gD.release();
+    await settle(page);
+    await noResult(page, seenA, 'D の応答のあと');
+    assert.equal((await formState(page)).workId, a.designId, '開いたのは設計の作品 D');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// 破棄の確認が出ている間に A の応答が届いても、A は開かない。「キャンセル」で戻ったら、A の行はもう一度押せて、開ける。
+const ENTRIES = [
+  { name: '設計の作品', tap: (page) => page.locator('#work-list .work button.open').first().tap() },
+  { name: 'サンプル', tap: (page) => page.locator('#sample-list button.open').first().tap() },
+  { name: '新しい作品', tap: (page) => page.locator('#new-work').tap() },
+];
+for (const entry of ENTRIES) {
+  test(`29. 変更がある状態で、A を押して待つ間に「${entry.name}」を押す（破棄の確認）。A は取り消され、キャンセルしたあと A をもう一度押せる`, async () => {
+    const a = await prepare();
+    const { context, page, problems } = await openApp();
+    try {
+      await makeDirty(page);
+      const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+      const seenA = watchAsset(page, a.assetId);
+      const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+      await openCollection(page);
+      await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+      await page.waitForSelector('#work-list .draft-row');
+      await rowButton(page, a.workId).tap();
+      await reach(page, gA);
+      const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`)); // 取り消しで先に終わっても、解放で終わってもよい
+      await entry.tap(page);
+      await page.waitForSelector('#confirm[open]');
+      await aborted(failedA, '確認の最中');
+      gA.release();
+      await doneA;
+      await settle(page);
+      await noResult(page, seenA, '確認の最中');
+      await page.locator('#confirm-cancel').tap();
+      await settle(page);
+      await noResult(page, seenA, 'やめたあと');
+      assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '一覧は開いたまま');
+      assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0, '「開いています…」は残らない');
+      assert.equal(await page.locator('#mesh-work-list button.open:disabled').count(), 0, '押せない行は残らない');
+      assert.equal(await page.locator('#mesh-works-status').isVisible(), false, '取り消しの文は出さない');
+      await rowButton(page, a.workId).tap();
+      await page.waitForSelector('#mesh-ops[data-state=ready]');
+      assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1', 'もう一度押せば開く');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('30. 変更がある状態で、A を押して待つ間に「下書き」の行を押す。A は開かない', async () => {
+  const a = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    await makeDirty(page);
+    const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+    await page.waitForSelector('#work-list .draft-row');
+    await rowButton(page, a.workId).tap();
+    await reach(page, gA);
+    await page.locator('#work-list .draft-row').tap();
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+    await aborted(failedA, '下書きの行');
+    gA.release();
+    await settle(page);
+    await noResult(page, seenA, '下書きの行');
+    assert.match(await page.locator('#work-name').innerText(), /Edited 01/, '編集中の形のまま');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('31. 設計の作品が 0 件の一覧で、A を押して待つ間に「作品をつくる」を押す。A は開かない', async () => {
+  const a = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    await page.route('**/api/works', (route) => (route.request().method() === 'GET' ? route.fulfill(json(200, { works: [] })) : route.continue()));
+    const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('#empty-create');
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+    await rowButton(page, a.workId).tap();
+    await reach(page, gA);
+    await page.locator('#empty-create').tap();
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+    await aborted(failedA, '作品をつくる');
+    gA.release();
+    await settle(page);
+    await noResult(page, seenA, '作品をつくる');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('32. 一覧が開いたまま世代だけが進む（「この作品の操作」のシートを開く）。A の応答が届いても A は開かない。シートを閉じて A をもう一度押せば開く', async () => {
+  const a = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+    await rowButton(page, a.workId).tap();
+    await reach(page, gA);
+    const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`)); // 取り消しで先に終わっても、解放で終わってもよい
+    await page.locator('#work-list .work button.more').first().tap();
+    await page.waitForSelector('#work-actions[open]');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '一覧は開いたまま（open の条件だけでは捨てられない）');
+    await aborted(failedA, '操作のシート');
+    gA.release();
+    await doneA;
+    await settle(page);
+    await noResult(page, seenA, '操作のシート');
+    await page.locator('#close-work-actions').tap();
+    assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0);
+    await rowButton(page, a.workId).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const bOutcome of ['失敗（404）', '成功']) {
+  test(`33. A の preview の待ち中に、設計の一覧を読み直して行が描き直される。そのあと B を押す（B は${bOutcome}）。遅れて届いた A の preview は表示されない`, async () => {
+    const a = await prepare();
+    const b = await makeWork();
+    const bName = await workName(b.workId);
+    const { context, page, problems } = await openApp();
+    try {
+      let failList = true;
+      await page.route(/\/api\/works$/, (route) => {
+        if (failList && route.request().method() === 'GET') { failList = false; return route.fulfill(json(500, { error: { code: 'http_error', message: 'x' } })); }
+        return route.continue();
+      });
+      const gP = await hold(page, new RegExp(`/api/gen/assets/${a.assetId}/preview$`));
+      const failedP = watchFailed(page, new RegExp(`/api/gen/assets/${a.assetId}/preview$`));
+      if (bOutcome !== '成功') await page.route(new RegExp(`/api/gen/mesh-works/${b.workId}$`), (route) => route.fulfill(json(404, { error: { code: 'not_found', message: 'nf' } })));
+      await page.locator('#open-collection').tap();
+      await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+      await page.waitForSelector('#work-list button.link');
+      await rowButton(page, a.workId).tap();
+      await reach(page, gP);
+      const doneP = requestDone(page, new RegExp(`/api/gen/assets/${a.assetId}/preview$`));
+      await page.locator('#work-list button.link').tap(); // もう一度読み込む（行が描き直される）
+      await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"] button.open:not([disabled])`);
+      await aborted(failedP, '描き直しの時点');
+      await rowButton(page, b.workId).tap();
+      if (bOutcome === '成功') await page.waitForSelector('#mesh-ops[data-state=ready]');
+      else await page.waitForSelector('#mesh-works-status:not([hidden])');
+      gP.release();
+      await doneP;
+      await settle(page);
+      if (bOutcome === '成功') {
+        assert.equal(await page.locator('#ops-work').innerText(), `${bName} ・ v1`, 'B のまま');
+        assert.equal(await page.evaluate(() => window.__form.state().genResult), true);
+        assert.equal(await page.locator('#mesh-ops').isVisible(), true);
+      } else {
+        await notEntered(page);
+        assert.equal(await page.locator('#mesh-works-status').innerText(), `「${bName}」を開けませんでした。作品が見つかりません。`, 'B の失敗の文のまま');
+        assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '一覧は開いたまま');
+      }
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('34. A の作品 GET の待ち中に、生成物の一覧から X を押して再検査が 500。そのあと A が届いても A は開かない', async () => {
+  const a = await prepare();
+  const x = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const gA = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    await page.route(new RegExp(`/api/gen/assets/${x.assetId}\\?recheck=1$`), (route) => route.fulfill(json(500, { error: { code: 'http_error', message: 'x' } })));
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${a.workId}"]`);
+    await rowButton(page, a.workId).tap();
+    await reach(page, gA);
+    const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`)); // 取り消しで先に終わっても、解放で終わってもよい
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector(`#assets .asset-row[data-id="${x.assetId}"] button.open`);
+    const failed = page.waitForResponse((response) => response.url().includes(`/api/gen/assets/${x.assetId}?recheck=1`) && response.status() === 500);
+    await page.locator(`#assets .asset-row[data-id="${x.assetId}"] button.open`).tap();
+    await failed;
+    await aborted(failedA, 'X を開いた時点');
+    gA.release();
+    await doneA;
+    await settle(page);
+    await noResult(page, seenA, 'X の失敗のあと');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 設計の作品を開く途中の操作（Issue #59）。編集・別の作品・一覧を閉じるで、遅れて届いた応答は捨てる
+
+/** 設計の作品を 1 つ作る（一覧では、あとに作ったものが先頭）。 */
+async function makeDesign() {
+  const design = await post('/api/works', { spec: defaultSpec(), source: 'manual', prompt: null, reply: null });
+  assert.ok(design.work?.id, JSON.stringify(design).slice(0, 200));
+  return design.work.id;
+}
+const designRow = (page, index) => page.locator('#work-list .work button.open').nth(index);
+const stillEdited = async (page, label) => {
+  assert.match(await page.locator('#work-name').innerText(), /Edited 01/, `${label}: 編集した名前のまま`);
+  const state = await formState(page);
+  assert.equal(state.workId, null, `${label}: 作品に結びつかない（保存していない形のまま）`);
+  assert.equal(state.dirty, true, `${label}: 未保存の編集が残っている`);
+};
+
+test('35. 設計の作品 D の GET の待ち中に、一覧を閉じて編集する。D が遅れて届いても、編集（名前・未保存・作品なし）は上書きされない', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page); // 縮小表示の読み込みが終わってから、待たせる
+    gD.arm();
+    await designRow(page, 0).tap(); // 最後に作った D が先頭
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await page.locator('#close-collection').tap();
+    await aborted(failedD, '一覧を閉じた時点');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    await stillEdited(page, 'D が届いたあと');
+    assert.equal(await page.locator('#toast').isVisible(), false, '文も出さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('36. D の GET の待ち中に、別の設計の作品 E を開く。E が開き、遅れて届いた D は捨てる', async () => {
+  const dId = await makeDesign();
+  const eId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 1).tap(); // 先頭は E、次が D
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await designRow(page, 0).tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, eId);
+    await aborted(failedD, 'E を押した時点');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+    gD.release();
+    await doneD;
+    await settle(page);
+    assert.equal((await formState(page)).workId, eId, 'E のまま');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('37. 同じ D を二度押す。古い 1 回目は捨て、2 回目で開く。そのあと編集すると、遅れた 1 回目の応答は編集を上書きしない', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern); // 待たせるのは最初の 1 回だけ
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 0).tap();
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await designRow(page, 0).tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, dId);
+    await aborted(failedD, '二度押した時点');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    assert.match(await page.locator('#work-name').innerText(), /Edited 01/, '編集のまま');
+    assert.equal((await formState(page)).dirty, true);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('38. メッシュを開かない経路: D の GET の待ち中に、生成物の一覧から X を開き「設計に戻る」→ 名前を変える。D が遅れて届いても上書きしない', async () => {
+  const dId = await makeDesign();
+  const x = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 0).tap();
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector(`#assets .asset-row[data-id="${x.assetId}"] button.open`);
+    await page.locator(`#assets .asset-row[data-id="${x.assetId}"] button.open`).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    await aborted(failedD, 'X を開いた時点');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForSelector('#toast:not([hidden])');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    await stillEdited(page, 'D が届いたあと');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('39. 破棄の確認が出ている間に一覧が閉じられたら、確認に答えても D は開かない（確認の答えは古い）', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    await makeDirty(page);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    await designRow(page, 0).tap();
+    await page.waitForSelector('#confirm[open]');
+    await page.evaluate(() => document.getElementById('collection').close()); // 確認の下の一覧が、確認の間に閉じる
+    await page.locator('#confirm-ok').tap();
+    await settle(page);
+    await stillEdited(page, '確認のあと');
+    assert.notEqual((await formState(page)).workId, dId);
+    assert.equal(await page.locator('#toast').isVisible(), false, '取り消しの文も出さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 戻す途中の失敗（サーバー 500・通信断）と、戻している間の表示
+
+const OPS_URL = (assetId) => `**/api/gen/assets/${assetId}/operations`;
+const historyShown = async (page) => {
+  assert.equal(await page.locator('#ops-history-box').isVisible(), true, '履歴は消えない');
+  assert.equal(await page.locator('#ops-history-box').evaluate((el) => el.open), true);
+  assert.notEqual(await page.locator('#mesh-ops').getAttribute('data-state'), 'unavailable');
+  assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /開けません|この形を開けませんでした/);
+};
+
+test('40. 戻す途中で PUT がサーバーの 500: 履歴は表示したまま、読み直して分かった結果を履歴の中に出す（届いていなければ「戻せませんでした」、届いていれば「戻っていました」）。「開けません」にはしない', async () => {
+  const { assetId, workId, t1, t2 } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    // 500 を返して、PUT は届かせない
+    let puts = 0;
+    await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.fulfill(json(500, { error: { code: 'internal', message: 'SERVER-TEXT' } })); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    const text = await page.locator('#ops-history-result').innerText();
+    assert.match(text, /サーバーで問題が起きたため、v1 の形には戻せませんでした。いまの形は v2 です。/);
+    assert.match(await page.locator('#ops-result').innerText(), /v1 の形には戻せませんでした。いまの形は v2 です。/, '読み上げも同じ文');
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /SERVER-TEXT/);
+    assert.equal(await tokenOf(assetId), t2);
+    assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
+    assert.equal(await rowOf(page, 1).locator('button').count(), 1, 'もう一度押せる');
+    // 実際には届いていた（応答だけが 500）
+    await page.unroute(OPS_URL(assetId));
+    puts = 0;
+    await page.route(OPS_URL(assetId), async (route) => { puts += 1; await route.fetch(); await route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /サーバーで問題が起きましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    assert.equal(await tokenOf(assetId), t1);
+    assert.equal(puts, 1, '届いていた場合も PUT は 1 回');
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    assert.deepEqual(problems.filter((p) => !/status of 500/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('41. 戻す途中で PUT が通信断: 読み直して結果が分かれば、確かめてもらう文ではなく結果を言う。読み直せなければ「確かめてください」', async () => {
+  const { assetId, workId, t1, t2 } = await prepareHistory();
+  await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 100 }, { op: 'orient', up: '+x' }]); // v2 に戻しておく（前の試験の影響を消す）
+  assert.equal(await tokenOf(assetId), t2);
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    let puts = 0;
+    await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.abort('connectionfailed'); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /通信が途切れたため、v1 の形には戻せませんでした。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    await historyShown(page);
+    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です。/);
+    assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください|確かめます/, '分かっている結果を、利用者に確かめさせない');
+    assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
+    // 届いていたが応答が切れた
+    await page.unroute(OPS_URL(assetId));
+    puts = 0;
+    await page.route(OPS_URL(assetId), async (route) => { puts += 1; await route.fetch(); await route.abort('connectionfailed'); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /通信は途切れましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    assert.equal(await tokenOf(assetId), t1);
+    assert.equal(puts, 1, '届いていた場合も PUT は 1 回');
+    // 読み直せない: 確かめてもらう
+    await page.unroute(OPS_URL(assetId));
+    let unreadable = false;
+    await page.route(OPS_URL(assetId), (route) => { unreadable = true; return route.abort('connectionfailed'); });
+    await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), (route) => (unreadable && route.request().method() === 'GET' ? route.abort('connectionfailed') : route.continue()));
+    await rowOf(page, 2).locator('button').tap();
+    await page.waitForFunction(() => /「もう一度確かめる」を押すと、v2 の形に戻ったかを確かめます。/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    await historyShown(page);
+    assert.deepEqual(problems.filter((p) => !/ERR_|net::|status of/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('42. 戻している間: 押した行のボタンが「戻しています…」に変わり、読み直しの間もパネルに aria-busy が付く。終われば元に戻る', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    // 読み直し（GET）の間
+    const readGate = await hold(page, new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`));
+    await rowOf(page, 1).locator('button').tap();
+    await reach(page, readGate);
+    assert.equal(await page.locator('#mesh-ops').getAttribute('aria-busy'), 'true', '読み直しの間も busy');
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), '戻しています…');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-disabled'), 'true');
+    readGate.release();
+    await settled(page);
+    assert.match(await rowOf(page, 1).innerText(), /いまの形/);
+    // PUT の間
+    let releasePut;
+    const putGate = new Promise((resolve) => { releasePut = resolve; });
+    await page.route(OPS_URL(assetId), async (route) => { await putGate; await route.continue(); });
+    await rowOf(page, 2).locator('button').tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'applying');
+    assert.equal(await rowOf(page, 2).locator('button').innerText(), '戻しています…');
+    assert.equal(await rowOf(page, 2).locator('button').getAttribute('aria-label'), 'v2 の形に戻しています');
+    assert.equal(await rowOf(page, 2).locator('button').evaluate((el) => el.getBoundingClientRect().height >= 44), true);
+    releasePut();
+    await page.waitForFunction(() => /v2 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
+    await settled(page);
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), 'この版に戻す', '終われば元の文');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-label'), 'この版に戻す（v1）');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('43. 320×568 で、戻す前の説明の 1 行と、PUT 中の「戻しています…」の状態でも横スクロールが出ない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const { context, page, problems } = await openApp({ width: 320, height: 568 });
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
+    const measure = () => page.evaluate(() => ({ scroll: document.querySelector('#mesh-ops .ops-body').scrollWidth, client: document.querySelector('#mesh-ops .ops-body').clientWidth, doc: document.documentElement.scrollWidth, vw: innerWidth }));
+    let m = await measure();
+    assert.ok(m.scroll <= m.client && m.doc <= m.vw, JSON.stringify(m));
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route(OPS_URL(assetId), async (route) => { await gate; await route.continue(); });
+    const target = (await rowOf(page, 1).locator('button').count()) ? 1 : 2;
+    await rowOf(page, target).locator('button').tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'applying');
+    assert.equal(await rowOf(page, target).locator('button').innerText(), '戻しています…');
+    m = await measure();
+    assert.ok(m.scroll <= m.client && m.doc <= m.vw, `戻している間: ${JSON.stringify(m)}`);
+    assert.equal(await rowOf(page, target).locator('button').evaluate((el) => el.getBoundingClientRect().height >= 44), true);
+    release();
+    await settled(page);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('44. 戻す前の読み直しのあと、表示中の結果が替わっていたら（パネルは開いたまま・要求も最新のまま）、戻す PUT を送らない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const { context, page, problems } = await openApp();
+  try {
+    // 画面の本体とは別の、もう 1 つのパネル（同じ部品・本物のサーバー）を作り、読み直しの完了の直後に表示中の結果だけを入れ替える
+    const outcome = await page.evaluate(async ({ assetId }) => {
+      const { createMeshOps } = await import('/js/mesh-ops.js');
+      const { api } = await import('/js/api.js');
+      const { validatePreview } = await import('/js/gen.js');
+      const preview = validatePreview(await api.genPreview(assetId)).preview;
+      const asset = (await api.genAsset(assetId)).asset;
+      const make = () => ({ preview: { ...preview }, updatedAt: asset.updatedAt, token: asset.version.token, previewStale: false });
+      const first = make();
+      const second = make();
+      let current = first;
+      let swap = false;
+      const puts = [];
+      const row = { seq: 1, token: 'f'.repeat(64), operations: [{ op: 'scale', axis: 'z', to: 100 }], broken: false, current: false };
+      const fake = {
+        ...api,
+        genSetOperations: async (...args) => { puts.push(args[1]); return api.genSetOperations(...args); },
+      };
+      const ops = createMeshOps({
+        api: fake,
+        getShown: () => current,
+        onShown: () => { if (swap) { swap = false; current = second; } },
+        history: () => ({ title: '版の履歴（1 件）', note: null, rows: [row, { ...row, seq: 2, token: asset.version.token, current: true }] }),
+      });
+      document.getElementById('gen-ops').click();
+      for (let i = 0; i < 200 && document.getElementById('mesh-ops').dataset.state !== 'ready'; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (document.getElementById('mesh-ops').dataset.state !== 'ready') return { error: 'not ready' };
+      document.getElementById('ops-history-box').open = true;
+      swap = true; // 読み直しの結果を取り込んだ直後（onShown）に、表示中の結果が替わる
+      document.querySelector('#ops-history-list button[data-seq="1"]').click();
+      for (let i = 0; i < 200 && swap; i += 1) await new Promise((resolve) => setTimeout(resolve, 20)); // 入れ替えが起きるまで（条件で待つ）
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))); // 続きの処理（マイクロタスク）が流れ終わるまで
+      return { puts: puts.length, open: ops.isOpen(), swapped: current === second };
+    }, { assetId });
+    assert.deepEqual(outcome, { puts: 0, open: true, swapped: true });
+    assert.ok(workId);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('45. 戻す途中のタスクの失敗（task_busy）は「通信が途切れた」ではなくサーバー側の言い分け。「もう一度確かめる」を押している間は「確かめています…」で、「戻しています…」とは言わない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 100 }, { op: 'orient', up: '+x' }]);
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    await page.route(OPS_URL(assetId), (route) => route.fulfill(json(503, { error: { code: 'task_busy', message: 'x' } })));
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    const text = await page.locator('#ops-history-result').innerText();
+    assert.match(text, /サーバーで問題が起きたため、v1 の形には戻せませんでした。/);
+    assert.doesNotMatch(text, /通信が途切れ/);
+    // 通信断 → 読み直しも通信断 → 「もう一度確かめる」
+    await page.unroute(OPS_URL(assetId));
+    let down = false; // 戻す前の読み直しは通し、PUT のあとの読み直しだけ落とす
+    await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), (route) => (down && route.request().method() === 'GET' ? route.abort('connectionfailed') : route.continue()));
+    await page.route(OPS_URL(assetId), (route) => { down = true; return route.abort('connectionfailed'); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /実際の状態を確かめられませんでした。「もう一度確かめる」を押すと、v1 の形に戻ったかを確かめます。/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    down = false;
+    const gate = await hold(page, new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`));
+    await page.locator('#ops-retry').tap();
+    await reach(page, gate);
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), '確かめています…');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-label'), 'v1 の形を確かめています');
+    gate.release();
+    await settled(page);
+    assert.equal(await rowOf(page, 1).locator('button').count(), 1);
+    assert.deepEqual(problems.filter((p) => !/ERR_|net::|status of/.test(p)), []);
   } finally { await context.close(); }
 });

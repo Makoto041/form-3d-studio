@@ -388,7 +388,7 @@ test('17 同じ形を確かめ直してからの再送（確定の時刻だけ�
   } finally { await app.close(); }
 });
 
-test('18 確定の後に元のメッシュが壊れた（組み立てのキャッシュは残っている）: 500 asset_broken。新規・追記・再送のどれも行を変えない', async () => {
+test('18 確定の後に元のメッシュが壊れた（組み立てのキャッシュは残っている）: 追記は 500 asset_broken で行を変えない（新規は 1 資産 = 1 作品で 409 work_exists。作品の無い新規は 19、再送は 20）', async () => {
   const { app } = await ctl();
   try {
     const id = await made(app, 18);
@@ -402,8 +402,45 @@ test('18 確定の後に元のメッシュが壊れた（組み立てのキャ�
     const sha = app.db.prepare('SELECT sha256 FROM mesh_originals').get().sha256;
     app.db.prepare('UPDATE mesh_originals SET data = ? WHERE sha256 = ?').run(new Uint8Array([1, 2, 3]), sha);
     const before = dump(app);
-    err(await save(app, id, { token: token2, workId: null }), 500, 'asset_broken');
+    // 1 資産 = 1 作品（C-2a）: すでに作品がある資産への新規（workId: null）は、原本の確認より前に 409 work_exists で断られる
+    err(await save(app, id, { token: token2, workId: null }), 409, 'work_exists');
     err(await save(app, id, { token: token2, workId: a.data.work.id, baseSeq: 1 }), 500, 'asset_broken');
+    assert.equal(dump(app), before);
+  } finally { await app.close(); }
+});
+
+const breakOriginal = (app) => {
+  assert.ok(app.jobs.builds.size > 0, '前提: 組み立てのキャッシュが残っている');
+  const sha = app.db.prepare('SELECT sha256 FROM mesh_originals').get().sha256;
+  app.db.prepare('UPDATE mesh_originals SET data = ? WHERE sha256 = ?').run(new Uint8Array([1, 2, 3]), sha);
+};
+
+test('19 作品の無い資産の新規保存で元のメッシュが壊れている（キャッシュは残っている）: 500 asset_broken。作品は作られない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 19);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    breakOriginal(app);
+    const before = dump(app);
+    err(await save(app, id, { token, workId: null }), 500, 'asset_broken');
+    assert.equal(dump(app), before);
+    assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'").get().n, 0);
+  } finally { await app.close(); }
+});
+
+test('20 保存済みの版の再送で元のメッシュが壊れている: 新規・追記のどちらの再送も 500 asset_broken（「保存済み」と答えない）。行は変わらない', async () => {
+  const { app } = await ctl();
+  try {
+    const id = await made(app, 20);
+    await put(app, id, scale(90));
+    const token = await tokenOf(app, id);
+    const a = await save(app, id, { token, workId: null });
+    assert.equal(a.status, 201);
+    breakOriginal(app);
+    const before = dump(app);
+    err(await save(app, id, { token, workId: null }), 500, 'asset_broken');
+    err(await save(app, id, { token, workId: a.data.work.id, baseSeq: 1 }), 500, 'asset_broken');
     assert.equal(dump(app), before);
   } finally { await app.close(); }
 });

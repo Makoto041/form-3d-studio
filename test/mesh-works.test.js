@@ -169,7 +169,7 @@ test('追記: 書く写しが列・名前と食い違えば、何も書かずに
   assert.equal(appendMeshVersion(db, good).created, true);
 });
 
-test('追記: workId が null の再送は「最新の版が同じ token の作品」だけに一致する（v1=T, v2=T2 のあとの T は新しい作品）', () => {
+test('追記: 1 資産 = 1 作品。v1=T, v2=T2 のあとに workId null で T を送ると、新しい作品は作らず 409 work_exists（同じ token が最新の版なら冪等）', () => {
   const db = setup();
   const T = makeAsset();
   const first = append(db);
@@ -177,10 +177,13 @@ test('追記: workId が null の再送は「最新の版が同じ token の作�
   putAsset(db, ID, T2, 't2');
   append(db, { asset: T2, workId: first.workId, baseSeq: 1 });
   putAsset(db, ID, T, 't3');
-  const again = append(db, { asset: T });
-  assert.equal(again.created, true);
-  assert.notEqual(again.workId, first.workId);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'").get().n, 2);
+  const before = dump(db);
+  assert.equal(code(() => append(db, { asset: T })), '409 work_exists');
+  assert.equal(code(() => append(db, { asset: makeAsset(50) })), '409 work_exists');
+  assert.equal(dump(db), before);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM works WHERE content = 'mesh'").get().n, 1);
+  putAsset(db, ID, T2, 't4');
+  assert.equal(append(db, { asset: T2 }).created, false); // 最新の版と同じ token は従来どおり既存の版を返す
 });
 
 test('壊れた行（数値）: 負の値は読まない', () => {

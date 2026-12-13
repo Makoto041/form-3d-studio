@@ -5,9 +5,13 @@ import { randomUUID } from 'node:crypto';
 import { AppError } from '../errors.js';
 import { validateAsset } from '../../shared/mesh/asset.js';
 import { assetToken } from './token.js';
+import { NAME_MAX } from '../../shared/spec.js';
 
 export const MESH_VERSION_SNAPSHOT_MAX = 32 * 1024;
 export const PRINTER_NAME_MAX = 80;
+export const MESH_WORKS_LIST_MAX = 100;
+// db.js の MAX_VERSIONS_RETURNED と同じ値（db.js は import しない。import の走査の対象を増やさないため）
+export const MESH_VERSIONS_RETURNED = 100;
 const FORMAT = 'form-mesh-version';
 const LIST_MAX = 16;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -128,10 +132,24 @@ export function meshWorkView(db, workId) {
   return w ? { id: w.id, name: w.name, content: 'mesh', createdAt: w.created_at, updatedAt: w.updated_at, versionCount: w.n } : null;
 }
 
+const workExists = () => new AppError(409, 'work_exists', 'この形の作品がすでにあります。その作品に版を足してください。');
+
+function hasMeshWorkFor(db, assetId) {
+  return !!db.prepare("SELECT 1 FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh' WHERE v.asset_id = ? LIMIT 1").get(assetId);
+}
+
+/** 新しい作品（workId null）で保存しようとしたとき、その資産の作品がすでにあり、どれの最新の版も token と違えば 409 work_exists（読むだけ。組み立ての前の断り用）。 */
+export function assertNoOtherMeshWork(db, assetId, token) {
+  if (!hasMeshWorkFor(db, assetId)) return;
+  const same = db.prepare(`SELECT 1 FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh'
+    WHERE v.asset_id = ? AND v.token = ? AND v.seq = (SELECT MAX(seq) FROM mesh_versions WHERE work_id = v.work_id) LIMIT 1`).get(assetId, token);
+  if (!same) throw workExists();
+}
+
 /**
  * 確定版を 1 つ追記する（同期。BEGIN IMMEDIATE から COMMIT までの間に await を入れない。例外は ROLLBACK して投げる）。
  * 呼び出し側が組み立てを待つ間に資産が変わっていないことを、トランザクションの中で 3 つの値（expect）で確かめる。
- * workId が null なら新しい作品（同じ資産・token が最新の版の作品があれば、それを返す＝冪等）、uuid なら既存のメッシュ作品へ追記する。
+ * workId が null なら新しい作品（同じ資産・token が最新の版の作品があれば、それを返す＝冪等。その資産の作品が別の token で既にあれば 409 work_exists）、uuid なら既存のメッシュ作品へ追記する。
  * @returns {{created: boolean, workId: string, versionId: string}}
  */
 export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token, shape, originalSha256, snapshotJson, name, at }) {
@@ -158,6 +176,9 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
       if (same) {
         checkedExisting(same, written);
         result = { created: false, workId: same.work_id, versionId: same.id };
+      } else if (hasMeshWorkFor(db, assetId)) {
+        // 1 資産 = 1 作品。別の token の形は、その作品に版として足す（2 つ目の作品は作らない）
+        throw workExists();
       } else {
         const id = randomUUID();
         db.prepare("INSERT INTO works (id, name, created_at, updated_at, content) VALUES (?, ?, ?, ?, 'mesh')").run(id, name, at, at);
@@ -185,4 +206,63 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+// ---- 読み取り（SELECT のみ。一覧・作品の応答に asset（資産の文書全体）と shape は含めない。版の 1 件だけが全体を返す）----
+
+/** works の列の型（改ざん・破損の検出）。名前は文字列で NAME_MAX 以内、日付は 40 文字以内の文字列。 */
+const workColumnsOk = (name, createdAt, updatedAt) => typeof name === 'string' && name.length <= NAME_MAX && time(createdAt) && time(updatedAt);
+
+/** 版の要約（asset と shape を除く。source は来歴の要点 tier / provider / mock だけ。prompt・jobId・費用は版の 1 件 GET だけ）。 */
+function versionSummary(v) {
+  const rest = { ...v };
+  delete rest.asset;
+  delete rest.shape;
+  rest.source = { tier: v.source.tier, provider: v.source.provider, mock: v.source.mock };
+  return rest;
+}
+
+const VERSION_COLUMNS = 'id, seq, asset_id, original_sha256, token, shape, snapshot_json, created_at';
+
+/** 一覧: 更新の新しい順（WorkStore.list と同じ並び）。limit + 1 件を読んで more を決める。最新の版が読めない・版が無い行は { id, broken: true }（一覧全体は落とさない）。 */
+export function listMeshWorks(db, { limit, assetId = null }) {
+  const rows = db.prepare(`SELECT w.id, w.name, w.created_at, w.updated_at, (SELECT COUNT(*) FROM mesh_versions c WHERE c.work_id = w.id) AS n,
+      h.id AS hid, h.seq, h.asset_id, h.original_sha256, h.token, h.shape, h.snapshot_json, h.created_at AS hcreated
+    FROM works w LEFT JOIN mesh_versions h ON h.work_id = w.id AND h.seq = (SELECT MAX(seq) FROM mesh_versions WHERE work_id = w.id)
+    WHERE w.content = 'mesh' AND (? IS NULL OR EXISTS (SELECT 1 FROM mesh_versions a WHERE a.work_id = w.id AND a.asset_id = ?))
+    ORDER BY w.updated_at DESC, w.rowid DESC LIMIT ?`).all(assetId, assetId, Math.min(limit, MESH_WORKS_LIST_MAX) + 1);
+  const shown = Math.min(limit, MESH_WORKS_LIST_MAX);
+  const works = [];
+  for (const r of rows.slice(0, shown)) {
+    let v = null;
+    try { v = readMeshVersion({ id: r.hid, seq: r.seq, asset_id: r.asset_id, original_sha256: r.original_sha256, token: r.token, shape: r.shape, snapshot_json: r.snapshot_json, created_at: r.hcreated }); } catch { /* 壊れた行は broken */ }
+    if (!v || !workColumnsOk(r.name, r.created_at, r.updated_at)) { works.push({ id: r.id, broken: true }); continue; }
+    works.push({
+      id: r.id, name: r.name, createdAt: r.created_at, updatedAt: r.updated_at, versionCount: r.n,
+      head: {
+        id: v.id, seq: v.seq, savedAt: v.savedAt, assetId: v.assetId, token: v.token, color: v.color, material: v.material,
+        mock: v.source.mock, tier: v.source.tier, provider: v.source.provider, dimensions: v.check.dimensions, level: v.check.level,
+      },
+    });
+  }
+  return { works, more: rows.length > shown };
+}
+
+/** 作品 1 件（版は seq の降順で最大 MESH_VERSIONS_RETURNED 件の要約。読めない版は { id, seq, broken: true }）。無い・設計の作品なら null。 */
+export function readMeshWork(db, workId) {
+  const view = meshWorkView(db, workId);
+  if (!view) return null;
+  if (!workColumnsOk(view.name, view.createdAt, view.updatedAt)) throw new AppError(500, 'version_broken', '保存された作品を読めません。');
+  const versions = db.prepare(`SELECT ${VERSION_COLUMNS} FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT ?`).all(workId, MESH_VERSIONS_RETURNED).map((row) => {
+    let v = null;
+    try { v = readMeshVersion(row); } catch { /* 壊れた行は broken */ }
+    return v ? versionSummary(v) : { id: row.id, seq: row.seq, broken: true };
+  });
+  return { id: view.id, name: view.name, createdAt: view.createdAt, updatedAt: view.updatedAt, versionCount: view.versionCount, versions };
+}
+
+/** 版 1 件（asset を含む。保存の応答の version と同じ形）。別の作品の版・設計の作品の id は null。読めなければ 500 version_broken。 */
+export function readMeshWorkVersion(db, workId, versionId) {
+  const row = db.prepare(`SELECT v.* FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh' WHERE v.work_id = ? AND v.id = ?`).get(workId, versionId);
+  return row ? meshVersionView(row) : null;
 }

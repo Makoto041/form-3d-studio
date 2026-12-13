@@ -780,12 +780,13 @@ dialog.sheet {
 .ops-restate p { margin: 0 0 6px; line-height: 1.6; overflow-wrap: anywhere; }
 .ops-restate .ops-restate-text { font-size: 14px; color: var(--ink); }
 .ops-restate .ops-restate-notice { font-size: 13px; font-weight: 600; color: var(--ink); padding-left: 12px; border-left: 3px solid var(--ink); }
-.ops-restate-rows { margin: 4px 0 6px; font-size: 13px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.ops-restate-rows { margin: 2px 0 4px; font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .ops-restate-rows[hidden] { display: none; }
-.ops-restate-rows .rr { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); column-gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); }
+.ops-restate-rows .rr { display: grid; grid-template-columns: 4.6em minmax(0, 1fr); column-gap: 6px; padding: 3px 0; border-top: 1px solid var(--line); }
 .ops-restate-rows .rr b { grid-row: 1 / span 2; font-weight: 600; }
 .ops-restate-rows .rr span { overflow-wrap: anywhere; }
 .ops-restate-rows .rr i { font-style: normal; font-size: 12px; color: var(--muted); }
+.ops-restate .fine { margin-bottom: 4px; }
 .ops-restate .ops-actions + .ops-actions { margin-top: 0; }
 #ops-restate-hint { color: var(--ink); }
 #ops-retry { margin: 4px 0 0; padding: 0; }

@@ -211,7 +211,7 @@ test('mismatchNote: 最新の版の token がいまの token と同じなら、�
 });
 
 test('mismatchNote: 形の計算結果（shape）の違いを含む・違いが分からない（案内が無い）ときは、「保存済み」「同じ形」と言わず理由も断定しない文', () => {
-  const OPS = 'v2 は同じ操作から作った版ですが、中身が違うため新しい版にはしていません。v2 は残っています。';
+  const OPS = 'v2 は同じ加工の版ですが、中身が違うため新しい版にはしていません。v2 は残っています。';
   const w = workOf({ seq: 2, token: NOW });
   for (const differs of [null, undefined, [], ['shape'], ['printer', 'shape'], ['check', 'printer', 'shape']]) {
     const r = mismatchNote({ work: w, token: NOW, differs });
@@ -317,8 +317,8 @@ test('restateView: 種類の言い方と、要約に出さない違いの項目�
   const kinds = (differs, checkFields = []) => rview({ offer: readRestateOffer(details({ differs, checkFields })), verified: true }).text;
   assert.equal(kinds(['check'], ['level']), 'v2 と同じ形ですが、保存したときの検査の結果がいまと違います。v2 は残ります。');
   assert.equal(kinds(['printer']), 'v2 と同じ形ですが、保存したときのプリンターの設定がいまと違います。v2 は残ります。');
-  assert.equal(kinds(['shape']), 'v2 は同じ操作から作った版ですが、保存したときの形の計算結果がいまと違います。v2 は残ります。');
-  assert.equal(kinds(['shape', 'check', 'printer'], ['level']), 'v2 は同じ操作から作った版ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。');
+  assert.equal(kinds(['shape']), 'v2 は同じ加工の版ですが、保存したときの形の計算結果がいまと違います。v2 は残ります。');
+  assert.equal(kinds(['shape', 'check', 'printer'], ['level']), 'v2 は同じ加工の版ですが、保存したときの検査の結果・プリンターの設定・形の計算結果がいまと違います。v2 は残ります。');
   assert.doesNotMatch(kinds(['shape']), /同じ形/);
   const others = (checkFields) => rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields })) }).others;
   assert.equal(others(['level', 'dimensions', 'unverified']), null, '要約に出す項目は、項目名を足さない');
@@ -326,8 +326,9 @@ test('restateView: 種類の言い方と、要約に出さない違いの項目�
   assert.equal(others(['level', 'warnings', 'selfIntersection']), 'ほかにも違う項目: 注意の項目・自己交差の検査');
   // 形の計算結果だけ違い、要約が全部同じ: 矛盾して読めないよう説明を出す（違う行は無い）
   const shapeOnly = rview({ offer: readRestateOffer(details({ differs: ['shape'], saved: summary() })) });
-  assert.deepEqual([shapeOnly.rows, shapeOnly.sameText, shapeOnly.explain], [[], null, '要約の数値は同じですが、形の計算をやり直した結果が保存したときと違います。']);
-  assert.equal(rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields: ['triangles'], saved: summary() })) }).explain, null, '項目名で言える違いなら、説明は足さない');
+  assert.deepEqual([shapeOnly.rows, shapeOnly.sameText, shapeOnly.explain], [[], null, null]);
+  assert.equal(shapeOnly.text, 'v2 は同じ加工の版です。数値は同じですが、形のデータが保存したときと一致しません。v2 は残ります。', '案内の文と説明を 1 文にまとめる');
+  assert.match(rview({ offer: readRestateOffer(details({ differs: ['check'], checkFields: ['triangles'], saved: summary() })) }).text, /^v2 と同じ形ですが/, '項目名で言える違いなら、説明は足さない');
 });
 
 test('restateView: 形の違いを含む・restate_stale で置き換わった案内は、確かめ直す（verified）までボタンを無効にして理由を言い、案内の中の「もう一度確かめる」を求める', () => {
@@ -336,11 +337,12 @@ test('restateView: 形の違いを含む・restate_stale で置き換わった�
   assert.deepEqual([locked.show, locked.shape, locked.button.disabled, locked.needsRecheck, locked.hint, locked.recheck], [true, true, true, true, RESTATE_TEXT.shapeFirst, { label: 'もう一度確かめる', show: true }]);
   assert.equal(RESTATE_TEXT.shapeFirst, '先に「もう一度確かめる」で、いまの形を表示し直してください。');
   const open = rview({ offer, verified: true });
-  assert.deepEqual([open.button.disabled, open.needsRecheck, open.hint, open.recheck.show], [false, false, null, false]);
+  assert.deepEqual([open.button.disabled, open.needsRecheck, open.hint, open.recheck.show], [false, false, 'いまの形を表示し直しました。v3 として保存できます。', false], '確かめ直した後は、案内の中にも確認の文を出す');
   // 形の違いが無くても、restate_stale で置き換わった案内は同じ（違いの種類に関係なく、確かめ直しが済むまで無効）
   const stale = rview({ requireRecheck: true, notice: '確認結果が変わりました。' });
-  assert.deepEqual([stale.button.disabled, stale.needsRecheck, stale.hint, stale.recheck.show, stale.notice], [true, true, RESTATE_TEXT.shapeFirst, true, '確認結果が変わりました。']);
+  assert.deepEqual([stale.button.disabled, stale.needsRecheck, stale.hint, stale.recheck.show, stale.notice], [true, true, '「もう一度確かめる」を押してから保存できます。', true, '確認結果が変わりました。']);
   assert.equal(rview({ requireRecheck: true, verified: true }).button.disabled, false);
+  assert.equal(rview({ requireRecheck: true, verified: true }).hint, 'いまの形を表示し直しました。v3 として保存できます。');
   // 形の違いも restate_stale も無ければ、最初から有効
   assert.deepEqual([rview().button.disabled, rview().needsRecheck], [false, false]);
 });
@@ -388,13 +390,14 @@ test('restateView: 照合が 1 つでも外れたら出さない（作品・seq�
 test('staleNotice: restate_stale で案内が置き換わったとき、何が変わったかを言う（変わった項目・次の操作）', () => {
   const prev = readRestateOffer(details());
   const next = readRestateOffer(details({ saved: summary({ printer: { name: '別の設定', build: [150, 150, 150] } }), current: summary({ printer: { name: '新しい設定', build: [256, 256, 260] } }) }));
-  assert.equal(staleNotice(prev, next), '確認結果が変わりました（変わった項目: プリンター）。「もう一度確かめる」でいまの形を表示し直してから、v3 として保存できます。');
+  assert.equal(staleNotice(prev, next), '確認結果が変わりました（変わった項目: プリンター）。');
+  assert.equal(staleNotice(prev, next, true), '確認結果が変わりました（変わった項目: プリンター）。内容を確かめてから保存してください。', '確かめ直した後は、ボタンの無い指示を残さない');
   const lvl = readRestateOffer(details({ current: summary({ level: 'warn', unverified: [] }) }));
   // 保存した版の側（saved）が変わった場合も、その行を言う
   const savedChanged = readRestateOffer(details({ saved: summary({ printer: { name: '別の設定', build: [150, 150, 150] } }) }));
   assert.match(staleNotice(prev, savedChanged), /変わった項目: プリンター）/);
   assert.match(staleNotice(prev, lvl), /変わった項目: 判定・未検証）/);
-  assert.match(staleNotice(null, next), /^確認結果が変わりました。「もう一度確かめる」/, '前の案内が無ければ項目は言わない');
+  assert.equal(staleNotice(null, next), '確認結果が変わりました。', '前の案内が無ければ項目は言わない');
 });
 
 test('restateSavedText: 201 は「v{N+1} として保存しました（v{N} は残っています）」、200 は「すでに v{n} として保存されています」。作品・seq が合わなければ null（保存したとは言わない）', () => {
@@ -474,4 +477,25 @@ test('historyView: 直前の版と token が同じ版に「確認結果を記録
   assert.deepEqual(rows([v(3, NOW), v(2, PAST), v(1, PAST)], 3), [[3, false], [2, true], [1, false]]);
   assert.deepEqual(rows([v(3, NOW), v(1, NOW)], 3), [[3, false], [1, false]], '直前（seq - 1）が無ければ付けない');
   assert.deepEqual(rows([v(3, NOW), { seq: 2, broken: true }, v(1, NOW)], 3).map(([q, r]) => [q, Boolean(r)]), [[3, false], [2, false], [1, false]]);
+});
+
+test('restateView: 長い未検証の事項は先頭と件数だけにする（違いの判定は省く前の値で行う）', () => {
+  const long = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その二', 'とても長い名前の未検証の事項その三'];
+  const v = rview({ offer: readRestateOffer(details({ saved: summary({ unverified: long }), current: summary({ unverified: ['自己交差'] }) })) });
+  assert.deepEqual(v.rows.map((r) => [r.label, r.saved, r.now]), [['未検証', 'とても長い名前の未検証の事項その一 ほか 2 件', '自己交差']]);
+  // 先頭と件数が同じでも、中身が違えば違う行（省いた表示で同じに見せない）
+  const a = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その二'];
+  const b = ['とても長い名前の未検証の事項その一', 'とても長い名前の未検証の事項その三'];
+  const same = rview({ offer: readRestateOffer(details({ saved: summary({ unverified: a }), current: summary({ unverified: b }) })), now: { ...NOW_OK, unverified: b } });
+  assert.ok(same.rows.some((r) => r.label === '未検証'));
+});
+
+test('saveView / saveStanding: 409 で中身が違うと分かっている間は「同じ形」「保存済み」と言わない。通常の文は変えない', () => {
+  const w = workContext(workOf({ token: NOW }));
+  assert.equal(sv({ work: w }).text, '作品「猫の置物」の v3 と同じ形です。');
+  assert.equal(sv({ work: w, differs: true }).text, '作品「猫の置物」の v3 と同じ加工です（中身は保存したときと違います）。');
+  assert.equal(sv({ work: w, differs: true }).button, null);
+  const base = { sizing: { ...sizing(), confirmed: true }, work: workOf({ token: NOW }), token: NOW };
+  assert.deepEqual(saveStanding(base), { kind: 'saved', seq: 3 });
+  assert.deepEqual(saveStanding({ ...base, differs: true }), { kind: 'other' });
 });

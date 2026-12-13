@@ -113,7 +113,7 @@ export function historyView(work, token, name) {
     if (v.broken) return { seq: v.seq, broken: true, head };
     // 模擬の識別子（mock-creative など）は内部の名前なので、ラベルと重ねて出さない。模擬でない名前のときだけ添える
     const origin = /^mock(-|$)/.test(v.provider) ? TEXT.label : `${TEXT.label} ・ ${v.provider}`;
-    // 直前の版（seq - 1）と token が同じ版は、確認結果を記録し直した版（保存した値からの表示。写しの形式は変えない）
+    // 直前の版（seq - 1）と token が同じ版は、確認結果を更新（保存した値からの表示。写しの形式は変えない）
     const before = work.versions.find((w) => !w.broken && w.seq === v.seq - 1);
     return { seq: v.seq, broken: false, head, rewritten: Boolean(before && before.token === v.token), current: same(v), token: v.token, operations: v.operations, summary: opsSummary(v.operations), meta: [formatDate(v.savedAt), sizedDimensions(v.dimensions), origin].join(' ・ ') };
   });
@@ -193,15 +193,15 @@ const alreadyAs = (seq) => `すでに v${seq} として保存されています�
  *  - offer: 保存のボタンが出ている（作品に保存・書き出しができる） / saved: 最新の版と同じ形（seq つき） / other: それ以外（確認中・確認失敗・過去の版と同じ形・確かめていない形など）
  * token は画面が確かめた版の識別子（文字列でなければ other）。resolve: 'resolving' | 'failed' | null
  */
-export function saveStanding({ sizing, stale = false, work, resolve = null, token }) {
+export function saveStanding({ sizing, stale = false, work, resolve = null, token, differs = false }) {
   const other = { kind: 'other' };
   if (!sizing?.sized || !sizing.exportable || stale || typeof token !== 'string') return other;
   const ctx = workContext(work, resolve);
   const view = { version: { state: sizing.confirmed === true ? 'confirmed' : 'draft', token } };
-  const sv = saveView({ view, sizing, stale, work: ctx });
+  const sv = saveView({ view, sizing, stale, work: ctx, differs });
   if (sv.hidden) return other;
   if (sv.button?.action === 'save') return { kind: 'offer' };
-  if (ctx.status === 'work' && sv.button === null && token === ctx.token) return { kind: 'saved', seq: ctx.seq };
+  if (ctx.status === 'work' && sv.button === null && token === ctx.token && !differs) return { kind: 'saved', seq: ctx.seq };
   return other;
 }
 
@@ -228,7 +228,7 @@ export function workContext(work, resolve = null) {
  * 保存のボタン（action: 'save'）を出すのは、大きさが決まり・書き出せ・表示が最新で・確定版で・保存先が解決していて・いまの形が最新の版と違うときだけ。
  * 送る token は、画面が確かめた版（view.version.token）。
  */
-export function saveView({ view, sizing, stale = false, work, saving = false }) {
+export function saveView({ view, sizing, stale = false, work, saving = false, differs = false }) {
   const T = SAVE_TEXT_SET;
   const text = (t, kind = 'info', button = null, send = null) => ({ hidden: false, text: t, kind, button, send });
   const recheck = { action: 'recheck', label: T.recheck, disabled: false };
@@ -247,7 +247,8 @@ export function saveView({ view, sizing, stale = false, work, saving = false }) 
   if (ctx.status === 'none') {
     text0 = T.fresh; label = T.freshLabel; send = { token, workId: null };
   } else {
-    if (token === ctx.token) return text(`作品「${short(ctx.name)}」の v${ctx.seq} と同じ形です。`);
+    // differs: 409 で、最新の版は同じ加工だが中身が保存したときと違うと分かっている間は、「同じ形」と言わない
+    if (token === ctx.token) return text(differs ? `作品「${short(ctx.name)}」の v${ctx.seq} と同じ加工です（中身は保存したときと違います）。` : `作品「${short(ctx.name)}」の v${ctx.seq} と同じ形です。`);
     const past = Math.max(0, ...ctx.versions.filter((v) => v && !v.broken && v.token === token && Number.isSafeInteger(v.seq) && v.seq !== ctx.seq).map((v) => v.seq));
     text0 = past > 0 ? `v${past} と同じ形です。保存すると v${ctx.seq + 1} として残ります。` : `「${short(ctx.name)}」に v${ctx.seq + 1} として残します（いまは v${ctx.seq}）。`;
     label = saveLabel(ctx.seq + 1);
@@ -302,8 +303,8 @@ export const verifiedText = (seq) => `保存されていました（v${seq}）�
 
 /** 保存先の作品の最新の版が、保存したときと同じ形なのに確認結果だけ違う（409 version_mismatch のあとの読み直し）。新しい版は作っていない。 */
 export const mismatchSavedText = (seq) => `この形は v${seq} として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v${seq} はそのまま残っています。`;
-/** 最新の版は同じ操作から作った版だが、中身（形の計算結果を含むかもしれない）が違う。「同じ形」とも理由とも言わない。 */
-export const mismatchOpsText = (seq) => `v${seq} は同じ操作から作った版ですが、中身が違うため新しい版にはしていません。v${seq} は残っています。`;
+/** 最新の版は同じ加工の版だが、中身（形の計算結果を含むかもしれない）が違う。「同じ形」とも理由とも言わない。 */
+export const mismatchOpsText = (seq) => `v${seq} は同じ加工の版ですが、中身が違うため新しい版にはしていません。v${seq} は残っています。`;
 /** 最新の版を読めない作品には版を足さない（保存できたかどうかは言わない）。 */
 export const BROKEN_HEAD_TEXT = 'この作品の最新の版を読めないため、版を足せません。修復には手作業が要ります。';
 
@@ -438,12 +439,14 @@ export function readRestateOffer(details) {
   return { workId: r.workId, versionId: r.versionId, seq: r.seq, savedAt: r.savedAt, differs: DIFF_ORDER.filter((k) => r.differs.includes(k)), checkFields: CHECK_FIELDS.filter((k) => r.checkFields.includes(k)), saved, current, key: r.key };
 }
 
-/** 要約の行（判定・寸法・プリンター・未検証）。保存したときといまを同じ行で比べる */
+/** 要約の行（判定・寸法・プリンター・未検証）。保存したときといまを同じ行で比べる。raw は比べる値（表示で省く前の値） */
+const FOLD = 40;
+const foldList = (list) => { const full = list.join('・'); return list.length > 1 && full.length > FOLD ? `${list[0]} ほか ${list.length - 1} 件` : full; };
 const summaryRows = (s) => [
-  ['判定', s.level === 'ok' ? '問題なし' : '注意あり'],
-  ['寸法', sizedDimensions(s.dimensions)],
-  ['プリンター', `${s.printer.name}（${sizedDimensions(s.printer.build)}）`],
-  ['未検証', s.unverified.length ? s.unverified.join('・') : 'なし'],
+  { label: '判定', raw: s.level, text: s.level === 'ok' ? '問題なし' : '注意あり' },
+  { label: '寸法', raw: s.dimensions.join(','), text: sizedDimensions(s.dimensions) },
+  { label: 'プリンター', raw: `${s.printer.name}|${s.printer.build.join(',')}`, text: `${s.printer.name}（${sizedDimensions(s.printer.build)}）` },
+  { label: '未検証', raw: s.unverified.join('\n'), text: s.unverified.length ? foldList(s.unverified) : 'なし' },
 ];
 const sameList = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -457,21 +460,24 @@ export const RESTATE_TEXT = Object.freeze({
   sending: '保存しています…',
   verified: (seq) => `いまの形を表示し直しました。v${seq} として保存できます。`,
   offered: (seq, locked) => (locked ? '下の案内で内容を確かめてください。' : `下の案内から v${seq} として保存できます。`),
-  shapeOnly: '要約の数値は同じですが、形の計算をやり直した結果が保存したときと違います。',
+  shapeOnly: '数値は同じですが、形のデータが保存したときと一致しません。',
+  recheckFirst: '「もう一度確かめる」を押してから保存できます。',
+  pressAgain: 'もう一度押すと保存します。',
+  dropped: (seq) => `新しい版にはしていません。v${seq} のまま使えます。`,
   noOffer: '書き出しはできます。',
 });
 
 /** 案内が置き換わったとき（restate_stale）に、何が変わったかを言う。変わった項目は、前の案内と新しい案内の、保存したとき・いまの要約の行で比べる。 */
-export function staleNotice(prev, next) {
+export function staleNotice(prev, next, verified = false) {
   const changed = [];
   if (prev && next) {
     const rows = (o) => [summaryRows(o.saved), summaryRows(o.current)];
     const [ps, pc] = rows(prev);
     const [ns, nc] = rows(next);
-    ps.forEach(([label], i) => { if (ps[i][1] !== ns[i][1] || pc[i][1] !== nc[i][1]) changed.push(label); });
+    ps.forEach((row, i) => { if (row.raw !== ns[i].raw || pc[i].raw !== nc[i].raw) changed.push(row.label); });
     if (!sameList(prev.differs, next.differs) && changed.length === 0) changed.push('違いの種類');
   }
-  return `確認結果が変わりました${changed.length ? `（変わった項目: ${changed.join('・')}）` : ''}。「もう一度確かめる」でいまの形を表示し直してから、v${next.seq + 1} として保存できます。`;
+  return `確認結果が変わりました${changed.length ? `（変わった項目: ${changed.join('・')}）` : ''}。${verified ? '内容を確かめてから保存してください。' : ''}`;
 }
 
 /**
@@ -496,21 +502,22 @@ export function restateView({ offer, work, token, now = null, confirmed = false,
   const others = (Array.isArray(offer.checkFields) ? offer.checkFields : []).filter((f) => !SHOWN_FIELDS.includes(f) && Object.hasOwn(FIELD_LABEL, f)).map((f) => FIELD_LABEL[f]);
   const a = summaryRows(offer.saved);
   const b = summaryRows(offer.current);
-  const rows = a.map(([label, saved], i) => ({ label, saved, now: b[i][1] })).filter((r) => r.saved !== r.now);
-  const same = a.filter(([label], i) => a[i][1] === b[i][1]).map(([label]) => label);
+  const rows = a.map((row, i) => ({ label: row.label, saved: row.text, now: b[i].text, differs: row.raw !== b[i].raw })).filter((r) => r.differs).map(({ label, saved, now }) => ({ label, saved, now }));
+  const same = a.filter((row, i) => row.raw === b[i].raw).map((row) => row.label);
   const locked = (shape || requireRecheck === true) && !verified;
+  const shapeOnly = shape && rows.length === 0 && others.length === 0;
   return {
     show: true,
     shape,
     notice,
-    text: shape ? `v${offer.seq} は同じ操作から作った版ですが、保存したときの${kinds}がいまと違います。v${offer.seq} は残ります。` : `v${offer.seq} と同じ形ですが、保存したときの${kinds}がいまと違います。v${offer.seq} は残ります。`,
+    text: shapeOnly ? `v${offer.seq} は同じ加工の版です。${RESTATE_TEXT.shapeOnly}v${offer.seq} は残ります。` : shape ? `v${offer.seq} は同じ加工の版ですが、保存したときの${kinds}がいまと違います。v${offer.seq} は残ります。` : `v${offer.seq} と同じ形ですが、保存したときの${kinds}がいまと違います。v${offer.seq} は残ります。`,
     titles: { saved: RESTATE_TEXT.savedTitle, now: RESTATE_TEXT.nowTitle },
     rows,
     sameText: same.length && rows.length ? `ほかは同じ: ${same.join('・')}` : null,
-    explain: rows.length === 0 && others.length === 0 ? (shape ? RESTATE_TEXT.shapeOnly : null) : null,
+    explain: null,
     others: others.length ? `ほかにも違う項目: ${others.join('・')}` : null,
     needsRecheck: locked && !sending,
-    hint: sending ? RESTATE_TEXT.sending : locked ? RESTATE_TEXT.shapeFirst : null,
+    hint: sending ? RESTATE_TEXT.sending : locked ? (shape ? RESTATE_TEXT.shapeFirst : RESTATE_TEXT.recheckFirst) : (shape || requireRecheck === true) && verified ? RESTATE_TEXT.verified(offer.seq + 1) : null,
     recheck: { label: RESTATE_TEXT.recheck, show: locked && !sending },
     button: { label: RESTATE_TEXT.go(offer.seq + 1), disabled: sending || locked },
     cancel: { label: RESTATE_TEXT.cancel, disabled: sending },

@@ -88,7 +88,7 @@ const server = {
   },
   genMeshWork: (id, cancel) => (isUuid(id) ? request('GET', `/api/gen/mesh-works/${id}`, undefined, 15000, cancel) : Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'))),
   listWorks: () => request('GET', '/api/works'),
-  getWork: (id) => request('GET', `/api/works/${id}`),
+  getWork: (id, cancel) => request('GET', `/api/works/${id}`, undefined, 20000, cancel),
   createWork: (version) => request('POST', '/api/works', version),
   addVersion: (id, version) => request('POST', `/api/works/${id}/versions`, version),
   deleteWork: (id) => request('DELETE', `/api/works/${id}`),

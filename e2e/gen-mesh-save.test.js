@@ -1865,11 +1865,11 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       const before = saves.length;
       await page.keyboard.press('Enter');
       await page.waitForFunction(() => document.getElementById('ops-restate-go').getAttribute('aria-disabled') === null && document.activeElement?.id === 'ops-restate-go');
+      await page.keyboard.press('Enter'); // 待ちを挟まず、フォーカスが移った直後（armedAt の間）に送る（試験 30 と同じ。遅い CI で窓を越えないよう、検証はすべてこのあと）
       assert.equal(saves.length, before, '確かめ直しでは送らない');
+      await waitResult(page, /もう一度押すと保存します/);
       // 確かめ直しのあとも、主のボタンが本文の見える範囲に入る（320 幅でも画面の外に出ない）
       await page.waitForFunction(() => { const r = document.getElementById('ops-restate-go').getBoundingClientRect(); const b = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return r.height > 0 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; });
-      await page.keyboard.press('Enter');
-      await waitResult(page, /もう一度押すと保存します/);
       assert.equal(saves.length, before, '直後の Enter（armedAt の間）でも POST が増えない');
       assert.deepEqual(problems, []);
     } finally { await context.close(); }

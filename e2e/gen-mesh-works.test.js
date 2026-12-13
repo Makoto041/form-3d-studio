@@ -73,7 +73,9 @@ test('1. 作品一覧に「メッシュ」の節が 1 行で出る（設計の�
   try {
     await openCollection(page);
     await page.waitForSelector('#mesh-work-list .mesh-row');
-    assert.equal(await page.locator('#collection-count').innerText(), '1 点', '件数は設計の作品の数のまま');
+    assert.equal(await page.locator('#design-works-label').textContent(), 'Design · 1', '件数は各節の見出しに出す（見出し直下の「N 点」は無い）');
+    assert.equal(await page.locator('#mesh-works-label').textContent(), 'Mesh · 1');
+    assert.equal(await page.locator('#collection-count').count(), 0);
     assert.equal(await page.locator('#work-list .work').count(), 1);
     assert.match(await page.locator('#work-list .work .label').innerText(), /^no\. 001/i);
     assert.equal(await page.locator('#mesh-work-list .mesh-row').count(), 1);
@@ -113,7 +115,7 @@ test('2. メッシュの一覧が 500 でも設計の作品は出る。失敗は
     await openCollection(page);
     await page.waitForSelector('#mesh-works-retry');
     assert.equal(await page.locator('#work-list .work').count(), 1, '設計の作品は出る');
-    assert.equal(await page.locator('#collection-count').innerText(), '1 点');
+    assert.equal(await page.locator('#design-works-label').textContent(), 'Design · 1');
     assert.match(await page.locator('#mesh-work-list').innerText(), /メッシュの作品を読み込めませんでした。[\s\S]*もう一度読み込む/);
     assert.equal(await page.locator('#mesh-work-list .mesh-row').count(), 0);
     fail = false;
@@ -138,7 +140,7 @@ test('3. 設計の作品の一覧が失敗しても、メッシュの節は出�
     await page.locator('#open-collection').tap();
     await page.waitForSelector('#mesh-work-list .mesh-row');
     await page.waitForFunction(() => /設計した作品はまだありません。/.test(document.getElementById('work-list').innerText));
-    assert.equal(await page.locator('#collection-count').innerText(), '', '件数は設計の作品の数のまま');
+    assert.equal(await page.locator('#design-works-label').isVisible(), false, '設計が 0 件なら、設計の節の見出しは出さない');
     mode = 'zero';
     await page.locator('#close-collection').tap();
     await page.locator('#open-collection').tap();
@@ -672,5 +674,248 @@ test('18. 戻す前に資産を読み直す: 他の端末で加工が入って�
     armed = false;
     assert.ok(ops1.length);
     assert.deepEqual(problems.filter((p) => !/status of 500/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 取り消しと世代（一覧から開く操作の競合）
+
+let extra = 0;
+/** 別の作品を 1 つ作る（一覧に並ぶ）。 */
+async function makeWork() {
+  extra += 1;
+  const assetId = (await post('/api/gen/jobs', { prompt: `形${extra}`, providerId: 'mock-creative', idempotencyKey: `e2e-meshworks-x${String(extra).padStart(4, '0')}` })).job.assetId;
+  const put = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 + extra }] }) });
+  assert.equal(put.status, 200);
+  const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
+  await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
+  const workId = (await (await fetch(`${server.url}/api/gen/mesh-works?limit=50&asset=${assetId}`)).json()).works[0].id;
+  return { assetId, workId };
+}
+/** 特定の GET だけを、release() まで待たせる。 */
+async function hold(page, pattern) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let held = false;
+  await page.route(pattern, async (route) => { if (!held) { held = true; await gate; } await route.continue(); });
+  return { release: () => release(), arrived: () => held };
+}
+/** 資産 id への要求を数える（遅れた応答のあとに、その資産を開く GET が続いていないことを確かめる）。 */
+const watchAsset = (page, assetId) => { const seen = []; page.on('request', (request) => { if (request.url().includes(`/api/gen/assets/${assetId}`)) seen.push(request.url()); }); return seen; };
+const rowButton = (page, workId) => page.locator(`#mesh-work-list .mesh-row[data-id="${workId}"] button.open`);
+// 通信が止まるまで待つ（遅れて届いた応答のあとに続く GET の連鎖が終わるまで。固定の待ちには頼らない）
+const settle = async (page) => { await page.waitForLoadState('networkidle'); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); };
+const notEntered = async (page) => {
+  assert.equal(await page.evaluate(() => window.__form.state().genResult), false, '結果の画面に入らない');
+  assert.equal(await page.locator('#mesh-ops').isVisible(), false, '大きさ・加工のパネルも開かない');
+};
+
+for (const stage of ['作品の GET', '資産の再検査']) {
+  test(`19. ${stage}の待ち中に一覧を閉じたら、遅れて届いても結果の画面もパネルも開かない`, async () => {
+    const { assetId, workId } = await prepare();
+    const { context, page, problems } = await openApp();
+    try {
+      const gate = await hold(page, stage === '作品の GET' ? new RegExp(`/api/gen/mesh-works/${workId}$`) : new RegExp(`/api/gen/assets/${assetId}\\?recheck=1`));
+      await openCollection(page);
+      await page.waitForSelector('#mesh-work-list .mesh-row');
+      await rowButton(page, workId).tap();
+      await page.waitForFunction(() => document.querySelector('#mesh-work-list .mesh-row[aria-busy=true]'));
+      await page.waitForFunction(() => true);
+      for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+      assert.equal(gate.arrived(), true, '待たせた GET に届いている');
+      await page.locator('#close-collection').tap();
+      assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+      gate.release();
+      await settle(page);
+      await notEntered(page);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('20. 作品 A の GET の待ち中に閉じて開き直し、B を開く。あとから届いた A の応答は、表示を入れ替えない', async () => {
+  const a = await prepare();
+  const b = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"]`);
+    await rowButton(page, a.workId).tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    await page.locator('#close-collection').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"] button.open:not([disabled])`);
+    await rowButton(page, b.workId).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    const shown = await page.evaluate(() => window.__form.state().genResult);
+    assert.equal(shown, true);
+    const before = await page.locator('#ops-work').innerText();
+    const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
+    gate.release();
+    await settle(page);
+    assert.equal(await page.locator('#ops-work').innerText(), before, 'B のまま');
+    assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
+    assert.equal(await page.locator('#mesh-ops').isVisible(), true);
+    assert.deepEqual(seenA, [], '遅れて届いた A の応答のあと、A の資産は開かない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('21. 作品の GET の待ち中に、生成物の一覧から別の資産を開く。あとから届いた作品の応答は上書きしない（一覧の close が生成物の開き直しを取り消さない）', async () => {
+  const a = await prepare();
+  const b = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${a.workId}$`));
+    const seenA = watchAsset(page, a.assetId);
+    await openCollection(page);
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    await rowButton(page, a.workId).tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector(`#assets .asset-row[data-id="${b.assetId}"] button.open`);
+    await page.locator(`#assets .asset-row[data-id="${b.assetId}"] button.open`).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    assert.equal(await page.locator('#ops-work').isVisible(), false, '生成物から開いた形に、作品の行は無い');
+    const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
+    gate.release();
+    await settle(page);
+    assert.equal(await page.locator('#ops-work').isVisible(), false, '作品 A の応答で上書きしない');
+    assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
+    assert.deepEqual(seenA, [], '遅れて届いた A の応答のあと、A の資産は開かない');
+    assert.equal(await page.locator('#mesh-ops').isVisible(), true);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('22. 一覧から生成物の一覧を開いても、作品の行から開く操作は取り消されない（一覧の close は発火しない）', async () => {
+  const { workId } = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
+    await openCollection(page);
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    await rowButton(page, workId).tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    await page.locator('#open-assets').tap();
+    await page.locator('#close-assets').tap();
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '作品一覧は開いたまま');
+    gate.release();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('23. 作品から開いたあと「設計に戻る」: 保存済みの形に「保存していません」とは言わない。変えたあとは、最新の版のあとの変更だけを伝える', async () => {
+  const { workId } = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    await openCollection(page);
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    await rowButton(page, workId).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForSelector('#toast:not([hidden])');
+    const text = await page.locator('#toast').innerText();
+    assert.equal(text, '設計に戻りました。');
+    assert.doesNotMatch(text, /保存していません/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('24. 作品の節の読み込み中は、見出しと「読み込み中…」の 1 行が見え、届いたら行に置き換わる', async () => {
+  await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    const gate = await hold(page, '**/api/gen/mesh-works?*');
+    await page.locator('#open-collection').tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    assert.equal(await page.locator('#mesh-works-label').isVisible(), true);
+    assert.equal(await page.locator('#mesh-works-label').textContent(), 'Mesh');
+    assert.equal(await page.locator('#mesh-work-list').innerText(), '読み込み中…');
+    gate.release();
+    await page.waitForSelector('#mesh-work-list .mesh-row');
+    assert.doesNotMatch(await page.locator('#mesh-work-list').innerText(), /読み込み中/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [width, height] of [[390, 844], [320, 568]]) {
+  test(`25. ${width}×${height}: 作品名と版の行が、下の本文に重ならない（高さがあり、下端が本文の上端以下）`, async () => {
+    const { workId } = await prepare();
+    const { context, page, problems } = await openApp({ width, height });
+    try {
+      await openCollection(page);
+      await page.waitForSelector('#mesh-work-list .mesh-row');
+      await rowButton(page, workId).tap();
+      await page.waitForSelector('#mesh-ops[data-state=ready]');
+      assert.equal(await page.locator('#ops-work').isVisible(), true);
+      // アニメーションが終わってから、1 回の evaluate で同時に測る
+      const rects = await page.evaluate(() => new Promise((resolve) => {
+        const box = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+        const measure = () => ({ head: box('#mesh-ops .ops-head'), 'ops-work': box('#ops-work'), body: box('#mesh-ops .ops-body') });
+        let last = JSON.stringify(measure());
+        let still = 0;
+        const tick = () => { const now = JSON.stringify(measure()); still = now === last ? still + 1 : 0; last = now; if (still >= 5) resolve(JSON.parse(now)); else requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+      }));
+      assert.ok(rects['ops-work'].height > 0, `作品の行に高さがある: ${JSON.stringify(rects)}`);
+      assert.ok(rects['ops-work'].bottom <= rects.body.top + 0.5, `作品の行の下端が本文の上端以下: ${JSON.stringify(rects)}`);
+      assert.ok(rects['ops-work'].top >= rects.head.bottom - 0.5, '見出しの下にある');
+      assert.ok(rects.body.height > 0 && rects.body.bottom <= height + 0.5, '本文は画面の中に収まる');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
+test('26. 「この版に戻す」の読み直し（GET）の待ち中に、別の作品を開く。あとから届いた応答で、別の作品に PUT しない・表示を入れ替えない', async () => {
+  const a = await prepareHistory();
+  const b = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const log = recordWrites(page);
+    await openWork(page, a.workId);
+    await expandHistory(page);
+    // 作品を開いたあとの、戻すための読み直し（GET）だけを待たせる
+    const gate = await hold(page, new RegExp(`/api/gen/assets/${a.assetId}(\\?.*)?$`));
+    await rowOf(page, 1).locator('button').tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    assert.equal(gate.arrived(), true, '読み直しの GET が待たされている');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"] button.open:not([disabled])`);
+    await rowButton(page, b.workId).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    const before = await page.locator('#ops-work').innerText();
+    const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
+    gate.release();
+    await settle(page);
+    assert.deepEqual(log.puts, [], '遅れて届いた応答のあとに、戻す PUT を送らない');
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false);
+    assert.equal(await page.locator('#ops-work').innerText(), before, 'B のまま');
+    assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('27. 設計の見出し（Design · N）が出ているとき、見出しの下端と一覧の上端の間は Mesh の節と同じ（12px）', async () => {
+  const { workId } = await prepare();
+  const { context, page, problems } = await openApp();
+  try {
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${workId}"]`);
+    await page.locator('#design-works-label:not([hidden])').waitFor();
+    const gaps = await page.evaluate(() => {
+      const gap = (label, list) => document.querySelector(list).getBoundingClientRect().top - document.querySelector(label).getBoundingClientRect().bottom;
+      return { design: gap('#design-works-label', '#work-list'), mesh: gap('#mesh-works-label', '#mesh-work-list'), samples: gap('#samples-label', '#sample-list') };
+    });
+    assert.equal(gaps.mesh, 12, `Mesh の節は 12px: ${JSON.stringify(gaps)}`);
+    assert.equal(gaps.design, gaps.mesh, `Design の節も Mesh と同じ: ${JSON.stringify(gaps)}`);
+    assert.equal(gaps.samples, gaps.mesh, `Samples とも同じ: ${JSON.stringify(gaps)}`);
+    assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

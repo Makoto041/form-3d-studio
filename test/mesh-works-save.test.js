@@ -138,6 +138,15 @@ test('saveFailure: 区分と固定の文（サーバーの文は出さない）'
   assert.deepEqual(saveFailure(err('invalid_request', 400)), { kind: 'failed', text: '作品に保存できませんでした。' });
   assert.equal(saveFailure(err('cancelled', undefined)).kind, 'cancelled');
 });
+  const broken = saveFailure(err('asset_broken', 500));
+  assert.deepEqual(broken, { kind: 'asset_broken', text: 'この形の元のデータが不正なため、保存できません。作品には保存していません。設計に戻って作り直してください。' });
+  // version_broken は書いた後に読み直して失敗し得る: server 区分（作品を読み直して事実を言う）
+  assert.deepEqual(saveFailure(err('version_broken', 500)), { kind: 'server', text: '作品の保存済みの版を読めませんでした。' });
+  for (const f of [mismatch, broken, saveFailure(err('version_broken', 500)), saveFailure(err('work_exists', 409))]) assert.doesNotMatch(f.text, /サーバーの文|<b>|保存しました/);
+  // status が違えば、この区分にしない
+  assert.equal(saveFailure(err('version_mismatch', 500)).kind, 'server');
+  assert.equal(saveFailure(err('asset_broken', 409)).kind, 'failed');
+});
 
 test('saveFailure: 通信断・時間切れ・応答の形の違いは「保存できたか分からない」（成功とも失敗とも言わない）', () => {
   // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）。応答の形の違いは、サーバーが答えているので cut ではない

@@ -580,7 +580,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       return { ok: true };
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return { ok: false, message: '' };
-      return { ok: false, message: error instanceof ApiError ? error.message : '開けませんでした。' };
+      return { ok: false, message: error instanceof ApiError ? error.message : '開けませんでした。', fromServer: error instanceof ApiError && error.status > 0 };
     } finally { if (openingId === id) openingId = null; }
   }
 

@@ -855,6 +855,8 @@ dialog.view {
 .sample .work-title { font-size: 22px; }
 .view > #samples-label { margin-top: 44px; }
 .work-list.samples { margin-top: 12px; }
+/* 設計の見出しが出ているときだけ、見出しと一覧の間を Mesh・Samples の節（12px）に揃える（見出しが無いときの一覧の上の余白 24px は変えない） */
+#design-works-label:not([hidden]) + #work-list { margin-top: 12px; }
 /* 生成したメッシュ: 入口は作品一覧の末尾に 1 行。一覧の行は作品と同じ罫線・明朝の名前（縮小表示は付けない） */
 .assets-entry { margin-top: 28px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .assets-entry[hidden] { display: none; }
@@ -874,16 +876,17 @@ dialog.view {
 /* 作品一覧の「メッシュ」の節: 番号なし。小さな絵は描かず、中立の枠に線のアイコン（形を描いたものではない） */
 .view > #mesh-works-label { margin-top: 44px; }
 .work-list.mesh-works { margin-top: 12px; }
-.mesh-works[hidden], #mesh-works-label[hidden] { display: none; }
+.mesh-works[hidden], #mesh-works-label[hidden], #design-works-label[hidden] { display: none; }
 .mesh-row .open { grid-template-columns: 64px minmax(0, 1fr) 24px; column-gap: 14px; min-height: 44px; }
 .mesh-row .mesh-body { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 14px; align-items: center; padding: 12px 0; }
 .mesh-row .label { display: block; }
 .mesh-row small .seg { white-space: nowrap; }
 .work-list > .asset-note { margin-bottom: 14px; }
-/* 見出し・作品の行・本文の 3 段（作品の行が隠れているときは高さ 0）。.details の 2 段のままだと、本文が作品の行に重なる */
+/* .details の 2 段（見出し・本文）に、作品の行が加わる。隠れているときも、本文は 3 段目（残りの高さ）に置く */
 .mesh-ops { grid-template-rows: auto auto minmax(0, 1fr); }
-.mesh-ops .ops-work { grid-row: 2; }
-.mesh-ops .ops-body { grid-row: 3; }
+.mesh-ops > .ops-head { grid-row: 1; }
+.mesh-ops > .ops-work { grid-row: 2; }
+.mesh-ops > .ops-body { grid-row: 3; }
 .ops-work { margin: 0; padding: 8px var(--pad-r) 8px var(--pad-l); border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .ops-work[hidden] { display: none; }
 .ops-work b { font-weight: 600; }

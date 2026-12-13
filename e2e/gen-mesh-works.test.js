@@ -855,3 +855,34 @@ for (const [width, height] of [[390, 844], [320, 568]]) {
     } finally { await context.close(); }
   });
 }
+
+test('26. 「この版に戻す」の読み直し（GET）の待ち中に、別の作品を開く。あとから届いた応答で、別の作品に PUT しない・表示を入れ替えない', async () => {
+  const a = await prepareHistory();
+  const b = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const log = recordWrites(page);
+    await openWork(page, a.workId);
+    await expandHistory(page);
+    // 作品を開いたあとの、戻すための読み直し（GET）だけを待たせる
+    const gate = await hold(page, new RegExp(`/api/gen/assets/${a.assetId}(\\?.*)?$`));
+    await rowOf(page, 1).locator('button').tap();
+    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    assert.equal(gate.arrived(), true, '読み直しの GET が待たされている');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await openCollection(page);
+    await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${b.workId}"] button.open:not([disabled])`);
+    await rowButton(page, b.workId).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    const before = await page.locator('#ops-work').innerText();
+    const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
+    gate.release();
+    await settle(page);
+    assert.deepEqual(log.puts, [], '遅れて届いた応答のあとに、戻す PUT を送らない');
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false);
+    assert.equal(await page.locator('#ops-work').innerText(), before, 'B のまま');
+    assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

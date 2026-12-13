@@ -627,6 +627,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
   let unsureShown = null; // 保存の途中で閉じた結果（保存できたか分からない。開き直すとき保存先を必ず読み直す）
   let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
+  let restate = null; // 明示の再保存の案内: { offer, captured, assetId, verified, sending }。409 のあと、照合が通ったときだけ置く。パネルを閉じる・資産・作品・版・token が変わったら捨てる
   const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
   let workAbort = null;
   let delivering = false; // ファイルを渡している最中（共有シートなど）。このあとで閉じても「渡していません」とは言えない
@@ -739,6 +740,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     return works.standing({ sizing: sizingOf(view), stale: shown?.previewStale === true, work: shown?.work, resolve, token: view.version.token });
   }
 
+  /** 再保存の案内の見え方（restateView）。照合は純粋関数に任せる（作品・版の番号と id・token・確定・表示が古くないか）。この画面の資産・表示とも合わなければ出さない */
+  function restateComputed() {
+    const r = restate;
+    const shown = shownOf();
+    if (r === null || !open || !confirmed || shown !== r.captured || assetIdOf(shown) !== r.assetId) return { show: false };
+    return works.restateView({ offer: r.offer, work: shown.work, token: confirmed.version.token, confirmed: confirmed.version.state === 'confirmed', stale: shown.previewStale === true, exportable: sizingOf(confirmed).exportable === true, verified: r.verified, sending: r.sending });
+  }
+  /** 描くときの見え方。読み込み中などで見えない間は残し、見える状態で照合が外れていたら捨てる（次の 409 で取り直す） */
+  function restateNow() {
+    if (restate === null) return { show: false };
+    if (state !== 'ready') return { show: false };
+    const view = restateComputed();
+    if (!view.show) restate = null;
+    return view;
+  }
+
   const saveOffered = () => Boolean(works) && ['genSave', 'genMeshWorks', 'genMeshWork'].every((name) => typeof api[name] === 'function');
   /** 「作品に保存」の欄の見え方（純粋関数 saveView の結果）。大きさが決まり、サーバーの版が分かっているときだけ。 */
   function saveNow(view = confirmed) {
@@ -757,7 +774,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const mine = note?.scope === 'save' && state === 'ready' ? note : null;
     $('ops-work-text').textContent = sv.text;
     const save = sv.button?.action === 'save' ? sv.button : null;
-    const recheck = sv.button?.action === 'recheck' || mine?.recheck === true;
+    const rv = restateNow();
+    $('ops-restate').hidden = !rv.show;
+    if (rv.show) {
+      const column = (side) => el('div', {}, el('b', {}, side.title), el('ul', {}, ...side.lines.map((line) => el('li', {}, line))));
+      $('ops-restate-text').textContent = rv.text;
+      $('ops-restate-cols').replaceChildren(column(rv.saved), column(rv.current));
+      $('ops-restate-more').textContent = rv.others ?? '';
+      $('ops-restate-more').hidden = rv.others === null;
+      $('ops-restate-hint').textContent = rv.hint ?? '';
+      $('ops-restate-hint').hidden = rv.hint === null;
+      $('ops-restate-go').textContent = rv.button.label;
+      setBusy($('ops-restate-go'), rv.button.disabled || busy());
+      $('ops-restate-cancel').textContent = rv.cancel.label;
+      setBusy($('ops-restate-cancel'), rv.cancel.disabled || busy());
+    }
+    const recheck = sv.button?.action === 'recheck' || mine?.recheck === true || rv.needsRecheck === true;
     $('ops-work-save').hidden = save === null;
     if (save) { $('ops-work-save').textContent = save.label; setBusy($('ops-work-save'), save.disabled || busy()); }
     $('ops-work-recheck').hidden = !recheck;
@@ -918,6 +950,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (!assetId) return;
+    // 再保存の案内は、形の違いを含むときの「もう一度確かめる」だけ残す（今の形を表示し直したら有効にする）。ほかの読み直しでは捨てる
+    const keepRestate = recheck && !expectedAfter && restate !== null && restate.captured === captured && !restate.sending && restate.offer.differs.includes('shape');
+    if (!keepRestate) restate = null;
     const id = begin();
     const signal = abort.signal;
     const expected = expectedAfter;
@@ -949,6 +984,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);
       const result = await adopt(view, { captured, force: applied, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return;
+      if (keepRestate && restate !== null) {
+        // 今の形を表示し直す: 形・作品・版・token が変わっていないときだけ、メッシュを取り直して「確かめた」とする。変わっていれば案内は捨てる（次の 409 で取り直す）
+        const before = restateComputed();
+        if (result.conflict || !before.show) restate = null;
+        else {
+          const preview = await fetchPreview(view.id, signal, view.version.token);
+          if (!requests.isLatest(id)) return;
+          captured.preview = preview;
+          captured.previewStale = false;
+          onShown(captured);
+          if (restateComputed().show) restate.verified = true; else restate = null;
+        }
+      }
       state = 'ready';
       pending = false;
       failure = null;
@@ -973,6 +1021,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
+      restate = null;
       pending = false;
       const next = failureState(error);
       if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' }; render(); return; }
@@ -1098,17 +1147,29 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
    * 応答の版の token・資産・作品が送った内容と一致したときだけ「保存しました」と言う。失敗・通信断では成功と言わない。
    * 通信断・時間切れ・応答の形の違いは、保存先の作品を読み直して、保存されていたかを事実で確かめる。
    */
-  async function saveToWork() {
+  async function saveToWork({ again = false } = {}) {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (!saveOffered() || busy() || !open || !assetId || !confirmed || captured.previewStale || !['ready', 'rejected'].includes(state)) return;
-    const sv = saveNow();
-    if (sv.hidden || sv.button?.action !== 'save' || sv.button.disabled || !sv.send) return;
-    const { send } = sv;
+    // again: 利用者が再保存の案内のボタンを押した。案内の照合（作品・版・token・確定・表示）が通り、ボタンが有効なときだけ、案内のキーで 1 回送る
+    let offer = null;
+    let send;
+    if (again) {
+      if (state !== 'ready' || restate === null || restate.sending) return;
+      const rv = restateComputed();
+      if (!rv.show || rv.button.disabled) return;
+      offer = restate.offer;
+      send = { token: confirmed.version.token, workId: offer.workId, baseSeq: offer.seq, restate: offer.key };
+    } else {
+      const sv = saveNow();
+      if (sv.hidden || sv.button?.action !== 'save' || sv.button.disabled || !sv.send) return;
+      send = sv.send;
+    }
     if (captured.preview?.token !== send.token) return; // 表示中の形の版と、保存する版が同じときだけ送る（書き出しと同じ照合。食い違いは adopt が取り直すか previewStale を立てるので、ここは二重の守り）
     const id = begin();
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
+    if (offer) restate.sending = true;
     if (state === 'rejected') state = 'ready';
     note = null;
     render();
@@ -1150,6 +1211,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const saved = works.readSaved(raw);
       // 応答の版が、送ったものと同じ（token・資産・作品）でなければ、保存したとは言わない（保存できたか分からない扱い）
       if (!saved || saved.token !== send.token || saved.assetId !== assetId || (send.workId !== null && saved.workId !== send.workId)) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      // 再保存: 応答の版が案内の版の次（offer.seq + 1）でなければ、「保存した」とは言わない（読み直して事実を言う）
+      const restated = offer ? works.restateSavedText(offer, saved) : null;
+      if (offer && restated === null) throw new ApiError('invalid_response', '応答の形が想定と違います。');
       let fresh = null;
       try { fresh = await works.loadById(api, saved.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
       if (!live()) return;
@@ -1157,12 +1221,31 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       captured.work = fresh ?? { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
       resolve = null;
       onShown(captured);
-      say(`${works.savedText(saved)}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
+      restate = null;
+      say(`${restated ?? works.savedText(saved)}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
     } catch (error) {
       if (aborted(error)) return;
       if (!(error instanceof ApiError)) console.error(error);
       const failed = works.failure(error);
-      if (failed.kind === 'unknown' || failed.kind === 'server') {
+      if (offer && !['unknown', 'server', 'version_mismatch', 'restate_stale'].includes(failed.kind)) restate = null; // 案内は捨てる（既存の失敗の経路へ）
+      if (offer && (failed.kind === 'unknown' || failed.kind === 'server')) {
+        // 再保存では版 N と N+1 が同じ token を持つので、token の一致では「保存されていました」と言わない。最新の版の seq と id だけで事実を言う
+        const T = works.SAVE_TEXT_SET;
+        const reread = await rereadWork(offer.workId);
+        if (reread.gone || !live()) return;
+        if (reread.broken) { restate = null; closeBroken(); } else if (!reread.work) {
+          restate = null;
+          captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
+          resolve = 'failed';
+          say(`${failed.text}${T.verifyFailed}`, 'warn');
+        } else {
+          captured.work = reread.work;
+          resolve = null;
+          onShown(captured);
+          const fact = works.restateReread({ offer, work: reread.work, cut: failed.cut === true });
+          say(`${failed.text}読み直したところ、${fact.text}`, fact.kind === 'added' ? 'info' : 'warn');
+        }
+      } else if (failed.kind === 'unknown' || failed.kind === 'server') {
         // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
         const T = works.SAVE_TEXT_SET;
         let after = null;
@@ -1195,8 +1278,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             say(`${failed.text}読み直したところ、${failed.cut ? T.notYet : T.notThere}`, 'warn');
           }
         }
-      } else if (failed.kind === 'version_mismatch') {
-        // 保存済みの版（同じ形）と、いまの確認結果が違う。資産（recheck なし）と保存先の作品を読み直して事実を言う。自動では送らない
+      } else if (failed.kind === 'version_mismatch' || failed.kind === 'restate_stale') {
+        // 保存済みの版（同じ形）と、いまの確認結果が違う（restate_stale: 案内のあとに状態が変わった）。資産（recheck なし）と保存先の作品を読み直して事実を言う。自動では送らない
+        restate = null; // 古い案内は捨てる。新しい案内は、読み直した結果が照合を通ったときだけ置く
+        const stalled = failed.kind === 'restate_stale';
         const seen = await refreshAsset();
         if (seen.gone) return;
         if (send.workId === null) {
@@ -1204,15 +1289,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           if (!live()) return;
           say(failed.text, 'error');
         } else {
-          const again = await rereadWork(send.workId);
-          if (again.gone || !live()) return;
-          if (again.broken) closeBroken();
-          else if (again.work) {
-            captured.work = again.work;
+          const reread = await rereadWork(send.workId);
+          if (reread.gone || !live()) return;
+          if (reread.broken) closeBroken();
+          else if (reread.work) {
+            captured.work = reread.work;
             resolve = null;
             onShown(captured);
-            const noted = works.mismatchNote({ work: again.work, token: seen.latest?.version.token ?? null });
-            say(noted.kind === 'same' ? noted.text : failed.text, noted.kind === 'same' ? 'warn' : 'error');
+            const noted = works.mismatchNote({ work: reread.work, token: seen.latest?.version.token ?? null });
+            // 案内: 409 の error.details を厳格に読み、読み直した作品・資産と照合が通ったときだけ（通らなければ出さない）
+            const next = noted.kind === 'same' ? works.readRestateOffer(error.details) : null;
+            if (next) {
+              restate = { offer: next, captured, assetId, verified: false, sending: false };
+              if (!restateComputed().show) restate = null;
+            }
+            if (stalled) say(restate !== null ? works.RESTATE_TEXT.stale : failed.text, 'warn');
+            else say(noted.kind === 'same' ? noted.text : failed.text, noted.kind === 'same' ? 'warn' : 'error');
           } else {
             captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
             resolve = 'failed';
@@ -1250,6 +1342,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     } finally {
       if (saving === id) {
         saving = null;
+        if (restate !== null) restate.sending = false;
         if (open) render();
       }
     }
@@ -1553,6 +1646,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     expectedAfter = null;
     exporting = null;
     saving = null;
+    restate = null;
     resolve = null;
     // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
     if ((shown.work && shown.work.id === null) || unsureShown === shown) shown.work = undefined;
@@ -1569,9 +1663,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
     if (open && saving !== null) { unsureShown = shownOf(); notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
-    if (force) { exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
+    if (force) { exporting = null; saving = null; restate = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
+    restate = null; // 案内は、パネルを閉じたら捨てる
     exporting = null; // 書き出し中なら、あとから届く応答では渡さない（live が open を見る）
     saving = null;
     requests.invalidate();
@@ -1626,6 +1721,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   $('ops-export-stl').addEventListener('click', () => { if ($('ops-export-stl').getAttribute('aria-disabled') !== 'true') exportModel('stl'); });
   $('ops-export-glb').addEventListener('click', () => { if ($('ops-export-glb').getAttribute('aria-disabled') !== 'true') exportModel('glb'); });
   $('ops-work-save').addEventListener('click', () => { if ($('ops-work-save').getAttribute('aria-disabled') !== 'true') saveToWork(); });
+  $('ops-restate-go').addEventListener('click', () => { if ($('ops-restate-go').getAttribute('aria-disabled') !== 'true') saveToWork({ again: true }); });
+  $('ops-restate-cancel').addEventListener('click', () => { if ($('ops-restate-cancel').getAttribute('aria-disabled') !== 'true') { restate = null; render(); } });
   $('ops-work-recheck').addEventListener('click', () => {
     if ($('ops-work-recheck').getAttribute('aria-disabled') === 'true') return;
     if (resolve === 'failed' && !shownOf()?.previewStale && confirmed?.version.state === 'confirmed') resolveWork({ force: true }); // 保存先だけ読み直す

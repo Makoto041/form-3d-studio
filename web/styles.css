@@ -774,6 +774,16 @@ dialog.sheet {
 .ops-export-result[hidden] { display: none; }
 #ops-export-box .ops-actions .link, #ops-work-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-work-text { margin: 0 0 4px; overflow-wrap: anywhere; }
+/* 明示の再保存の案内: 既存の保存の欄の中に、細い線で区切って出す。保存時といまの要約は並べ、狭い幅では縦に積む */
+.ops-restate { margin: 8px 0 4px; padding: 8px 0 0; border-top: 1px solid var(--line); }
+.ops-restate[hidden] { display: none; }
+.ops-restate p { margin: 0 0 6px; line-height: 1.6; overflow-wrap: anywhere; }
+.ops-restate-cols { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 4px 0 6px; font-size: 13px; line-height: 1.6; }
+.ops-restate-cols > div { flex: 1 1 140px; min-width: 0; }
+.ops-restate-cols b { display: block; font-size: 12px; font-weight: 600; color: var(--muted); }
+.ops-restate-cols ul { margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+.ops-restate-cols li { overflow-wrap: anywhere; }
+#ops-restate-hint { color: var(--ink); }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
 /* 版の履歴（既定は畳む）。行は縦に積み、長い名前・要約は折り返す */

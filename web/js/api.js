@@ -44,7 +44,7 @@ async function request(method, path, body, timeoutMs = 20000, cancel = null, bin
     throw new ApiError('offline', 'サーバーに接続できません。', response.status);
   }
   if (!response.ok) {
-    throw new ApiError(data?.error?.code || 'http_error', data?.error?.message || `サーバーエラー (${response.status})`, response.status);
+    throw new ApiError(data?.error?.code || 'http_error', data?.error?.message || `サーバーエラー (${response.status})`, response.status, data?.error?.details ?? null);
   }
   if (data === null) throw new ApiError('offline', 'サーバーから想定外の応答がありました。');
   return data;
@@ -89,10 +89,14 @@ const server = {
   genMeshWork: (id, cancel) => (isUuid(id) ? request('GET', `/api/gen/mesh-works/${id}`, undefined, 15000, cancel) : Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'))),
   // 確定版を作品の版として保存する（POST。同一オリジンの確認を受ける）。利用者が「作品に保存」を押したときだけ呼ぶ（自動の同期・再表示・再送からは呼ばない）。
   // 本文は { token, workId: null } か { token, workId, baseSeq }（token: 画面が確かめた版の version.token）。60 秒で時間切れ（再送しても版は増えない）。
-  genSave: (assetId, { token, workId, baseSeq }, cancel) => {
+  // restate（64 桁の 16 進。409 version_mismatch の error.details.restate.key をそのまま）は、利用者が案内を読んで明示の操作をしたときだけ。workId と baseSeq が必須。
+  genSave: (assetId, { token, workId, baseSeq, restate }, cancel) => {
     if (!isUuid(assetId)) return Promise.reject(new ApiError('invalid_request', '資産の指定が正しくありません。'));
     if (workId !== null && !isUuid(workId)) return Promise.reject(new ApiError('invalid_request', '作品の指定が正しくありません。'));
-    return request('POST', `/api/gen/assets/${assetId}/save`, workId === null ? { token, workId: null } : { token, workId, baseSeq }, 60000, cancel);
+    if (restate !== undefined && (workId === null || typeof restate !== 'string' || !/^[0-9a-f]{64}$/.test(restate))) return Promise.reject(new ApiError('invalid_request', '再保存の指定が正しくありません。'));
+    const body = workId === null ? { token, workId: null } : { token, workId, baseSeq };
+    if (restate !== undefined) body.restate = restate;
+    return request('POST', `/api/gen/assets/${assetId}/save`, body, 60000, cancel);
   },
   listWorks: () => request('GET', '/api/works'),
   getWork: (id) => request('GET', `/api/works/${id}`),

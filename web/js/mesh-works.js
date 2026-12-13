@@ -346,6 +346,7 @@ export function saveFailure(error) {
   if (code === 'not_exportable' && status === 422) return { kind: 'not_exportable', text: T.notSaved };
   if (code === 'not_found' && status === 404) return { kind: 'not_found', text: `保存先の作品か形が見つかりません。${T.notSaved}` };
   if (code === 'version_mismatch' && status === 409) return { kind: 'version_mismatch', text: `保存済みの版と、いまの形の確認結果が一致しません。${T.notSaved}作品を開き直して確かめてください。` };
+  if (code === 'restate_stale' && status === 409) return { kind: 'restate_stale', text: `確かめたあとに状態が変わりました。${T.notSaved}` };
   if (code === 'asset_broken' && status === 500) return { kind: 'asset_broken', text: `この形の元のデータが不正なため、保存できません。${T.notSaved}設計に戻って作り直してください。` };
   if (code === 'version_broken' && status === 500) return { kind: 'server', text: '作品の保存済みの版を読めませんでした。' }; // 書いた後に読み直して失敗し得る: 作品を読み直して事実を言う
   if (Object.hasOwn(TASK_TEXT, code)) return { kind: 'task', text: `${TASK_TEXT[code]}${T.notSaved}` };
@@ -382,6 +383,115 @@ export const badDataText = (name) => `「${short(name)}」を開けませんで�
 export function assetFailureText(result, name) {
   if (!result || typeof result.message !== 'string' || result.message === '') return null;
   return `「${short(name)}」を開けませんでした。${result.fromServer === true ? TEXT.notLoaded : result.message}`;
+}
+
+// ---------------------------------------------------------------- 明示の再保存（restate）。純粋な関数だけ（通信・描画は mesh-ops.js）
+// 409 version_mismatch の error.details.restate を、項目と型が完全に一致するときだけ読む。未知の値・余分な項目は画面に出さない（null）。
+
+const DIFF_ORDER = ['check', 'printer', 'shape'];
+const CHECK_FIELDS = ['level', 'warnings', 'unverified', 'dimensions', 'triangles', 'vertices', 'volumeMm3', 'meanThicknessMm', 'selfIntersection'];
+const SHOWN_FIELDS = ['level', 'dimensions', 'unverified']; // 要約の行に出す項目。それ以外の違いは項目名で示す
+const KIND_LABEL = { check: '検査の結果', printer: 'プリンターの設定', shape: '形の計算結果' };
+const FIELD_LABEL = { level: '判定', warnings: '注意の項目', unverified: '未検証の事項', dimensions: '寸法', triangles: '面の数', vertices: '頂点の数', volumeMm3: '体積', meanThicknessMm: '平均の肉厚', selfIntersection: '自己交差の検査' };
+const exactKeys = (v, keys) => isObject(v) && Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
+const triple = (v) => Array.isArray(v) && v.length === 3 && v.every(isDim);
+const textList = (v) => Array.isArray(v) && v.length <= 16 && v.every((t) => isText(t, 200));
+const subsetOf = (v, allowed) => Array.isArray(v) && new Set(v).size === v.length && v.every((x) => allowed.includes(x));
+
+/** 要約（保存したとき・いま）を読む。形が違えば null。 */
+function readRestateSummary(v) {
+  if (!exactKeys(v, ['level', 'dimensions', 'warnings', 'unverified', 'selfIntersection', 'printer'])) return null;
+  if (!['ok', 'warn'].includes(v.level) || !triple(v.dimensions) || !textList(v.warnings) || !textList(v.unverified)) return null;
+  if (!(v.selfIntersection === null || isText(v.selfIntersection, 40))) return null;
+  const p = v.printer;
+  if (!exactKeys(p, ['name', 'build']) || !isText(p.name, 80) || !triple(p.build)) return null;
+  return { level: v.level, dimensions: [...v.dimensions], warnings: [...v.warnings], unverified: [...v.unverified], selfIntersection: v.selfIntersection, printer: { name: p.name, build: [...p.build] } };
+}
+
+/**
+ * 409 の error.details を、再保存の案内の元（offer）として読む。形が一つでも違えば null（案内を出さない）。
+ * 受けるのは { restate: { workId, versionId, seq, savedAt, differs, checkFields, saved, current, key } } だけ。
+ * differs は shape / check / printer の重複のない部分集合（1 個以上）、checkFields は既知の項目名（check を含むときだけ 1 個以上）、key は 64 桁の 16 進。
+ */
+export function readRestateOffer(details) {
+  if (!exactKeys(details, ['restate'])) return null;
+  const r = details.restate;
+  if (!exactKeys(r, ['workId', 'versionId', 'seq', 'savedAt', 'differs', 'checkFields', 'saved', 'current', 'key'])) return null;
+  if (!isUuid(r.workId) || !isUuid(r.versionId) || !isSeq(r.seq) || !isDate(r.savedAt) || typeof r.key !== 'string' || !HEX64.test(r.key)) return null;
+  if (!subsetOf(r.differs, DIFF_ORDER) || r.differs.length < 1 || !subsetOf(r.checkFields, CHECK_FIELDS)) return null;
+  if (r.differs.includes('check') !== (r.checkFields.length > 0)) return null;
+  const saved = readRestateSummary(r.saved);
+  const current = readRestateSummary(r.current);
+  if (!saved || !current) return null;
+  return { workId: r.workId, versionId: r.versionId, seq: r.seq, savedAt: r.savedAt, differs: DIFF_ORDER.filter((k) => r.differs.includes(k)), checkFields: CHECK_FIELDS.filter((k) => r.checkFields.includes(k)), saved, current, key: r.key };
+}
+
+const summaryLines = (s) => [
+  `判定: ${s.level === 'ok' ? '問題なし' : '注意あり'}`,
+  `寸法: ${sizedDimensions(s.dimensions)}`,
+  `プリンター: ${s.printer.name}（${sizedDimensions(s.printer.build)}）`,
+  `未検証: ${s.unverified.length ? s.unverified.join('・') : 'なし'}`,
+];
+
+export const RESTATE_TEXT = Object.freeze({
+  go: (seq) => `いまの確認結果で v${seq} として保存`,
+  cancel: 'やめる',
+  savedTitle: '保存したとき',
+  nowTitle: 'いま',
+  shapeFirst: '先に「もう一度確かめる」で、いまの形を表示し直してください。',
+  stale: '確認結果が変わりました。内容を確かめてからもう一度押してください。',
+  sending: '保存しています…',
+});
+
+/**
+ * 再保存の案内の見え方。出さない条件が 1 つでもあれば { show: false }（案内を出さない）:
+ *  - offer が読めていない / 表示中の作品（work: shown.work）が offer の作品・最新の版（seq・id）と違う / いまの形（token）が最新の版の形と違う
+ *  - 確定版でない / 表示が古い / 書き出せない
+ * 出すとき: 文（相違の種類・版の番号・「残ります」）、保存時といまの要約、要約に出さない違いの項目名、ボタン（有効／無効と理由）、やめる。
+ * 形の指紋の違い（shape）を含むときは、利用者が「もう一度確かめる」で今の形を表示し直す（verified）までボタンを無効にする。
+ */
+export function restateView({ offer, work, token, confirmed = false, stale = false, exportable = true, verified = false, sending = false }) {
+  const hide = { show: false };
+  if (!isObject(offer) || !isObject(work) || confirmed !== true || stale !== false || exportable !== true) return hide;
+  if (!isSeq(offer.seq) || !isUuid(offer.workId) || !isUuid(offer.versionId) || !Array.isArray(offer.differs) || offer.differs.length === 0) return hide;
+  if (work.id !== offer.workId || work.seq !== offer.seq || work.headId !== offer.versionId) return hide;
+  if (typeof token !== 'string' || !HEX64.test(token) || work.token !== token) return hide;
+  const shape = offer.differs.includes('shape');
+  const kinds = DIFF_ORDER.filter((k) => offer.differs.includes(k)).map((k) => KIND_LABEL[k]).join('・');
+  const others = (Array.isArray(offer.checkFields) ? offer.checkFields : []).filter((f) => !SHOWN_FIELDS.includes(f) && Object.hasOwn(FIELD_LABEL, f)).map((f) => FIELD_LABEL[f]);
+  const locked = shape && !verified;
+  return {
+    show: true,
+    shape,
+    text: `v${offer.seq} と同じ形ですが、保存したときの${kinds}がいまと違います。v${offer.seq} は残ります。`,
+    saved: { title: RESTATE_TEXT.savedTitle, lines: summaryLines(offer.saved) },
+    current: { title: RESTATE_TEXT.nowTitle, lines: summaryLines(offer.current) },
+    others: others.length ? `ほかにも違う項目: ${others.join('・')}` : null,
+    needsRecheck: locked && !sending,
+    hint: locked && !sending ? RESTATE_TEXT.shapeFirst : null,
+    button: { label: RESTATE_TEXT.go(offer.seq + 1), disabled: sending || locked },
+    cancel: { label: RESTATE_TEXT.cancel, disabled: sending },
+  };
+}
+
+/** 再保存の応答（201 / 200）の文。応答の作品と版の番号が、案内の作品と offer.seq + 1 でなければ null（「保存した」と言わない）。 */
+export function restateSavedText(offer, saved) {
+  if (!offer || !saved || saved.workId !== offer.workId || saved.seq !== offer.seq + 1) return null;
+  return saved.created ? `v${saved.seq} として保存しました（v${offer.seq} は残っています）。` : alreadyAs(saved.seq);
+}
+
+/**
+ * 再保存の通信断・時間切れ・5xx のあと、作品を読み直した結果の事実の文。再保存では版 N と N+1 が同じ token を持つので、token の一致では言わない。
+ * 最新の版の seq と id（案内の版の id と同じか）だけで言う。
+ *  - work: 読み直した作品（workFromRaw の形）/ broken: 最新の版を読めない / cut: 要求がサーバーに届いて処理が続いている場合がある
+ */
+export function restateReread({ offer, work, broken = false, cut = false }) {
+  if (broken) return { kind: 'broken', text: BROKEN_HEAD_TEXT };
+  if (!offer || !isObject(work) || work.id !== offer.workId || !isSeq(work.seq)) return { kind: 'unknown', text: '作品の状態を確かめられませんでした。' };
+  const n = offer.seq;
+  if (work.seq === n && work.headId === offer.versionId) return { kind: 'unchanged', text: cut ? `いまのところ v${n} のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。` : `v${n} のままです。もう一度押せます。` };
+  if (work.seq === n + 1 && work.headId !== offer.versionId) return { kind: 'added', text: `作品には v${n + 1} があります。` };
+  return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
 }
 
 function el(tag, props = {}, ...children) {

@@ -335,7 +335,7 @@ export function unreceivedView() {
 export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job' } = {}) {
   const kind = retryKind(code, { fromJob, paid: true });
   // サーバーの文は 1 行にして（改行・制御文字は空白）200 字で切る（切ったら「…」）。
-  const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/ {2,}/g, ' ').trim();
   const detail = [...oneLine].length > 200 ? `${[...oneLine].slice(0, 200).join('')}…` : oneLine;
   const recorded = cost ? `記録された費用（模擬）: ${usdUp(cost.usd)}。` : '';
   const quoting = step === 'quote';
@@ -346,7 +346,7 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
       return { ...failed(text, { kind: 'quote', label: REQUOTE_LABEL }), state: 'failed-retry' };
     }
     const text = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : code === 'busy_db' ? 'サーバーが混み合っています。' : 'まだ処理中です。';
-    return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry' };
+    return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry', badge: '未受信', solid: false }; // 結果が分からないだけ（開き直したときと同じ札）。サーバーが失敗と答えたときだけ「失敗」
   }
   if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
   if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || STOP_TEXT}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${STOP_TEXT}${detail}` };
@@ -552,6 +552,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   let timer = 0;
   // 費用の承認の流れ（模擬の有料方式だけ。保存しない）。phase: 'quoting'（見積もりを取っている）| 'card'（承認の待ち。既定は未承認）| 'running'（承認して実行中）| 'failed'（失敗。failure.run があればその操作だけ出す）
   // key: 承認のボタンを押した時点で作る冪等キー。同じ承認の再送（通信断など）の間だけ引き継ぎ、新しい見積もりを取るときは捨てる。
+  let held = null; // 「提案に戻る」で画面から外した、受け取り直せる承認済みの実行（flow と同じ形）。同じ指示で開き直したときだけ flow に戻す。別の見積もり・指示では捨てる
   let flow = null; // { prompt, providerId, label, quote, key, phase, failure, source, approved }（approved: 承認のボタンを押した。以後は承認時の残額・期限を見せない）
   let stopped = null; // { plan, line }: 上限・回数で停止した。同じ plan のあいだは入口を出さない（plan を取り直せばサーバーの判定に従う）
   let cardTimer = 0; // 承認のカードの期限の表示を描き直すタイマー（表示だけ。通信はしない）
@@ -719,6 +720,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     abort?.abort();
     stopTimer();
     stopCardTimer();
+    // 結果を受け取れていない承認済みの実行は、閉じたときと同じ扱いで残す（同じ指示で開き直すと「結果を受け取り直す」が出る）。自動では何も送らない。
+    held = flow?.phase === 'failed' && flow.failure?.run?.kind === 'approve' && flow.quote && flow.key ? flow : null;
     flow = null;
     show();
   }
@@ -733,6 +736,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (flow?.phase === 'quoting' || flow?.phase === 'running' || phase === 'running' || !plan || !view || !target || typeof api.genQuote !== 'function' || isBusy()) return;
     if (!view.asks.some((a) => a.providerId === providerId) || (stopped !== null && stopped.plan === plan)) return;
     const { prompt, source } = target;
+    held = null; // 新しい見積もりを取るなら、前の承認は手放す
     flow = { prompt, providerId, label: label ?? providerId, quote: null, key: null, phase: 'quoting', failure: null, source, approved: false };
     const id = requests.begin();
     abort?.abort();
@@ -973,6 +977,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     openedBy = source?.from === 'note' ? 'note' : 'menu';
     target = pickTarget(source);
     // 承認済みで結果を受け取れていない実行（同じ承認・同じ冪等キーで受け取り直せる）だけ、同じ指示で開き直したときに残す。それ以外は捨てる。
+    if (!flow) flow = held;
+    held = null;
     if (flow && !(flow.phase === 'failed' && flow.failure?.run?.kind === 'approve' && flow.quote && target?.prompt === flow.prompt)) flow = null;
     plan = null;
     view = null;

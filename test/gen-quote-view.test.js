@@ -143,6 +143,11 @@ test('サーバーの文は 1 行にして 200 字で切る（改行・制御文
   assert.equal(paidFailureView('quote_invalid', 'あ'.repeat(200)).text, `承認が使えなくなりました。${'あ'.repeat(200)}`, '200 字ちょうどは切らない');
 });
 
+test('サーバーの文: 双方向の制御文字・ゼロ幅の文字も空白にして 1 行にする', () => {
+  const view = paidFailureView('quote_invalid', 'a\u200bb\u200Fc\u202Ad\u202Ee\u2066f\u2069g\u2028h');
+  assert.equal(view.text, '承認が使えなくなりました。a b c d e f g h');
+});
+
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
   for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
     assert.equal(retryKind(code), 'requote', code);
@@ -175,6 +180,9 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
     assert.equal(retryKind(code), 'same', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), 'g-key12345', `${code}: 同じキー`);
     assert.deepEqual(paidFailureView(code).run, { kind: 'approve', label: '結果を受け取り直す' }, code);
+    const job = paidFailureView(code);
+    assert.deepEqual([job.badge, job.solid], ['未受信', false], `${code}: 結果が分からないだけ。開き直したときと同じ札（失敗とは言わない）`);
+    assert.deepEqual([paidFailureView(code, '', { step: 'quote' }).badge, paidFailureView(code, '', { step: 'quote' }).solid], ['失敗', true], `${code}: 見積もりの取得の段は今のまま`);
     assert.deepEqual(paidFailureView(code, '', { step: 'quote' }).run, { kind: 'quote', label: '見積もり直す' }, `${code}: 見積もりの取得は、取り直すだけ`);
     assert.doesNotMatch(paidFailureView(code, '', { step: 'quote' }).text, /費用を確かめられませんでした。.*確かめられませんでした。/s, `${code}: 同じ意味を二重に言わない`);
   }
@@ -214,6 +222,7 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
   assert.equal(retryKind('なにか'), 'same', '無料の既存の経路は変えない');
   assert.equal(retryKind('invalid_response', { paid: true }), 'none');
   assert.equal(retryKind('busy_db', { paid: true }), 'same');
+  assert.deepEqual([paidFailureView('gen_failed', 'x', { fromJob: true }).badge, paidFailureView('gen_failed', 'x', { fromJob: true }).solid], ['失敗', true], 'サーバーが失敗と答えたときは「失敗」のまま');
   assert.deepEqual([paidFailureView('provider_unavailable', 'x').state, paidFailureView('provider_unavailable', 'x').run], ['unavailable', null]);
   assert.equal(paidFailureView('not_paid', 'x').run, null);
 });

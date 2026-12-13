@@ -140,7 +140,8 @@ export function pmPairing(comments) {
     if (d) {
       const { format, o: j } = jsonBlock(c.body, 'pm_decision', d[1]);
       const head = SHA.test(j?.head) ? j.head : null;
-      const requestComment = validId(j?.request_comment) ? j.request_comment : null;
+      // absent → null (matched by order); present but not a valid id → 'INVALID' (matches no request; never loosened to "absent")
+      const requestComment = j?.request_comment === undefined ? null : validId(j.request_comment) ? j.request_comment : 'INVALID';
       const list = decs.get(d[1]) ?? []; list.push({ commentId: c.id, at, format, decision: DECISIONS.includes(d[2]) && (j?.decision === undefined || j.decision === d[2]) ? d[2] : 'UNKNOWN', head, requestComment });
       decs.set(d[1], list);
     } else if (r) {
@@ -345,7 +346,8 @@ export function buildQueue(snapshot, { overlay = null, pairings = {}, bridge = n
     schema: 'form-pm-queue/1', generatedAt: snapshot?.finishedAt ?? now(), generator: 'pm-evidence.js --queue (stage 1: collectSnapshot + overlay)', authority: AUTHORITY,
     main: { sha: SHA.test(main?.sha) ? main.sha : null, ci: mainCi, ciRunId: main?.ci?.runId ?? null, changedDuringRead: typeof snapshot?.mainChangedDuringRead === 'boolean' ? snapshot.mainChangedDuringRead : null },
     bridge: bridge ?? { state: 'UNKNOWN', reason: 'not_collected' },
-    wip: { openClaudePrs: Array.isArray(prs) ? prs.filter(p => (p.branch ?? '').startsWith('claude/')).length : 'UNKNOWN', limit: 2 },
+    // a PR whose branch could not be read may be a claude/ PR: the count is unknown, not a free slot
+    wip: { openClaudePrs: Array.isArray(prs) && prs.every(p => typeof p.branch === 'string') ? prs.filter(p => p.branch.startsWith('claude/')).length : 'UNKNOWN', limit: 2 },
     ownerStop: ov.ownerStop ?? { state: 'UNKNOWN', note: null }, pullRequests: prs,
     overlay: { state: overlayState, issues: v.overlayIssues + extraOverlayIssues },
     otherRequests: ov.otherRequests ?? 'UNKNOWN', pipeline: ov.pipeline ?? 'UNKNOWN', ownerActions: ov.ownerActions ?? 'UNKNOWN',

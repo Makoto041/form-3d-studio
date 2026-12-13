@@ -405,3 +405,19 @@ test('an answer without request_comment is AMBIGUOUS when the id has several req
   assert.equal(bq([req(1,'FORM-X-1',old),req(3),dec(4,'APPROVE',sha,'FORM-X-1',{request_comment:3})]).mergeCandidate,true);
   assert.equal(bq([req(1),dec(2)]).pm.requests[0].decision.mapping,'BY_ORDER');
 });
+test('an invalid request_comment is not treated as "absent": the answer maps to no request',()=>{
+  for (const bad of ['999','1',null,1.5,-1,{}]) {
+    const r=bq([req(1),dec(2,'APPROVE',sha,'FORM-X-1',{request_comment:bad})]);
+    assert.equal(r.pm.requests[0].decision,null,JSON.stringify(bad)); assert.equal(r.pm.requests[0].misdirectedAnswer,true);
+    assert.notEqual(r.gates.decisionCurrent,'PASS'); assert.equal(r.mergeCandidate,false);
+  }
+  assert.equal(bq([req(1),dec(2,'APPROVE',sha,'FORM-X-1',{request_comment:1})]).mergeCandidate,true);
+});
+test('wip: a PR whose branch could not be read makes the open count UNKNOWN, not a free slot',()=>{
+  const two={...snap(okPr()),pullRequests:[okPr(),okPr({number:6})]};
+  const w=meta=>buildQueue(two,{overlay:ovr,pairings:{},meta}).wip.openClaudePrs;
+  assert.equal(w({5:{branch:'claude/a'},6:{branch:'feature/b'}}),1);
+  assert.equal(w({5:{branch:'claude/a'}}),'UNKNOWN');
+  assert.equal(w({}),'UNKNOWN');
+  assert.equal(buildQueue({...two,pullRequests:[]},{overlay:ovr}).wip.openClaudePrs,0);
+});

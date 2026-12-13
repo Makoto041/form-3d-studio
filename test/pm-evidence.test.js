@@ -421,3 +421,18 @@ test('wip: a PR whose branch could not be read makes the open count UNKNOWN, not
   assert.equal(w({}),'UNKNOWN');
   assert.equal(buildQueue({...two,pullRequests:[]},{overlay:ovr}).wip.openClaudePrs,0);
 });
+test('a later answer that maps to no request does not leave an earlier APPROVE standing',()=>{
+  for (const [word,rc] of [['REJECT','1'],['REJECT',99],['HOLD',null],['REVISE',1.5]]) {
+    const r=bq([req(1,'FORM-X-1',sha),dec(2,'APPROVE',sha),dec(3,word,sha,'FORM-X-1',{request_comment:rc})]); const tag=word+JSON.stringify(rc);
+    assert.equal(r.pm.requests[0].misdirectedAfter,true,tag); assert.equal(r.gates.decisionCurrent,'UNKNOWN',tag); assert.equal(r.mergeCandidate,false,tag);
+    assert.ok(r.pm.attention.some(a=>a.kind==='RECHECK'&&a.reason==='misdirected_answer_after_decision'),tag);
+  }
+  // a stray answer BEFORE the standing approval changes nothing
+  const ok=bq([req(1,'FORM-X-1',sha),dec(2,'REJECT',sha,'FORM-X-1',{request_comment:99}),dec(3,'APPROVE',sha)]);
+  assert.equal(ok.pm.requests[0].misdirectedAfter,false); assert.equal(ok.gates.decisionCurrent,'PASS');
+});
+test('the decision word must end at a delimiter',()=>{
+  const body='## PM_DECISION — FORM-X-1: APPROVEしない'+jb({pm_decision:1,id:'FORM-X-1',head:sha});
+  const r=bq([req(1,'FORM-X-1',sha),cm(2,body)]);
+  assert.notEqual(r.gates.decisionCurrent,'PASS'); assert.equal(r.mergeCandidate,false);
+});

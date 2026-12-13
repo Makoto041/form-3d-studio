@@ -97,7 +97,8 @@ const BRANCH = /^[A-Za-z0-9._/-]+$/;
 const DECISIONS = ['APPROVE', 'REVISE', 'REJECT', 'HOLD'];
 // Only the first non-empty line may mark a request/answer; the ID must end at a delimiter.
 const HEAD_RE = /^#{1,6}\s*PM_(REQUEST|DECISION)\b[^\n]*?(FORM-[A-Z0-9-]+)(?=$|[\s:：（(])/;
-const AFTER_ID_RE = /^\s*[:：]\s*([A-Z_]+)/;
+// The word must end at a delimiter too ("APPROVEしない" is not an approval).
+const AFTER_ID_RE = /^\s*[:：]\s*([A-Z_]+)(?=$|[\s（(、。:：])/;
 const PR_KEY = /^[1-9][0-9]{0,6}$/;
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function prMeta(p) {
@@ -159,7 +160,10 @@ export function pmPairing(comments) {
     const last = mine[mine.length - 1];
     // Several requests share the id and the answer names none: it cannot be tied to one of them.
     const mapping = !last ? null : last.requestComment !== null ? 'EXPLICIT' : (reqCount.get(q.id) ?? 1) > 1 ? 'AMBIGUOUS' : 'BY_ORDER';
-    return { ...q, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length };
+    // A later answer with this id that maps to no request (or to another one) may be the PM's newest word:
+    // the earlier answer must not be read as still standing.
+    const misdirectedAfter = later.some(x => !mine.includes(x) && x.commentId > (last?.commentId ?? 0));
+    return { ...q, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length, misdirectedAfter };
   });
   return { state: 'OBSERVED', requests, scope };
 }
@@ -253,6 +257,7 @@ function decisionGate(pm, number) {
   // An answer for an older head (or an unmatched request) is re-check material even when it is not an approval.
   if (q.judgement === 'STALE' || q.judgement === 'MISMATCH') return 'STALE';
   if (q.decision.decision !== 'APPROVE') return 'FAIL';
+  if (q.misdirectedAfter) return 'UNKNOWN'; // a newer answer that maps to no request may have withdrawn this approval
   return q.judgement === 'CURRENT' ? 'PASS' : 'UNKNOWN';
 }
 // Every request (latest per id) that needs something done. Older merge requests of this PR that a newer one
@@ -265,6 +270,7 @@ function pmAttention(pm, number) {
   for (const q of pm.requests) {
     if (q.type === 'merge' && q.pr === number && q !== latest) continue;
     const add = (kind, reason) => items.push({ kind, id: q.id, commentId: q.commentId, reason });
+    if (q.misdirectedAfter && q.decision?.decision === 'APPROVE') { add('RECHECK', 'misdirected_answer_after_decision'); continue; }
     if (!q.decision) { if (q.requestValidity === 'STALE') add('RE_REQUEST', 'request_head_not_current'); else add('ANSWER', q.requestValidity === 'UNKNOWN' ? 'request_head_unknown' : 'unanswered'); continue; }
     if (q.judgement === 'STALE' || q.judgement === 'MISMATCH') { add('RE_REQUEST', q.judgement === 'STALE' ? 'decision_head_not_current' : 'request_decision_head_mismatch'); continue; }
     if (q.decision.decision === 'UNKNOWN' || q.judgement === 'UNKNOWN') { add('RECHECK', q.decision.decision === 'UNKNOWN' ? 'decision_word_unknown' : q.decision.mapping === 'AMBIGUOUS' ? 'mapping_ambiguous' : 'validity_unknown'); continue; }

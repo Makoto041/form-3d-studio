@@ -435,21 +435,32 @@ test('12. 作品の GET の待ち中に、生成物の一覧から別の資産�
   } finally { await context.close(); }
 });
 
-test('13. 一覧から生成物の一覧を開いても、作品の行から開く操作は取り消されない（一覧の close は発火しない）', async () => {
-  const { workId } = await prepare();
+test('13. 一覧から生成物の一覧を開くのも別の操作。作品の行から開く途中の A は取り消され、生成物の一覧を閉じても A は開かない（一覧は開いたまま。もう一度押せば開く）', async () => {
+  const { assetId, workId } = await prepare();
   const { context, page, problems } = await openApp();
   try {
     const gate = await hold(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
+    const seenA = watchAsset(page, assetId);
+    const failedA = watchFailed(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
     await openCollection(page);
     await page.waitForSelector('#mesh-work-list .mesh-row');
     await rowButton(page, workId).tap();
-    for (let i = 0; i < 50 && !gate.arrived(); i += 1) await page.waitForTimeout(20);
+    await reach(page, gate);
+    const doneA = requestDone(page, new RegExp(`/api/gen/mesh-works/${workId}$`));
     await page.locator('#open-assets').tap();
+    await aborted(failedA, '生成物の一覧を開いた時点');
     await page.locator('#close-assets').tap();
     assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, '作品一覧は開いたまま');
     gate.release();
+    await doneA;
+    await settle(page);
+    await noResult(page, seenA, '生成物の一覧を閉じたあと');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), true, 'A の結果で一覧が閉じない');
+    assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0, '「開いています…」は残らない');
+    assert.equal(await page.locator('#mesh-works-status').isVisible(), false, '取り消しの文は出さない');
+    await rowButton(page, workId).tap();
     await page.waitForSelector('#mesh-ops[data-state=ready]');
-    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1');
+    assert.equal(await page.locator('#ops-work').innerText(), '猫の置物 ・ v1', 'もう一度押せば開く');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -773,6 +784,154 @@ test('23. A の作品 GET の待ち中に、生成物の一覧から X を押し
     await doneA;
     await settle(page);
     await noResult(page, seenA, 'X の失敗のあと');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- 設計の作品を開く途中の操作（Issue #59）。編集・別の作品・一覧を閉じるで、遅れて届いた応答は捨てる
+
+/** 設計の作品を 1 つ作る（一覧では、あとに作ったものが先頭）。 */
+async function makeDesign() {
+  const design = await post('/api/works', { spec: defaultSpec(), source: 'manual', prompt: null, reply: null });
+  assert.ok(design.work?.id, JSON.stringify(design).slice(0, 200));
+  return design.work.id;
+}
+const designRow = (page, index) => page.locator('#work-list .work button.open').nth(index);
+const stillEdited = async (page, label) => {
+  assert.match(await page.locator('#work-name').innerText(), /Edited 01/, `${label}: 編集した名前のまま`);
+  const state = await formState(page);
+  assert.equal(state.workId, null, `${label}: 作品に結びつかない（保存していない形のまま）`);
+  assert.equal(state.dirty, true, `${label}: 未保存の編集が残っている`);
+};
+
+test('24. 設計の作品 D の GET の待ち中に、一覧を閉じて編集する。D が遅れて届いても、編集（名前・未保存・作品なし）は上書きされない', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page); // 縮小表示の読み込みが終わってから、待たせる
+    gD.arm();
+    await designRow(page, 0).tap(); // 最後に作った D が先頭
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await page.locator('#close-collection').tap();
+    await aborted(failedD, '一覧を閉じた時点');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    await stillEdited(page, 'D が届いたあと');
+    assert.equal(await page.locator('#toast').isVisible(), false, '文も出さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('25. D の GET の待ち中に、別の設計の作品 E を開く。E が開き、遅れて届いた D は捨てる', async () => {
+  const dId = await makeDesign();
+  const eId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 1).tap(); // 先頭は E、次が D
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await designRow(page, 0).tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, eId);
+    await aborted(failedD, 'E を押した時点');
+    assert.equal(await page.locator('#collection').evaluate((el) => el.open), false);
+    gD.release();
+    await doneD;
+    await settle(page);
+    assert.equal((await formState(page)).workId, eId, 'E のまま');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('26. 同じ D を二度押す。古い 1 回目は捨て、2 回目で開く。そのあと編集すると、遅れた 1 回目の応答は編集を上書きしない', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern); // 待たせるのは最初の 1 回だけ
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 0).tap();
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await designRow(page, 0).tap();
+    await page.waitForFunction((id) => window.__form.state().workId === id, dId);
+    await aborted(failedD, '二度押した時点');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    assert.match(await page.locator('#work-name').innerText(), /Edited 01/, '編集のまま');
+    assert.equal((await formState(page)).dirty, true);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('27. メッシュを開かない経路: D の GET の待ち中に、生成物の一覧から X を開き「設計に戻る」→ 名前を変える。D が遅れて届いても上書きしない', async () => {
+  const dId = await makeDesign();
+  const x = await makeWork();
+  const { context, page, problems } = await openApp();
+  try {
+    const pattern = new RegExp(`/api/works/${dId}$`);
+    const gD = await holdArmed(page, pattern);
+    const failedD = watchFailed(page, pattern);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    gD.arm();
+    await designRow(page, 0).tap();
+    await reach(page, gD);
+    const doneD = requestDone(page, pattern);
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector(`#assets .asset-row[data-id="${x.assetId}"] button.open`);
+    await page.locator(`#assets .asset-row[data-id="${x.assetId}"] button.open`).tap();
+    await page.waitForSelector('#mesh-ops[data-state=ready]');
+    await aborted(failedD, 'X を開いた時点');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForSelector('#toast:not([hidden])');
+    await makeDirty(page);
+    gD.release();
+    await doneD;
+    await settle(page);
+    await stillEdited(page, 'D が届いたあと');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('28. 破棄の確認が出ている間に一覧が閉じられたら、確認に答えても D は開かない（確認の答えは古い）', async () => {
+  const dId = await makeDesign();
+  const { context, page, problems } = await openApp();
+  try {
+    await makeDirty(page);
+    await openCollection(page);
+    await page.waitForSelector('#work-list .work button.open');
+    await settle(page);
+    await designRow(page, 0).tap();
+    await page.waitForSelector('#confirm[open]');
+    await page.evaluate(() => document.getElementById('collection').close()); // 確認の下の一覧が、確認の間に閉じる
+    await page.locator('#confirm-ok').tap();
+    await settle(page);
+    await stillEdited(page, '確認のあと');
+    assert.notEqual((await formState(page)).workId, dId);
+    assert.equal(await page.locator('#toast').isVisible(), false, '取り消しの文も出さない');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

@@ -1841,10 +1841,17 @@ async function openMeshWork(id, name = '') {
 }
 
 async function openWork(id) {
-  dropMeshOpen(); // 作品の行から開く途中の操作を、先に捨てる
+  dropMeshOpen(); // 作品の行から開く途中の操作を、先に捨てる（メッシュの作品と同じ世代で扱う）
+  const mine = meshOpenGen;
+  const abort = new AbortController();
+  meshOpenAbort = abort;
+  // 自分が最新の操作で、一覧がまだ開いているときだけ、結果を画面に出す（違えば何も出さずに終える）
+  const stale = () => mine !== meshOpenGen || !$('collection').open;
   if (!(await confirmDiscard())) return;
+  if (stale()) return; // 確認の間に別の操作を始めた・一覧を閉じたなら、確認の答えは古い
   try {
-    const { work } = await api.getWork(id);
+    const { work } = await api.getWork(id, abort.signal);
+    if (stale()) return; // 待つ間に編集・別の作品を開いた・一覧を閉じたなら、届いた作品で上書きしない
     const latest = work.versions[0];
     const result = validateDesign(latest.spec);
     if (!result.ok) throw new ApiError('invalid_spec', '保存データが不正なため開けません。');
@@ -1860,6 +1867,7 @@ async function openWork(id) {
     closeDetails();
     render();
   } catch (error) {
+    if (stale()) return;
     toast(error.message || '作品を開けませんでした。', 'error');
   }
 }
@@ -2301,7 +2309,7 @@ async function start() {
     onClose: () => { $('gen-dock').hidden = !genShown; delete $('app').dataset.ops; },
   });
   assetList = createAssetList({ api, onOpen: openGeneratedAsset, onClose: () => gen.cancelOpen() });
-  $('open-assets').addEventListener('click', () => assetList.open());
+  $('open-assets').addEventListener('click', () => { dropMeshOpen(); assetList.open(); }); // 生成物の一覧を開くのも別の操作。開く途中の作品は捨てる
   loadPrefs();
   setTechnical(state.technical);
   const restored = loadDraft();

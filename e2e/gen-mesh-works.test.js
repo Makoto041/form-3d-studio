@@ -1366,7 +1366,8 @@ test('40. 戻す途中で PUT がサーバーの 500: 履歴は表示したま�
     await openWork(page, workId);
     await expandHistory(page);
     // 500 を返して、PUT は届かせない
-    await page.route(OPS_URL(assetId), (route) => route.fulfill(json(500, { error: { code: 'internal', message: 'SERVER-TEXT' } })));
+    let puts = 0;
+    await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.fulfill(json(500, { error: { code: 'internal', message: 'SERVER-TEXT' } })); });
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
@@ -1376,15 +1377,18 @@ test('40. 戻す途中で PUT がサーバーの 500: 履歴は表示したま�
     assert.match(await page.locator('#ops-result').innerText(), /v1 の形には戻せませんでした。いまの形は v2 です。/, '読み上げも同じ文');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /SERVER-TEXT/);
     assert.equal(await tokenOf(assetId), t2);
+    assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
     assert.equal(await rowOf(page, 1).locator('button').count(), 1, 'もう一度押せる');
     // 実際には届いていた（応答だけが 500）
     await page.unroute(OPS_URL(assetId));
-    await page.route(OPS_URL(assetId), async (route) => { await route.fetch(); await route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })); });
+    puts = 0;
+    await page.route(OPS_URL(assetId), async (route) => { puts += 1; await route.fetch(); await route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })); });
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /サーバーで問題が起きましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
     await historyShown(page);
     assert.equal(await tokenOf(assetId), t1);
+    assert.equal(puts, 1, '届いていた場合も PUT は 1 回');
     assert.match(await rowOf(page, 1).innerText(), /いまの形/);
     assert.deepEqual(problems.filter((p) => !/status of 500/.test(p)), []);
   } finally { await context.close(); }
@@ -1398,27 +1402,31 @@ test('41. 戻す途中で PUT が通信断: 読み直して結果が分かれば
   try {
     await openWork(page, workId);
     await expandHistory(page);
-    await page.route(OPS_URL(assetId), (route) => route.abort('connectionfailed'));
+    let puts = 0;
+    await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.abort('connectionfailed'); });
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /通信が途切れたため、v1 の形には戻せませんでした。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
     await historyShown(page);
     assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です。/);
-    assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください/, '分かっている結果を、利用者に確かめさせない');
+    assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください|確かめます/, '分かっている結果を、利用者に確かめさせない');
+    assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
     // 届いていたが応答が切れた
     await page.unroute(OPS_URL(assetId));
-    await page.route(OPS_URL(assetId), async (route) => { await route.fetch(); await route.abort('connectionfailed'); });
+    puts = 0;
+    await page.route(OPS_URL(assetId), async (route) => { puts += 1; await route.fetch(); await route.abort('connectionfailed'); });
     await rowOf(page, 1).locator('button').tap();
     await page.waitForFunction(() => /通信は途切れましたが、v1 の形に戻っていました。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
     assert.equal(await tokenOf(assetId), t1);
+    assert.equal(puts, 1, '届いていた場合も PUT は 1 回');
     // 読み直せない: 確かめてもらう
     await page.unroute(OPS_URL(assetId));
     let unreadable = false;
     await page.route(OPS_URL(assetId), (route) => { unreadable = true; return route.abort('connectionfailed'); });
     await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), (route) => (unreadable && route.request().method() === 'GET' ? route.abort('connectionfailed') : route.continue()));
     await rowOf(page, 2).locator('button').tap();
-    await page.waitForFunction(() => /v2 の形に戻せたかは、履歴の「いまの形」で確かめてください。/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    await page.waitForFunction(() => /「もう一度確かめる」を押すと、v2 の形に戻ったかを確かめます。/.test(document.getElementById('ops-result')?.innerText ?? ''));
     await historyShown(page);
     assert.deepEqual(problems.filter((p) => !/ERR_|net::|status of/.test(p)), []);
   } finally { await context.close(); }
@@ -1458,15 +1466,28 @@ test('42. 戻している間: 押した行のボタンが「戻しています�
   } finally { await context.close(); }
 });
 
-test('43. 320×568 でも、戻す前の説明の 1 行と「戻しています…」で横スクロールが出ない', async () => {
-  const { workId } = await prepareHistory();
+test('43. 320×568 で、戻す前の説明の 1 行と、PUT 中の「戻しています…」の状態でも横スクロールが出ない', async () => {
+  const { assetId, workId } = await prepareHistory();
   const { context, page, problems } = await openApp({ width: 320, height: 568 });
   try {
     await openWork(page, workId);
     await expandHistory(page);
     assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
-    const m = await page.evaluate(() => ({ scroll: document.querySelector('#mesh-ops .ops-body').scrollWidth, client: document.querySelector('#mesh-ops .ops-body').clientWidth, doc: document.documentElement.scrollWidth, vw: innerWidth }));
+    const measure = () => page.evaluate(() => ({ scroll: document.querySelector('#mesh-ops .ops-body').scrollWidth, client: document.querySelector('#mesh-ops .ops-body').clientWidth, doc: document.documentElement.scrollWidth, vw: innerWidth }));
+    let m = await measure();
     assert.ok(m.scroll <= m.client && m.doc <= m.vw, JSON.stringify(m));
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route(OPS_URL(assetId), async (route) => { await gate; await route.continue(); });
+    const target = (await rowOf(page, 1).locator('button').count()) ? 1 : 2;
+    await rowOf(page, target).locator('button').tap();
+    await page.waitForFunction(() => document.getElementById('mesh-ops').dataset.state === 'applying');
+    assert.equal(await rowOf(page, target).locator('button').innerText(), '戻しています…');
+    m = await measure();
+    assert.ok(m.scroll <= m.client && m.doc <= m.vw, `戻している間: ${JSON.stringify(m)}`);
+    assert.equal(await rowOf(page, target).locator('button').evaluate((el) => el.getBoundingClientRect().height >= 44), true);
+    release();
+    await settled(page);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -1512,5 +1533,39 @@ test('44. 戻す前の読み直しのあと、表示中の結果が替わって�
     assert.deepEqual(outcome, { puts: 0, open: true, swapped: true });
     assert.ok(workId);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('45. 戻す途中のタスクの失敗（task_busy）は「通信が途切れた」ではなくサーバー側の言い分け。「もう一度確かめる」を押している間は「確かめています…」で、「戻しています…」とは言わない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 100 }, { op: 'orient', up: '+x' }]);
+  const { context, page, problems } = await openApp();
+  try {
+    await openWork(page, workId);
+    await expandHistory(page);
+    await page.route(OPS_URL(assetId), (route) => route.fulfill(json(503, { error: { code: 'task_busy', message: 'x' } })));
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /戻せませんでした/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(page);
+    const text = await page.locator('#ops-history-result').innerText();
+    assert.match(text, /サーバーで問題が起きたため、v1 の形には戻せませんでした。/);
+    assert.doesNotMatch(text, /通信が途切れ/);
+    // 通信断 → 読み直しも通信断 → 「もう一度確かめる」
+    await page.unroute(OPS_URL(assetId));
+    let down = false; // 戻す前の読み直しは通し、PUT のあとの読み直しだけ落とす
+    await page.route(new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`), (route) => (down && route.request().method() === 'GET' ? route.abort('connectionfailed') : route.continue()));
+    await page.route(OPS_URL(assetId), (route) => { down = true; return route.abort('connectionfailed'); });
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /実際の状態を確かめられませんでした。「もう一度確かめる」を押すと、v1 の形に戻ったかを確かめます。/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    down = false;
+    const gate = await hold(page, new RegExp(`/api/gen/assets/${assetId}(\\?.*)?$`));
+    await page.locator('#ops-retry').tap();
+    await reach(page, gate);
+    assert.equal(await rowOf(page, 1).locator('button').innerText(), '確かめています…');
+    assert.equal(await rowOf(page, 1).locator('button').getAttribute('aria-label'), 'v1 の形を確かめています');
+    gate.release();
+    await settled(page);
+    assert.equal(await rowOf(page, 1).locator('button').count(), 1);
+    assert.deepEqual(problems.filter((p) => !/ERR_|net::|status of/.test(p)), []);
   } finally { await context.close(); }
 });

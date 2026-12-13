@@ -342,7 +342,7 @@ export const restoreFailedText = (seq) => `v${seq} の形に戻せませんで�
 export const restoreRefusedText = (seq) => `v${seq} の形に戻せませんでした（サーバーが受け付けませんでした）。いまの形と操作の一覧は変わっていません。`;
 export const restoreChangedText = '状態が変わったため、戻していません。';
 export const restoreUnreadText = 'いまの状態を確かめられなかったため、戻していません。';
-export const restoreUnsureText = (seq) => `v${seq} の形に戻せたかは、履歴の「いまの形」で確かめてください。`;
+export const restoreUnsureText = (seq) => `「もう一度確かめる」を押すと、v${seq} の形に戻ったかを確かめます。`;
 /** 戻す途中で通信が切れた・サーバーが失敗したあと、読み直して分かった結果の文。読み直せなかったときは restoreUnsureText（確かめてもらう）。cause: 'offline' | 'server'。current: いまの形に当たる版の番号（どの版とも違えば null）。 */
 export const restoreOutcomeText = (seq, { cause, same, current }) => {
   const lead = cause === 'offline' ? '通信が途切れたため、' : 'サーバーで問題が起きたため、';
@@ -739,8 +739,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const locked = busy();
     const items = h.rows.map((row) => {
       if (row.broken) return el('li', { class: 'ops-version broken', 'data-seq': String(row.seq), tabindex: '-1' }, el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : [])), el('span', { class: 'fine' }, '読み込めない版です（この版には戻せません）'));
-      const working = restoreSeq === row.seq && (reading || state === 'applying' || (state === 'checking' && pending));
-      const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': working ? `v${row.seq} の形に戻しています` : `この版に戻す（v${row.seq}）` }, working ? '戻しています…' : 'この版に戻す');
+      const mineRow = restoreSeq === row.seq;
+      const working = mineRow && (reading || state === 'applying'); // PUT まで（読み直し・送信）
+      const checking = mineRow && !working && state === 'checking' && pending; // 送ったあとの読み直し（「もう一度確かめる」を含む）。PUT は飛んでいない場合もあるので「戻している」とは言わない
+      const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': working ? `v${row.seq} の形に戻しています` : checking ? `v${row.seq} の形を確かめています` : `この版に戻す（v${row.seq}）` }, working ? '戻しています…' : checking ? '確かめています…' : 'この版に戻す');
       if (button) setBusy(button, locked);
       return el('li', { class: 'ops-version', 'data-seq': String(row.seq), tabindex: '-1' },
         el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : [])),
@@ -993,7 +995,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (next2.state === 'checking') {
         // 届いたかどうか分からない。次の操作の前に、GET して実際の状態を確かめる
         failure = { text: next2.text, retry: true };
-        expectedAfter = { operations: next, label, restore, cause: 'offline', reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
+        expectedAfter = { operations: next, label, restore, cause: next2.task ? 'server' : 'offline', reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
         state = 'checking';
         load();
         return 'unknown';

@@ -118,7 +118,7 @@ test('戻す操作の文言: 確認は消える旨と版の番号を言う。「
   assert.equal(restoreFailedText(2), 'v2 の形に戻せませんでした。');
   assert.equal(restoreRefusedText(1), 'v1 の形に戻せませんでした（サーバーが受け付けませんでした）。いまの形と操作の一覧は変わっていません。');
   assert.equal(restoreChangedText, '状態が変わったため、戻していません。');
-  assert.equal(restoreUnsureText(2), 'v2 の形に戻せたかは、履歴の「いまの形」で確かめてください。');
+  assert.equal(restoreUnsureText(2), '「もう一度確かめる」を押すと、v2 の形に戻ったかを確かめます。');
   for (const text of [restoreConfirmText(1), restoreFailedText(1), restoreRefusedText(1), restoreChangedText, restoreUnreadText, restoreUnsureText(1)]) assert.doesNotMatch(text, /確定|下書き|token/i);
 });
 

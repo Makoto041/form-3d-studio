@@ -303,6 +303,9 @@ export function saveFailure(error) {
   if (code === 'not_confirmed' && status === 422) return { kind: 'not_confirmed', text: `書き出せることを確かめ直してから保存してください。${T.notSaved}` };
   if (code === 'not_exportable' && status === 422) return { kind: 'not_exportable', text: T.notSaved };
   if (code === 'not_found' && status === 404) return { kind: 'not_found', text: `保存先の作品か形が見つかりません。${T.notSaved}` };
+  if (code === 'version_mismatch' && status === 409) return { kind: 'version_mismatch', text: `保存済みの版と、いまの形の確認結果が一致しません。${T.notSaved}作品を開き直して確かめてください。` };
+  if (code === 'asset_broken' && status === 500) return { kind: 'asset_broken', text: `この形の元のデータが不正なため、保存できません。${T.notSaved}設計に戻って作り直してください。` };
+  if (code === 'version_broken' && status === 500) return { kind: 'server', text: '作品の保存済みの版を読めませんでした。' }; // 書いた後に読み直して失敗し得る: 作品を読み直して事実を言う
   if (Object.hasOwn(TASK_TEXT, code)) return { kind: 'task', text: `${TASK_TEXT[code]}${T.notSaved}` };
   if (code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
   if (code === 'offline') return { kind: 'unknown', text: T.unknownOutcome, cut: true }; // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）

@@ -777,11 +777,13 @@ test('21. 作品の GET の待ち中に、生成物の一覧から別の資産�
     await page.waitForSelector(`#assets .asset-row[data-id="${b.assetId}"] button.open`);
     await page.locator(`#assets .asset-row[data-id="${b.assetId}"] button.open`).tap();
     await page.waitForSelector('#mesh-ops[data-state=ready]');
-    assert.equal(await page.locator('#ops-work').isVisible(), false, '生成物から開いた形に、作品の行は無い');
+    await page.waitForFunction(() => /^形\d+ ・ v1/.test(document.getElementById('ops-work').innerText));
+    assert.doesNotMatch(await page.locator('#ops-work').innerText(), /猫の置物/, '生成物から開いた形の作品の行は、その資産の作品（B）で、作品 A ではない');
     const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
     gate.release();
     await settle(page);
-    assert.equal(await page.locator('#ops-work').isVisible(), false, '作品 A の応答で上書きしない');
+    assert.match(await page.locator('#ops-work').innerText(), /^形\d+ ・ v1/, '作品 A の応答で上書きしない');
+    assert.doesNotMatch(await page.locator('#ops-work').innerText(), /猫の置物/);
     assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
     assert.deepEqual(seenA, [], '遅れて届いた A の応答のあと、A の資産は開かない');
     assert.equal(await page.locator('#mesh-ops').isVisible(), true);

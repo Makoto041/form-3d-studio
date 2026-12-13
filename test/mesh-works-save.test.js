@@ -138,6 +138,10 @@ test('saveFailure: 区分と固定の文（サーバーの文は出さない）'
   assert.deepEqual(saveFailure(err('invalid_request', 400)), { kind: 'failed', text: '作品に保存できませんでした。' });
   assert.equal(saveFailure(err('cancelled', undefined)).kind, 'cancelled');
 });
+
+test('saveFailure: version_mismatch / asset_broken / version_broken は固定の文と次の操作（保存済みとは言わず、サーバーの文を出さない）', () => {
+  const mismatch = saveFailure(err('version_mismatch', 409));
+  assert.deepEqual(mismatch, { kind: 'version_mismatch', text: '保存済みの版と、いまの形の確認結果が一致しません。作品には保存していません。作品を開き直して確かめてください。' });
   const broken = saveFailure(err('asset_broken', 500));
   assert.deepEqual(broken, { kind: 'asset_broken', text: 'この形の元のデータが不正なため、保存できません。作品には保存していません。設計に戻って作り直してください。' });
   // version_broken は書いた後に読み直して失敗し得る: server 区分（作品を読み直して事実を言う）

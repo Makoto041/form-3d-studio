@@ -1505,25 +1505,39 @@ async function save() {
   state.saving = true;
   saveNote = null;
   renderOutput();
+  // 保存を始めた時点の設計・作品・AI の記録。待つ間にシートを閉じて編集・別の作品を開いても、応答は「保存した内容」としてだけ扱う。
+  const startSpec = state.spec;
+  const startWork = state.work;
+  const startPending = state.pendingAi;
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
     const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
     const version = { spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
     const { work } = state.work.id ? await api.addVersion(state.work.id, version) : await api.createWork(version);
-    state.spec = spec;
-    Object.assign(state.work, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
+    // 保存した版の情報は、保存を始めた作品の入れ物（履歴のスナップショットも共有する）へ書く。savedJson は保存した内容。
+    Object.assign(startWork, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
-    state.pendingAi = null;
-    state.lastSource = 'manual';
-    saveNote = { text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
-    exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
+    const message = `「${work.name}」を v${work.versions[0].seq} として保存しました。`;
+    if (state.work === startWork) {
+      // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
+      if (state.spec === startSpec) {
+        state.spec = spec; // 自動の名前を呼び名で置いた分だけ。変わっていないときだけ反映する
+        state.lastSource = 'manual';
+      }
+      if (state.pendingAi === startPending) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
+      saveNote = { text: !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
+      exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
+    } else {
+      // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
+      toast(message);
+    }
     reachable();
     render();
   } catch (error) {
     if (error instanceof ApiError && error.code === 'not_found') {
       // サーバー側で作品が消えている場合は、新規作品として保存し直せるようにする。
-      Object.assign(state.work, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
-      saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
+      Object.assign(startWork, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
+      if (state.work === startWork) saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
       render();
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;

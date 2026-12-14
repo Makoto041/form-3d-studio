@@ -189,7 +189,9 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。STL / GLB を書き出せます', '100 mm（書き出せる形）のパネルは、保存だけできない旨');
     assert.equal(await page.locator('#ops-save').isVisible(), true);
     assert.equal(puts(genRequests).length, 1);
-    assert.deepEqual(JSON.parse(puts(genRequests)[0].body), { operations: [{ op: 'scale', axis: 'longest', to: 100 }] }, '送るのは operations だけ');
+    const sentBody = JSON.parse(puts(genRequests)[0].body);
+    assert.match(sentBody.baseToken, /^[0-9a-f]{64}$/, '読んだ時点の版（baseToken）を添える');
+    assert.deepEqual(sentBody, { operations: [{ op: 'scale', axis: 'longest', to: 100 }], baseToken: sentBody.baseToken }, '送るのは operations と baseToken だけ');
     // 寸法はサーバーの report.metrics.dimensions
     const asset = await serverAsset(id);
     assert.equal(asset.report.sized, true);

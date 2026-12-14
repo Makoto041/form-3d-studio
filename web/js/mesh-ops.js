@@ -572,14 +572,14 @@ function el(tag, props = {}, ...children) {
 
 const PREVIEW_FAILED = '形の表示を更新できませんでした。';
 // declined: 別の画面で変更されていて（409。サーバーは何も書いていない）、押した加工が入っていないときの 1 文目の後半。固定の文（サーバーの文は出さない）
-const DONE = Object.freeze({
-  scale: { label: '大きさ', done: '大きさを反映しました。', declined: '大きさは足していません。' },
+export const DONE = Object.freeze({
+  scale: { label: '大きさ', done: '大きさを反映しました。', declined: '大きさは合わせていません。' },
   orient: { label: '向き', done: '向きを反映しました。', declined: '向きは足していません。' },
   undo: { label: '取り消し', done: '取り消しを反映しました。', declined: '取り消していません。', undo: true },
   reset: { label: '元の形に戻す操作', done: '元の形に戻しました。', declined: '元の形には戻していません。', undo: true },
   repair: { label: '修復', done: '修復を反映しました。', declined: '修復は足していません。' },
-  flatten: { label: '底面の平坦化', done: '底面を平らにしました。', declined: '底面の平坦化は足していません。' },
-  drill: { label: '穴あけ', done: '穴をあけました。', declined: '穴あけは足していません。' },
+  flatten: { label: '底面の平坦化', done: '底面を平らにしました。', declined: '底面は平らにしていません。' },
+  drill: { label: '穴あけ', done: '穴をあけました。', declined: '穴はあけていません。' },
 });
 const CONFLICT_HEAD = '別の画面で変更されていたため、';
 const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作してください。';
@@ -640,7 +640,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : '実際の状態を確かめられませんでした。'}`.trim()));
+    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : failure?.declined ? 'いまの一覧は確かめられませんでした。' : '実際の状態を確かめられませんでした。'}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
     if (state === 'rejected') result.push(el('span', { class: 'badge solid' }, '適用できません'), el('span', {}, note?.text ?? ''));
@@ -676,7 +676,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-foot').textContent = reopenable()
       ? (showBody && view.sized ? REOPEN_NOTE : `${GUARANTEE_TEXT}${REOPEN_NOTE}`)
       : (showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`);
-    if (keepForm) $(scrollTarget === 'undo' && !$('ops-undo-box').hidden ? 'ops-undo-box' : 'ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
+    if (keepForm && !$('ops-retry').hidden && (state === 'checking' || declinedNote)) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 409 のあと読み直し・形の取得が終わらなかった: 「もう一度確かめる」は先頭にあるので、断りの文（先頭の #ops-result）と一緒に見えるよう先頭へ合わせる
+    else if (keepForm && scrollTarget === 'undo' && !$('ops-undo-box').hidden && !$('ops-list').hidden) $('ops-list').lastElementChild.scrollIntoView({ block: 'start' }); // 取り消し・元に戻すが断られた: 変わった一覧の最後の行を本文の上端に合わせる（行・押したボタン・文が同時に見える）
+    else if (keepForm) $(scrollTarget === 'undo' && !$('ops-undo-box').hidden ? 'ops-undo-box' : 'ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
   }
@@ -870,7 +872,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const next = failureState(error);
       if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' }; render(); return; }
       state = next.state === 'checking' ? 'checking' : 'unavailable'; // GET は 400 を返さない。返ったら想定外（開けない扱い）
-      failure = { text: `${declinedNote?.head ?? ''}${next.text}`, retry: next.state === 'checking' || next.retry !== false };
+      failure = { text: declinedNote ? (next.state === 'checking' ? declinedNote.head : `${declinedNote.head}${next.text}`) : next.text, retry: next.state === 'checking' || next.retry !== false, ...(declinedNote ? { declined: true } : {}) };
       render();
     }
   }
@@ -943,13 +945,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         } catch (e) {
           if (!requests.isLatest(id) || (e instanceof ApiError && e.code === 'cancelled')) return;
           if (!(e instanceof ApiError)) console.error(e);
-          refreshed = latest !== null && e instanceof ApiError && (e.code === 'invalid_preview' || e.code === 'preview_too_large'); // 一覧は読めたが形を取り直せなかった
+          refreshed = latest !== null && e instanceof ApiError; // 一覧は読めたが形を取り直せなかった（adopt の失敗は preview の取得だけ。通信断・大きすぎ・不正を区別しない）
           if (!refreshed) {
             // 読み直せなかった: 「もう一度確かめる」で、実際の状態を確かめる
             const again = failureState(e);
             state = again.state === 'checking' ? 'checking' : 'unavailable';
             declinedNote = { head, text: `${head}${CONFLICT_NEXT}` };
-            failure = { text: `${head}${again.text}`, retry: true };
+            failure = { text: again.state === 'checking' ? head : `${head}${again.text}`, retry: true, declined: true }; // 「…足していません。いまの一覧は確かめられませんでした。」（足したかどうかが分からない文にしない）
             render();
             return;
           }

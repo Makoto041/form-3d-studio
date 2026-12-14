@@ -80,11 +80,19 @@ const SCALE = { op: 'scale', axis: 'longest', to: 100 };
 
 const HEAD = '別の画面で変更されていたため、';
 const NEXT = '最新の一覧を確かめてから、もう一度操作してください。';
-/** 要素が、画面（ビューポート）の中に収まっているか。 */
-const inView = (page, selector) => page.locator(selector).evaluate((node) => {
+/** （小数のずれは 1px まで許す）要素の矩形が、パネル本文（スクロールする .ops-body）の矩形の中に全部入っているか（window 基準ではない。本文で切られて見えない場合を見逃さない）。 */
+const inBody = (page, selector) => page.locator(selector).evaluate((node) => {
+  const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
   const rect = node.getBoundingClientRect();
-  return rect.top >= 0 && rect.bottom <= window.innerHeight;
+  return { ok: rect.height > 0 && rect.top >= body.top - 1 && rect.bottom <= body.bottom + 1, rect: [rect.top, rect.bottom], body: [body.top, body.bottom] };
 });
+const expectInBody = async (page, selector, message, minHeight = 0) => {
+  const seen = await inBody(page, selector);
+  assert.equal(seen.ok, true, `${message}: ${selector} ${JSON.stringify(seen.rect)} は本文 ${JSON.stringify(seen.body)} の外`);
+  if (minHeight) assert.ok(seen.rect[1] - seen.rect[0] >= minHeight, `${message}: 高さ ${seen.rect[1] - seen.rect[0]} < ${minHeight}`);
+};
+const VIEWPORTS_TIGHT = [[320, 568], [390, 664]];
+const VIEWPORTS_RETRY = [[320, 568], [390, 844]];
 
 /** 409 のあとの画面: 適用していない旨の文（加工ごとの固定の文）・最新の一覧・使える状態。 */
 async function expectRefreshed(page, declined, id, expectedOps) {
@@ -123,11 +131,11 @@ test('a. 別のタブで大きさを足したあと、古い一覧から向き�
   } finally { await context.close(); }
 });
 
-test('b-1. 別のタブで足したあとの、古い一覧からの取り消しは、適用されず最新が出る', async () => {
+for (const [width, height] of VIEWPORTS_TIGHT) test(`b-1. 別のタブで足したあとの、古い一覧からの取り消しは、適用されず最新が出る（${width}×${height}）`, async () => {
   const id = await makeAsset();
   const { context, problems, A, B } = await openTabs();
   try {
-    await A.page.setViewportSize({ width: 320, height: 568 });
+    await A.page.setViewportSize({ width, height });
     await openAsset(A.page, id);
     await addScale(A.page, 100);
     await listCount(A.page, 1);
@@ -144,8 +152,9 @@ test('b-1. 別のタブで足したあとの、古い一覧からの取り消し
     await A.page.locator('#ops-undo').tap();
     await expectRefreshed(A.page, '取り消していません。', id, [SCALE, ...['+x', '+y', '-x', '-y'].map((up) => ({ op: 'orient', up }))]);
     // 断られたあとは、一覧（最後の行）と、押した取り消しの欄が見える位置にある（足す欄まで流れない）
-    assert.equal(await inView(A.page, '#ops-undo'), true, '取り消しのボタンが画面内');
-    assert.equal(await inView(A.page, '#ops-list li:last-child'), true, '一覧の最後の行が画面内');
+    await expectInBody(A.page, '#ops-undo', '取り消しのボタンが本文内');
+    await expectInBody(A.page, '#ops-list li:last-child', '一覧の最後の行が本文内');
+    await expectInBody(A.page, '#ops-result-near', '断りの文が本文内');
     assert.deepEqual(A.puts.at(-1).operations, [SCALE, ...['+x', '+y'].map((up) => ({ op: 'orient', up }))], '送ろうとしたのは、手元の一覧から最後の 1 件を外したもの');
     assert.equal(A.puts.length, 5, '自動では送り直さない');
     // 新しい土台から取り消せる
@@ -157,10 +166,11 @@ test('b-1. 別のタブで足したあとの、古い一覧からの取り消し
   } finally { await context.close(); }
 });
 
-test('b-2. 別のタブで変わったあとの、古い一覧からの「元の形に戻す」（確認あり）は、適用されず最新が出る', async () => {
+for (const [width, height] of VIEWPORTS_TIGHT) test(`b-2. 別のタブで変わったあとの、古い一覧からの「元の形に戻す」（確認あり）は、適用されず最新が出る（${width}×${height}）`, async () => {
   const id = await makeAsset();
   const { context, problems, A, B } = await openTabs();
   try {
+    await A.page.setViewportSize({ width, height });
     await openAsset(A.page, id);
     await addScale(A.page, 100);
     await listCount(A.page, 1);
@@ -176,6 +186,9 @@ test('b-2. 別のタブで変わったあとの、古い一覧からの「元の
     await A.page.waitForSelector('#confirm[open]');
     await A.page.locator('#confirm-ok').tap();
     await expectRefreshed(A.page, '元の形には戻していません。', id, [SCALE]);
+    await expectInBody(A.page, '#ops-reset', '元に戻すのボタンが本文内');
+    await expectInBody(A.page, '#ops-list li:last-child', '一覧の最後の行が本文内');
+    await expectInBody(A.page, '#ops-result-near', '断りの文が本文内');
     assert.deepEqual(A.puts.at(-1).operations, []);
     assert.equal(A.puts.length, 3, '自動では送り直さない');
     // 新しい土台からなら通る（1 件なので確認なし）
@@ -216,10 +229,11 @@ test('c. 1 つのタブの通常の流れ（追加 → 取り消し → 追加�
   } finally { await context.close(); }
 });
 
-test('d. 409 のあとの読み直しが失敗したら、「もう一度確かめる」の流れ。確かめれば最新が出て、使える状態に戻る', async () => {
+for (const [width, height] of VIEWPORTS_RETRY) test(`d. 409 のあとの読み直しが失敗したら、「もう一度確かめる」の流れ。確かめれば最新が出て、使える状態に戻る（${width}×${height}）`, async () => {
   const id = await makeAsset();
   const { context, problems, A, B } = await openTabs();
   try {
+    await A.page.setViewportSize({ width, height });
     await openAsset(A.page, id);
     await openAsset(B.page, id);
     await addScale(B.page, 100);
@@ -232,6 +246,9 @@ test('d. 409 のあとの読み直しが失敗したら、「もう一度確か�
     await A.page.waitForSelector('#ops-retry:not([hidden])');
     const shown = await A.page.locator('#ops-line').innerText() + await resultText(A.page);
     assert.match(shown, /別の画面で変更されていたため、向きは足していません。/, '読み直せなくても、押した加工が入っていないことを言う');
+    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。いまの一覧は確かめられませんでした。`, '足したかどうかが分からない文にしない');
+    await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
+    await expectInBody(A.page, '#ops-result', '断りの文が本文内');
     assert.doesNotMatch(shown, /反映しました/);
     assert.equal(A.puts.length, 1, '自動では送り直さない');
     assert.deepEqual(await serverOps(id), [SCALE], 'こちらの加工は入っていない');
@@ -249,10 +266,11 @@ test('d. 409 のあとの読み直しが失敗したら、「もう一度確か�
   } finally { await context.close(); }
 });
 
-test('e-1. 409 のあと、資産は読めたが preview の取得が失敗（通信断）しても、押した加工が入っていないことを言う。確かめれば最新が出る', async () => {
+for (const [width, height] of VIEWPORTS_RETRY) test(`e-1. 409 のあと、資産は読めたが preview の取得が失敗（通信断）しても、押した加工が入っていないことを言う。確かめれば最新が出る（${width}×${height}）`, async () => {
   const id = await makeAsset();
   const { context, problems, A, B } = await openTabs();
   try {
+    await A.page.setViewportSize({ width, height });
     await openAsset(A.page, id);
     await openAsset(B.page, id);
     await addScale(B.page, 100);
@@ -265,10 +283,15 @@ test('e-1. 409 のあと、資産は読めたが preview の取得が失敗（�
     const shown = await resultText(A.page);
     assert.match(shown, /別の画面で変更されていたため、向きは足していません。/);
     assert.doesNotMatch(shown, /反映しました/);
+    await ready(A.page);
+    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。形の表示を更新できませんでした。画面の形は前のままです。`, '一覧は読めているので、接続できなかったとは言わない');
+    assert.equal(await A.page.locator('#ops-list li').count(), 1, '一覧は最新');
+    await A.page.waitForSelector('#ops-retry:not([hidden])');
+    await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
+    await expectInBody(A.page, '#ops-result', '断りの文が本文内');
     assert.equal(A.puts.length, 1, '自動では送り直さない');
     assert.deepEqual(await serverOps(id), [SCALE], 'こちらの加工は入っていない');
     await A.page.unroute(previewGet);
-    await A.page.waitForSelector('#ops-retry:not([hidden])');
     await A.page.locator('#ops-retry').tap();
     await ready(A.page);
     await listCount(A.page, 1);
@@ -278,10 +301,11 @@ test('e-1. 409 のあと、資産は読めたが preview の取得が失敗（�
   } finally { await context.close(); }
 });
 
-test('e-2. 409 のあと、preview が大きすぎて取得できなくても（preview_too_large）、ready で「適用していない」と「形の表示を更新できなかった」を言う', async () => {
+for (const [width, height] of VIEWPORTS_RETRY) test(`e-2. 409 のあと、preview が大きすぎて取得できなくても（preview_too_large）、ready で「適用していない」と「形の表示を更新できなかった」を言う（${width}×${height}）`, async () => {
   const id = await makeAsset();
   const { context, problems, A, B } = await openTabs();
   try {
+    await A.page.setViewportSize({ width, height });
     await openAsset(A.page, id);
     await openAsset(B.page, id);
     await addScale(B.page, 100);
@@ -295,8 +319,10 @@ test('e-2. 409 のあと、preview が大きすぎて取得できなくても（
     assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。形の表示を更新できませんでした。画面の形は前のままです。`);
     assert.equal(await A.page.locator('#ops-list li').count(), 1, '一覧は最新');
     assert.equal(A.puts.length, 1);
-    await A.page.unroute(previewGet);
     await A.page.waitForSelector('#ops-retry:not([hidden])');
+    await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
+    await expectInBody(A.page, '#ops-result', '断りの文が本文内');
+    await A.page.unroute(previewGet);
     await A.page.locator('#ops-retry').tap();
     await ready(A.page);
     assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。${NEXT}`);

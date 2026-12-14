@@ -12,7 +12,7 @@ import {
   ADD_KINDS, AXIS_LABEL, BLOCKED_SEE_TEXT, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   EXPORT_ABORTED, EXPORT_AGAIN, EXPORT_BAD_ASSET, EXPORT_NOTE, EXPORT_STALE_NEXT, EXPORT_TYPES, addBlockedReason, blockedText, checkModelFile, cleared, dockParts, exportAfterScale, exportBlockedNext, exportBlockedText, exportFailure, exportFileName, exportOffered, stageLabel,
   failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
-  FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
+  DONE, FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
   savedNote, sizeText, sizingOf, verdictDiffers, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { UNSIZED_TEXT, blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
@@ -735,4 +735,16 @@ test('genSetOperations: baseToken があるときだけ本文に入れる（文�
   assert.deepEqual(bodies.map((b) => b.method), ['PUT', 'PUT', 'PUT', 'PUT']);
   assert.deepEqual(bodies[0].body, { operations: [{ op: 'orient', up: '+x' }], baseToken: 'a'.repeat(64) });
   for (const b of bodies.slice(1)) assert.deepEqual(b.body, { operations: [] }, 'baseToken なしは従来の本文');
+});
+
+test('別の画面で変更されていたときの「足していません」の文（7 種）は、ボタン・反映の文の言葉と対で、固定', () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(DONE).map(([key, value]) => [key, value.declined])), {
+    scale: '大きさは合わせていません。',
+    orient: '向きは足していません。',
+    undo: '取り消していません。',
+    reset: '元の形には戻していません。',
+    repair: '修復は足していません。',
+    flatten: '底面は平らにしていません。',
+    drill: '穴はあけていません。',
+  });
 });

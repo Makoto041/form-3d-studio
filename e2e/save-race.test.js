@@ -48,7 +48,7 @@ async function openApp() {
 }
 
 /** 保存（POST）の応答を 1 回だけ止める。release() で本物の応答を画面へ渡す。 */
-async function holdSave(page) {
+async function holdSave(page, { early = false } = {}) {
   let release;
   let reached;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -57,6 +57,11 @@ async function holdSave(page) {
   await page.route(/\/api\/works(\/[0-9a-f-]{36}\/versions)?$/, async (route) => {
     if (route.request().method() !== 'POST' || taken) return route.continue();
     taken = true;
+    if (early) { // 要求そのものを止める（サーバーでの保存は、release のあと）
+      reached();
+      await gate;
+      return route.fulfill({ response: await route.fetch() });
+    }
     const response = await route.fetch(); // 要求は実際に送られ、サーバーでは保存が済む
     reached();
     await gate;
@@ -75,6 +80,29 @@ async function holdAi(page, prompt) {
   return release;
 }
 
+/** 保存（POST）を、止めたあとで通信の失敗にする（サーバーには届かない）。 */
+async function failSave(page) {
+  let release;
+  let reached;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const held = new Promise((resolve) => { reached = resolve; });
+  await page.route(/\/api\/works(\/[0-9a-f-]{36}\/versions)?$/, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    reached();
+    await gate;
+    await route.abort();
+  });
+  return { release, held };
+}
+const startFailingSave = async (page) => {
+  const hold = await failSave(page);
+  await page.locator('#open-output').tap();
+  await page.locator('#save').tap();
+  await hold.held;
+  await page.locator('#close-output').tap();
+  return hold.release;
+};
+
 async function rename(page, name) {
   await page.locator('#work-name').tap();
   await page.locator('#rename-input').fill(name);
@@ -82,8 +110,8 @@ async function rename(page, name) {
   await page.waitForFunction((n) => document.getElementById('work-name').innerText.includes(n), name);
 }
 /** 保存の応答待ちを作る: シートで保存を押し、要求がサーバーへ届いたあと、シートを閉じる。 */
-async function startSave(page) {
-  const hold = await holdSave(page);
+async function startSave(page, options) {
+  const hold = await holdSave(page, options);
   await page.locator('#open-output').tap();
   await page.locator('#save').tap();
   await hold.held;
@@ -167,6 +195,14 @@ test('a3. 保存の応答を待つ間に、先に送っていた AI の返答が
     assert.equal(state.dirty, true, '未保存のまま');
     assert.ok(state.undoCount > 0);
     assert.equal((await serverWork(state.workId)).versions[0].spec.params.height, before, '保存した版は AI の編集の前');
+    // 保存し直すと、待つ間に適用された AI の記録（source・prompt）が次の版に残る
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().versions === 2 && !window.__form.state().dirty);
+    const latest = (await serverWork(state.workId)).versions[0];
+    assert.equal(latest.spec.params.height, 150);
+    assert.equal(latest.source, 'ai');
+    assert.equal(latest.prompt, '高さを150mmに');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -243,5 +279,89 @@ test('b3. 新規保存（POST）の応答を待つ間に「新しい作品」を
     assert.equal(state.versions, 0);
     assert.deepEqual(state.spec, before.spec);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- c. 待つ間に形の種類が変わる・同じ作品を開き直す・保存の失敗
+
+test('c1. id のない下書きの最初の保存を待つ間に形の種類が変わる。応答が来ても、別の種類の形が同じ作品の版にならない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const releaseAi = await holdAi(page, 'トレーを作って');
+    const release = await startSave(page); // 鉢カバーを新規保存
+    releaseAi();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    assert.equal((await formState(page)).spec.type, 'tray');
+    release();
+    await page.waitForFunction(() => /新しい作品として始めました/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
+    await settled(page);
+    const state = await formState(page);
+    assert.equal(state.workId, null, '別の種類の形は、保存した作品とは別の作品');
+    assert.equal(state.spec.type, 'tray');
+    assert.equal(state.dirty, true);
+    assert.ok(state.undoCount > 0);
+    // 保存すると別の作品になり、最初の作品の版は鉢カバーのまま
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const saved = await serverWork((await formState(page)).workId);
+    assert.equal(saved.versions.length, 1);
+    assert.equal(saved.versions[0].spec.type, 'tray');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('c2. 保存の応答を待つ間に同じ作品を開き直す。いまの入れ物の版の一覧だけが新しくなり、設計と保存済みの扱いは変わらない', async () => {
+  const id = await createWork('作品 R', 133);
+  const { context, page, problems } = await openApp();
+  try {
+    await openFromList(page, '作品 R');
+    await rename(page, 'Saved 01');
+    const release = await startSave(page, { early: true }); // 開き直しの GET を先に通し、保存はそのあと
+    await openList(page);
+    await page.locator('#work-list .work button.open', { hasText: '作品 R' }).tap();
+    await page.waitForSelector('#confirm[open]');
+    await page.locator('#confirm-ok').tap();
+    await page.waitForFunction((n) => document.getElementById('work-name').innerText.includes(n) && !document.getElementById('collection').open, '作品 R');
+    await settled(page);
+    const before = await formState(page);
+    assert.equal(before.workId, id);
+    assert.equal(before.versions, 1, '開き直した時点では、保存の応答前の版の一覧');
+    release();
+    await page.waitForFunction(() => window.__form.state().versions === 2, null, { timeout: 5000 });
+    await settled(page);
+    const state = await formState(page);
+    assert.equal(state.workId, id);
+    assert.deepEqual(state.spec, before.spec, '設計には触れない');
+    assert.equal(state.dirty, false, '開き直した内容は保存済みのまま');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('c3. 保存の通信が失敗したとき、別の作品に替わっていれば、いまの作品のシートに「下書きとして残っています」を出さず toast で知らせる', async () => {
+  const idD = await createWork('作品 F', 122);
+  const { context, page } = await openApp();
+  try {
+    const release = await startFailingSave(page);
+    await openFromList(page, '作品 F');
+    release();
+    await page.waitForFunction(() => /前の作品を保存できませんでした/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await settled(page);
+    assert.equal((await formState(page)).workId, idD);
+    await page.locator('#open-output').tap();
+    assert.doesNotMatch(await page.locator('#output-status').innerText(), /下書き|保存できませんでした/);
+  } finally { await context.close(); }
+});
+
+test('c4. 保存の通信が失敗したとき、同じ作品のままなら従来どおりシートに「下書きとして残っています」を出す', async () => {
+  const { context, page } = await openApp();
+  try {
+    const hold = await failSave(page);
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await hold.held;
+    hold.release();
+    await page.waitForFunction(() => /下書きとして残っています/.test(document.getElementById('output-status').textContent), null, { timeout: 5000 });
+    assert.equal(await page.locator('#toast').isVisible(), false);
   } finally { await context.close(); }
 });

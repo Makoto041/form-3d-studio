@@ -1527,24 +1527,39 @@ async function save() {
       if (state.pendingAi === startPending) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
       saveNote = { text: !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
       exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
+      if (!isModel(spec) && !isModel(state.spec) && spec.type !== state.spec.type) {
+        // 待つ間に形の種類が変わった（id のない下書きは applySpec が作品を分けない）。applySpec と同じく別の作品として分ける。
+        // 履歴のスナップショットは、保存した作品（startWork）を指したまま。
+        const original = displayTitle(spec);
+        state.work = emptyWork(null, original);
+        addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
+      }
     } else {
       // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
+      // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧を新しくする（savedJson と設計には触れない）。
+      if (work.id === state.work.id) state.work.versions = work.versions;
       toast(message);
     }
     reachable();
     render();
   } catch (error) {
+    const sameWork = state.work === startWork;
+    const lostPrevious = () => toast('前の作品を保存できませんでした。', 'error');
     if (error instanceof ApiError && error.code === 'not_found') {
       // サーバー側で作品が消えている場合は、新規作品として保存し直せるようにする。
       Object.assign(startWork, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
-      if (state.work === startWork) saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
+      if (sameWork) saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
+      else lostPrevious();
       render();
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
-      saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
+      if (sameWork) saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
+      else lostPrevious();
       renderHeader();
-    } else {
+    } else if (sameWork) {
       saveNote = { kind: 'error', text: `${error.message || '保存に失敗しました。'}\n編集内容はこの端末に下書きとして残っています。` };
+    } else {
+      lostPrevious();
     }
   } finally {
     state.saving = false;

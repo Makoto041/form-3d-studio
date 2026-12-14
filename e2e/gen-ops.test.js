@@ -965,6 +965,33 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
   });
 }
 
+// 足す欄の入力が縦に長い穴あけでも、結果の文（足す欄の上の複写 #ops-result-near）が本文の中に全部入る（本文 .ops-body の矩形基準）
+for (const [width, height] of [[320, 568], [390, 664]]) {
+  test(`19-b. 穴あけが成功したあと、結果の文が本文の中に見える（${width}×${height}）`, async () => {
+    const { context, page, problems } = await openApp({ width, height });
+    try {
+      await enterResult(page);
+      await openPanel(page);
+      await addScale(page, 100);
+      await listCount(page, 1);
+      await ready(page);
+      await pickKind(page, 'drill');
+      await page.locator('#ops-drill-d').fill('5');
+      await page.locator('#ops-add-drill').tap();
+      await listCount(page, 2);
+      await ready(page);
+      assert.match(await page.locator('#ops-status').innerText(), /穴をあけました。/);
+      const seen = await page.locator('#ops-result-near').evaluate((node) => {
+        const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+        const rect = node.getBoundingClientRect();
+        return { ok: rect.height > 0 && rect.top >= body.top - 1 && rect.bottom <= body.bottom + 1, rect: [rect.top, rect.bottom], body: [body.top, body.bottom] };
+      });
+      assert.equal(seen.ok, true, `結果の文 ${JSON.stringify(seen.rect)} は本文 ${JSON.stringify(seen.body)} の外`);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}
+
 test('20. 修復: 大きさ指定前に、手順を選んで足す。結果（直す所があったか・閉じた形か）が一覧の行に出る。手順が空なら送らない', async () => {
   const { context, page, problems, genRequests } = await openApp();
   try {

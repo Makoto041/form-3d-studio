@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inlineTasks, startTestApp } from './helpers.js';
+import { createTaskPool } from '../server/tasks/pool.js';
 
 const scale = (to) => [{ op: 'scale', axis: 'z', to }];
 const url = (id) => `/api/gen/assets/${id}/operations`;
@@ -167,7 +168,7 @@ test('8. 確定（confirm）のあとも同じ baseToken が使える（確定�
   } finally { await app.close(); }
 });
 
-test('8b. PUT の組み立て中の confirm は PUT を 409 にしない。確定版は PUT の新しい一覧', async () => {
+test('8b. PUT の組み立て中の confirm は PUT を 409 にする（関門を通る形）。何も書かず、確定版は confirm の値のまま', async () => {
   const { app, pool, id, put, token } = await setup();
   try {
     assert.equal((await put(scale(40))).status, 200); // 大きさを決める（確定版もできる）
@@ -180,13 +181,128 @@ test('8b. PUT の組み立て中の confirm は PUT を 409 にしない。確�
     pool.hold = null; // confirm の組み立ては保留しない
     const confirmed = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data).slice(0, 300));
-    assert.ok(row(app, id).confirmed_json, 'confirm が confirmed_json を書いていない');
+    const before = row(app, id);
+    assert.ok(before.confirmed_json, 'confirm が confirmed_json を書いていない');
     hold.open();
-    assert.equal((await pending).status, 200);
-    const after = row(app, id);
-    assert.deepEqual(JSON.parse(after.doc_json).operations, scale(50));
-    assert.deepEqual(JSON.parse(after.confirmed_json).operations, scale(50));
+    const res = await pending;
+    assert.equal(res.status, 409);
+    assert.equal(res.data.error?.code ?? res.data.code, 'conflict');
+    assert.deepEqual(row(app, id), before);
+    assert.deepEqual(ops(app, id), scale(40));
   } finally { await app.close(); }
+});
+
+test('8c. PUT の組み立て中の confirm は、関門を通らない形（下書き）の PUT も 409 にする。何も書かない', async () => {
+  const { app, pool, id, put, token } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200);
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id);
+    const t = await token();
+    const hold = gate();
+    pool.hold = hold.promise;
+    const pending = put([{ op: 'orient', up: '+y' }], t); // 大きさ未指定: 関門を通らない（doc_json だけを書く分岐）
+    await reached(pool);
+    pool.hold = null;
+    assert.equal((await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t })).status, 200);
+    const before = row(app, id);
+    assert.ok(before.confirmed_json);
+    hold.open();
+    assert.equal((await pending).status, 409);
+    assert.deepEqual(row(app, id), before);
+    assert.deepEqual(ops(app, id), scale(40));
+  } finally { await app.close(); }
+});
+
+test('8d. confirmed_json が NULL の行でも PUT は通る（関門を通る形・通らない形の両方）', async () => {
+  const { app, id, put } = await setup();
+  try {
+    assert.equal(row(app, id).confirmed_json, null);
+    const draft = await put([]);
+    assert.equal(draft.status, 200, JSON.stringify(draft.data).slice(0, 300));
+    assert.equal(row(app, id).confirmed_json, null);
+    const passed = await put(scale(50));
+    assert.equal(passed.status, 200, JSON.stringify(passed.data).slice(0, 300));
+    assert.deepEqual(JSON.parse(row(app, id).confirmed_json).operations, scale(50));
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id);
+    assert.equal((await put(scale(60))).status, 200);
+    assert.deepEqual(JSON.parse(row(app, id).confirmed_json).operations, scale(60));
+  } finally { await app.close(); }
+});
+
+test('8e. ABA（A → B を確定 → A に戻す → 古い token A で C）: C が関門を通れば確定版は C、通らなければ確定版 B が残り version もそれを指す', async () => {
+  for (const passes of [true, false]) {
+    const { app, id, put, token } = await setup();
+    try {
+      const a = await token(); // A: 操作なし（下書き）
+      assert.equal((await put(scale(50))).status, 200); // B（確定）
+      assert.equal((await put([])).status, 200); // A に戻す（下書き。確定版 B は残る）
+      assert.equal(await token(), a);
+      const c = passes ? scale(60) : [{ op: 'orient', up: '+y' }]; // 後者は大きさ未指定で関門を通らない
+      const res = await put(c, a);
+      assert.equal(res.status, 200, JSON.stringify(res.data).slice(0, 300));
+      assert.deepEqual(ops(app, id), c);
+      const confirmed = JSON.parse(row(app, id).confirmed_json).operations;
+      assert.deepEqual(confirmed, passes ? scale(60) : scale(50));
+      assert.deepEqual(res.data.asset.version.confirmed.operations, confirmed);
+      assert.equal(res.data.asset.version.state, passes ? 'confirmed' : 'draft');
+    } finally { await app.close(); }
+  }
+});
+
+test('8f. 逆順: PUT が先に書いたあとの confirm（古い token）は 409。確定版は PUT のもの', async () => {
+  const { app, id, put, token } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200);
+    const t = await token();
+    assert.equal((await put(scale(50), t)).status, 200);
+    const before = row(app, id);
+    const res = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
+    assert.equal(res.status, 409);
+    assert.deepEqual(row(app, id), before);
+    assert.deepEqual(JSON.parse(before.confirmed_json).operations, scale(50));
+  } finally { await app.close(); }
+});
+
+test('8g. 実際の子プロセスで組み立てている間の confirm: PUT は 409・何も書かず確定版は confirm の値のまま', { timeout: 180_000 }, async () => {
+  const real = createTaskPool({ size: 2 }); // 製品と同じ子プロセスのプール
+  // 子の組み立ては本物。子が結果を返したあと、親が結果を受け取る前で止める（時間ではなく状態で待つ）。
+  const wrapped = {
+    hold: null,
+    waiting: 0,
+    async run(name, input) {
+      const out = await real.run(name, input);
+      if (name === 'asset.build' && wrapped.hold) { wrapped.waiting += 1; await wrapped.hold; wrapped.waiting -= 1; }
+      return out;
+    },
+    close: () => real.close(),
+  };
+  const app = await startTestApp({ tasks: wrapped });
+  try {
+    const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'put-base-child1' });
+    assert.equal(created.status, 201);
+    const id = created.data.job.assetId;
+    const put = (operations, baseToken) => app.call('PUT', url(id), { operations, baseToken });
+    const t0 = (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.token;
+    assert.equal((await put(scale(40), t0)).status, 200);
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id);
+    const t = (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.token;
+    const hold = gate();
+    wrapped.hold = hold.promise;
+    const pending = put(scale(50), t);
+    await reached(wrapped);
+    wrapped.hold = null;
+    const confirmed = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data).slice(0, 300));
+    const before = row(app, id);
+    assert.ok(before.confirmed_json);
+    hold.open();
+    assert.equal((await pending).status, 409);
+    assert.deepEqual(row(app, id), before);
+    assert.deepEqual(JSON.parse(before.confirmed_json).operations, scale(40));
+  } finally {
+    await app.close();
+    await real.close();
+  }
 });
 
 test('9. 409 の文は固定で、内部の情報（パス・SQL・token）を含まない', async () => {

@@ -662,7 +662,7 @@ export class GenJobs {
    * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない（400）。組み立てがタスクの失敗で
    * 終わったときも保存しない（タスクのエラー）。同じ資産への置き換えは直列に行う。
    * baseToken: 利用者が見た版の識別子（assetToken）。直列の自分の番の始め（組み立ての前）で、いまの版と違えば 409 conflict（何も書かない）。
-   * null（既定）なら照合しない（従来どおり）。書き込みは常に、番の始めに読んだ行との比較つきの更新（違えば 409。何も書かない）。
+   * null（既定）なら照合しない（従来どおり）。書き込みは常に、番の始めに読んだ行（doc_json・updated_at・confirmed_json）との 3 値の比較つきの更新（違えば 409。何も書かない）。
    * 内容から計算するので、A → B → A に戻った版は同じ token になり、検知しない。
    */
   setOperations(id, input, { baseToken = null } = {}) {
@@ -691,14 +691,15 @@ export class GenJobs {
   #saveOperations(id, next, entry, row) {
     const updatedAt = this.now().toISOString();
     const docJson = JSON.stringify(next);
-    // 番の始めに読んだ行（doc_json・updated_at）と一致するときだけ書く。違えば（組み立て中に別の書き手が変えた）409 で何も書かない
-    // （比べる・書く・読み直すの間に await を入れない）。
+    // 番の始めに読んだ行（doc_json・updated_at・confirmed_json の 3 値）と一致するときだけ書く。違えば（組み立て中に別の書き手が
+    // 変えた。confirm は confirmed_json だけを書く）409 で何も書かない（比べる・書く・読み直すの間に await を入れない）。
+    // confirmed_json は旧行で NULL のことがあるので、= ではなく IS で比べる。
     let changes;
     if (entry.report.exportable === true && typeof entry.digest === 'string') {
       const confirmedJson = JSON.stringify({ operations: next.operations, shape: entry.digest, savedAt: updatedAt });
-      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ?, confirmed_json = ? WHERE id = ? AND doc_json = ? AND updated_at = ?').run(docJson, updatedAt, confirmedJson, id, row.doc_json, row.updated_at));
+      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ?, confirmed_json = ? WHERE id = ? AND doc_json = ? AND updated_at = ? AND confirmed_json IS ?').run(docJson, updatedAt, confirmedJson, id, row.doc_json, row.updated_at, row.confirmed_json));
     } else {
-      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ? AND doc_json = ? AND updated_at = ?').run(docJson, updatedAt, id, row.doc_json, row.updated_at));
+      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ? AND doc_json = ? AND updated_at = ? AND confirmed_json IS ?').run(docJson, updatedAt, id, row.doc_json, row.updated_at, row.confirmed_json));
     }
     if (changes !== 1) throw new AppError(409, 'conflict', '保存している間に、別の画面で変更されました。最新の状態を開き直してください。');
     const { confirmed_json: confirmedJson } = this.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id);

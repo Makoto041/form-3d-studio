@@ -24,7 +24,7 @@ after(async () => {
 });
 
 const formState = (page) => page.evaluate(() => window.__form.state());
-const NOTE = '確認の間に変更が入ったため、開いていません。もう一度操作してください。';
+const NOTE = '確認の間に変更が入ったため、まだ何もしていません。もう一度操作してください。';
 
 async function createWork(name) {
   const spec = { ...defaultSpec(), name };
@@ -79,6 +79,40 @@ for (const [label, act] of Object.entries(ways)) {
     } finally { await context.close(); }
   });
 }
+
+test('c. 確認の間に保存が終わり失うものが無くなったら、止めずにそのまま開く', async () => {
+  const context = await browser.newContext({ ...iphone });
+  const page = await context.newPage();
+  const problems = [];
+  page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
+  try {
+    await page.goto(server.url);
+    await page.waitForFunction(() => window.__form?.state().online === true);
+    await page.fill('#prompt', '高さを150mmに');
+    await page.click('#send');
+    await page.waitForFunction(() => !window.__form.state().busy && window.__form.state().spec.params.height === 150);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    await page.route(/\/api\/works$/, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const response = await route.fetch();
+      await gate;
+      await route.fulfill({ response });
+    });
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.locator('[data-sample=modular]').tap();
+    await page.waitForSelector('#confirm[open]');
+    release();
+    await page.waitForFunction(() => window.__form.state().workId !== null && window.__form.state().dirty === false); // 保存の応答が届いた（確認は出たまま）
+    await page.locator('#confirm-ok').tap();
+    await page.waitForFunction(() => /サンプル/.test(document.body.innerText));
+    assert.equal(await page.evaluate(() => document.getElementById('toast')?.hidden !== false), true, '止めた知らせが出ていない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
 
 test('b. 確認のあとで別の作品へ移ったら、前の作品向けの返答は適用しない', async () => {
   await createWork('Race A');

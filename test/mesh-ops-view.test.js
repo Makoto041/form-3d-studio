@@ -12,7 +12,7 @@ import {
   ADD_KINDS, AXIS_LABEL, BLOCKED_SEE_TEXT, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   EXPORT_ABORTED, EXPORT_AGAIN, EXPORT_BAD_ASSET, EXPORT_NOTE, EXPORT_STALE_NEXT, EXPORT_TYPES, addBlockedReason, blockedText, checkModelFile, cleared, dockParts, exportAfterScale, exportBlockedNext, exportBlockedText, exportFailure, exportFileName, exportOffered, stageLabel,
   failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
-  DONE, FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
+  DONE, FLATTEN_MOVED_TEXT, heldText, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
   savedNote, sizeText, sizingOf, verdictDiffers, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { UNSIZED_TEXT, blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
@@ -747,4 +747,10 @@ test('別の画面で変更されていたときの「足していません」�
     flatten: '底面は平らにしていません。',
     drill: '穴はあけていません。',
   });
+});
+
+test('確認の間に画面の内容が変わったときの文（確認つきの 2 加工）は固定。確認のない加工には無い', () => {
+  assert.equal(heldText(DONE.flatten.held), '確認の間に画面の内容が変わったため、底を切り落としていません。最新の一覧を確かめてから、もう一度操作してください。');
+  assert.equal(heldText(DONE.reset.held), '確認の間に画面の内容が変わったため、元の形に戻していません。最新の一覧を確かめてから、もう一度操作してください。');
+  assert.deepEqual(Object.keys(DONE).filter((key) => DONE[key].held !== undefined), ['reset', 'flatten']);
 });

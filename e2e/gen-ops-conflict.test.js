@@ -432,3 +432,103 @@ test('e-3. 409 のあと形の取得が失敗した状態（大きさ指定済�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+// ---- 確認ダイアログの間に土台が替わっても、未確認の土台を送らない（押した時点の一覧・版を控える） ----
+const HELD = '確認の間に画面の内容が変わったため、';
+const putOps = async (id, operations) => {
+  const token = (await serverAsset(id)).version.token;
+  const response = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations, baseToken: token }) });
+  assert.equal(response.status, 200, '前提: 別の書き手の更新');
+  return token;
+};
+const askFlatten = async (page) => {
+  await page.locator('#ops-kind').selectOption('flatten');
+  const height = Number((await page.locator('#gen-dims-text').innerText()).split(' × ')[2].replace(' mm', ''));
+  await page.locator('#ops-depth').fill(String(Math.floor(height * 0.6 * 10) / 10));
+  await page.locator('#ops-add-flatten').tap();
+  await page.waitForSelector('#confirm[open]');
+};
+const askReset = async (page) => {
+  await page.locator('#ops-reset').tap();
+  await page.waitForSelector('#confirm[open]');
+};
+/** この画面の confirmed を、確認ダイアログを出したまま読み直しで替える（公開された経路: 「もう一度確かめる」の click と同じ）。 */
+async function replaceConfirmedWhileAsking(page, id) {
+  const loaded = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/gen/assets/${id}`);
+  await page.evaluate(() => document.getElementById('ops-retry').click());
+  await loaded;
+  await ready(page);
+}
+const okConfirm = async (page) => {
+  await page.locator('#confirm-ok').evaluate((el) => el.click());
+  await page.waitForFunction(() => !document.getElementById('confirm').open);
+};
+
+for (const [name, ask, declined, setup, other, after] of [
+  ['flatten', askFlatten, '底面は平らにしていません。', [{ op: 'scale', axis: 'longest', to: 30 }], [{ op: 'scale', axis: 'longest', to: 30 }, { op: 'orient', up: '+x' }], null],
+  ['reset', askReset, '元の形には戻していません。', [SCALE, { op: 'orient', up: '-y' }], [SCALE, { op: 'orient', up: '-y' }, { op: 'orient', up: '+x' }], null],
+]) {
+  test(`h-${name}. 確認を出している間に別のタブ（API）が更新 → 確認を押すと、控えた版で送って 409。サーバーは無書込・既存の断りの文`, async () => {
+    const id = await makeAsset();
+    await putOps(id, setup);
+    const { context, problems, A } = await openTabs();
+    try {
+      await openAsset(A.page, id);
+      await listCount(A.page, setup.length);
+      const old = (await serverAsset(id)).version.token;
+      await ask(A.page);
+      await putOps(id, other); // 確認の間に別の書き手が更新（この画面の confirmed は替わらない）
+      const written = JSON.stringify((await serverAsset(id)).asset.operations);
+      await okConfirm(A.page);
+      await expectRefreshed(A.page, declined, id, other);
+      assert.equal(JSON.stringify(await serverOps(id)), written, 'サーバーは無書込');
+      assert.equal(A.puts.length, 1);
+      assert.equal(A.puts[0].baseToken, old, '送ったのは押した時点の版');
+      assert.match(old, HEX64);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+
+  test(`i-${name}. 同一画面で確認の間に confirmed が替わったら、PUT は 0 回。固定の文を本文に出し、自動では送り直さない`, async () => {
+    const id = await makeAsset();
+    await putOps(id, setup);
+    const { context, problems, A } = await openTabs();
+    try {
+      await openAsset(A.page, id);
+      await listCount(A.page, setup.length);
+      await ask(A.page);
+      await putOps(id, other); // サーバーも更新し、読み直しで画面の版も替える
+      await replaceConfirmedWhileAsking(A.page, id);
+      await listCount(A.page, other.length);
+      await okConfirm(A.page);
+      const held = name === 'flatten' ? '底を切り落としていません' : '元の形に戻していません';
+      await A.page.waitForFunction((t) => document.getElementById('ops-result').innerText.includes(t), `${HELD}${held}。${NEXT}`);
+      assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HELD}${held}。${NEXT}`);
+      await expectInBody(A.page, '#ops-result-near', '文（本文内の複写）が本文の中に見える');
+      assert.equal(await A.page.locator('#ops-result-near span:not(.badge)').innerText(), `${HELD}${held}。${NEXT}`);
+      assert.equal(A.puts.length, 0, 'PUT は 0 回');
+      assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), false, '自動の再確認はしない');
+      assert.deepEqual(await serverOps(id), other, 'サーバーは別の書き手のまま');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+
+  test(`j-${name}. 確認の間に画面の内容が替わらなければ、押した時点の版・一覧で送る（同一画面）`, async () => {
+    const id = await makeAsset();
+    await putOps(id, setup);
+    const { context, problems, A } = await openTabs();
+    try {
+      await openAsset(A.page, id);
+      await listCount(A.page, setup.length);
+      const token = (await serverAsset(id)).version.token;
+      await ask(A.page);
+      await okConfirm(A.page);
+      await A.page.waitForFunction((n) => document.querySelectorAll('#ops-list li').length !== n, setup.length);
+      await ready(A.page);
+      assert.equal(A.puts.length, 1);
+      assert.equal(A.puts[0].baseToken, token);
+      assert.deepEqual(A.puts[0].operations, name === 'reset' ? [] : [...setup, { op: 'flatten', depth: A.puts[0].operations.at(-1).depth }]);
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}

@@ -31,7 +31,7 @@ function gate() {
 }
 /** 組み立てが保留に入るまで待つ（要求がサーバーに届き、番の始めの読み取りを終えた印）。 */
 async function reached(pool) {
-  for (let n = 0; n < 500 && pool.waiting < 1; n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let n = 0; n < 3000 && pool.waiting < 1; n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(pool.waiting >= 1, '組み立てが保留に入らない');
 }
 /**

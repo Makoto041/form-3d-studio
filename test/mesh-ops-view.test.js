@@ -12,7 +12,7 @@ import {
   ADD_KINDS, AXIS_LABEL, BLOCKED_SEE_TEXT, CONFIRMED_KEPT_TEXT, CONFLICT_TEXT, DRILL_DIAMETER, DRILL_OFFSET, FLATTEN_RANGE, HEAVY_MAX, HOLE_EDGES_DEFAULT, KEEP_TEXT, OPERATIONS_MAX, REJECTED_TEXT, SAVE_TEXT, SIZE_RANGE, STALE_TEXT, TASK_TEXT, UPS,
   EXPORT_ABORTED, EXPORT_AGAIN, EXPORT_BAD_ASSET, EXPORT_NOTE, EXPORT_STALE_NEXT, EXPORT_TYPES, addBlockedReason, blockedText, checkModelFile, cleared, dockParts, exportAfterScale, exportBlockedNext, exportBlockedText, exportFailure, exportFileName, exportOffered, stageLabel,
   failureState, issueRows, operationLabel, operationRows, readAssetView, readMmEntry, readSizeEntry, rejectionKind,
-  FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
+  DONE, FLATTEN_MOVED_TEXT, ORIENT_AFTER_FLATTEN, REJECTION_PHRASES, flattenConfirmText,
   savedNote, sizeText, sizingOf, verdictDiffers, withDrill, withFlatten, withOrient, withRepair, withScale, withoutLast,
 } from '../web/js/mesh-ops.js';
 import { UNSIZED_TEXT, blockingText, dockStatusParts, readJob, validatePreview } from '../web/js/gen.js';
@@ -398,6 +398,7 @@ test('状態の文: 通信と要求の失敗を、パネルの状態に分ける
   assert.equal(failureState(new ApiError('internal', '<b>x</b>', 500)).text, 'この形を開けませんでした。');
   assert.equal(failureState(new ApiError('preview_too_large', 'サーバーの文', 422)).text, '形の表示を更新できませんでした。');
   assert.equal(CONFLICT_TEXT, '別の画面で変更されています。最新の内容を表示しました。');
+  assert.deepEqual(failureState(new ApiError('conflict', 'サーバーの文 <b>x</b>', 409), 'orient'), { state: 'conflict', text: '別の画面で変更されていました。' }, '409 は「開けません」ではない・サーバーの文は出さない');
   assert.equal(KEEP_TEXT, '作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。');
 });
 
@@ -717,4 +718,33 @@ test('書き出しの可否・理由が preview と GET の結果で食い違え
   assert.equal(verdictDiffers(preview(false, ['unsized', 'self_intersection_unchecked']), view(false, ['unsized'])), true);
   // preview の形が欠けていても、食い違いとして扱う（取り直す側）
   assert.equal(verdictDiffers(undefined, view(true, [])), true);
+});
+
+test('genSetOperations: baseToken があるときだけ本文に入れる（文字列以外は入れない）。読むのは api.js の PUT だけ', async () => {
+  const { api } = await import('../web/js/api.js');
+  const bodies = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { bodies.push({ url, method: init.method, body: JSON.parse(init.body) }); return { ok: true, status: 200, json: async () => ({}), headers: new Headers() }; };
+  try {
+    const token = 'a'.repeat(64);
+    await api.genSetOperations('id1', [{ op: 'orient', up: '+x' }], undefined, { baseToken: token });
+    await api.genSetOperations('id1', [], undefined, {});
+    await api.genSetOperations('id1', []);
+    await api.genSetOperations('id1', [], undefined, { baseToken: undefined });
+  } finally { globalThis.fetch = real; }
+  assert.deepEqual(bodies.map((b) => b.method), ['PUT', 'PUT', 'PUT', 'PUT']);
+  assert.deepEqual(bodies[0].body, { operations: [{ op: 'orient', up: '+x' }], baseToken: 'a'.repeat(64) });
+  for (const b of bodies.slice(1)) assert.deepEqual(b.body, { operations: [] }, 'baseToken なしは従来の本文');
+});
+
+test('別の画面で変更されていたときの「足していません」の文（7 種）は、ボタン・反映の文の言葉と対で、固定', () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(DONE).map(([key, value]) => [key, value.declined])), {
+    scale: '大きさは合わせていません。',
+    orient: '向きは足していません。',
+    undo: '取り消していません。',
+    reset: '元の形には戻していません。',
+    repair: '修復は足していません。',
+    flatten: '底面は平らにしていません。',
+    drill: '穴はあけていません。',
+  });
 });

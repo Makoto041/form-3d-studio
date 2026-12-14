@@ -1849,7 +1849,7 @@ async function openWork(id) {
   const stale = () => mine !== meshOpenGen || !$('collection').open;
   if (!(await confirmDiscard())) return;
   if (stale()) return; // 確認の間に別の操作を始めた・一覧を閉じたなら、確認の答えは古い
-  const guardSpec = state.spec; // 確認を通った時点の設計。待つ間に変わった（AI の返答の適用・編集・保存など）なら、確認なしでは置き換えない
+  const guardSpec = state.spec; // 確認を通った時点の設計。待つ間に変わった（先に送っていた AI の返答の適用など）なら、確認なしでは置き換えない
   const guardWork = state.work;
   let committed = false; // 作品を画面に反映し始めたか（その後の失敗は、古い操作として黙らせない）
   try {

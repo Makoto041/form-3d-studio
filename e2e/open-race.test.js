@@ -147,7 +147,7 @@ const pressThen = (page, ticks, after) => page.evaluate(async ({ ticks, after })
 }, { ticks, after });
 
 for (const ticks of TICKS) {
-  test(`A3. 端末内の保存（${ticks === 0 ? '確認の後' : 'getWork の後'}の守り）: D を押した直後に一覧を閉じても、close イベントが届く前に D の続きが走っても、D は開かない`, async () => {
+  test(`A3. 端末内の保存（割り込みは${ticks === 0 ? '確認の直後' : 'getWork の待ち中'}）: D を押した直後に一覧を閉じても、close イベントが届く前に D の続きが走っても、D は開かない`, async () => {
     const { context, page, problems } = await openLocal();
     try {
       await openLocalList(page);
@@ -162,7 +162,7 @@ for (const ticks of TICKS) {
     } finally { await context.close(); }
   });
 
-  test(`A4. 端末内の保存（${ticks === 0 ? '確認の後' : 'getWork の後'}の守り）: 一覧は開いたまま、D を押した直後に E を押す。E が開き、D は E を置き換えない`, async () => {
+  test(`A4. 端末内の保存（割り込みは${ticks === 0 ? '確認の直後' : 'getWork の待ち中'}）: 一覧は開いたまま、D を押した直後に E を押す。E が開き、D は E を置き換えない`, async () => {
     const { context, page, problems } = await openLocal();
     try {
       await openLocalList(page);
@@ -225,7 +225,7 @@ const listDesigns = async (page) => {
 };
 const serverRow = (page, name) => page.locator('#work-list .work button.open', { hasText: name });
 
-test('B1. 一覧を閉じて、開き直す。D の応答がそのあと届いても、開き直した一覧の上で D は開かない（世代で捨てる。一覧は開いているので open の確認では捨てられない）', async () => {
+test('B1. 一覧を閉じて、開き直す。D の応答がそのあと届いても、開き直した一覧の上で D は開かない（一覧を閉じたときの取り消しで捨てる）', async () => {
   await ensureDesign();
   const { context, page, problems } = await openServer();
   try {

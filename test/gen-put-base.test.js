@@ -1,5 +1,5 @@
 // PUT /assets/:id/operations の条件付き更新（baseToken）の回帰試験。
-// 古い版からの置き換えを 409 で断る・組み立て中に別の書き手が変えた行を上書きしない・baseToken なしは従来どおり。鍵・外部通信なし。
+// 古い版からの置き換えを 409 で断る・組み立て中に別の書き手が変えた行を上書きしない・baseToken なし（旧画面）は 400 で何も書かない。鍵・外部通信なし。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inlineTasks, startTestApp } from './helpers.js';
@@ -51,17 +51,35 @@ async function setup() {
   const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'put-base-0001' });
   assert.equal(created.status, 201);
   const id = created.data.job.assetId;
-  const put = async (operations, baseToken) => app.call('PUT', url(id), baseToken === undefined ? { operations } : { operations, baseToken });
+  const put = async (operations, baseToken) => app.call('PUT', url(id), baseToken === undefined ? { operations } : { operations, baseToken }); // 省くと、試験の補助関数（app.call）がその時点の版の token を足す
   const token = async () => (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.token;
   return { app, pool, id, put, token };
 }
 
-test('1. baseToken なしは従来どおり 200（古い版でも置き換える）', async () => {
-  const { app, id, put } = await setup();
+test('1. baseToken なし（旧画面）・null・形式不正は 400。行（doc_json・updated_at・confirmed_json）は不変・組み立ては 0 回', async () => {
+  const { app, pool, id, put, token } = await setup();
   try {
-    assert.equal((await put(scale(50))).status, 200);
-    assert.equal((await put(scale(60))).status, 200);
-    assert.deepEqual(ops(app, id), scale(60));
+    const good = await token();
+    assert.equal((await put(scale(50), good)).status, 200); // 確定版つきの行にしておく
+    const before = row(app, id);
+    assert.ok(before.confirmed_json);
+    const n = builds(pool);
+    const bodies = [{ operations: scale(60) }, { operations: scale(60), baseToken: null }, { operations: scale(60), baseToken: '' }, { operations: scale(60), baseToken: good.toUpperCase() }, { operations: scale(60), baseToken: good.slice(1) }, { operations: scale(60), baseToken: 7 }];
+    for (const body of bodies) {
+      const res = await app.call('PUT', url(id), { ...body, baseToken: Object.hasOwn(body, 'baseToken') ? body.baseToken : undefined });
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.data.error?.code, 'invalid_request');
+      assert.match(res.data.error?.message, /読み込み直してください/);
+    }
+    // 生の本文（キーが無い。旧画面と同じ）
+    assert.equal((await app.call('PUT', url(id), JSON.stringify({ operations: scale(60) }))).status, 400);
+    assert.deepEqual(row(app, id), before);
+    assert.equal(builds(pool), n, '組み立ては走らない');
+    // jobs 層も、token なしでは組み立てずに断る
+    await assert.rejects(app.jobs.setOperations(id, scale(60)), (e) => e.status === 400 && e.code === 'invalid_request');
+    await assert.rejects(app.jobs.setOperations(id, scale(60), { baseToken: null }), (e) => e.status === 400);
+    assert.deepEqual(row(app, id), before);
+    assert.equal(builds(pool), n);
   } finally { await app.close(); }
 });
 

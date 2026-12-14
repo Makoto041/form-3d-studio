@@ -71,6 +71,13 @@ test('模擬の自由造形: 生成 → 検査（大きさ未指定は書き出�
     const blocked = await app.call('GET', `/api/gen/assets/${job.assetId}/model.stl`);
     assert.deepEqual([blocked.status, blocked.data.error.code], [422, 'not_exportable']);
 
+    // 旧画面（baseToken を送らない本文）は 400 で何も書かない。画面を読み込み直す案内の固定の文
+    const before = app.db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(job.assetId);
+    const legacy = await app.call('PUT', `/api/gen/assets/${job.assetId}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }], baseToken: undefined });
+    assert.deepEqual([legacy.status, legacy.data.error.code], [400, 'invalid_request']);
+    assert.match(legacy.data.error.message, /読み込み直してください/);
+    assert.deepEqual(app.db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(job.assetId), before);
+
     const sized = await app.call('PUT', `/api/gen/assets/${job.assetId}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 90 }] });
     assert.equal(sized.status, 200);
     assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.metrics.dimensions[2]], [true, 90]);

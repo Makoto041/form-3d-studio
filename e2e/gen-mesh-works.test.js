@@ -1418,10 +1418,10 @@ test('41. 戻す途中で PUT が通信断: 読み直して結果が分かれば
     let puts = 0;
     await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.abort('connectionfailed'); });
     await rowOf(page, 1).locator('button').tap();
-    await page.waitForFunction(() => /通信が途切れたため、v1 の形には戻せませんでした。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await page.waitForFunction(() => /通信が途切れました。いまの時点では v1 の形に戻っていません（いまの形は v2 です）。遅れて反映されることがあります。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
     await historyShown(page);
-    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です。/);
+    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です）。/);
     assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください|確かめます/, '分かっている結果を、利用者に確かめさせない');
     assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
     // 届いていたが応答が切れた

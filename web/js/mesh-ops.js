@@ -349,8 +349,10 @@ export const restoreNoTokenText = (seq) => `いまの形の版を確かめられ
 export const restoreUnsureText = (seq) => `「もう一度確かめる」を押すと、v${seq} の形に戻ったかを確かめます。`;
 /** 戻す途中で通信が切れた・サーバーが失敗したあと、読み直して分かった結果の文。読み直せなかったときは restoreUnsureText（確かめてもらう）。cause: 'offline' | 'server'。current: いまの形に当たる版の番号（どの版とも違えば null）。 */
 export const restoreOutcomeText = (seq, { cause, same, current }) => {
-  const lead = cause === 'offline' ? '通信が途切れたため、' : 'サーバーで問題が起きたため、';
+  const lead = 'サーバーで問題が起きたため、';
   if (same) return cause === 'offline' ? `通信は途切れましたが、v${seq} の形に戻っていました。` : `サーバーで問題が起きましたが、v${seq} の形に戻っていました。`;
+  // 通信断・時間切れのあとは、PUT が遅れて書き込まれる可能性があるため「戻せませんでした」と言い切らない（サーバーが応答を返した場合は処理が終わっている）
+  if (cause === 'offline') return `通信が途切れました。いまの時点では v${seq} の形に戻っていません（${current === null ? 'いまの形はどの版とも違います' : `いまの形は v${current} です`}）。遅れて反映されることがあります。`;
   return `${lead}v${seq} の形には戻せませんでした。${current === null ? 'いまの形はどの版とも違います。' : `いまの形は v${current} です。`}`;
 };
 

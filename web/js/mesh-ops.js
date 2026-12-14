@@ -538,6 +538,7 @@ const UNCHANGED = '一覧は変わっていません。';
  *  400（invalid_request）→ rejected（一覧は前のまま。adding: 足そうとした操作の種類。区分は rejectionKind） / 通信断・時間切れ → checking（GET し直して確かめる）
  *  タスクの失敗（503 task_busy・504 task_timeout・500 task_out_of_memory）→ checking（適用されたか分からないので GET して確かめる。task: true）
  *  503 task_unlimited → rejected（このサーバーでは実行できない。やり直しは出さない）
+ *  409 conflict（baseToken が古い。何も書かれていない）→ conflict（読み直して最新を表示する）
  *  404・それ以外（500 asset_broken など）→ unavailable
  */
 export function failureState(error, adding = null) {
@@ -547,6 +548,7 @@ export function failureState(error, adding = null) {
     const text = kind ? (REJECT_TEXT[kind][adding] ?? REJECT_TEXT[kind].all) : null;
     return { state: 'rejected', text: text ? `${text}${UNCHANGED}` : REJECTED_TEXT, ...(kind ? { kind } : {}) };
   }
+  if (code === 'conflict') return { state: 'conflict', text: '別の画面で変更されていたため、適用していません。最新の内容を表示しました。' };
   if (code === 'task_unlimited') return { state: 'rejected', text: TASK_TEXT.task_unlimited, retry: false, task: true };
   if (Object.hasOwn(TASK_TEXT, code)) return { state: 'checking', text: TASK_TEXT[code], task: true, ...(code === 'task_out_of_memory' ? { noRetry: true } : {}) };
   if (code === 'offline' || code === 'timeout') return { state: 'checking', text: code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : 'サーバーに接続できませんでした。' };
@@ -878,10 +880,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     note = null;
     pending = true;
     sent.set(captured, JSON.stringify(next));
+    // 一覧 next は、呼び出し元が同じ同期の区間で confirmed から作った（flatten の確認の後も作り直す）。その版を土台として送る。形が違う表示（token なし）なら付けない
+    const baseToken = typeof confirmed.version?.token === 'string' && /^[0-9a-f]{64}$/.test(confirmed.version.token) ? confirmed.version.token : null;
     render();
     let saved = false;
     try {
-      const view = readAssetView(await api.genSetOperations(assetId, next, signal), assetId);
+      const view = readAssetView(await api.genSetOperations(assetId, next, signal, baseToken === null ? {} : { baseToken }), assetId);
       if (!requests.isLatest(id)) return;
       if (!view) throw new ApiError('invalid_response', '応答の形が想定と違います。');
       saved = true; // サーバーには保存された。以降の失敗は「形の表示を更新できなかった」だけ
@@ -903,6 +907,36 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // 一覧は保存されたが、形を取り直せなかった（ステージは前の形のまま。ドックは mm を出さない）
         state = 'ready';
         note = { text: `${label}は反映されましたが、${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
+        render();
+        return;
+      }
+      if (next2.state === 'conflict') {
+        // 別の画面で版が変わっていた（サーバーは何も書いていない）。自動では送り直さず、最新を読み直して表示する。次の加工は新しい土台から
+        sent.delete(captured);
+        let latest = null;
+        let refreshed = true;
+        try {
+          latest = readAssetView(await api.genAsset(assetId, signal), assetId);
+          if (!requests.isLatest(id)) return;
+          if (!latest) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+          const result = await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) });
+          if (result.stale || !requests.isLatest(id)) return;
+        } catch (e) {
+          if (!requests.isLatest(id) || (e instanceof ApiError && e.code === 'cancelled')) return;
+          if (!(e instanceof ApiError)) console.error(e);
+          refreshed = latest !== null && e instanceof ApiError && e.code === 'invalid_preview'; // 一覧は読めたが形を取り直せなかった
+          if (!refreshed) {
+            // 読み直せなかった: 「もう一度確かめる」で、実際の状態を確かめる
+            const again = failureState(e);
+            state = again.state === 'checking' ? 'checking' : 'unavailable';
+            failure = { text: again.text, retry: true };
+            render();
+            return;
+          }
+        }
+        state = 'ready';
+        failure = null;
+        note = { text: `別の画面で変更されていたため、${label}は適用していません。${refreshed && !shownOf()?.previewStale ? '最新の内容を表示しました。' : `${PREVIEW_FAILED}画面の形は前のままです。`}`, kind: 'warn' };
         render();
         return;
       }

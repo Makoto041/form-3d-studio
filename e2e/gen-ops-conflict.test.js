@@ -444,13 +444,16 @@ const putOps = async (id, operations) => {
 const askFlatten = async (page) => {
   await page.locator('#ops-kind').selectOption('flatten');
   const height = Number((await page.locator('#gen-dims-text').innerText()).split(' × ')[2].replace(' mm', ''));
-  await page.locator('#ops-depth').fill(String(Math.floor(height * 0.6 * 10) / 10));
+  const depth = Math.floor(height * 0.6 * 10) / 10;
+  await page.locator('#ops-depth').fill(String(depth));
   await page.locator('#ops-add-flatten').tap();
   await page.waitForSelector('#confirm[open]');
+  return [{ op: 'flatten', depth }]; // 押した時点に入れた値で足す操作（送った一覧の期待に使う。PUT 自身からは取らない）
 };
 const askReset = async (page) => {
   await page.locator('#ops-reset').tap();
   await page.waitForSelector('#confirm[open]');
+  return null; // 元の形に戻す: 送る一覧は空
 };
 /** この画面の confirmed を、確認ダイアログを出したまま読み直しで替える（公開された経路: 「もう一度確かめる」の click と同じ）。 */
 async function replaceConfirmedWhileAsking(page, id) {
@@ -476,7 +479,7 @@ for (const [name, ask, declined, setup, other, after] of [
       await openAsset(A.page, id);
       await listCount(A.page, setup.length);
       const old = (await serverAsset(id)).version.token;
-      await ask(A.page);
+      const added = await ask(A.page);
       await putOps(id, other); // 確認の間に別の書き手が更新（この画面の confirmed は替わらない）
       const written = JSON.stringify((await serverAsset(id)).asset.operations);
       await okConfirm(A.page);
@@ -484,6 +487,7 @@ for (const [name, ask, declined, setup, other, after] of [
       assert.equal(JSON.stringify(await serverOps(id)), written, 'サーバーは無書込');
       assert.equal(A.puts.length, 1);
       assert.equal(A.puts[0].baseToken, old, '送ったのは押した時点の版');
+      assert.deepEqual(A.puts[0].operations, added ? [...setup, ...added] : [], '送ったのは押した時点の一覧（確認の後で作り直さない）');
       assert.match(old, HEX64);
       assert.deepEqual(problems, []);
     } finally { await context.close(); }
@@ -521,13 +525,13 @@ for (const [name, ask, declined, setup, other, after] of [
       await openAsset(A.page, id);
       await listCount(A.page, setup.length);
       const token = (await serverAsset(id)).version.token;
-      await ask(A.page);
+      const added = await ask(A.page);
       await okConfirm(A.page);
       await A.page.waitForFunction((n) => document.querySelectorAll('#ops-list li').length !== n, setup.length);
       await ready(A.page);
       assert.equal(A.puts.length, 1);
       assert.equal(A.puts[0].baseToken, token);
-      assert.deepEqual(A.puts[0].operations, name === 'reset' ? [] : [...setup, { op: 'flatten', depth: A.puts[0].operations.at(-1).depth }]);
+      assert.deepEqual(A.puts[0].operations, added ? [...setup, ...added] : [], '送ったのは押した時点の一覧');
       assert.deepEqual(problems, []);
     } finally { await context.close(); }
   });

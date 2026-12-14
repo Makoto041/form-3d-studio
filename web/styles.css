@@ -852,6 +852,28 @@ dialog.view {
 .asset-go { color: var(--muted); }
 .asset-row .open:disabled { color: var(--line-strong); }
 .asset-row .open:disabled small { color: inherit; }
+/* 作品一覧の「メッシュ」の節: 番号なし。小さな絵は描かず、中立の枠に線のアイコン（形を描いたものではない） */
+.view > #mesh-works-label { margin-top: 44px; }
+.work-list.mesh-works { margin-top: 12px; }
+.mesh-works[hidden], #mesh-works-label[hidden], #design-works-label[hidden] { display: none; }
+.mesh-row .open { grid-template-columns: 64px minmax(0, 1fr) 24px; column-gap: 14px; min-height: 44px; }
+.mesh-row .mesh-body { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 14px; align-items: center; padding: 12px 0; }
+.mesh-row .label { display: block; }
+.mesh-row small .seg { white-space: nowrap; }
+.work-list > .asset-note { margin-bottom: 14px; }
+/* .details の 2 段（見出し・本文）に、作品の行が加わる。隠れているときも、本文は 3 段目（残りの高さ）に置く */
+.mesh-ops { grid-template-rows: auto auto minmax(0, 1fr); }
+.mesh-ops > .ops-head { grid-row: 1; }
+.mesh-ops > .ops-work { grid-row: 2; }
+.mesh-ops > .ops-body { grid-row: 3; }
+.ops-work { margin: 0; padding: 8px var(--pad-r) 8px var(--pad-l); border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.ops-work[hidden] { display: none; }
+.ops-work b { font-weight: 600; }
+.ops-work .warn { display: block; }
+.ops-work .badge { margin-right: .6em; }
+.mesh-frame { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 12px; border: 1px solid var(--line); color: var(--muted); background: transparent; }
+.mesh-frame .i { width: 28px; height: 28px; }
+.mesh-row .open:disabled .mesh-frame { color: var(--line-strong); }
 /* 開けなかった理由: 一覧が長くても見えるよう、見出しの下に貼り付ける（墨色・既存の notice の形） */
 .asset-status { position: sticky; top: 0; z-index: 2; margin: 12px 0 0; padding: 10px 0 10px 12px; font-size: 14px; line-height: 1.5; color: var(--ink); background: var(--paper); overflow-wrap: anywhere; }
 .asset-status[hidden] { display: none; }

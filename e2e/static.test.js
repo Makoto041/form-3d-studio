@@ -179,6 +179,9 @@ test('プレビュー版（サーバーなし）: 指示 → モック生成 →
     await page.locator('#open-collection').tap();
     await page.waitForSelector('.work');
     assert.equal(await page.locator('.work').count(), 1);
+    // サーバーの無い版には、メッシュの節（サーバーの API が前提）は出ない
+    assert.equal(await page.locator('#mesh-works-label').isVisible(), false);
+    assert.equal(await page.locator('#mesh-work-list').isVisible(), false);
     await page.locator('#close-collection').tap();
 
     // 通信は配信物の取得だけ。API は一度も呼んでいない（呼べば 404 でコンソールにエラーが出る）

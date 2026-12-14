@@ -417,6 +417,35 @@ async function openMock(page) {
   await page.waitForSelector('#gen[data-state=mock]');
 }
 
+/**
+ * 位置を比べてよい状態になるまで待つ。シートは開くとき translateY(28px) から上がってくる（`rise`、0.28 秒）ので、
+ * 途中で測ると、別々の呼び出しで測った 2 つの要素の位置が動いた分だけずれる（隙間が負に見える）。
+ * 待つ条件: 対象の中のアニメーションがすべて終わり、さらに連続する 2 フレームで位置が変わらないこと。
+ * 位置を比べる assert は、待ったあとに measureRects で 1 回の evaluate の中で同時に測る。
+ */
+async function waitSettled(page, selector, targets) {
+  await page.evaluate(async ({ selector, targets }) => {
+    const root = document.querySelector(selector);
+    await Promise.all(root.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => {})));
+    const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    const read = () => targets.map((target) => { const r = document.querySelector(target).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); }).join('|');
+    let before = read();
+    for (let stable = 0, tries = 0; stable < 2; tries += 1) {
+      if (tries > 120) throw new Error(`位置が落ち着かない: ${selector}`);
+      await frame();
+      const now = read();
+      stable = now === before ? stable + 1 : 0;
+      before = now;
+    }
+  }, { selector, targets });
+}
+
+/** 複数の要素の位置を、1 回の evaluate の中で同時に測る（測定の間に動かない）。 */
+const measureRects = (page, selectors) => page.evaluate((list) => list.map((selector) => {
+  const r = document.querySelector(selector).getBoundingClientRect();
+  return { x: r.x, y: r.y, width: r.width, height: r.height };
+}), selectors);
+
 test('3. 結果を表示して設計に戻る: 設計・下書き・undo は不変、保存・書き出し・編集は出ず、jobs の本体は 3 項目だけ', async () => {
   for (const viewport of [null, SMALL]) {
     const { context, page, problems, genRequests } = await openApp(server.url, viewport);
@@ -902,8 +931,8 @@ test('3h. 画面の細部: 小さい画面では費用の行を実行ボタン�
     const { context, page } = await openApp(server.url, SMALL);
     try {
       await openMock(page);
-      const run = await page.locator('#gen-run').boundingBox();
-      const cost = await page.locator('#gen-cost').boundingBox();
+      await waitSettled(page, '#gen', ['#gen-run', '#gen-cost']); // シートが開き終わってから測る（開く途中は両方が一緒に動く）
+      const [run, cost] = await measureRects(page, ['#gen-run', '#gen-cost']);
       assert.ok(cost.y >= run.y + run.height - 0.5 && cost.y - (run.y + run.height) < 24, `費用の行が実行ボタンの直下（隙間 ${cost.y - run.y - run.height}）`);
       assert.ok(run.y + run.height <= 568, '#gen-run は画面内');
       await page.locator('#gen-run').tap();

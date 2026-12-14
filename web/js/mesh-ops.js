@@ -594,12 +594,14 @@ export const DONE = Object.freeze({
   scale: { label: '大きさ', done: '大きさを反映しました。', declined: '大きさは合わせていません。' },
   orient: { label: '向き', done: '向きを反映しました。', declined: '向きは足していません。' },
   undo: { label: '取り消し', done: '取り消しを反映しました。', declined: '取り消していません。', undo: true },
-  reset: { label: '元の形に戻す操作', done: '元の形に戻しました。', declined: '元の形には戻していません。', undo: true },
+  reset: { label: '元の形に戻す操作', done: '元の形に戻しました。', declined: '元の形には戻していません。', held: '元の形に戻していません', undo: true },
   repair: { label: '修復', done: '修復を反映しました。', declined: '修復は足していません。' },
-  flatten: { label: '底面の平坦化', done: '底面を平らにしました。', declined: '底面は平らにしていません。' },
+  flatten: { label: '底面の平坦化', done: '底面を平らにしました。', declined: '底面は平らにしていません。', held: '底を切り落としていません' },
   drill: { label: '穴あけ', done: '穴をあけました。', declined: '穴はあけていません。' },
 });
 const CONFLICT_HEAD = '別の画面で変更されていたため、';
+// 確認ダイアログを出している間に、画面の内容（資産・確定した一覧・版）が替わったとき（何も送っていない）。固定の文
+export const heldText = (held) => `確認の間に画面の内容が変わったため、${held}。最新の一覧を確かめてから、もう一度操作してください。`;
 const STALE_NEXT = '「もう一度確かめる」で最新の形を表示してください。';
 const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作してください。';
 
@@ -971,8 +973,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !assetId || !confirmed) return;
-    // 一覧 next は、呼び出し元が同じ同期の区間で confirmed から作った（flatten の確認の後も作り直す）。その版を土台として送る。
-    // pinned（baseToken）: 呼び出し元が、押した時点の画面の版として先に読んで固定したもの（戻す操作。確認や読み込みの間に画面の版が替わっても差し替えない）。undefined のときだけ、ここで読む。
+    // 一覧 next は、呼び出し元が押した時点の confirmed から作ったもの（確認ダイアログの後も作り直さない）。その版を土台として送る。
+    // pinned（baseToken）: 呼び出し元が、押した時点の画面の版として先に控えて固定したもの（確認つきの加工・戻す操作。確認や読み込みの間に画面の版が替わっても差し替えない）。undefined のときだけ、ここで confirmed から読む。
     // 版（token）が分からなければ、baseToken なしでは送らず、何も書かずに断る（fail-closed。readAssetView が検証済みなので、いまは起きない経路）
     const source = pinned === undefined ? confirmed.version?.token : pinned;
     const baseToken = typeof source === 'string' && /^[0-9a-f]{64}$/.test(source) ? source : null;
@@ -1340,18 +1342,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     clearErrors();
     const entry = readMmEntry($('ops-depth').value, { name: '深さ', ...FLATTEN_RANGE });
     if (!entry.ok) { showError(entry.message, 'flatten'); $('ops-depth').focus({ preventScroll: true }); return; }
-    let built = withFlatten(confirmed.operations, entry.value);
+    const built = withFlatten(confirmed.operations, entry.value);
     if (!built.ok) { showError(built.message, 'flatten'); return; }
+    // 押した時点の土台（資産・confirmed・版・送る一覧）を控える。確認の後も、この一覧とこの版で送る（作り直さない）
+    const pin = pinConfirmed();
     // 高さの半分を超えて切り落とすときは、送る前に確認する（高さはサーバーの検査結果の寸法）
     const height = confirmed.dimensions[2];
     if (entry.value > height / 2) {
       const ok = await confirm(flattenConfirmText(height, entry.value), '切り落とす');
       if (!ok || !open) return;
       if (busy() || !confirmed) return;
-      built = withFlatten(confirmed.operations, entry.value);
-      if (!built.ok) { showError(built.message, 'flatten'); return; }
+      if (pinChanged(pin)) { holdNote(DONE.flatten, null); return; }
     }
-    apply(built.operations, DONE.flatten, 'flatten');
+    apply(built.operations, { ...DONE.flatten, baseToken: pin.token }, 'flatten');
   }
 
   function addDrill() {
@@ -1389,15 +1392,35 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     apply(built.operations, DONE[kind]);
   }
 
-  /** 元の形に戻す: 操作が 2 件以上なら、消える件数を示して確認する。1 件なら確認しない。 */
+  /** 押した時点の土台（表示中の資産・confirmed の参照・版）を控える。確認ダイアログの前に呼ぶ。 */
+  function pinConfirmed() {
+    return { assetId: assetIdOf(shownOf()), view: confirmed, token: confirmed.version?.token };
+  }
+  /** 確認の間に、表示中の資産または confirmed（参照か版）が替わったか。 */
+  const pinChanged = (pin) => !confirmed || assetIdOf(shownOf()) !== pin.assetId || confirmed !== pin.view || confirmed.version?.token !== pin.token;
+  /** 替わっていたら何も送らず、確かめ直しを求める固定の文を本文に出す（自動の再送・再確認はしない）。 */
+  function holdNote(done, target) {
+    clearErrors();
+    scrollTarget = target;
+    note = { text: heldText(done.held), kind: 'warn' };
+    render();
+  }
+
+  /** 元の形に戻す: 操作が 2 件以上なら、消える件数を示して確認する。1 件なら確認しない。確認の後も、押した時点の一覧・版で送る。 */
   async function resetAll() {
     if (busy() || !confirmed) return;
+    const built = cleared(confirmed.operations);
+    if (!built.ok) { note = { text: built.message, kind: 'warn' }; render(); return; }
+    const pin = pinConfirmed();
     const count = confirmed.operations.length;
     if (count >= 2) {
       const ok = await confirm(resetConfirmText(count), '元の形に戻す');
       if (!ok || !open) return;
+      if (busy() || !confirmed) return;
+      if (pinChanged(pin)) { holdNote(DONE.reset, 'undo'); return; }
     }
-    undo(cleared, 'reset');
+    clearErrors();
+    apply(built.operations, { ...DONE.reset, baseToken: pin.token });
   }
 
   function openPanel() {

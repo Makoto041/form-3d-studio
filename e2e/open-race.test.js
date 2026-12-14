@@ -283,9 +283,9 @@ test('B3. D を押した直後の同じ処理の中で一覧が閉じられた�
   } finally { await context.close(); }
 });
 
-// ---------------------------------------------------------------- C. 現状の挙動（要判断）。守りの回帰テストではなく、いまの挙動を記録するもの
+// ---------------------------------------------------------------- C. 確認を通ったあとに設計が変わった場合
 
-test('C1. [現状の挙動・要判断] 一覧で D を押して待つ間に、先に送っていた AI の返答が届いて適用される。そのあと D が届くと、適用済みの AI の編集は確認なしで D に置き換わる', async () => {
+test('C1. 一覧で D を押して待つ間に、先に送っていた AI の返答が届いて適用される。そのあと D が届いても、適用済みの AI の編集は残り、D は開かない（文を出し、一覧は開いたまま）', async () => {
   await ensureDesign();
   const { context, page, problems } = await openServer();
   try {
@@ -309,11 +309,13 @@ test('C1. [現状の挙動・要判断] 一覧で D を押して待つ間に、�
     assert.equal(edited.spec.params.height, 150, 'AI の返答が適用された');
     assert.equal(edited.dirty, true);
     await page.evaluate(() => window.__gate.release());
-    await page.waitForFunction((id) => window.__form.state().workId === id, await ensureDesign(), { timeout: 5000 });
+    await page.waitForFunction(() => /開くのをやめました/.test(document.body.innerText), null, { timeout: 5000 });
     const end = await formState(page);
-    // 現状: 確認なしで D が開き、適用済みの AI の編集（高さ 150）は消える。期待する挙動（確認を出す・D を捨てる・そのまま）は PM の判断
-    assert.equal(end.spec.params.height, 120);
-    assert.equal(end.dirty, false);
+    assert.equal(end.spec.params.height, 150, 'AI の編集が残る');
+    assert.equal(end.dirty, true);
+    assert.ok(end.undoCount > 0, '元に戻す履歴が残る');
+    assert.equal(await page.evaluate(() => document.getElementById('collection').open), true, '一覧は開いたまま');
+    assert.match(await page.evaluate(() => document.body.innerText), /開く間に設計が変わったため、開くのをやめました。もう一度選んでください。/);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

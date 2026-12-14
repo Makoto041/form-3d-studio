@@ -426,3 +426,65 @@ test('c4. 保存の通信が失敗したとき、同じ作品のままなら従�
     assert.equal(await page.locator('#toast').isVisible(), false);
   } finally { await context.close(); }
 });
+
+// ---------------------------------------------------------------- d. 手動で形の種類を変えて分かれた下書きのメモ
+
+const noteText = (page) => page.locator('#note').innerText();
+const messagesText = (page) => page.locator('#messages').innerText();
+async function switchType(page, type) {
+  await page.locator('#open-details').tap();
+  await page.locator(`#type-switch [data-type=${type}]`).tap();
+  await page.locator('#close-details').tap();
+}
+async function undoFromMenu(page) {
+  await page.locator('#open-menu').tap();
+  await page.locator('#undo').tap();
+}
+
+test('d1. 最初の保存の応答待ちで手動で形の種類を変えても、メモにも会話にも「保存済み」と書かない。保存が失敗しても同じで、元に戻せる', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const hold = await failSave(page);
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await hold.held;
+    await page.locator('#close-output').tap();
+    await switchType(page, 'saucer');
+    await page.waitForFunction(() => /保存の応答を待っています/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
+    assert.equal((await formState(page)).spec.type, 'saucer');
+    assert.doesNotMatch(await noteText(page), /保存済み/);
+    assert.doesNotMatch(await messagesText(page), /保存済み/);
+    hold.release();
+    await page.waitForFunction(() => /前の作品を保存できませんでした/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await settled(page);
+    assert.doesNotMatch(await noteText(page), /保存済み/);
+    assert.doesNotMatch(await messagesText(page), /保存済み/);
+    assert.equal((await formState(page)).workId, null);
+    await undoFromMenu(page);
+    const back = await formState(page);
+    assert.equal(back.spec.type, 'planter');
+    assert.equal(back.workId, null);
+    assert.equal(back.dirty, true);
+    assert.doesNotMatch(await noteText(page), /保存済み/);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_FAILED/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('d2. 最初の保存の応答待ちで手動で形の種類を変え、応答が成功しても、新しい入れ物は id なしのまま。メモに「保存済み」と書かない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const release = await startSave(page);
+    await switchType(page, 'saucer');
+    await page.waitForFunction(() => /保存の応答を待っています/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
+    assert.doesNotMatch(await noteText(page), /保存済み/);
+    assert.doesNotMatch(await messagesText(page), /保存済み/);
+    release();
+    await page.waitForFunction(() => /として保存しました/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await settled(page);
+    const state = await formState(page);
+    assert.equal(state.workId, null);
+    assert.equal(state.spec.type, 'saucer');
+    assert.equal(state.dirty, true);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

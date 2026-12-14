@@ -310,8 +310,10 @@ function applySpec(spec, { source = 'manual', prompt = null, reply = null, histo
   const waitingFirstSave = state.saving && state.work === savingWork;
   if ((fresh || typeChanged) && (state.work.id || waitingFirstSave)) {
     const original = displayTitle(state.spec);
-    state.work = emptyWork(null, original);
-    addMessage('system', waitingFirstSave && !savingWork.id
+    // 最初の保存の応答待ち（id なし）の元の作品は、まだどこにも保存されていない。「保存済み」と書かないよう forkedFrom を付けない。
+    const unsaved = waitingFirstSave && !savingWork.id;
+    state.work = emptyWork(null, unsaved ? null : original);
+    addMessage('system', unsaved
       ? `形が変わったので、新しい作品として始めました（元の「${original}」は保存の応答を待っています）。`
       : `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
   }

@@ -1536,7 +1536,7 @@ async function save() {
       exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
     } else {
       // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
-      // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧を新しくする（savedJson と設計には触れない）。
+      // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧と savedJson（最新の版の内容）を新しくする（設計には触れない。内容が違えば「変更あり」になる）。
       if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson: JSON.stringify(spec) });
       toast(message);
     }

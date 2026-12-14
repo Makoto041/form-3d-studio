@@ -370,6 +370,98 @@ test('6b. 通信断のあと「提案に戻る」→ 閉じる → 同じ指示�
   } finally { await second.context.close(); }
 });
 
+test('6c. 通信断 → 提案に戻る → 同じシートで見積もり直して承認 → 成功したあと、同じ指示で開き直しても古い承認の「結果を受け取り直す」は出ない', async () => {
+  const server = await serve(ULTRA);
+  const { context, page, reqs } = await openApp(server.url);
+  try {
+    let cut = true;
+    await page.route('**/api/gen/jobs', async (route) => {
+      if (cut) { cut = false; await route.fetch(); await route.abort('connectionreset'); return; }
+      await route.continue();
+    });
+    await toCard(page);
+    await approveButton(page).tap();
+    await waitState(page, 'failed-retry');
+    await page.locator('#gen-alt').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await ask(page).first().tap(); // 同じシートのまま、新しい見積もりを取る
+    await waitState(page, 'quote');
+    await approveButton(page).tap();
+    await waitResult(page);
+    await page.locator('#gen-back').tap();
+    await openPlan(page, 'mock'); // 同じ指示で開き直す
+    assert.doesNotMatch(await page.locator('#gen').innerText(), /結果を受け取り直す|未受信/, '使い終わった古い承認は残さない');
+    assert.equal(quotesOf(reqs).length, 2);
+    assert.equal(jobsOf(reqs).length, 2, '開き直しただけでは何も送らない');
+  } finally { await context.close(); }
+});
+
+test('6d. 通信断 → 提案に戻る → 無料の方式で生成に成功 → 同じ指示で開き直しても古い承認の「結果を受け取り直す」は出ない', async () => {
+  const server = await serve(ULTRA);
+  const { context, page, reqs } = await openApp(server.url);
+  try {
+    let cut = true;
+    await page.route('**/api/gen/jobs', async (route) => {
+      if (cut) { cut = false; await route.fetch(); await route.abort('connectionreset'); return; }
+      await route.continue();
+    });
+    await toCard(page);
+    await approveButton(page).tap();
+    await waitState(page, 'failed-retry');
+    await page.locator('#gen-alt').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap(); // 無料の模擬の形
+    await waitResult(page);
+    const free = JSON.parse(jobsOf(reqs).at(-1).body);
+    assert.equal(free.approval, undefined, '無料の実行に approval は付かない');
+    await page.locator('#gen-back').tap();
+    await openPlan(page, 'mock');
+    assert.doesNotMatch(await page.locator('#gen').innerText(), /結果を受け取り直す|未受信/, '無料で成功したら古い承認は残さない');
+    assert.equal(jobsOf(reqs).length, 2, '開き直しただけでは何も送らない');
+  } finally { await context.close(); }
+});
+
+test('6e. 実行されていない（busy・busy_db）: 札は「未実行」・文は「実行されていません」・ボタンは「もう一度実行する」。同じ承認・同じキーで、押したときだけ送る。開き直しても同じ', async () => {
+  for (const [code, status] of [['busy', 429], ['busy_db', 503]]) {
+    const server = await serve(ULTRA);
+    const { context, page, reqs } = await openApp(server.url);
+    try {
+      let stub = true;
+      await page.route('**/api/gen/jobs', (route) => (stub ? route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: { code, message: 'サーバーのメッセージ' } }) }) : route.continue()));
+      await toCard(page);
+      await approveButton(page).tap();
+      await waitState(page, 'failed-retry');
+      assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未実行', code);
+      assert.equal(await page.locator('#gen-status .badge.solid').count(), 0, code);
+      const status1 = await sheetText(page, '#gen-status');
+      assert.match(status1, /実行されていません。同じ承認でもう一度実行できます。/, code);
+      assert.doesNotMatch(status1, /未受信|受け取り直|失敗/, code);
+      assert.equal(await sheetText(page, '#gen-run'), 'もう一度実行する', code);
+      await page.waitForTimeout(500);
+      assert.equal(jobsOf(reqs).length, 1, `${code}: 自動では再送しない`);
+      // 提案に戻って開き直しても、同じ文とボタン（同じ承認・同じキー）
+      await page.locator('#gen-alt').tap();
+      await page.waitForSelector('#gen[data-state=mock]');
+      await page.evaluate(() => document.getElementById('close-gen').click());
+      await page.waitForFunction(() => !document.getElementById('gen').open);
+      await openPlan(page, 'failed-retry');
+      assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未実行', code);
+      assert.match(await sheetText(page, '#gen-status'), /実行されていません。同じ承認でもう一度実行できます。/, code);
+      assert.equal(await sheetText(page, '#gen-run'), 'もう一度実行する', code);
+      assert.equal(jobsOf(reqs).length, 1, `${code}: 開き直しても送らない`);
+      stub = false;
+      await page.locator('#gen-run').tap();
+      await waitResult(page);
+      const jobs = jobsOf(reqs).map((r) => JSON.parse(r.body));
+      assert.equal(jobs.length, 2, code);
+      assert.equal(jobs[1].idempotencyKey, jobs[0].idempotencyKey, `${code}: 同じキー`);
+      assert.deepEqual(jobs[1].approval, jobs[0].approval, `${code}: 同じ承認`);
+      assert.equal(quotesOf(reqs).length, 1, `${code}: 見積もりは取り直さない`);
+      assert.equal((await (await fetch(`${server.url}/api/gen/assets`)).json()).assets.length, 1, `${code}: 記録は 1 件`);
+    } finally { await context.close(); }
+  }
+});
+
 test('7. 承認が使えなくなった（quote_expired・quote_used・quote_mismatch・over_approved・quote_invalid）: 「見積もり直す」だけ。自動では実行しない。押すと新しい見積もりだけ取る', async () => {
   const cases = [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['quote_invalid', 403]];
   const server = await serve(ULTRA);

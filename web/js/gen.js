@@ -273,6 +273,10 @@ export const STOP_TEXT = '上限に達したため、いまは有料の方式を
 export const UNRECEIVED_TEXT = '承認した実行の結果をまだ受け取っていません。';
 export const REQUOTE_LABEL = '見積もり直す';
 export const RECEIVE_LABEL = '結果を受け取り直す';
+export const NOT_RUN_TEXT = '実行されていません。同じ承認でもう一度実行できます。';
+export const RERUN_LABEL = 'もう一度実行する';
+// サーバーが「実行していない」と確定させて返す code（busy: ジョブを書く前の 429 / busy_db: 予約ごと巻き戻る 503）。届いたか分からない offline・timeout・running とは分ける。
+const NOT_STARTED = new Set(['busy', 'busy_db']);
 
 /**
  * 承認のカードの内容。
@@ -335,7 +339,7 @@ export function unreceivedView() {
 export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job' } = {}) {
   const kind = retryKind(code, { fromJob, paid: true });
   // サーバーの文は 1 行にして（改行・制御文字は空白）200 字で切る（切ったら「…」）。
-  const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u061c\u180e]+/g, ' ').replace(/ {2,}/g, ' ').trim();
   const detail = [...oneLine].length > 200 ? `${[...oneLine].slice(0, 200).join('')}…` : oneLine;
   const recorded = cost ? `記録された費用（模擬）: ${usdUp(cost.usd)}。` : '';
   const quoting = step === 'quote';
@@ -345,7 +349,8 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
       const text = code === 'offline' ? 'サーバーに接続できないため、費用を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届かず、費用を確かめられませんでした。' : code === 'busy_db' ? 'サーバーが混み合っているため、費用を確かめられませんでした。' : 'いまは費用を確かめられません。';
       return { ...failed(text, { kind: 'quote', label: REQUOTE_LABEL }), state: 'failed-retry' };
     }
-    const text = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : code === 'busy_db' ? 'サーバーが混み合っています。' : 'まだ処理中です。';
+    if (NOT_STARTED.has(code)) return { ...failed(NOT_RUN_TEXT, { kind: 'approve', label: RERUN_LABEL }), state: 'failed-retry', badge: '未実行', solid: false }; // 同じ承認・同じ冪等キーのまま。自動では送らない
+    const text = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : 'まだ処理中です。';
     return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry', badge: '未受信', solid: false }; // 結果が分からないだけ（開き直したときと同じ札）。サーバーが失敗と答えたときだけ「失敗」
   }
   if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
@@ -889,6 +894,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
       stopTimer();
       phase = 'idle';
+      held = null; // 無料の生成に成功したら、退避していた古い承認は残さない（同じ指示で開き直しても「結果を受け取り直す」を出さない）
       // 表示するメッシュの版が、生成の応答の版と同じと確かめられなければ、表示は「古い」扱い（書き出しは止まる。パネルの「もう一度確かめる」で読み直す）
       const verified = checked.preview.token !== null && checked.preview.token === job.token;
       shown = { prompt, providerId: decision.providerId, source: target.source, method: view.method, note: job.note, preview: checked.preview, job, opener: openedBy, ...(verified ? {} : { previewStale: true }) };

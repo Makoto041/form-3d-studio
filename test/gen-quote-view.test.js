@@ -148,6 +148,11 @@ test('サーバーの文: 双方向の制御文字・ゼロ幅の文字も空白
   assert.equal(view.text, '承認が使えなくなりました。a b c d e f g h');
 });
 
+test('サーバーの文: U+2060〜2064・U+FEFF・U+061C・U+180E も空白にする', () => {
+  const view = paidFailureView('quote_invalid', 'a\u2060b\u2064c\ufeffd\u061ce\u180ef');
+  assert.equal(view.text, '承認が使えなくなりました。a b c d e f');
+});
+
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
   for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
     assert.equal(retryKind(code), 'requote', code);
@@ -179,9 +184,17 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
   for (const code of ['offline', 'timeout', 'busy', 'busy_db', 'running']) {
     assert.equal(retryKind(code), 'same', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), 'g-key12345', `${code}: 同じキー`);
-    assert.deepEqual(paidFailureView(code).run, { kind: 'approve', label: '結果を受け取り直す' }, code);
     const job = paidFailureView(code);
-    assert.deepEqual([job.badge, job.solid], ['未受信', false], `${code}: 結果が分からないだけ。開き直したときと同じ札（失敗とは言わない）`);
+    if (code === 'busy' || code === 'busy_db') {
+      // サーバーが「実行していない」と確定させている（busy: ジョブを書く前の 429 / busy_db: 予約ごと巻き戻る 503）。「未受信」にはしない。同じ承認・同じキーのまま。
+      assert.deepEqual(job.run, { kind: 'approve', label: 'もう一度実行する' }, code);
+      assert.deepEqual([job.badge, job.solid], ['未実行', false], `${code}: 届いたか分からないのではなく、実行されていない`);
+      assert.equal(job.text, '実行されていません。同じ承認でもう一度実行できます。', code);
+      assert.doesNotMatch(job.text, /未受信|受け取り直|失敗/);
+    } else {
+      assert.deepEqual(job.run, { kind: 'approve', label: '結果を受け取り直す' }, code);
+      assert.deepEqual([job.badge, job.solid], ['未受信', false], `${code}: 結果が分からないだけ。開き直したときと同じ札（失敗とは言わない）`);
+    }
     assert.deepEqual([paidFailureView(code, '', { step: 'quote' }).badge, paidFailureView(code, '', { step: 'quote' }).solid], ['失敗', true], `${code}: 見積もりの取得の段は今のまま`);
     assert.deepEqual(paidFailureView(code, '', { step: 'quote' }).run, { kind: 'quote', label: '見積もり直す' }, `${code}: 見積もりの取得は、取り直すだけ`);
     assert.doesNotMatch(paidFailureView(code, '', { step: 'quote' }).text, /費用を確かめられませんでした。.*確かめられませんでした。/s, `${code}: 同じ意味を二重に言わない`);

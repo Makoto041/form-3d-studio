@@ -6,6 +6,12 @@ import { createRequire } from 'node:module';
 import { startServer } from '../server/index.js';
 import { defaultSpec } from '../shared/spec.js';
 
+/** PUT .../operations は baseToken が必須。直前の GET の version.token を本文に足して送る（画面の通しの外から、別の書き手として置き換える試験用）。 */
+async function putWithBase(url, init) {
+  const token = (await (await fetch(url.replace(/\/operations$/, ''))).json()).asset.version.token;
+  return fetch(url, { ...init, body: JSON.stringify({ ...JSON.parse(init.body), baseToken: token }) });
+}
+
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const { defaultBrowserType, ...iphone } = devices['iPhone 14'];
 
@@ -29,7 +35,7 @@ let prepared = null;
 async function prepare() {
   if (prepared) return prepared;
   const assetId = (await post('/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'e2e-meshworks-0001' })).job.assetId;
-  const put = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 }] }) });
+  const put = await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 }] }) });
   assert.equal(put.status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   const saved = await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
@@ -250,7 +256,7 @@ test('7. 資産の一覧の注記は、作品一覧の「Mesh」を指す（利�
 
 test('8. 資産が作品の最新の版と違う形（保存していない加工）のとき、版の番号だけを出さず、副題とパネルの上部に注意が出る。読むだけ（PUT・POST なし）。320×568 でも見える', async () => {
   const assetId = (await post('/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'e2e-meshworks-0002' })).job.assetId;
-  const put = (z) => fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: z }] }) });
+  const put = (z) => putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: z }] }) });
   assert.equal((await put(100)).status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
@@ -316,7 +322,7 @@ let extra = 0;
 async function makeWork() {
   extra += 1;
   const assetId = (await post('/api/gen/jobs', { prompt: `形${extra}`, providerId: 'mock-creative', idempotencyKey: `e2e-meshworks-x${String(extra).padStart(4, '0')}` })).job.assetId;
-  const put = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 + extra }] }) });
+  const put = await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 + extra }] }) });
   assert.equal(put.status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });

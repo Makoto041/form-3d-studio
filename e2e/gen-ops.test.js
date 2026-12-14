@@ -6,6 +6,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { startServer } from '../server/index.js';
 
+/** PUT .../operations は baseToken が必須。直前の GET の version.token を本文に足して送る（画面の通しの外から、別の書き手として置き換える試験用）。 */
+async function putWithBase(url, init) {
+  const token = (await (await fetch(url.replace(/\/operations$/, ''))).json()).asset.version.token;
+  return fetch(url, { ...init, body: JSON.stringify({ ...JSON.parse(init.body), baseToken: token }) });
+}
+
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const { defaultBrowserType, ...iphone } = devices['iPhone 14'];
 const SMALL = { width: 320, height: 568 };
@@ -56,7 +62,14 @@ async function enterResult(page) {
 
 const assetIdOf = (genRequests) => /\/api\/gen\/assets\/([0-9a-f-]{36})\//.exec(genRequests.find((r) => r.pathname.includes('/preview')).pathname)[1];
 const kind = (r) => `${r.method} ${r.pathname.replace(/[0-9a-f-]{36}/, ':id')}`;
-const puts = (genRequests) => genRequests.filter((r) => r.method === 'PUT');
+// 画面が送る PUT は、すべての加工（大きさ・向き・修復・平坦化・穴あけ・取り消し・元に戻す）で、本文が operations と baseToken（64 文字の小文字 16 進）だけ。
+// サーバーは baseToken を必須にしているので、これが崩れると実サーバーの 400 になる。puts を読む試験のすべてで確かめる。
+const puts = (genRequests) => genRequests.filter((r) => r.method === 'PUT').map((r) => {
+  const body = JSON.parse(r.body);
+  assert.deepEqual(Object.keys(body).sort(), ['baseToken', 'operations'], 'PUT の本文は operations と baseToken だけ');
+  assert.match(body.baseToken, /^[0-9a-f]{64}$/, 'PUT に baseToken（読んだ時点の版）を添える');
+  return r;
+});
 const gets = (genRequests) => genRequests.filter((r) => r.method === 'GET' && /^\/api\/gen\/assets\/[0-9a-f-]{36}$/.test(r.pathname));
 const design = (page) => page.evaluate(() => ({ state: window.__form.state(), draft: localStorage.getItem('form-studio-draft-v2'), keys: Object.keys(localStorage).sort() }));
 const json = (status, body) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -499,7 +512,7 @@ test('9. 結果を見せ直すたびに asset を GET し直す。別の画面�
     assert.equal(puts(genRequests).length, 1, '見せ直しで PUT はしない');
     // 別の画面（ここでは直接の PUT）で変更される
     await page.locator('#gen-back').tap();
-    const put = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 60 }] }) });
+    const put = await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 60 }] }) });
     assert.equal(put.status, 200);
     const checksum = (await page.evaluate(() => window.__form.probe())).checksum;
     await page.locator('#note-action').tap();
@@ -996,7 +1009,7 @@ test('21. 上限: 16 件に達すると、どの種類も足せない（理由�
   try {
     await enterResult(page);
     const id = assetIdOf(genRequests);
-    const put = async (operations) => (await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status;
+    const put = async (operations) => (await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status;
     const sized = { op: 'scale', axis: 'longest', to: 100 };
     const drills = Array.from({ length: 8 }, (_, i) => ({ op: 'drill', axis: 'z', at: [-20 + i * 6, 0], diameter: 2 }));
     assert.equal(await put([sized, ...drills]), 200);
@@ -1138,7 +1151,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       const id = assetIdOf(genRequests);
       const sized = { op: 'scale', axis: 'longest', to: 100 };
       const base = [sized, ...Array.from({ length: 7 }, (_, i) => ({ op: 'orient', up: ['+x', '+y'][i % 2] }))];
-      const put = async (operations) => (await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status;
+      const put = async (operations) => (await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status;
       assert.equal(await put(base), 200);
       await openPanel(page);
       assert.equal(await page.locator('#ops-list li').count(), 8);
@@ -1225,7 +1238,7 @@ test('26. 平坦化のあとに向きがある一覧（別の画面での変更�
   try {
     await enterResult(page);
     const id = assetIdOf(genRequests);
-    const status = (await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 100 }, { op: 'flatten', depth: 2 }, { op: 'orient', up: '+x' }] }) })).status;
+    const status = (await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 100 }, { op: 'flatten', depth: 2 }, { op: 'orient', up: '+x' }] }) })).status;
     assert.equal(status, 200, 'サーバーは許す（画面だけが厳しい）');
     await openPanel(page);
     const issue = page.locator('#ops-issues li', { hasText: '平らにした面が底にありません' });
@@ -1472,7 +1485,7 @@ test('31. 押す直前に updatedAt を確かめる: 別の画面で変更され
     const files = countDownloads(page);
     const dimsBefore = await page.locator('#gen-dims-text').innerText();
     // 別の画面（別のタブ）が、大きさを 120 mm に変えた
-    const put = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 120 }] }) });
+    const put = await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 120 }] }) });
     assert.equal(put.status, 200);
     await page.locator('#ops-export-stl').tap();
     await page.waitForFunction(() => /別の画面で変更されています/.test(document.getElementById('ops-export-result').innerText));
@@ -1714,7 +1727,7 @@ test('36. 競合: model を取っている間に別の画面が変更しても�
     const files = countDownloads(page);
     const handler = async (route) => {
       // model を取っている間に、別の画面が 200 mm に変える
-      const put = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 200 }] }) });
+      const put = await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'longest', to: 200 }] }) });
       assert.equal(put.status, 200);
       await route.continue();
     };
@@ -2223,7 +2236,7 @@ test('54. 取得後の読み直しに失敗したら渡さない（確かめら�
 const PREVIEW_URL = /\/api\/gen\/assets\/[0-9a-f-]{36}\/preview$/;
 const STALE_EXPORT = /形の表示を更新できていないため、書き出せません/;
 const putOps = async (id, operations) => {
-  const response = await fetch(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Origin: server.url }, body: JSON.stringify({ operations }) });
+  const response = await putWithBase(`${server.url}/api/gen/assets/${id}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json', Origin: server.url }, body: JSON.stringify({ operations }) });
   assert.equal(response.status, 200, 'サーバー側の版の変更');
 };
 /** 適用（PUT）のあとの preview の取り直しを、変えた応答に差し替える。画面は、その直前の PUT の応答（版 A）を持っている。 */

@@ -582,6 +582,7 @@ export const DONE = Object.freeze({
   drill: { label: '穴あけ', done: '穴をあけました。', declined: '穴はあけていません。' },
 });
 const CONFLICT_HEAD = '別の画面で変更されていたため、';
+const STALE_NEXT = '「もう一度確かめる」で最新の形を表示してください。';
 const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作してください。';
 
 /**
@@ -676,9 +677,20 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-foot').textContent = reopenable()
       ? (showBody && view.sized ? REOPEN_NOTE : `${GUARANTEE_TEXT}${REOPEN_NOTE}`)
       : (showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`);
-    if (keepForm && !$('ops-retry').hidden && (state === 'checking' || declinedNote)) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 409 のあと読み直し・形の取得が終わらなかった: 「もう一度確かめる」は先頭にあるので、断りの文（先頭の #ops-result）と一緒に見えるよう先頭へ合わせる
+    const retryShown = !$('ops-retry').hidden;
+    // 先頭へ戻す: 「もう一度確かめる」が見えていて、読み直しが終わっていない（state が checking。409 のあとに限らず、通信断で確かめ直しも失敗した場合も含む）か、409 のあと形の取得が終わらなかった（declinedNote）とき。「もう一度確かめる」は先頭にあるので、断りの文（先頭の #ops-result）と一緒に見えるよう先頭へ合わせる
+    const toTop = keepForm && retryShown && (state === 'checking' || declinedNote);
+    if (toTop) $('mesh-ops').querySelector('.ops-body').scrollTop = 0;
     else if (keepForm && scrollTarget === 'undo' && !$('ops-undo-box').hidden && !$('ops-list').hidden) $('ops-list').lastElementChild.scrollIntoView({ block: 'start' }); // 取り消し・元に戻すが断られた: 変わった一覧の最後の行を本文の上端に合わせる（行・押したボタン・文が同時に見える）
-    else if (keepForm) $(scrollTarget === 'undo' && !$('ops-undo-box').hidden ? 'ops-undo-box' : 'ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
+    else if (keepForm) {
+      $(scrollTarget === 'undo' && !$('ops-undo-box').hidden ? 'ops-undo-box' : 'ops-add-box').scrollIntoView({ block: 'nearest' }); // 足す欄が見える位置を保つ（先頭へ戻さない）。結果の文は足す欄の上にある。一覧の更新のあとで測る
+      // 入力欄が縦に長い加工（穴あけ）では、足す欄に合わせると文が本文の外に出る。文が全部入っていなければ、文の上端を本文の上端に合わせる（入りきらなくても文を優先）
+      const bodyBox = $('mesh-ops').querySelector('.ops-body').getBoundingClientRect();
+      const nearBox = $('ops-result-near').getBoundingClientRect();
+      if (nearBox.top < bodyBox.top - 1 || nearBox.bottom > bodyBox.bottom + 1) $('ops-result-near').scrollIntoView({ block: 'start' });
+    }
+    // 先頭へ戻したのに、フォーカスが本文の外の押したボタンに残るときは、「もう一度確かめる」へ移す（押せるときだけ。読み上げは増えない）
+    if (toTop && hadFocus && document.activeElement !== $('ops-retry') && !$('ops-retry').hasAttribute('aria-disabled')) $('ops-retry').focus({ preventScroll: true });
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
   }
@@ -870,7 +882,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!(error instanceof ApiError)) console.error(error);
       pending = false;
       const next = failureState(error);
-      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' }; render(); return; }
+      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn' }; render(); return; }
       state = next.state === 'checking' ? 'checking' : 'unavailable'; // GET は 400 を返さない。返ったら想定外（開けない扱い）
       failure = { text: declinedNote ? (next.state === 'checking' ? declinedNote.head : `${declinedNote.head}${next.text}`) : next.text, retry: next.state === 'checking' || next.retry !== false, ...(declinedNote ? { declined: true } : {}) };
       render();
@@ -960,7 +972,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         failure = null;
         const shapeOk = refreshed && !shownOf()?.previewStale;
         declinedNote = shapeOk ? null : { head, text: `${head}${CONFLICT_NEXT}` };
-        note = { text: shapeOk ? `${head}${CONFLICT_NEXT}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
+        note = { text: shapeOk ? `${head}${CONFLICT_NEXT}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。${STALE_NEXT}`, kind: 'warn' };
         render();
         return;
       }

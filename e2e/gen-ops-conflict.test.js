@@ -79,6 +79,7 @@ async function addOrient(page, up) {
 const SCALE = { op: 'scale', axis: 'longest', to: 100 };
 
 const HEAD = '別の画面で変更されていたため、';
+const STALE = '形の表示を更新できませんでした。画面の形は前のままです。「もう一度確かめる」で最新の形を表示してください。';
 const NEXT = '最新の一覧を確かめてから、もう一度操作してください。';
 /** （小数のずれは 1px まで許す）要素の矩形が、パネル本文（スクロールする .ops-body）の矩形の中に全部入っているか（window 基準ではない。本文で切られて見えない場合を見逃さない）。 */
 const inBody = (page, selector) => page.locator(selector).evaluate((node) => {
@@ -284,7 +285,7 @@ for (const [width, height] of VIEWPORTS_RETRY) test(`e-1. 409 のあと、資産
     assert.match(shown, /別の画面で変更されていたため、向きは足していません。/);
     assert.doesNotMatch(shown, /反映しました/);
     await ready(A.page);
-    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。形の表示を更新できませんでした。画面の形は前のままです。`, '一覧は読めているので、接続できなかったとは言わない');
+    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。${STALE}`, '一覧は読めているので、接続できなかったとは言わない');
     assert.equal(await A.page.locator('#ops-list li').count(), 1, '一覧は最新');
     await A.page.waitForSelector('#ops-retry:not([hidden])');
     await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
@@ -316,7 +317,7 @@ for (const [width, height] of VIEWPORTS_RETRY) test(`e-2. 409 のあと、previe
     await addOrient(A.page, '+x');
     await A.page.waitForFunction(() => /変更されていたため/.test(document.getElementById('ops-result').innerText));
     await ready(A.page);
-    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。形の表示を更新できませんでした。画面の形は前のままです。`);
+    assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。${STALE}`);
     assert.equal(await A.page.locator('#ops-list li').count(), 1, '一覧は最新');
     assert.equal(A.puts.length, 1);
     await A.page.waitForSelector('#ops-retry:not([hidden])');
@@ -327,6 +328,107 @@ for (const [width, height] of VIEWPORTS_RETRY) test(`e-2. 409 のあと、previe
     await ready(A.page);
     assert.equal(await A.page.locator('#ops-result span:not(.badge)').innerText(), `${HEAD}向きは足していません。${NEXT}`);
     assert.deepEqual(await serverOps(id), [SCALE]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [width, height] of VIEWPORTS_TIGHT) test(`f. 穴あけが断られた（409）あとも、断りの文が本文の中に見える（${width}×${height}）。足す欄の入力が縦に長くても`, async () => {
+  const id = await makeAsset();
+  const { context, problems, A, B } = await openTabs();
+  try {
+    await A.page.setViewportSize({ width, height });
+    await openAsset(A.page, id);
+    await addScale(A.page, 100);
+    await listCount(A.page, 1);
+    await ready(A.page);
+    await openAsset(B.page, id);
+    await addOrient(B.page, '-y');
+    await listCount(B.page, 2);
+    await ready(B.page);
+    await A.page.locator('#ops-kind').selectOption('drill');
+    await A.page.locator('#ops-drill-d').fill('5');
+    await A.page.locator('#ops-add-drill').tap();
+    await expectRefreshed(A.page, '穴はあけていません。', id, [SCALE, { op: 'orient', up: '-y' }]);
+    await expectInBody(A.page, '#ops-result-near', '断りの文が本文内');
+    assert.equal(A.puts.length, 2, '自動では送り直さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const [width, height] of VIEWPORTS_RETRY) test(`d-2. 大きさ指定済みの一覧から始めても、409 のあと読み直しの GET が通信断なら、「もう一度確かめる」と断りの文が本文の中にある。フォーカスは「もう一度確かめる」へ移り、読み上げは 1 回（${width}×${height}）`, async () => {
+  const id = await makeAsset();
+  const { context, problems, A, B } = await openTabs();
+  try {
+    await A.page.setViewportSize({ width, height });
+    await openAsset(A.page, id);
+    await addScale(A.page, 100);
+    await listCount(A.page, 1);
+    await ready(A.page);
+    await addOrient(A.page, '+x');
+    await listCount(A.page, 2);
+    await ready(A.page);
+    await openAsset(B.page, id);
+    await addOrient(B.page, '-y');
+    await listCount(B.page, 3);
+    await ready(B.page);
+    const assetGet = /\/api\/gen\/assets\/[0-9a-f-]{36}(\?.*)?$/;
+    await A.page.route(assetGet, (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await A.page.evaluate(() => {
+      window.__announce = 0;
+      new MutationObserver((records) => { for (const r of records) if ([...r.addedNodes].some((n) => (n.textContent ?? '').includes('変更されていたため'))) window.__announce += 1; }).observe(document.getElementById('ops-result'), { childList: true, subtree: true });
+    });
+    await addOrient(A.page, '+y');
+    await A.page.waitForSelector('#mesh-ops[data-state=checking]');
+    await A.page.waitForSelector('#ops-retry:not([hidden])');
+    await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
+    await expectInBody(A.page, '#ops-result', '断りの文が本文内');
+    assert.equal(await A.page.evaluate(() => document.activeElement?.id), 'ops-retry', 'フォーカスは「もう一度確かめる」');
+    assert.equal(await A.page.evaluate(() => window.__announce), 1, '読み上げる文は 1 回');
+    assert.equal(A.puts.length, 3, '自動では送り直さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('e-3. 409 のあと形の取得が失敗した状態（大きさ指定済み）でも、フォーカスは「もう一度確かめる」へ移り、読み上げは 1 回。通常の 409 は押したボタンに残る', async () => {
+  const id = await makeAsset();
+  const { context, problems, A, B } = await openTabs();
+  try {
+    await A.page.setViewportSize({ width: 390, height: 844 });
+    await openAsset(A.page, id);
+    await addScale(A.page, 100);
+    await listCount(A.page, 1);
+    await ready(A.page);
+    await openAsset(B.page, id);
+    await addOrient(B.page, '-y');
+    await listCount(B.page, 2);
+    await ready(B.page);
+    const previewGet = /\/api\/gen\/assets\/[0-9a-f-]{36}\/preview(\?.*)?$/;
+    await A.page.route(previewGet, (route) => route.abort('connectionreset'));
+    await A.page.evaluate(() => {
+      window.__announce = 0;
+      new MutationObserver((records) => { for (const r of records) if ([...r.addedNodes].some((n) => (n.textContent ?? '').includes('変更されていたため'))) window.__announce += 1; }).observe(document.getElementById('ops-result'), { childList: true, subtree: true });
+    });
+    await addOrient(A.page, '+x');
+    await A.page.waitForFunction(() => /変更されていたため/.test(document.getElementById('ops-result').innerText));
+    await ready(A.page);
+    await A.page.waitForSelector('#ops-retry:not([hidden])');
+    assert.equal(await A.page.evaluate(() => document.activeElement?.id), 'ops-retry');
+    assert.equal(await A.page.evaluate(() => window.__announce), 1);
+    await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
+    await A.page.unroute(previewGet);
+    await A.page.locator('#ops-retry').tap();
+    await ready(A.page);
+    // 通常の 409（読み直し成功）は、押したボタンに残る
+    await A.page.locator('#ops-kind').selectOption('orient');
+    await A.page.locator('#ops-up').selectOption('+y');
+    await B.page.locator('#ops-kind').selectOption('orient');
+    await B.page.locator('#ops-up').selectOption('+y');
+    await B.page.locator('#ops-add-orient').tap();
+    await listCount(B.page, 3);
+    await ready(B.page);
+    await A.page.locator('#ops-add-orient').tap();
+    await expectRefreshed(A.page, '向きは足していません。', id, [SCALE, { op: 'orient', up: '-y' }, { op: 'orient', up: '+y' }]);
+    assert.equal(await A.page.evaluate(() => document.activeElement?.id), 'ops-add-orient', '通常の 409 は押したボタンに残す');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

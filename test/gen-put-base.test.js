@@ -1,0 +1,180 @@
+// PUT /assets/:id/operations の条件付き更新（baseToken）の回帰試験。
+// 古い版からの置き換えを 409 で断る・組み立て中に別の書き手が変えた行を上書きしない・baseToken なしは従来どおり。鍵・外部通信なし。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { inlineTasks, startTestApp } from './helpers.js';
+
+const scale = (to) => [{ op: 'scale', axis: 'z', to }];
+const url = (id) => `/api/gen/assets/${id}/operations`;
+
+/** inlineTasks に、asset.build の呼び出しの数と実行の保留（hold）を足した代役のプール。 */
+function harness() {
+  const inner = inlineTasks({});
+  const w = {
+    calls: inner.calls,
+    hold: null,
+    waiting: 0, // 保留で待っている組み立ての数
+    async run(name, input) {
+      if (name === 'asset.build' && w.hold) { w.waiting += 1; await w.hold; w.waiting -= 1; }
+      return inner.run(name, input);
+    },
+    close: async () => {},
+  };
+  return w;
+}
+const builds = (pool) => pool.calls.filter((n) => n === 'asset.build').length;
+function gate() {
+  let open;
+  const promise = new Promise((resolve) => { open = resolve; });
+  return { promise, open };
+}
+/** 組み立てが保留に入るまで待つ（要求がサーバーに届き、番の始めの読み取りを終えた印）。 */
+async function reached(pool) {
+  for (let n = 0; n < 500 && pool.waiting < 1; n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(pool.waiting >= 1, '組み立てが保留に入らない');
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+const row = (app, id) => app.db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(id);
+const ops = (app, id) => JSON.parse(row(app, id).doc_json).operations;
+
+async function setup() {
+  const pool = harness();
+  const app = await startTestApp({ tasks: pool });
+  const created = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'put-base-0001' });
+  assert.equal(created.status, 201);
+  const id = created.data.job.assetId;
+  const put = async (operations, baseToken) => app.call('PUT', url(id), baseToken === undefined ? { operations } : { operations, baseToken });
+  const token = async () => (await app.call('GET', `/api/gen/assets/${id}`)).data.asset.version.token;
+  return { app, pool, id, put, token };
+}
+
+test('1. baseToken なしは従来どおり 200（古い版でも置き換える）', async () => {
+  const { app, id, put } = await setup();
+  try {
+    assert.equal((await put(scale(50))).status, 200);
+    assert.equal((await put(scale(60))).status, 200);
+    assert.deepEqual(ops(app, id), scale(60));
+  } finally { await app.close(); }
+});
+
+test('2. 一致する baseToken なら 200', async () => {
+  const { app, id, put, token } = await setup();
+  try {
+    const res = await put(scale(50), await token());
+    assert.equal(res.status, 200, JSON.stringify(res.data).slice(0, 300));
+    assert.deepEqual(ops(app, id), scale(50));
+  } finally { await app.close(); }
+});
+
+test('3. 古い baseToken は 409 conflict。行は不変・組み立ては 0 回', async () => {
+  const { app, pool, id, put, token } = await setup();
+  try {
+    const old = await token();
+    assert.equal((await put(scale(50))).status, 200);
+    const before = row(app, id);
+    const n = builds(pool);
+    const res = await put(scale(70), old);
+    assert.equal(res.status, 409);
+    assert.equal(res.data.error?.code ?? res.data.code, 'conflict');
+    assert.deepEqual(row(app, id), before);
+    assert.equal(builds(pool), n);
+  } finally { await app.close(); }
+});
+
+test('4. baseToken の形の誤りと未知の項目は 400。何も書かない', async () => {
+  const { app, id, put, token } = await setup();
+  try {
+    const good = await token();
+    const before = row(app, id);
+    for (const bad of [null, 5, good.slice(0, 63), good.toUpperCase(), `${good}0`, '', {}, [good]]) {
+      assert.equal((await put(scale(50), bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.equal((await app.call('PUT', url(id), { operations: scale(50), baseToken: good, extra: 1 })).status, 400);
+    assert.deepEqual(row(app, id), before);
+  } finally { await app.close(); }
+});
+
+test('5. 同じ baseToken の同時の 2 本は 200 が 1 本・409 が 1 本。DB は勝った方', async () => {
+  const { app, pool, id, put, token } = await setup();
+  try {
+    const base = await token();
+    const hold = gate();
+    pool.hold = hold.promise;
+    const first = put(scale(50), base);
+    await reached(pool);
+    const second = put(scale(70), base);
+    await tick(); // 2 本目が直列の待ちに入る（1 本目の保留が外れるまで始まらない）
+    pool.hold = null;
+    hold.open();
+    const [a, b] = await Promise.all([first, second]);
+    assert.deepEqual([a.status, b.status], [200, 409]);
+    assert.deepEqual(ops(app, id), scale(50));
+  } finally { await app.close(); }
+});
+
+test('6. 組み立て中に別の書き手が行を変えたら 409。外から書いた値と confirmed_json が残る', async () => {
+  const { app, pool, id, put } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200); // 確定版を持たせる
+    const hold = gate();
+    pool.hold = hold.promise;
+    const pending = put(scale(80));
+    await reached(pool);
+    const doc = JSON.parse(row(app, id).doc_json);
+    doc.operations = scale(55);
+    app.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(doc), '2099-01-01T00:00:00.000Z', id);
+    const before = row(app, id);
+    pool.hold = null;
+    hold.open();
+    assert.equal((await pending).status, 409);
+    assert.deepEqual(row(app, id), before);
+    assert.ok(before.confirmed_json);
+  } finally { await app.close(); }
+});
+
+test('7. A → B → A のあと、古い baseToken A は 200（token は内容から計算する。検知しない既知の制約）', async () => {
+  const { app, id, put, token } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200);
+    const a = await token();
+    assert.equal((await put(scale(50))).status, 200);
+    assert.equal((await put(scale(40))).status, 200);
+    assert.equal((await put(scale(45), a)).status, 200);
+    assert.deepEqual(ops(app, id), scale(45));
+  } finally { await app.close(); }
+});
+
+test('8. 確定（confirm）のあとも同じ baseToken が使える', async () => {
+  const { app, id, put, token } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200);
+    const t = await token();
+    const confirmed = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data).slice(0, 300));
+    assert.equal((await put(scale(45), t)).status, 200);
+  } finally { await app.close(); }
+});
+
+test('9. 409 の文は固定で、内部の情報（パス・SQL・token）を含まない', async () => {
+  const { app, pool, id, put, token } = await setup();
+  try {
+    const old = await token();
+    assert.equal((await put(scale(50))).status, 200);
+    const stale = await put(scale(70), old);
+    const hold = gate();
+    pool.hold = hold.promise;
+    const pending = put(scale(80));
+    await reached(pool);
+    app.db.prepare('UPDATE mesh_assets SET updated_at = ? WHERE id = ?').run('2099-01-01T00:00:00.000Z', id);
+    pool.hold = null;
+    hold.open();
+    const raced = await pending;
+    for (const res of [stale, raced]) {
+      assert.equal(res.status, 409);
+      const text = JSON.stringify(res.data);
+      assert.ok(!/UPDATE|mesh_assets|doc_json|\/home|\/tmp|[0-9a-f]{32}/.test(text), text);
+      assert.ok(!text.includes(old));
+    }
+    assert.equal(JSON.stringify(stale.data).includes('確かめた内容'), true);
+  } finally { await app.close(); }
+});

@@ -1,5 +1,6 @@
 // 作品の履歴の「この版に戻す」の条件付き更新（PUT の baseToken）の通し確認: 同じ端末の 2 つのタブ（同じ browser context の 2 ページ）で同じ作品を開き、
-// 片方が変えたあとの、もう片方の「この形に戻す」は、押した時点の版を土台として送られ（確認や読み直しの間に差し替えない）、サーバーが 409 で断る。何も書かれず、自動では送り直さない。
+// 片方が変えたあとの、もう片方の「この形に戻す」は、押した時点の版を土台とする（確認や読み直しの間に差し替えない）。
+// 読み直しの時点で版が替わっていれば、確認も送信も出さずに断る。読み直しのあとに替わった場合は、サーバーが 409 で断る。どちらも何も書かれず、自動では送り直さない。
 // 断られたあとは、履歴の欄の中に「戻していません」を出す。読み直し・形の取得が失敗しても、その事実と「もう一度確かめる」が見える。
 // 鍵・外部通信なし（サーバーは一時ポート・メモリ上の DB）。Chromium による模擬で、実機 Safari の確認ではない。
 import test, { after, before } from 'node:test';
@@ -120,8 +121,8 @@ const expectInBody = async (page, selector, message, minHeight = 0) => {
 };
 
 /**
- * 確認なしの経路の競合: A は v3（いまの形・保存済み）を見ている。A が v1 の「この形に戻す」を押し、戻す前の読み直し（GET）の待ち中に、B が v2 に戻す。
- * 読み直しが届くと、A の画面は v2（これも保存済みの版）なので確認は出ず、そのまま PUT へ進む。土台は押した時点（v3）のまま。
+ * 読み直しの待ち中の競合: A は v3（いまの形・保存済み）を見ている。A が v1 の「この形に戻す」を押し、戻す前の読み直し（GET）の待ち中に、B が v2 に戻す。
+ * 読み直しが届くと、A の画面は v2 になっていて押した時点の版（v3）と違うので、確認も PUT も出さずに断る。
  */
 async function raceWithoutConfirm({ A, B }, { assetId, tokens }) {
   const gate = await holdArmed(A.page, assetGet(assetId));
@@ -135,7 +136,7 @@ async function raceWithoutConfirm({ A, B }, { assetId, tokens }) {
   gate.release();
 }
 
-test('a. 確認なしの経路: B が先に v2 に戻したあと、A が（v3 を見ていたまま）v1 に戻そうとすると、押した時点の版（v3）を土台に送って 409。何も書かれず、履歴の欄に「戻していません」', async () => {
+test('a. 読み直しの待ち中に B が v2 に戻すと、A は確認も PUT も出さずに断る。何も書かれず、履歴の欄に「戻していません」。新しい版からならもう一度押せる', async () => {
   const set = await prepareThree();
   const { assetId, workId, tokens } = set;
   const { context, problems, A, B } = await openTabs();
@@ -145,16 +146,13 @@ test('a. 確認なしの経路: B が先に v2 に戻したあと、A が（v3 �
     await raceWithoutConfirm({ A, B }, set);
     await A.page.waitForFunction(() => /戻していません/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(A.page);
-    assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), false, 'この経路では確認を出さない');
-    assert.equal(A.puts.length, 1, '自動では送り直さない');
-    assert.deepEqual(A.puts[0].operations, OPS[0]);
-    assert.match(A.puts[0].baseToken, HEX64);
-    assert.equal(A.puts[0].baseToken, tokens[2], '押した時点に画面が見ていた版（v3）。読み直しで見えた B の版（v2）に差し替えない');
+    assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), false, '確認を出さない');
+    assert.equal(A.puts.length, 0, 'PUT は送らない');
     assert.deepEqual(await serverOps(assetId), OPS[1], 'サーバーの一覧は B のまま（書かれていない）');
     assert.equal(await tokenOf(assetId), tokens[1]);
     assert.equal(await resultSpan(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
     assert.equal(await historyText(A.page), `${HEAD}${declinedText(1)}${NEXT}`, '履歴の欄の中にも同じ文が出る');
-    assert.doesNotMatch(await A.page.locator('#mesh-ops').innerText(), /戻しました|戻ったかを確かめます/, '「戻しました」と「戻していません」を並べない');
+    assert.doesNotMatch(await A.page.locator('#mesh-ops').innerText(), /戻しました|戻ったかを確かめます|戻しています/, '「戻しました」と「戻していません」を並べない。「戻しています…」は残らない');
     assert.equal(await A.page.locator('#ops-list li').count(), OPS[1].length, '一覧は最新（B の変更）');
     assert.match(await rowOf(A.page, 2).innerText(), /いまの形/, '履歴も最新');
     assert.equal(await rowOf(A.page, 1).locator('button').count(), 1, '新しい土台から、もう一度押せる');
@@ -162,8 +160,8 @@ test('a. 確認なしの経路: B が先に v2 に戻したあと、A が（v3 �
     await rowOf(A.page, 1).locator('button').tap();
     await A.page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
     await settled(A.page);
-    assert.equal(A.puts.length, 2);
-    assert.equal(A.puts[1].baseToken, tokens[1], '次の操作は、押した時点の（最新の）版から');
+    assert.equal(A.puts.length, 1);
+    assert.equal(A.puts[0].baseToken, tokens[1], '次の操作は、押した時点の（最新の）版から');
     assert.equal(await tokenOf(assetId), tokens[0]);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
@@ -196,7 +194,7 @@ test('b. 確認なしの経路（別のタブが「操作を足す」）: A が�
   } finally { await context.close(); }
 });
 
-test('c. 確認ありの経路: 確認を出している間に B が変えても、確定したときの baseToken は押した時点の版。409 で何も書かれず、履歴の欄に「戻していません」', async () => {
+test('c-1. 確認ありの経路: 読み直しの待ち中に B が保存していない加工を足すと、確認ダイアログは出ず、PUT もなく、履歴の欄に「戻していません」', async () => {
   const set = await prepareThree();
   const { assetId, workId } = set;
   await putWithBase(assetId, [{ op: 'scale', axis: 'z', to: 140 }]); // 保存しないまま、資産の形だけ変える（どの版とも違う）
@@ -217,20 +215,44 @@ test('c. 確認ありの経路: 確認を出している間に B が変えても
     await settled(B.page);
     const seenByA = await tokenOf(assetId);
     assert.notEqual(seenByA, pressed);
+    const serverBefore = await serverOps(assetId);
     gate.release();
+    await A.page.waitForFunction(() => /戻していません/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await settled(A.page);
+    assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), false, '押した時点に無かった加工の確認は出さない');
+    assert.equal(A.puts.length, 0, 'PUT は送らない');
+    assert.deepEqual(await serverOps(assetId), serverBefore, '書かれていない（サーバーは B のまま）');
+    assert.equal(await tokenOf(assetId), seenByA);
+    assert.equal(await resultSpan(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
+    assert.equal(await historyText(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
+    assert.doesNotMatch(await A.page.locator('#mesh-ops').innerText(), /戻しました|戻しています/);
+    assert.equal(await A.page.locator('#ops-list li').count(), 2, '一覧は最新');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('c-2. 確認ありの経路: 読み直しでは替わらず、確認を出している間にサーバーだけが変わると、OK のあとの PUT は押した時点の版を土台に送って 409。何も書かれず、履歴の欄に「戻していません」', async () => {
+  const set = await prepareThree();
+  const { assetId, workId } = set;
+  await putWithBase(assetId, [{ op: 'scale', axis: 'z', to: 140 }]); // 保存しないまま、資産の形だけ変える（どの版とも違う）
+  const pressed = await tokenOf(assetId);
+  const { context, problems, A } = await openTabs();
+  try {
+    await openWork(A.page, workId);
+    await rowOf(A.page, 1).locator('button').tap();
     await A.page.waitForSelector('#confirm[open]');
     assert.equal(await A.page.locator('#confirm-text').innerText(), 'いまの加工は作品に保存されていません。v1 の形に戻すと、いまの加工の内容は消えます。');
-    // 確認を出している間にも、B が変える
+    // 確認を出している間に、サーバーだけが変わる（A の画面は取り込まない）
     await putWithBase(assetId, [{ op: 'scale', axis: 'z', to: 150 }]);
     const latest = await tokenOf(assetId);
-    assert.notEqual(latest, seenByA);
+    assert.notEqual(latest, pressed);
     assert.deepEqual(A.puts, [], '確認の間は何も送らない');
     await A.page.locator('#confirm-ok').tap();
     await A.page.waitForFunction(() => /戻していません/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(A.page);
     assert.equal(A.puts.length, 1, '自動では送り直さない');
     assert.deepEqual(A.puts[0].operations, OPS[0]);
-    assert.equal(A.puts[0].baseToken, pressed, '押した時点の版。読み直しで見えた版・確認の間に変わった版には差し替えない');
+    assert.equal(A.puts[0].baseToken, pressed, '押した時点の版。確認の間に変わった版には差し替えない');
     assert.deepEqual(await serverOps(assetId), [{ op: 'scale', axis: 'z', to: 150 }], '書かれていない');
     assert.equal(await resultSpan(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
     assert.equal(await historyText(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
@@ -285,9 +307,11 @@ for (const [width, height] of [[320, 568], [390, 844]]) test(`e. 409 のあと�
     await openWork(A.page, workId);
     await openWork(B.page, workId);
     let down = false;
-    await A.page.route(assetGet(assetId), (route) => (down && route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
-    await A.page.route(opsUrl(assetId), (route) => { down = true; return route.fallback(); }); // 戻す前の読み直しは通し、PUT のあとの読み直しだけ落とす
-    await raceWithoutConfirm({ A, B }, set);
+    let failedGets = 0;
+    await A.page.route(assetGet(assetId), (route) => { if (down && route.request().method() === 'GET') { failedGets += 1; return route.abort('connectionreset'); } return route.fallback(); });
+    // A の戻す前の読み直しは通し（A の画面は v3）、PUT を止めている間に B が v2 に戻す。PUT は 409 になり、そのあとの読み直しだけ落とす
+    await A.page.route(opsUrl(assetId), async (route) => { await putWithBase(assetId, OPS[1]); down = true; await route.fallback(); });
+    await rowOf(A.page, 1).locator('button').tap();
     await A.page.waitForSelector('#mesh-ops[data-state=checking]');
     await A.page.waitForSelector('#ops-retry:not([hidden])');
     assert.equal(A.puts.length, 1);
@@ -299,6 +323,16 @@ for (const [width, height] of [[320, 568], [390, 844]]) test(`e. 409 のあと�
     await expectInBody(A.page, '#ops-retry', '「もう一度確かめる」が本文内', 44);
     await expectInBody(A.page, '#ops-result', '断りの文が本文内');
     assert.equal(await A.page.evaluate(() => document.activeElement?.id), 'ops-retry', 'フォーカスは「もう一度確かめる」');
+    // 確かめ直しも失敗しても、履歴の欄の「戻していません」は消えない
+    const before = failedGets;
+    await A.page.locator('#ops-retry').tap();
+    for (let i = 0; i < 150 && failedGets === before; i += 1) await A.page.waitForTimeout(20);
+    assert.ok(failedGets > before, '確かめ直しの GET も落ちた');
+    await A.page.waitForSelector('#mesh-ops[data-state=checking]');
+    await A.page.waitForSelector('#ops-retry:not([hidden])');
+    assert.match(await historyText(A.page), /v1 の形には戻していません。/, '確かめ直しも失敗したあとも、履歴の欄の写しが残る');
+    assert.match(await A.page.locator('#ops-result').innerText(), /v1 の形には戻していません。/);
+    assert.equal(A.puts.length, 1);
     assert.deepEqual(await serverOps(assetId), OPS[1], '書かれていない');
     down = false;
     await A.page.locator('#ops-retry').tap();

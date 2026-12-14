@@ -657,12 +657,19 @@ test('18. 戻す前に資産を読み直す: 他の端末で加工が入って�
     assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 1, '開いた時点では v2 が いまの形');
     // 他の端末が、保存しない加工を入れた（この画面はまだ知らない）
     await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 140 }]);
+    // 押した時点の画面（v2 がいまの形）と、読み直した状態（別の加工が入った）が違う: 確認も PUT も出さずに断る
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /v1 の形には戻していません。/.test((document.getElementById('ops-history-result')?.innerText ?? '')));
+    await settled(page);
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false, '押した時点に無かった加工の確認は出さない');
+    assert.deepEqual(log.puts, [], '版が替わっていれば PUT しない');
+    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0, '読み直した状態で履歴が新しくなる');
+    // 新しい画面からもう一度押す: 保存していない加工があるので確認が出る。やめれば何も送らない
     await rowOf(page, 1).locator('button').tap();
     await page.waitForSelector('#confirm[open]');
     await page.locator('#confirm-cancel').tap();
     await page.waitForFunction(() => !document.getElementById('confirm').open);
     assert.deepEqual(log.puts, [], 'やめれば何も送らない');
-    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0, '読み直した状態で履歴が新しくなる');
     assert.match(await page.locator('#ops-history-note').innerText(), /いまの形はどの版とも違います。/);
     assert.equal(await page.evaluate(() => document.activeElement?.closest('li[data-seq]')?.dataset.seq ?? null), '1', 'やめたあとのフォーカスは同じ版に戻る（パネルの先頭へ飛ばない）');
     // 読み直せない

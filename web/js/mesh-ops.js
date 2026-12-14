@@ -961,6 +961,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn', ...declinedNote?.tag }; render(); return; }
       state = next.state === 'checking' ? 'checking' : 'unavailable'; // GET は 400 を返さない。返ったら想定外（開けない扱い）
       failure = { text: declinedNote ? (next.state === 'checking' ? declinedNote.head : `${declinedNote.head}${next.text}`) : next.text, retry: next.state === 'checking' || next.retry !== false, ...(declinedNote ? { declined: true } : {}) };
+      if (declinedNote?.tag?.scope === 'restore') note = { text: declinedNote.head, kind: 'warn', ...declinedNote.tag }; // 戻す操作の断り: load が始めに消した履歴の欄の「戻していません」を入れ直す（読み上げは #ops-result の 1 か所だけ）
       render();
     }
   }
@@ -1224,7 +1225,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /**
-   * 「この版に戻す」: まず資産の実際の状態を読み直して手元を新しくし（他の端末の未保存の加工を、確認なしで上書きしないため。読めなければ戻さない）、
+   * 「この版に戻す」: まず資産の実際の状態を読み直して手元を新しくし（最新を見せて、確認が要るかを決めるため。読めなければ戻さない。他の画面の変更の上書きを防ぐのは、読み直しの結果が押した時点の版と違うときの早期の断りと、サーバーの 409）、
    * 版の操作の一覧を既存の PUT で入れ直す。いまの形が作品のどの版とも違う（保存していない加工がある）ときだけ、先に確認する。
    * 戻したあと、資産の版の token が版の token と一致したときだけ成功と言う。結果の文は履歴の欄の中に出す。
    */
@@ -1249,6 +1250,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       restoring = false;
       if (fresh === 'gone' || !open || shownOf() !== shown) return;
       if (fresh === 'failed') { stop(restoreUnreadText); return; }
+      // 読み直しで、画面の版が押した時点の版（pressedToken）から替わっていたら、確認も PUT も出さずに断る（押した時点には無かった加工の確認を取っても、押した時点の版を土台にするので 409 になるだけ。新しい版には差し替えない）。
+      // 画面は読み直しで最新を取り込み済みなので、追加の GET は不要。文は 409 のときと同じ（履歴の欄の中）。
+      // restoreChangedText（その版が既に「いまの形」・行が無い）との使い分け: 版が替わっていれば、行の状態にかかわらず必ずこちらを先に出す（原因は別の画面の変更で、どちらも「戻していません」）。版が同じで行だけ無い・いまの形のときは restoreChangedText。
+      if (confirmed && confirmed.version?.token !== pressedToken) { stop(`${CONFLICT_HEAD}${restoreDeclinedText(seq)}${RESTORE_CONFLICT_NEXT}`); return; }
       const find = () => (confirmed && open ? history(shown, confirmed.version.token, confirmed.name) : null);
       const pick = () => find()?.rows.find((row) => row.seq === seq && !row.broken && !row.current);
       const target = pick();

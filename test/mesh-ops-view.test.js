@@ -398,7 +398,7 @@ test('状態の文: 通信と要求の失敗を、パネルの状態に分ける
   assert.equal(failureState(new ApiError('internal', '<b>x</b>', 500)).text, 'この形を開けませんでした。');
   assert.equal(failureState(new ApiError('preview_too_large', 'サーバーの文', 422)).text, '形の表示を更新できませんでした。');
   assert.equal(CONFLICT_TEXT, '別の画面で変更されています。最新の内容を表示しました。');
-  assert.deepEqual(failureState(new ApiError('conflict', 'サーバーの文 <b>x</b>', 409), 'orient'), { state: 'conflict', text: '別の画面で変更されていたため、適用していません。最新の内容を表示しました。' }, '409 は「開けません」ではない・サーバーの文は出さない');
+  assert.deepEqual(failureState(new ApiError('conflict', 'サーバーの文 <b>x</b>', 409), 'orient'), { state: 'conflict', text: '別の画面で変更されていました。' }, '409 は「開けません」ではない・サーバーの文は出さない');
   assert.equal(KEEP_TEXT, '作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。');
 });
 

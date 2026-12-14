@@ -340,8 +340,12 @@ export const versionExportFileName = (name, seq, ext) => safeFileName(name, ext,
 export const restoreConfirmText = (seq) => `いまの加工は作品に保存されていません。v${seq} の形に戻すと、いまの加工の内容は消えます。`;
 export const restoreFailedText = (seq) => `v${seq} の形に戻せませんでした。`;
 export const restoreRefusedText = (seq) => `v${seq} の形に戻せませんでした（サーバーが受け付けませんでした）。いまの形と操作の一覧は変わっていません。`;
+/** 読み直した状態で、その版がもう「いまの形」になっている・行が無い（PUT の前に分かった。別の画面の変更による 409 は restoreDeclinedText） */
 export const restoreChangedText = '状態が変わったため、戻していません。';
 export const restoreUnreadText = 'いまの状態を確かめられなかったため、戻していません。';
+export const restoreDeclinedText = (seq) => `v${seq} の形には戻していません。`; // 別の画面で変更されていた（409。サーバーは何も書いていない）
+export const RESTORE_CONFLICT_NEXT = '最新の一覧と履歴を確かめてから、もう一度操作してください。';
+export const restoreNoTokenText = (seq) => `いまの形の版を確かめられないため、v${seq} の形には戻していません。パネルを開き直してください。`;
 export const restoreUnsureText = (seq) => `「もう一度確かめる」を押すと、v${seq} の形に戻ったかを確かめます。`;
 /** 戻す途中で通信が切れた・サーバーが失敗したあと、読み直して分かった結果の文。読み直せなかったときは restoreUnsureText（確かめてもらう）。cause: 'offline' | 'server'。current: いまの形に当たる版の番号（どの版とも違えば null）。 */
 export const restoreOutcomeText = (seq, { cause, same, current }) => {
@@ -620,7 +624,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let note = null; // { text, kind: 'info' | 'warn' | 'error' }
   let failure = null; // checking / unavailable の理由 { text, retry }
   let pending = false; // 通信中（「もう一度確かめる」を出さない）
-  let declinedNote = null; // 409 のあと、読み直し・形の取得が終わらなかった: { head, text, undo }。「もう一度確かめる」で確かめたあとも、押した加工が入っていないことを言う
+  let declinedNote = null; // 409 のあと、読み直し・形の取得が終わらなかった: { head, text, tag }（tag: 戻す操作なら { scope: 'restore', seq }。結果の文を履歴の欄の中に出す）。「もう一度確かめる」で確かめたあとも、押した加工が入っていないことを言う
   let scrollTarget = null; // 取り消し・元に戻すが断られたとき 'undo'（一覧と取り消しの欄が見える位置に合わせる）
   let expectedAfter = null; // 通信が切れた PUT の、送った一覧（確かめ直すときに、適用されたかを比べる）
   let open = false;
@@ -699,7 +703,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       : (showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`);
     const retryShown = !$('ops-retry').hidden;
     // 先頭へ戻す: 「もう一度確かめる」が見えていて、読み直しが終わっていない（state が checking。409 のあとに限らず、通信断で確かめ直しも失敗した場合も含む）か、409 のあと形の取得が終わらなかった（declinedNote）とき。「もう一度確かめる」は先頭にあるので、断りの文（先頭の #ops-result）と一緒に見えるよう先頭へ合わせる
-        const toTop = keepForm && retryShown && (state === 'checking' || declinedNote);
+    // 戻す操作の結果は履歴の欄の中に出す（足す欄の上には出さない = keepForm は偽）が、「もう一度確かめる」が見えていなければ同じく先頭へ合わせる
+    const toTop = (keepForm || note?.scope === 'restore') && retryShown && (state === 'checking' || declinedNote);
     if (toTop) $('mesh-ops').querySelector('.ops-body').scrollTop = 0;
     else if (keepForm && scrollTarget === 'undo' && !$('ops-undo-box').hidden && !$('ops-list').hidden) $('ops-list').lastElementChild.scrollIntoView({ block: 'start' }); // 取り消し・元に戻すが断られた: 変わった一覧の最後の行を本文の上端に合わせる（行・押したボタン・文が同時に見える）
     else if (keepForm) {
@@ -943,7 +948,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           ? { text: `${expected.reason ?? ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
           : { text: `${expected.reason ?? ''}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
       } else {
-        note = declinedNote ? { text: declinedNote.text, kind: 'warn' } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
+        note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
@@ -953,7 +958,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!(error instanceof ApiError)) console.error(error);
       pending = false;
       const next = failureState(error);
-      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn' }; render(); return; }
+      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn', ...declinedNote?.tag }; render(); return; }
       state = next.state === 'checking' ? 'checking' : 'unavailable'; // GET は 400 を返さない。返ったら想定外（開けない扱い）
       failure = { text: declinedNote ? (next.state === 'checking' ? declinedNote.head : `${declinedNote.head}${next.text}`) : next.text, retry: next.state === 'checking' || next.retry !== false, ...(declinedNote ? { declined: true } : {}) };
       render();
@@ -961,13 +966,22 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   }
 
   /** 次の一覧を PUT で置き換える。成功したら preview を取り直す。 */
-  async function apply(next, { label, done, declined, undo: isUndo = false, restore = null }, adding = null) {
+  async function apply(next, { label, done, declined, undo: isUndo = false, restore = null, baseToken: pinned }, adding = null) {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !assetId || !confirmed) return;
     // 一覧 next は、呼び出し元が同じ同期の区間で confirmed から作った（flatten の確認の後も作り直す）。その版を土台として送る。
+    // pinned（baseToken）: 呼び出し元が、押した時点の画面の版として先に読んで固定したもの（戻す操作。確認や読み込みの間に画面の版が替わっても差し替えない）。undefined のときだけ、ここで読む。
     // 版（token）が分からなければ、baseToken なしでは送らず、何も書かずに断る（fail-closed。readAssetView が検証済みなので、いまは起きない経路）
-    const baseToken = typeof confirmed.version?.token === 'string' && /^[0-9a-f]{64}$/.test(confirmed.version.token) ? confirmed.version.token : null;
+    const source = pinned === undefined ? confirmed.version?.token : pinned;
+    const baseToken = typeof source === 'string' && /^[0-9a-f]{64}$/.test(source) ? source : null;
+    if (baseToken === null && restore) {
+      state = 'ready';
+      note = { text: restoreNoTokenText(restore.seq), kind: 'error', scope: 'restore', seq: restore.seq };
+      pending = false;
+      render();
+      return 'rejected';
+    }
     if (baseToken === null) {
       state = 'unavailable';
       note = null;
@@ -1024,7 +1038,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (next2.state === 'conflict') {
         // 別の画面で版が変わっていた（サーバーは何も書いていない）。自動では送り直さず、最新を読み直して表示する。次の加工は新しい土台から
         sent.delete(captured);
-        const head = `${CONFLICT_HEAD}${declined ?? ''}`;
+        // 戻す操作: 押した時点の版が古く、サーバーは何も書いていない（戻していない）と分かっている。通信断・サーバーの失敗のあとの「戻ったかを確かめます」とは違う文にする
+        const head = restore ? `${CONFLICT_HEAD}${restoreDeclinedText(restore.seq)}` : `${CONFLICT_HEAD}${declined}`;
+        const nextText = restore ? RESTORE_CONFLICT_NEXT : CONFLICT_NEXT;
+        const declinedTag = restore ? { scope: 'restore', seq: restore.seq } : {};
         scrollTarget = isUndo ? 'undo' : null;
         let latest = null;
         let refreshed = true;
@@ -1042,7 +1059,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             // 読み直せなかった: 「もう一度確かめる」で、実際の状態を確かめる
             const again = failureState(e);
             state = again.state === 'checking' ? 'checking' : 'unavailable';
-            declinedNote = { head, text: `${head}${CONFLICT_NEXT}` };
+            declinedNote = { head, text: `${head}${nextText}`, tag: declinedTag };
+            if (restore) note = { text: head, kind: 'warn', ...declinedTag }; // 履歴の欄の中にも、戻していない旨を残す（読み上げは #ops-result の 1 か所だけ）
             failure = { text: again.state === 'checking' ? head : `${head}${again.text}`, retry: true, declined: true }; // 「…足していません。いまの一覧は確かめられませんでした。」（足したかどうかが分からない文にしない）
             render();
             return 'conflict';
@@ -1051,8 +1069,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         state = 'ready';
         failure = null;
         const shapeOk = refreshed && !shownOf()?.previewStale;
-        declinedNote = shapeOk ? null : { head, text: `${head}${CONFLICT_NEXT}` };
-        note = { text: shapeOk ? `${head}${CONFLICT_NEXT}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。${STALE_NEXT}`, kind: 'warn' };
+        declinedNote = shapeOk ? null : { head, text: `${head}${nextText}`, tag: declinedTag };
+        note = { text: shapeOk ? `${head}${nextText}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。${STALE_NEXT}`, kind: 'warn', ...declinedTag };
         render();
         return 'conflict';
       }
@@ -1213,11 +1231,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   async function restoreVersion(seq) {
     const shown = shownOf();
     if (busy() || !confirmed || !open || shownOf() !== shown) return;
+    // 土台の版は、押した時点の画面の版（最初の await・確認・読み直しの前に、ここで 1 回だけ読んで固定する）。このあと確認を出している間や読み直しの間に confirmed が新しい版に替わっても、差し替えない（サーバーは押した時点の版と違えば 409 で書かない）
+    const pressedToken = /^[0-9a-f]{64}$/.test(confirmed.version?.token ?? '') ? confirmed.version.token : null;
     historyFocus = seq;
     reveal = true;
     let result = null;
     try {
       const stop = (text, kind = 'warn') => { if (state === 'rejected') state = 'ready'; if (state === 'ready') note = { text, kind, scope: 'restore', seq }; render(); };
+      if (pressedToken === null) { stop(restoreNoTokenText(seq), 'error'); return; } // 版が分からなければ、読み直しも送信もしない（readAssetView が検証済みなので、いまは起きない経路）
       // 1. 手元を新しくする（確認の要否は、読み直した状態で決める）
       restoring = true;
       reading = true;
@@ -1242,7 +1263,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         if (!pick() || busy()) { stop(restoreChangedText); return; }
       }
       clearErrors();
-      result = await apply(target.operations, { label: `v${seq} の形に戻す操作`, done: `v${seq} の形に戻しました。`, restore: { seq, token: target.token } });
+      result = await apply(target.operations, { label: `v${seq} の形に戻す操作`, done: `v${seq} の形に戻しました。`, restore: { seq, token: target.token }, baseToken: pressedToken });
     } finally {
       restoring = false;
       if (result !== 'unknown') { historyFocus = null; reveal = false; }

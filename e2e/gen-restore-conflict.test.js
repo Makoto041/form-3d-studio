@@ -262,6 +262,50 @@ test('c-2. 確認ありの経路: 読み直しでは替わらず、確認を出�
   } finally { await context.close(); }
 });
 
+// 通常の操作では届かない経路（確認ダイアログの間は、画面が最新の版を取り込む操作が画面に無い。隠れた「もう一度確かめる」をプログラムから押す）で、
+// 「土台の版を押した時点で固定する」（restoreVersion の baseToken: pressedToken）が消えたことを検知するための試験。
+// 固定が消えると、取り込んだ最新の版が PUT の土台になり、別のタブの加工を 409 なしで上書きしてしまう。
+test('c-3. 確認ありの経路: 確認を出している間に、別のタブの加工を画面が取り込んでも、OK のあとの PUT は押した時点の版を土台に送って 409。別のタブの加工は上書きされない（隠れた「もう一度確かめる」をプログラムから押す経路）', async () => {
+  const set = await prepareThree();
+  const { assetId, workId } = set;
+  await putWithBase(assetId, [{ op: 'scale', axis: 'z', to: 140 }]); // 保存しないまま、資産の形だけ変える（どの版とも違う）
+  const pressed = await tokenOf(assetId);
+  const { context, problems, A } = await openTabs();
+  try {
+    await openWork(A.page, workId);
+    assert.equal(await A.page.locator('#ops-list li').count(), 1, '押す前の A の一覧は 1 件');
+    await rowOf(A.page, 1).locator('button').tap();
+    await A.page.waitForSelector('#confirm[open]'); // 読み直しでは版は替わらず、確認が出る
+    assert.equal(await A.page.locator('#confirm-text').innerText(), 'いまの加工は作品に保存されていません。v1 の形に戻すと、いまの加工の内容は消えます。');
+    assert.equal(await A.page.locator('#ops-retry').evaluate((el) => el.hidden), true, '「もう一度確かめる」は隠れている（利用者は押せない）');
+    // 確認を出している間に、別の書き手（別のタブの代わり）が加工を足す
+    const added = [{ op: 'scale', axis: 'z', to: 150 }, { op: 'orient', up: '+x' }];
+    await putWithBase(assetId, added);
+    const latest = await tokenOf(assetId);
+    assert.notEqual(latest, pressed);
+    // A の画面に最新の版を取り込ませる（通常の操作では届かない: 隠れたボタンをプログラムから押す）。取り込まれたことは一覧の件数（1 → 2）で確かめる
+    await A.page.evaluate(() => document.getElementById('ops-retry').click());
+    await A.page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 2);
+    await settled(A.page);
+    assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), true, '確認はまだ開いている');
+    assert.deepEqual(A.puts, [], '取り込みでも確認の間でも、何も送らない');
+    await A.page.locator('#confirm-ok').tap();
+    await A.page.waitForFunction(() => /戻していません|戻しました/.test(document.getElementById('ops-result')?.innerText ?? '')); // 固定が消えていれば「戻しました」になる。待ち切れずに時間切れとせず、下の assertion で落とす
+    await settled(A.page);
+    assert.equal(A.puts.length, 1, '自動では送り直さない');
+    assert.deepEqual(A.puts[0].operations, OPS[0]);
+    assert.equal(A.puts[0].baseToken, pressed, '押した時点の版。取り込んだ最新の版には差し替えない');
+    assert.notEqual(A.puts[0].baseToken, latest);
+    assert.deepEqual(await serverOps(assetId), added, '別のタブの加工のまま（書かれていない）');
+    assert.equal(await tokenOf(assetId), latest);
+    assert.equal(await resultSpan(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
+    assert.equal(await historyText(A.page), `${HEAD}${declinedText(1)}${NEXT}`);
+    assert.doesNotMatch(await A.page.locator('#mesh-ops').innerText(), /戻しました/);
+    assert.equal(await A.page.locator('#ops-list li').count(), 2, '一覧は最新');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 test('d-1. 競合がなければ、確認なしで今までどおり戻せる。PUT の本文には押した時点の版が入る', async () => {
   const { assetId, workId, tokens } = await prepareThree();
   const { context, problems, A } = await openTabs();

@@ -284,21 +284,25 @@ test('b3. 新規保存（POST）の応答を待つ間に「新しい作品」を
 
 // ---------------------------------------------------------------- c. 待つ間に形の種類が変わる・同じ作品を開き直す・保存の失敗
 
-test('c1. id のない下書きの最初の保存を待つ間に形の種類が変わる。応答が来ても、別の種類の形が同じ作品の版にならない', async () => {
+test('c1. id のない下書きの最初の保存を待つ間に形の種類が変わる。その時点で別の作品に分かれ、応答は別の種類の形を同じ作品の版にしない', async () => {
   const { context, page, problems } = await openApp();
   try {
     const releaseAi = await holdAi(page, 'トレーを作って');
     const release = await startSave(page); // 鉢カバーを新規保存
     releaseAi();
     await page.waitForFunction(() => !window.__form.state().busy);
+    // 保存の応答前に、もう別の作品に分かれている（保存は終わっていないので、文もそう言う）
+    await page.waitForFunction(() => /保存の応答を待っています/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
     assert.equal((await formState(page)).spec.type, 'tray');
+    assert.equal((await formState(page)).workId, null);
     release();
-    await page.waitForFunction(() => /新しい作品として始めました/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
+    await page.waitForFunction(() => /として保存しました/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
     await settled(page);
     const state = await formState(page);
     assert.equal(state.workId, null, '別の種類の形は、保存した作品とは別の作品');
     assert.equal(state.spec.type, 'tray');
     assert.equal(state.dirty, true);
+    assert.equal(state.versions, 0);
     assert.ok(state.undoCount > 0);
     // 保存すると別の作品になり、最初の作品の版は鉢カバーのまま
     await page.locator('#open-output').tap();
@@ -307,6 +311,51 @@ test('c1. id のない下書きの最初の保存を待つ間に形の種類が�
     const saved = await serverWork((await formState(page)).workId);
     assert.equal(saved.versions.length, 1);
     assert.equal(saved.versions[0].spec.type, 'tray');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('c1b. 最初の保存を待つ間に「花瓶を作って」（fresh）。編集して応答が届き、元に戻しても、別の種類の形が保存した作品に結び付かない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await rename(page, 'Saved 01');
+    const releaseAi = await holdAi(page, '花瓶を作って');
+    const release = await startSave(page); // 鉢カバーを新規保存
+    releaseAi();
+    await page.waitForFunction(() => !window.__form.state().busy);
+    await page.waitForFunction(() => /保存の応答を待っています/.test(document.getElementById('messages').textContent), null, { timeout: 5000 });
+    const fresh = await formState(page);
+    assert.equal(fresh.workId, null);
+    assert.notEqual(fresh.spec.type, 'planter', '別の種類の形に替わった');
+    await rename(page, 'Edited 02');
+    release();
+    await page.waitForFunction(() => /として保存しました/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await settled(page);
+    const after = await formState(page);
+    assert.equal(after.workId, null, '別の種類の形は、保存した作品に結び付かない');
+    assert.equal(after.spec.name, 'Edited 02');
+    assert.equal(after.versions, 0);
+    // 元に戻す: 名前の編集、花瓶への変更の順。花瓶の間は、保存した作品の id を持たない
+    await page.locator('#open-menu').tap();
+    await page.locator('#undo').tap();
+    const undone = await formState(page);
+    assert.equal(undone.workId, null);
+    assert.equal(undone.spec.type, fresh.spec.type);
+    assert.notEqual(undone.spec.type, 'planter');
+    await page.locator('#open-menu').tap();
+    await page.locator('#undo').tap();
+    const back = await formState(page);
+    assert.equal(back.spec.type, 'planter', '保存した作品の形に戻った');
+    assert.notEqual(back.workId, null, '保存した作品に戻った');
+    assert.equal(back.dirty, false, '保存済みの状態');
+    const id = back.workId;
+    // 保存を押しても、サーバーの元の作品に別の種類の版は足されない
+    await page.locator('#open-output').tap();
+    assert.equal(await page.locator('#save').isHidden(), true, '保存済みの作品では、保存の操作は出ない');
+    await settled(page);
+    const original = await serverWork(id);
+    assert.equal(original.versions.length, 1);
+    assert.equal(original.versions[0].spec.type, 'planter');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -333,23 +382,35 @@ test('c2. 保存の応答を待つ間に同じ作品を開き直す。いまの�
     const state = await formState(page);
     assert.equal(state.workId, id);
     assert.deepEqual(state.spec, before.spec, '設計には触れない');
-    assert.equal(state.dirty, false, '開き直した内容は保存済みのまま');
+    assert.equal(state.versions, 2);
+    // 開き直した内容（保存した v2 とは違う）は、v2 として保存済みを名乗らない
+    assert.equal(state.dirty, true, '開き直した内容は v2 と違うので、未保存の扱い');
+    assert.match(await page.locator('#version-mark').innerText(), /変更あり/);
+    await page.locator('#open-output').tap();
+    assert.match(await page.locator('#output-target').innerText(), /v2 から変更あり/);
+    assert.doesNotMatch(await page.locator('#output-target').innerText(), /保存済み/);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
 
-test('c3. 保存の通信が失敗したとき、別の作品に替わっていれば、いまの作品のシートに「下書きとして残っています」を出さず toast で知らせる', async () => {
+test('c3. 保存の通信が失敗したとき、別の作品に替わっていれば、いまの作品のシート（開いたまま）に「下書きとして残っています」を出さず toast で知らせる', async () => {
   const idD = await createWork('作品 F', 122);
   const { context, page } = await openApp();
   try {
-    const release = await startFailingSave(page);
+    const hold = await failSave(page);
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await hold.held;
+    await page.locator('#close-output').tap();
     await openFromList(page, '作品 F');
-    release();
+    await page.locator('#open-output').tap(); // シートを開いたまま、失敗の応答を届ける
+    assert.equal(await page.locator('#output').evaluate((el) => el.open), true);
+    hold.release();
     await page.waitForFunction(() => /前の作品を保存できませんでした/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
     await settled(page);
     assert.equal((await formState(page)).workId, idD);
-    await page.locator('#open-output').tap();
-    assert.doesNotMatch(await page.locator('#output-status').innerText(), /下書き|保存できませんでした/);
+    assert.equal(await page.locator('#output').evaluate((el) => el.open), true, 'シートは開いたまま');
+    assert.doesNotMatch(await page.locator('#output-status').innerText(), /下書き|保存できませんでした|接続できない/);
   } finally { await context.close(); }
 });
 

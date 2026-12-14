@@ -108,6 +108,7 @@ function emptyWork(startSpec = null, forkedFrom = null) {
 }
 
 const initialSpec = defaultSpec('planter');
+let savingWork = null; // いま保存の応答を待っている作品の入れ物（state.saving が真の間だけ）
 const state = {
   spec: initialSpec,
   // 編集中の作品。履歴のスナップショットはこのオブジェクトを参照で共有するので、
@@ -304,10 +305,15 @@ function applySpec(spec, { source = 'manual', prompt = null, reply = null, histo
   }
   if (history) pushUndo();
   const typeChanged = !isModel(result.spec) && !isModel(state.spec) && result.spec.type !== state.spec.type;
-  if ((fresh || typeChanged) && state.work.id) {
+  // 保存済み（id あり）、または最初の保存の応答を待っている下書き（いま保存中の入れ物そのもの）のときに分ける。
+  // 保存中でも別の下書きへ替わっていれば（savingWork と違う）、分けない。
+  const waitingFirstSave = state.saving && state.work === savingWork;
+  if ((fresh || typeChanged) && (state.work.id || waitingFirstSave)) {
     const original = displayTitle(state.spec);
     state.work = emptyWork(null, original);
-    addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
+    addMessage('system', waitingFirstSave && !savingWork.id
+      ? `形が変わったので、新しい作品として始めました（元の「${original}」は保存の応答を待っています）。`
+      : `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
   }
   state.spec = result.spec;
   state.lastSource = source;
@@ -1503,6 +1509,7 @@ async function save() {
   if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
   if (state.work.id && !isDirty()) { renderOutput(); return; }
   state.saving = true;
+  savingWork = state.work;
   saveNote = null;
   renderOutput();
   // 保存を始めた時点の設計・作品・AI の記録。待つ間にシートを閉じて編集・別の作品を開いても、応答は「保存した内容」としてだけ扱う。
@@ -1527,17 +1534,10 @@ async function save() {
       if (state.pendingAi === startPending) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
       saveNote = { text: !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
       exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
-      if (!isModel(spec) && !isModel(state.spec) && spec.type !== state.spec.type) {
-        // 待つ間に形の種類が変わった（id のない下書きは applySpec が作品を分けない）。applySpec と同じく別の作品として分ける。
-        // 履歴のスナップショットは、保存した作品（startWork）を指したまま。
-        const original = displayTitle(spec);
-        state.work = emptyWork(null, original);
-        addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
-      }
     } else {
       // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
       // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧を新しくする（savedJson と設計には触れない）。
-      if (work.id === state.work.id) state.work.versions = work.versions;
+      if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson: JSON.stringify(spec) });
       toast(message);
     }
     reachable();
@@ -1563,6 +1563,7 @@ async function save() {
     }
   } finally {
     state.saving = false;
+    savingWork = null;
     renderOutput();
     // 保存ボタンが消えたときは、フォーカスをシート内に残す。
     if ($('output').open && $('save').hidden) $('close-output').focus({ preventScroll: true });

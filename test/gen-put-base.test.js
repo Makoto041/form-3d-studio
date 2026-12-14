@@ -33,7 +33,14 @@ async function reached(pool) {
   for (let n = 0; n < 500 && pool.waiting < 1; n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(pool.waiting >= 1, '組み立てが保留に入らない');
 }
-const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+/**
+ * 2 本目の PUT が資産ごとの直列の待ちに入るまで待つ（時間ではなく状態）。setOperations は入った時点で同期的に
+ * jobs.serial.get(id) を自分の tail に差し替えるので、その差し替わりを見る（製品コードに口は足さない）。
+ */
+async function queued(app, id, before) {
+  for (let n = 0; n < 500 && app.jobs.serial.get(id) === before; n += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.notEqual(app.jobs.serial.get(id), before, '2 本目が直列の待ちに入らない');
+}
 const row = (app, id) => app.db.prepare('SELECT doc_json, updated_at, confirmed_json FROM mesh_assets WHERE id = ?').get(id);
 const ops = (app, id) => JSON.parse(row(app, id).doc_json).operations;
 
@@ -102,8 +109,9 @@ test('5. 同じ baseToken の同時の 2 本は 200 が 1 本・409 が 1 本。
     pool.hold = hold.promise;
     const first = put(scale(50), base);
     await reached(pool);
+    const firstTail = app.jobs.serial.get(id);
     const second = put(scale(70), base);
-    await tick(); // 2 本目が直列の待ちに入る（1 本目の保留が外れるまで始まらない）
+    await queued(app, id, firstTail); // 2 本目が直列の待ちに入る（1 本目の保留が外れるまで始まらない）
     pool.hold = null;
     hold.open();
     const [a, b] = await Promise.all([first, second]);
@@ -144,14 +152,40 @@ test('7. A → B → A のあと、古い baseToken A は 200（token は内容�
   } finally { await app.close(); }
 });
 
-test('8. 確定（confirm）のあとも同じ baseToken が使える', async () => {
+test('8. 確定（confirm）のあとも同じ baseToken が使える（確定版が無い状態から確定して確かめる）', async () => {
   const { app, id, put, token } = await setup();
   try {
-    assert.equal((await put(scale(40))).status, 200);
+    assert.equal((await put(scale(40))).status, 200); // 大きさを決める（確定版もできる）
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id); // 確定版が無い状態にする
     const t = await token();
+    assert.equal(row(app, id).confirmed_json, null);
     const confirmed = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
     assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data).slice(0, 300));
+    assert.ok(row(app, id).confirmed_json, 'confirm が confirmed_json を書いていない');
     assert.equal((await put(scale(45), t)).status, 200);
+    assert.deepEqual(ops(app, id), scale(45));
+  } finally { await app.close(); }
+});
+
+test('8b. PUT の組み立て中の confirm は PUT を 409 にしない。確定版は PUT の新しい一覧', async () => {
+  const { app, pool, id, put, token } = await setup();
+  try {
+    assert.equal((await put(scale(40))).status, 200); // 大きさを決める（確定版もできる）
+    app.db.prepare('UPDATE mesh_assets SET confirmed_json = NULL WHERE id = ?').run(id); // 確定版が無い状態にする
+    const t = await token();
+    const hold = gate();
+    pool.hold = hold.promise;
+    const pending = put(scale(50), t);
+    await reached(pool);
+    pool.hold = null; // confirm の組み立ては保留しない
+    const confirmed = await app.call('POST', `/api/gen/assets/${id}/confirm`, { token: t });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.data).slice(0, 300));
+    assert.ok(row(app, id).confirmed_json, 'confirm が confirmed_json を書いていない');
+    hold.open();
+    assert.equal((await pending).status, 200);
+    const after = row(app, id);
+    assert.deepEqual(JSON.parse(after.doc_json).operations, scale(50));
+    assert.deepEqual(JSON.parse(after.confirmed_json).operations, scale(50));
   } finally { await app.close(); }
 });
 

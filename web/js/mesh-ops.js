@@ -2050,7 +2050,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : unsureShown !== null && unsureShown === shownOf() ? unsureWhy : null),
-    /** 再保存の通信断のあとの未確定の印があるとき、その再保存の基の版の番号（無ければ null）。設計に戻る通知で、どの保存の話かを言うために使う。 */
+    /** 再保存の通信断のあとの未確定の印があるか。設計に戻る通知で、どの保存の話かを言うために使う。 */
     saveUnsureRestate: () => saving === null && unsureShown !== null && unsureShown === shownOf() && unsureWhy === 'unsure' && Boolean(unsureSend?.restate),
     close: closePanel,
     syncOnShow,

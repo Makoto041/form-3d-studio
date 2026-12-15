@@ -108,6 +108,7 @@ function emptyWork(startSpec = null, forkedFrom = null) {
 }
 
 const initialSpec = defaultSpec('planter');
+let savingWork = null; // いま保存の応答を待っている作品の入れ物（state.saving が真の間だけ）
 const state = {
   spec: initialSpec,
   // 編集中の作品。履歴のスナップショットはこのオブジェクトを参照で共有するので、
@@ -304,10 +305,17 @@ function applySpec(spec, { source = 'manual', prompt = null, reply = null, histo
   }
   if (history) pushUndo();
   const typeChanged = !isModel(result.spec) && !isModel(state.spec) && result.spec.type !== state.spec.type;
-  if ((fresh || typeChanged) && state.work.id) {
+  // 保存済み（id あり）、または最初の保存の応答を待っている下書き（いま保存中の入れ物そのもの）のときに分ける。
+  // 保存中でも別の下書きへ替わっていれば（savingWork と違う）、分けない。
+  const waitingFirstSave = state.saving && state.work === savingWork;
+  if ((fresh || typeChanged) && (state.work.id || waitingFirstSave)) {
     const original = displayTitle(state.spec);
-    state.work = emptyWork(null, original);
-    addMessage('system', `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
+    // 最初の保存の応答待ち（id なし）の元の作品は、まだどこにも保存されていない。「保存済み」と書かないよう forkedFrom を付けない。
+    const unsaved = waitingFirstSave && !savingWork.id;
+    state.work = emptyWork(null, unsaved ? null : original);
+    addMessage('system', unsaved
+      ? `形が変わったので、新しい作品として始めました（元の「${original}」は保存の応答を待っています）。`
+      : `形が変わったので、新しい作品として始めました（元の「${original}」は保存済みのままです）。`);
   }
   state.spec = result.spec;
   state.lastSource = source;
@@ -1503,37 +1511,61 @@ async function save() {
   if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
   if (state.work.id && !isDirty()) { renderOutput(); return; }
   state.saving = true;
+  savingWork = state.work;
   saveNote = null;
   renderOutput();
+  // 保存を始めた時点の設計・作品・AI の記録。待つ間にシートを閉じて編集・別の作品を開いても、応答は「保存した内容」としてだけ扱う。
+  const startSpec = state.spec;
+  const startWork = state.work;
+  const startPending = state.pendingAi;
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
     const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
     const version = { spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
     const { work } = state.work.id ? await api.addVersion(state.work.id, version) : await api.createWork(version);
-    state.spec = spec;
-    Object.assign(state.work, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
+    // 保存した版の情報は、保存を始めた作品の入れ物（履歴のスナップショットも共有する）へ書く。savedJson は保存した内容。
+    Object.assign(startWork, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
-    state.pendingAi = null;
-    state.lastSource = 'manual';
-    saveNote = { text: `「${work.name}」を v${work.versions[0].seq} として保存しました。` };
-    exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
+    const message = `「${work.name}」を v${work.versions[0].seq} として保存しました。`;
+    if (state.work === startWork) {
+      // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
+      if (state.spec === startSpec) {
+        state.spec = spec; // 自動の名前を呼び名で置いた分だけ。変わっていないときだけ反映する
+        state.lastSource = 'manual';
+      }
+      if (state.pendingAi === startPending) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
+      saveNote = { text: !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
+      exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
+    } else {
+      // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
+      // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧と savedJson（最新の版の内容）を新しくする（設計には触れない。内容が違えば「変更あり」になる）。
+      if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson: JSON.stringify(spec) });
+      toast(message);
+    }
     reachable();
     render();
   } catch (error) {
+    const sameWork = state.work === startWork;
+    const lostPrevious = () => toast('前の作品を保存できませんでした。', 'error');
     if (error instanceof ApiError && error.code === 'not_found') {
       // サーバー側で作品が消えている場合は、新規作品として保存し直せるようにする。
-      Object.assign(state.work, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
-      saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
+      Object.assign(startWork, emptyWork()); // 履歴のスナップショットにも「作品が消えた」ことを反映する
+      if (sameWork) saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
+      else lostPrevious();
       render();
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
-      saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
+      if (sameWork) saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
+      else lostPrevious();
       renderHeader();
-    } else {
+    } else if (sameWork) {
       saveNote = { kind: 'error', text: `${error.message || '保存に失敗しました。'}\n編集内容はこの端末に下書きとして残っています。` };
+    } else {
+      lostPrevious();
     }
   } finally {
     state.saving = false;
+    savingWork = null;
     renderOutput();
     // 保存ボタンが消えたときは、フォーカスをシート内に残す。
     if ($('output').open && $('save').hidden) $('close-output').focus({ preventScroll: true });
@@ -1850,10 +1882,13 @@ async function openWork(id) {
   const stale = () => mine !== meshOpenGen || !$('collection').open;
   if (!(await confirmDiscard())) return;
   if (stale()) return; // 確認の間に別の操作を始めた・一覧を閉じたなら、確認の答えは古い
+  const guardSpec = state.spec; // 確認を通った時点の設計。待つ間に変わった（先に送っていた AI の返答の適用など）なら、確認なしでは置き換えない
+  const guardWork = state.work;
   let committed = false; // 作品を画面に反映し始めたか（その後の失敗は、古い操作として黙らせない）
   try {
     const { work } = await api.getWork(id, abort.signal);
     if (stale()) return; // 待つ間に編集・別の作品を開いた・一覧を閉じたなら、届いた作品で上書きしない
+    if (state.spec !== guardSpec || state.work !== guardWork) { toast('開く間に設計が変わったため、開くのをやめました。もう一度選んでください。'); return; }
     const latest = work.versions[0];
     const result = validateDesign(latest.spec);
     if (!result.ok) throw new ApiError('invalid_spec', '保存データが不正なため開けません。');

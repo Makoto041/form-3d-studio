@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { startTestApp } from './helpers.js';
 import { loadConfig } from '../server/config.js';
+import { assetToken } from '../server/gen/token.js';
 import { createTaskPool } from '../server/tasks/pool.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
@@ -316,10 +317,14 @@ test('同じ資産への操作の置き換えは直列: 先の件が重くても
   try {
     const created = await create(app);
     const id = created.data.job.assetId;
-    const put = (to) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to }] });
-    const first = put(60);
+    const put = (to, baseToken) => app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to }], baseToken });
+    const original = JSON.parse(app.db.prepare('SELECT doc_json FROM mesh_assets WHERE id = ?').get(id).doc_json);
+    const base0 = assetToken(original);
+    // 後の件は「先の件が保存された版」から続ける（baseToken は必須。直列なら、番が来たときその版になっている）
+    const base1 = assetToken({ ...original, operations: [{ op: 'scale', axis: 'z', to: 60 }] });
+    const first = put(60, base0);
     await new Promise((resolve) => setTimeout(resolve, 50)); // 先の件が先に始まっている
-    const [a, b] = await Promise.all([first, put(70)]);
+    const [a, b] = await Promise.all([first, put(70, base1)]);
     assert.deepEqual([a.status, b.status], [200, 200]);
     assert.ok(Date.parse(a.data.asset.updatedAt) <= Date.parse(b.data.asset.updatedAt));
     const saved = await app.call('GET', `/api/gen/assets/${id}`);

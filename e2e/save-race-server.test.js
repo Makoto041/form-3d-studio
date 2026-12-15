@@ -32,7 +32,7 @@ const toastText = (page) => page.locator('#toast').textContent();
 const waitToast = (page, pattern) => page.waitForFunction((source) => new RegExp(source).test(document.getElementById('toast').textContent), pattern.source, { timeout: 5000 });
 const waitStatus = (page, pattern) => page.waitForFunction((source) => new RegExp(source).test(document.getElementById('output-status').textContent), pattern.source, { timeout: 5000 });
 // 500 の応答でブラウザが出す「Failed to load resource」だけは、想定内の出力
-const unexpected = (problems) => problems.filter((p) => !/Failed to load resource/.test(p));
+const unexpected = (problems) => problems.filter((p) => !/Failed to load resource.*status of 500/.test(p));
 
 async function createWork(name, height) {
   const spec = { ...defaultSpec(), name, params: { ...defaultSpec().params, height } };
@@ -116,6 +116,8 @@ async function holdAi(page, prompt) {
 }
 
 async function rename(page, name) {
+  // 前の知らせ（toast）が作品名に重なっている間は押せない。消えるのを待つと 1 件あたり数秒かかるので、判定の済んだ知らせは隠してから押す
+  await page.evaluate(() => { document.getElementById('toast').hidden = true; });
   await page.locator('#work-name').tap();
   await page.locator('#rename-input').fill(name);
   await page.locator('#rename-form button[type=submit]').tap();

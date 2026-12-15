@@ -1489,7 +1489,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
             const unknownNow = stalled && (error.details === null || error.details === undefined); // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）。詳細はあるが読めなかったときは、サーバーが違いを言っているので印を残す（安全側）
             if (unknownNow) differsMark = null;
-            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token, kinds: next?.differs ?? null }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
+            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token, kinds: next && next.workId === reread.work.id && next.seq === reread.work.seq ? next.differs : null }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
             if (differsMark !== null || unknownNow) onShown(captured); // ドック・ステージの文も描き直す
             if (stalled) {
               say(restate !== null ? works.staleNotice(previous, next) : failed.text, 'warn', restate !== null ? { dup: true, droppedSeq: next.seq } : {});

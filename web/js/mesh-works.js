@@ -176,7 +176,7 @@ export const SAVE_TEXT_SET = Object.freeze({
   again: 'もう一度押すと保存できます。',
   closedWhileSaving: '保存の途中で閉じました。保存できたかは、もう一度開くと分かります。',
   leftUnsure: '保存できたかは分かりません。作品一覧で確かめてください。',
-  leftUnsureRestate: (seq) => `いまの内容での再保存（v${seq + 1}）は、保存できたか分かりません。作品一覧で最新が v${seq + 1} か確かめてください。`,
+  leftUnsureRestate: '再保存は、保存できたか分かりません。この形をもう一度開くと確かめ直します。',
   conflictNotChecked: '最新を確かめられませんでした。作品には保存していません。「もう一度確かめる」で確かめてください。',
   historyExplain: '戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。',
   historyExplainSave: '戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。',

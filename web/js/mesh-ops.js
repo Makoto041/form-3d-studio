@@ -50,7 +50,7 @@ const dimsOf = (value) => Array.isArray(value) && value.length === 3 && value.ev
 // ---------------------------------------------------------------- 応答の確認（信用しない）
 
 /** 操作 1 つを確かめて、画面が使う形（知っている項目だけ）にする。形が違えば null。 */
-function readOperation(op) {
+export function readOperation(op) {
   if (!isObject(op) || !isText(op.op, 20)) return null;
   if (op.op === 'orient') return exactKeys(op, ['op', 'up']) && UPS.includes(op.up) ? { op: 'orient', up: op.up } : null;
   if (op.op === 'scale') return exactKeys(op, ['op', 'axis', 'to']) && SCALE_AXES.includes(op.axis) && isNum(op.to) && op.to >= SIZE_RANGE.min && op.to <= SIZE_RANGE.max ? { op: 'scale', axis: op.axis, to: op.to } : null;
@@ -335,6 +335,26 @@ export const RELOAD_NOTE = '再読み込みすると、この形と加工の内�
 
 /** 書き出すファイル名: 「<名前>-mock.<拡張子>」（模擬と分かる名前）。使えない文字・長さは既存の safeFileName が整える。 */
 export const exportFileName = (name, ext) => safeFileName(name, ext, '-mock');
+/** 作品の版と同じ形を書き出すときのファイル名: 「<名前>-v<番号>-mock.<拡張子>」。名前が長いときは名前のほうを切り、版の番号は残す。 */
+export const versionExportFileName = (name, seq, ext) => safeFileName(name, ext, `-v${seq}-mock`);
+export const restoreConfirmText = (seq) => `いまの加工は作品に保存されていません。v${seq} の形に戻すと、いまの加工の内容は消えます。`;
+export const restoreFailedText = (seq) => `v${seq} の形に戻せませんでした。`;
+export const restoreRefusedText = (seq) => `v${seq} の形に戻せませんでした（サーバーが受け付けませんでした）。いまの形と操作の一覧は変わっていません。`;
+/** 読み直した状態で、その版がもう「いまの形」になっている・行が無い（PUT の前に分かった。別の画面の変更による 409 は restoreDeclinedText） */
+export const restoreChangedText = '状態が変わったため、戻していません。';
+export const restoreUnreadText = 'いまの状態を確かめられなかったため、戻していません。';
+export const restoreDeclinedText = (seq) => `v${seq} の形には戻していません。`; // 別の画面で変更されていた（409。サーバーは何も書いていない）
+export const RESTORE_CONFLICT_NEXT = '最新の一覧と履歴を確かめてから、もう一度操作してください。';
+export const restoreNoTokenText = (seq) => `いまの形の版を確かめられないため、v${seq} の形には戻していません。パネルを開き直してください。`;
+export const restoreUnsureText = (seq) => `「もう一度確かめる」を押すと、v${seq} の形に戻ったかを確かめます。`;
+/** 戻す途中で通信が切れた・サーバーが失敗したあと、読み直して分かった結果の文。読み直せなかったときは restoreUnsureText（確かめてもらう）。cause: 'offline' | 'server'。current: いまの形に当たる版の番号（どの版とも違えば null）。 */
+export const restoreOutcomeText = (seq, { cause, same, current }) => {
+  const lead = 'サーバーで問題が起きたため、';
+  if (same) return cause === 'offline' ? `通信は途切れましたが、v${seq} の形に戻っていました。` : `サーバーで問題が起きましたが、v${seq} の形に戻っていました。`;
+  // 通信断・時間切れのあとは、PUT が遅れて書き込まれる可能性があるため「戻せませんでした」と言い切らない（サーバーが応答を返した場合は処理が終わっている）
+  if (cause === 'offline') return `通信が途切れました。いまの時点では v${seq} の形に戻っていません（${current === null ? 'いまの形はどの版とも違います' : `いまの形は v${current} です`}）。遅れて反映されることがあります。`;
+  return `${lead}v${seq} の形には戻せませんでした。${current === null ? 'いまの形はどの版とも違います。' : `いまの形は v${current} です。`}`;
+};
 
 /** サーバーから受け取ったファイルの形（STL: 件数と長さが合う / GLB: magic・版・長さが合う）。違えば false（渡さない）。 */
 export function checkModelFile(bytes, ext) {
@@ -598,7 +618,7 @@ const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作
  * @param {() => void} [deps.onOpen]
  * @param {() => void} [deps.onClose]
  */
-export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null }) {
+export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null, history = () => null }) {
   const root = $('mesh-ops');
   const requests = latestOnly(); // 古い応答（閉じた後・別の要求の後に届いたもの）を捨てる
   const sent = new WeakMap(); // shown → 最後に送った一覧（JSON）。照合で自分の変更を「別の画面での変更」と取り違えないため
@@ -608,19 +628,24 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let note = null; // { text, kind: 'info' | 'warn' | 'error' }
   let failure = null; // checking / unavailable の理由 { text, retry }
   let pending = false; // 通信中（「もう一度確かめる」を出さない）
-  let declinedNote = null; // 409 のあと、読み直し・形の取得が終わらなかった: { head, text, undo }。「もう一度確かめる」で確かめたあとも、押した加工が入っていないことを言う
+  let declinedNote = null; // 409 のあと、読み直し・形の取得が終わらなかった: { head, text, tag }（tag: 戻す操作なら { scope: 'restore', seq }。結果の文を履歴の欄の中に出す）。「もう一度確かめる」で確かめたあとも、押した加工が入っていないことを言う
   let scrollTarget = null; // 取り消し・元に戻すが断られたとき 'undo'（一覧と取り消しの欄が見える位置に合わせる）
   let expectedAfter = null; // 通信が切れた PUT の、送った一覧（確かめ直すときに、適用されたかを比べる）
   let open = false;
   let opener = null;
   let exporting = null; // 書き出し中の要求の番号（二重に押せない・適用と同時にできない）
+  let reading = false; // 戻す前に状態を読んでいる間（確認を出している間は含まない）
+  let restoreSeq = null; // 戻している最中の版の番号（押した行に「戻しています…」を出す）
+  let restoring = false; // 「この版に戻す」の確認を出している間・戻す前に状態を読んでいる間（二重に押せない）
+  let reveal = false; // 戻した結果を履歴の欄の中で見える位置に出す（次に結果を描くとき 1 回だけ）
+  let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
   let delivering = false; // ファイルを渡している最中（共有シートなど）。このあとで閉じても「渡していません」とは言えない
 
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
   const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
-  const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null;
+  const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null || restoring;
 
   function begin() {
     const id = requests.begin();
@@ -633,7 +658,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   function render() {
     root.dataset.state = state;
-    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
+    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || reading) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
     const view = confirmed;
     const sizing = view ? sizingOf(view) : null;
     const hadFocus = root.contains(document.activeElement);
@@ -643,7 +668,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : failure?.declined ? 'いまの一覧は確かめられませんでした。' : '実際の状態を確かめられませんでした。'}`.trim()));
+    else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : failure?.declined ? 'いまの一覧は確かめられませんでした。' : `実際の状態を確かめられませんでした。${expectedAfter?.restore ? restoreUnsureText(expectedAfter.restore.seq) : ''}`}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
     if (state === 'rejected') result.push(el('span', { class: 'badge solid' }, '適用できません'), el('span', {}, note?.text ?? ''));
@@ -654,7 +679,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     // 足す欄が一覧の後ろにあるとき（大きさ指定済み）は、結果・理由の文を足す欄の上にも複写する（読み上げは上の 1 か所だけ）。連続して足す・断られた直しが、理由と同時に見える
     const near = Boolean(view?.sized) && state !== 'unavailable' && state !== 'loading';
     // 書き出しの結果は、書き出しの欄の中に複写する（renderExport）。足す欄の上には出さない
-    const nearResult = note?.scope === 'export' ? [] : result;
+    const nearResult = note?.scope === 'export' || note?.scope === 'restore' ? [] : result;
     const nearNodes = nearResult.map((node) => node.cloneNode(true));
     if (note?.near && state === 'ready' && nearNodes.length) nearNodes.at(-1).textContent = note.near; // 理由・次の操作は上の結果の文に。ボタンのそばには 1 文目だけ
     $('ops-result-near').replaceChildren(...(near ? nearNodes : []));
@@ -674,6 +699,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
     $('ops-export-box').hidden = !(showBody && view.sized); // 大きさ（mm）が決まるまでは出さない（理由は状態の行と「問題・注意」に出る）
     if (showBody) renderBody(view);
+    renderHistory(showBody ? view : null, result);
     if (showBody && view.sized) renderExport(view);
     // 書き出しの欄を出している間は、欄の中に「保証しない」旨と「保存されない」旨があるので、末尾は再読み込みの注意だけ（重複させない）
     $('ops-foot').textContent = reopenable()
@@ -681,7 +707,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       : (showBody && view.sized ? RELOAD_NOTE : `${GUARANTEE_TEXT}${KEEP_TEXT}`);
     const retryShown = !$('ops-retry').hidden;
     // 先頭へ戻す: 「もう一度確かめる」が見えていて、読み直しが終わっていない（state が checking。409 のあとに限らず、通信断で確かめ直しも失敗した場合も含む）か、409 のあと形の取得が終わらなかった（declinedNote）とき。「もう一度確かめる」は先頭にあるので、断りの文（先頭の #ops-result）と一緒に見えるよう先頭へ合わせる
-    const toTop = keepForm && retryShown && (state === 'checking' || declinedNote);
+    // 戻す操作の結果は履歴の欄の中に出す（足す欄の上には出さない = keepForm は偽）が、「もう一度確かめる」が見えていなければ同じく先頭へ合わせる
+    const toTop = (keepForm || note?.scope === 'restore') && retryShown && (state === 'checking' || declinedNote);
     if (toTop) $('mesh-ops').querySelector('.ops-body').scrollTop = 0;
     else if (keepForm && scrollTarget === 'undo' && !$('ops-undo-box').hidden && !$('ops-list').hidden) $('ops-list').lastElementChild.scrollIntoView({ block: 'start' }); // 取り消し・元に戻すが断られた: 変わった一覧の最後の行を本文の上端に合わせる（行・押したボタン・文が同時に見える）
     else if (keepForm) {
@@ -725,6 +752,51 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-issues').hidden = issues.length === 0;
     $('ops-unverified').textContent = view.unverified.length ? `未検証: ${view.unverified.join('・')}` : '';
     $('ops-unverified-box').hidden = view.unverified.length === 0;
+  }
+
+  /** 版の履歴（作品から開いたときだけ）。壊れた版は選べない行。いまの形と同じ版には「この版に戻す」を出さない。戻した結果の文は欄の中にも複写する（読み上げは #ops-result だけ）。 */
+  function renderHistory(view, result = []) {
+    const h = view ? history(shownOf(), view.version.token, view.name) : null;
+    $('ops-history-box').hidden = h === null;
+    if (h === null) return;
+    const list = $('ops-history-list');
+    if (list.contains(document.activeElement)) { const own = document.activeElement.closest('li[data-seq]'); if (own) historyFocus = Number(own.dataset.seq); }
+    $('ops-history-title').textContent = h.title;
+    $('ops-history-explain').hidden = !h.rows.some((row) => !row.broken && !row.current); // 戻せる版があるときだけ
+    $('ops-history-note').hidden = !h.note;
+    $('ops-history-note').textContent = h.note ?? '';
+    const mine = note?.scope === 'restore' && result.length > 0;
+    const locked = busy();
+    const items = h.rows.map((row) => {
+      if (row.broken) return el('li', { class: 'ops-version broken', 'data-seq': String(row.seq), tabindex: '-1' }, el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : [])), el('span', { class: 'fine' }, '読み込めない版です（この版には戻せません）'));
+      const mineRow = restoreSeq === row.seq;
+      const working = mineRow && (reading || state === 'applying'); // PUT まで（読み直し・送信）
+      const checking = mineRow && !working && state === 'checking' && pending; // 送ったあとの読み直し（「もう一度確かめる」を含む）。PUT は飛んでいない場合もあるので「戻している」とは言わない
+      const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': working ? `v${row.seq} の形に戻しています` : checking ? `v${row.seq} の形を確かめています` : `この版に戻す（v${row.seq}）` }, working ? '戻しています…' : checking ? '確かめています…' : 'この版に戻す');
+      if (button) setBusy(button, locked);
+      return el('li', { class: 'ops-version', 'data-seq': String(row.seq), tabindex: '-1' },
+        el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : [])),
+        el('span', { class: 'fine' }, row.meta), el('span', { class: 'fine' }, row.summary), button);
+    });
+    // 戻した結果の文は、押した版の行のすぐ下に置く（見るための複写。読み上げは #ops-result だけ）。行と結果が同時に見える
+    let resultNode = null;
+    if (mine) {
+      resultNode = el('li', { class: 'ops-history-result', id: 'ops-history-result', 'aria-hidden': 'true' }, ...result.map((node) => node.cloneNode(true)));
+      const at = items.findIndex((item) => item.dataset.seq === String(note.seq));
+      items.splice(at + 1, 0, resultNode); // 見つからなければ先頭（at = -1）
+    }
+    list.replaceChildren(...items);
+    // フォーカスが描き直しで失われたら、同じ版のボタン → その行 → 履歴の見出し の順で戻す（パネルの先頭へ飛ばさない）
+    const lost = !document.activeElement || document.activeElement === document.body || document.activeElement.offsetParent === null;
+    if (historyFocus !== null && lost && open) {
+      const rowNode = list.querySelector(`li[data-seq="${historyFocus}"]`);
+      (rowNode?.querySelector('button') ?? rowNode ?? $('ops-history-title')).focus({ preventScroll: true });
+    }
+    if (reveal && mine) {
+      reveal = false;
+      list.querySelector(`li.ops-version[data-seq="${note.seq}"]`)?.scrollIntoView({ block: 'nearest' }); // 戻した版の行（成功なら「いまの形」の行）
+      resultNode.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   /**
@@ -868,13 +940,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       pending = false;
       failure = null;
       expectedAfter = null;
-      if (expected) {
+      if (expected?.restore) {
+        // 戻す操作の確認: 一覧だけでなく、読み直した版の識別子が戻す先の版と一致したときだけ「戻せた」と言う
+        // 読み直せたので、分かった結果を言う（確かめてもらうのは、読み直せなかったときだけ）
+        const same = view.version.token === expected.restore.token;
+        const cur = confirmed && open ? history(shownOf(), confirmed.version.token, confirmed.name)?.rows.find((row) => row.current) : null;
+        note = { text: restoreOutcomeText(expected.restore.seq, { cause: expected.cause ?? 'offline', same, current: cur ? cur.seq : null }), kind: same ? 'info' : 'warn', scope: 'restore', seq: expected.restore.seq };
+      } else if (expected) {
         // 通信が切れた後の確認: 送った一覧と同じなら適用されていた
         note = applied
           ? { text: `${expected.reason ?? ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
           : { text: `${expected.reason ?? ''}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
       } else {
-        note = declinedNote ? { text: declinedNote.text, kind: 'warn' } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
+        note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
@@ -884,23 +962,31 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!(error instanceof ApiError)) console.error(error);
       pending = false;
       const next = failureState(error);
-      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn' }; render(); return; }
+      if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn', ...declinedNote?.tag }; render(); return; }
       state = next.state === 'checking' ? 'checking' : 'unavailable'; // GET は 400 を返さない。返ったら想定外（開けない扱い）
       failure = { text: declinedNote ? (next.state === 'checking' ? declinedNote.head : `${declinedNote.head}${next.text}`) : next.text, retry: next.state === 'checking' || next.retry !== false, ...(declinedNote ? { declined: true } : {}) };
+      if (declinedNote?.tag?.scope === 'restore') note = { text: declinedNote.head, kind: 'warn', ...declinedNote.tag }; // 戻す操作の断り: load が始めに消した履歴の欄の「戻していません」を入れ直す（読み上げは #ops-result の 1 か所だけ）
       render();
     }
   }
 
   /** 次の一覧を PUT で置き換える。成功したら preview を取り直す。 */
-  async function apply(next, { label, done, declined, undo: isUndo = false, baseToken: pinned }, adding = null) {
+  async function apply(next, { label, done, declined, undo: isUndo = false, restore = null, baseToken: pinned }, adding = null) {
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !assetId || !confirmed) return;
     // 一覧 next は、呼び出し元が押した時点の confirmed から作ったもの（確認ダイアログの後も作り直さない）。その版を土台として送る。
-    // pinned（baseToken）: 確認の前に呼び出し元が控えた版（確認の間に confirmed が替わっていないことは呼び出し元が確かめ済み）。undefined のときだけ、ここで confirmed から読む。
+    // pinned（baseToken）: 呼び出し元が、押した時点の画面の版として先に控えて固定したもの（確認つきの加工・戻す操作。確認や読み込みの間に画面の版が替わっても差し替えない）。undefined のときだけ、ここで confirmed から読む。
     // 版（token）が分からなければ、baseToken なしでは送らず、何も書かずに断る（fail-closed。readAssetView が検証済みなので、いまは起きない経路）
     const source = pinned === undefined ? confirmed.version?.token : pinned;
     const baseToken = typeof source === 'string' && /^[0-9a-f]{64}$/.test(source) ? source : null;
+    if (baseToken === null && restore) {
+      state = 'ready';
+      note = { text: restoreNoTokenText(restore.seq), kind: 'error', scope: 'restore', seq: restore.seq };
+      pending = false;
+      render();
+      return 'rejected';
+    }
     if (baseToken === null) {
       state = 'unavailable';
       note = null;
@@ -916,87 +1002,109 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     declinedNote = null;
     scrollTarget = null;
     pending = true;
+    restoreSeq = restore ? restore.seq : null;
     sent.set(captured, JSON.stringify(next));
     render();
     let saved = false;
+    let putView = null;
+    const tag = (n) => (restore ? { ...n, scope: 'restore', seq: restore.seq } : n); // 戻す操作の結果は、履歴の欄の中に出す
     try {
       const view = readAssetView(await api.genSetOperations(assetId, next, signal, { baseToken }), assetId);
-      if (!requests.isLatest(id)) return;
+      if (!requests.isLatest(id)) return 'gone';
       if (!view) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      putView = view;
       saved = true; // サーバーには保存された。以降の失敗は「形の表示を更新できなかった」だけ
       const result = await adopt(view, { captured, force: true, signal, isLatest: () => requests.isLatest(id) });
-      if (result.stale || !requests.isLatest(id)) return;
+      if (result.stale || !requests.isLatest(id)) return 'gone';
       state = 'ready';
       pending = false;
       failure = null;
       // 大きさを合わせた直後は、書き出せるようになったか（できないなら理由）も、同じ結果の文に添える。下書きなら、そのあとに下書きの注記が付く
       const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed)) : '';
-      note = { ...savedNote(view, `${done}${after}`, { explained: after !== '' }), near: done };
+      note = restore && confirmed?.version.token !== restore.token
+        ? tag({ text: `${restoreFailedText(restore.seq)}いまの形は v${restore.seq} と同じになりませんでした。`, kind: 'error' })
+        : tag({ ...savedNote(view, `${done}${after}`, { explained: after !== '' }), near: done });
       render();
+      return 'ok';
     } catch (error) {
-      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return 'gone';
       if (!(error instanceof ApiError)) console.error(error);
       pending = false;
       const next2 = failureState(error, adding);
       if (saved) {
         // 一覧は保存されたが、形を取り直せなかった（ステージは前の形のまま。ドックは mm を出さない）
         state = 'ready';
-        note = { text: `${label}は反映されましたが、${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
+        note = restore
+          ? tag({ text: `${putView?.version.token === restore.token ? `v${restore.seq} の形に戻しました。ただし、` : `${restoreUnsureText(restore.seq)}`}${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' })
+          : { text: `${label}は反映されましたが、${PREVIEW_FAILED}画面の形は前のままです。`, kind: 'warn' };
         render();
-        return;
+        return 'saved';
       }
       if (next2.state === 'conflict') {
         // 別の画面で版が変わっていた（サーバーは何も書いていない）。自動では送り直さず、最新を読み直して表示する。次の加工は新しい土台から
         sent.delete(captured);
-        const head = `${CONFLICT_HEAD}${declined}`;
+        // 戻す操作: 押した時点の版が古く、サーバーは何も書いていない（戻していない）と分かっている。通信断・サーバーの失敗のあとの「戻ったかを確かめます」とは違う文にする
+        const head = restore ? `${CONFLICT_HEAD}${restoreDeclinedText(restore.seq)}` : `${CONFLICT_HEAD}${declined}`;
+        const nextText = restore ? RESTORE_CONFLICT_NEXT : CONFLICT_NEXT;
+        const declinedTag = restore ? { scope: 'restore', seq: restore.seq } : {};
         scrollTarget = isUndo ? 'undo' : null;
         let latest = null;
         let refreshed = true;
         try {
           latest = readAssetView(await api.genAsset(assetId, signal), assetId);
-          if (!requests.isLatest(id)) return;
+          if (!requests.isLatest(id)) return 'gone';
           if (!latest) throw new ApiError('invalid_response', '応答の形が想定と違います。');
           const result = await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) });
-          if (result.stale || !requests.isLatest(id)) return;
+          if (result.stale || !requests.isLatest(id)) return 'gone';
         } catch (e) {
-          if (!requests.isLatest(id) || (e instanceof ApiError && e.code === 'cancelled')) return;
+          if (!requests.isLatest(id) || (e instanceof ApiError && e.code === 'cancelled')) return 'gone';
           if (!(e instanceof ApiError)) console.error(e);
           refreshed = latest !== null && e instanceof ApiError; // 一覧は読めたが形を取り直せなかった（adopt の失敗は preview の取得だけ。通信断・大きすぎ・不正を区別しない）
           if (!refreshed) {
             // 読み直せなかった: 「もう一度確かめる」で、実際の状態を確かめる
             const again = failureState(e);
             state = again.state === 'checking' ? 'checking' : 'unavailable';
-            declinedNote = { head, text: `${head}${CONFLICT_NEXT}` };
+            declinedNote = { head, text: `${head}${nextText}`, tag: declinedTag };
+            if (restore) note = { text: head, kind: 'warn', ...declinedTag }; // 履歴の欄の中にも、戻していない旨を残す（読み上げは #ops-result の 1 か所だけ）
             failure = { text: again.state === 'checking' ? head : `${head}${again.text}`, retry: true, declined: true }; // 「…足していません。いまの一覧は確かめられませんでした。」（足したかどうかが分からない文にしない）
             render();
-            return;
+            return 'conflict';
           }
         }
         state = 'ready';
         failure = null;
         const shapeOk = refreshed && !shownOf()?.previewStale;
-        declinedNote = shapeOk ? null : { head, text: `${head}${CONFLICT_NEXT}` };
-        note = { text: shapeOk ? `${head}${CONFLICT_NEXT}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。${STALE_NEXT}`, kind: 'warn' };
+        declinedNote = shapeOk ? null : { head, text: `${head}${nextText}`, tag: declinedTag };
+        note = { text: shapeOk ? `${head}${nextText}` : `${head}${PREVIEW_FAILED}画面の形は前のままです。${STALE_NEXT}`, kind: 'warn', ...declinedTag };
         render();
-        return;
+        return 'conflict';
       }
       if (next2.state === 'rejected') {
         state = 'rejected';
-        note = { text: next2.text, kind: 'error' };
+        note = restore ? tag({ text: restoreRefusedText(restore.seq), kind: 'error' }) : { text: next2.text, kind: 'error' };
         render();
-        return;
+        return 'rejected';
       }
       if (next2.state === 'checking') {
         // 届いたかどうか分からない。次の操作の前に、GET して実際の状態を確かめる
         failure = { text: next2.text, retry: true };
-        expectedAfter = { operations: next, label, reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
+        expectedAfter = { operations: next, label, restore, cause: next2.task ? 'server' : 'offline', reason: next2.task ? next2.text : null, noRetry: next2.noRetry === true };
         state = 'checking';
         load();
-        return;
+        return 'unknown';
+      }
+      if (restore) {
+        // 戻す操作のサーバーの失敗: 形が変わったかは分からない。通信断と同じく読み直して、結果を履歴の中に出す（履歴は消さない）
+        failure = { text: 'サーバーで問題が起きました。', retry: true };
+        expectedAfter = { operations: next, label, restore, cause: 'server', reason: null, noRetry: false };
+        state = 'checking';
+        load();
+        return 'unknown';
       }
       state = 'unavailable';
       failure = { text: next2.text, retry: next2.retry !== false };
       render();
+      return 'unknown';
     }
   }
 
@@ -1060,12 +1168,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         say(`${CONFLICT_TEXT}${EXPORT_NO_FILE}`, 'warn');
         return;
       }
-      const filename = exportFileName(view.name, ext);
+      // 版の番号は、サーバーが作ったファイルと確かめた版（view = after と同じ token・名前）が、作品のある版と同じときだけ付ける
+      const exportSeq = history(captured, view.version.token, view.name)?.exportSeq ?? null;
+      const filename = exportSeq === null ? exportFileName(view.name, ext) : versionExportFileName(view.name, exportSeq, ext);
       delivering = true;
       const outcome = await deliver(filename, file.bytes, EXPORT_TYPES[ext]);
       delivering = false;
       if (!live()) return;
-      say(outcome === 'cancelled' ? `書き出しをキャンセルしました。${EXPORT_NO_FILE}` : `${filename} を書き出しました（模擬の形。${sizedDimensions(view.dimensions)}）。${GUARANTEE_TEXT}`, 'info');
+      say(outcome === 'cancelled' ? `書き出しをキャンセルしました。${EXPORT_NO_FILE}` : `${filename} を書き出しました（模擬の形。${sizedDimensions(view.dimensions)}${exportSeq === null ? '' : `。作品の v${exportSeq} と同じ形`}）。${GUARANTEE_TEXT}`, 'info');
     } catch (error) {
       if (!live() || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
@@ -1115,6 +1225,75 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         exporting = null;
         if (open) render();
       }
+    }
+  }
+
+  /**
+   * 「この版に戻す」: まず資産の実際の状態を読み直して手元を新しくし（最新を見せて、確認が要るかを決めるため。読めなければ戻さない。他の画面の変更の上書きを防ぐのは、読み直しの結果が押した時点の版と違うときの早期の断りと、サーバーの 409）、
+   * 版の操作の一覧を既存の PUT で入れ直す。いまの形が作品のどの版とも違う（保存していない加工がある）ときだけ、先に確認する。
+   * 戻したあと、資産の版の token が版の token と一致したときだけ成功と言う。結果の文は履歴の欄の中に出す。
+   */
+  async function restoreVersion(seq) {
+    const shown = shownOf();
+    if (busy() || !confirmed || !open || shownOf() !== shown) return;
+    // 土台の版は、押した時点の画面の版（最初の await・確認・読み直しの前に、ここで 1 回だけ読んで固定する）。このあと確認を出している間や読み直しの間に confirmed が新しい版に替わっても、差し替えない（サーバーは押した時点の版と違えば 409 で書かない）
+    const pressedToken = /^[0-9a-f]{64}$/.test(confirmed.version?.token ?? '') ? confirmed.version.token : null;
+    historyFocus = seq;
+    reveal = true;
+    let result = null;
+    try {
+      const stop = (text, kind = 'warn') => { if (state === 'rejected') state = 'ready'; if (state === 'ready') note = { text, kind, scope: 'restore', seq }; render(); };
+      if (pressedToken === null) { stop(restoreNoTokenText(seq), 'error'); return; } // 版が分からなければ、読み直しも送信もしない（readAssetView が検証済みなので、いまは起きない経路）
+      // 1. 手元を新しくする（確認の要否は、読み直した状態で決める）
+      restoring = true;
+      reading = true;
+      restoreSeq = seq;
+      render();
+      let fresh;
+      try { fresh = await refreshForRestore(shown); } finally { reading = false; }
+      restoring = false;
+      if (fresh === 'gone' || !open || shownOf() !== shown) return;
+      if (fresh === 'failed') { stop(restoreUnreadText); return; }
+      // 読み直しで、画面の版が押した時点の版（pressedToken）から替わっていたら、確認も PUT も出さずに断る（押した時点には無かった加工の確認を取っても、押した時点の版を土台にするので 409 になるだけ。新しい版には差し替えない）。
+      // 画面は読み直しで最新を取り込み済みなので、追加の GET は不要。文は 409 のときと同じ（履歴の欄の中）。
+      // restoreChangedText（その版が既に「いまの形」・行が無い）との使い分け: 版が替わっていれば、行の状態にかかわらず必ずこちらを先に出す（原因は別の画面の変更で、どちらも「戻していません」）。版が同じで行だけ無い・いまの形のときは restoreChangedText。
+      if (confirmed && confirmed.version?.token !== pressedToken) { stop(`${CONFLICT_HEAD}${restoreDeclinedText(seq)}${RESTORE_CONFLICT_NEXT}`); return; }
+      const find = () => (confirmed && open ? history(shown, confirmed.version.token, confirmed.name) : null);
+      const pick = () => find()?.rows.find((row) => row.seq === seq && !row.broken && !row.current);
+      const target = pick();
+      if (!target) { stop(restoreChangedText); return; }
+      // 2. 保存していない加工があれば確認する
+      if (!find().rows.some((row) => row.current)) {
+        restoring = true;
+        render();
+        let ok = false;
+        try { ok = await confirm(restoreConfirmText(seq), `v${seq} の形に戻す`); } finally { restoring = false; }
+        if (!ok || !open || shownOf() !== shown || !confirmed) { if (open) { reveal = false; render(); } return; }
+        if (!pick() || busy()) { stop(restoreChangedText); return; }
+      }
+      clearErrors();
+      result = await apply(target.operations, { label: `v${seq} の形に戻す操作`, done: `v${seq} の形に戻しました。`, restore: { seq, token: target.token }, baseToken: pressedToken });
+    } finally {
+      restoring = false;
+      if (result !== 'unknown') { historyFocus = null; reveal = false; }
+    }
+  }
+
+  /** 戻す前に、資産を GET して手元の状態を取り込む。'ok' | 'failed'（読めない・形が違う）| 'gone'（別の要求に替わった・閉じた）。 */
+  async function refreshForRestore(shown) {
+    const assetId = assetIdOf(shown);
+    const id = begin();
+    const signal = abort.signal;
+    try {
+      const view = readAssetView(await api.genAsset(assetId, signal), assetId);
+      if (!requests.isLatest(id)) return 'gone';
+      if (!view) return 'failed';
+      const adopted = await adopt(view, { captured: shown, signal, isLatest: () => requests.isLatest(id) });
+      return adopted.stale || !requests.isLatest(id) ? 'gone' : 'ok';
+    } catch (error) {
+      if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return 'gone';
+      if (!(error instanceof ApiError)) console.error(error);
+      return 'failed';
     }
   }
 
@@ -1323,6 +1502,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   $('ops-reset').addEventListener('click', () => { if ($('ops-reset').getAttribute('aria-disabled') !== 'true') resetAll(); });
   $('ops-export-stl').addEventListener('click', () => { if ($('ops-export-stl').getAttribute('aria-disabled') !== 'true') exportModel('stl'); });
   $('ops-export-glb').addEventListener('click', () => { if ($('ops-export-glb').getAttribute('aria-disabled') !== 'true') exportModel('glb'); });
+  $('ops-history-list').addEventListener('click', (event) => {
+    const button = event.target.closest?.('button[data-seq]');
+    if (button && button.getAttribute('aria-disabled') !== 'true') restoreVersion(Number(button.dataset.seq));
+  });
   $('ops-retry').addEventListener('click', () => load({ recheck: true })); // 「もう一度確かめる」は利用者の明示的な操作
   $('ops-export-retry').addEventListener('click', () => { if ($('ops-export-retry').getAttribute('aria-disabled') !== 'true') load({ recheck: true }); });
   $('ops-to').addEventListener('input', () => showError(null));

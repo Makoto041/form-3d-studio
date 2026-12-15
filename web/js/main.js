@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, assetFailureText, badDataText, leaveText, openFailureText, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, assetFailureText, badDataText, historyView, leaveText, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -1861,10 +1861,11 @@ async function openMeshWork(id, name = '') {
   const stale = () => mine !== meshOpenGen || !$('collection').open;
   const dropped = { ok: false, message: '' };
   let work;
-  try { work = readMeshWork(await api.genMeshWork(id, abort.signal), id); } catch (error) { return stale() ? dropped : { ok: false, message: openFailureText(error, name) }; }
+  let versions = null;
+  try { const raw = await api.genMeshWork(id, abort.signal); work = readMeshWork(raw, id); versions = work ? readMeshVersions(raw, id) : null; } catch (error) { return stale() ? dropped : { ok: false, message: openFailureText(error, name) }; }
   if (stale()) return dropped;
   if (!work || !work.head.mock) return { ok: false, message: badDataText(name) };
-  const result = await gen.openAsset(work.head.assetId, { isCurrent: () => !stale(), work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount } });
+  const result = await gen.openAsset(work.head.assetId, { isCurrent: () => !stale(), work: { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, versionCount: work.versionCount, versions } });
   if (stale()) return dropped;
   if (!result.ok) { const text = assetFailureText(result, work.name); return text ? { ok: false, message: text } : result; }
   if ($('collection').open) $('collection').close();
@@ -2339,6 +2340,7 @@ async function start() {
     getShown: () => genShown?.shown ?? null,
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
+    history: (shown, token, name) => historyView(shown?.work, token, name),
     notify: (text) => toast(text),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

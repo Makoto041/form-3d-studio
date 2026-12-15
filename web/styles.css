@@ -775,6 +775,24 @@ dialog.sheet {
 #ops-export-box .ops-actions .link { white-space: normal; text-align: left; }
 #ops-retry { margin: 4px 0 0; padding: 0; }
 #ops-title:focus { outline: none; }
+/* 版の履歴（既定は畳む）。行は縦に積み、長い名前・要約は折り返す */
+.ops-history summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; font-size: 14px; font-weight: 600; cursor: pointer; list-style: none; }
+.ops-history summary::-webkit-details-marker { display: none; }
+.ops-history summary::after { content: ""; flex: none; width: 7px; height: 7px; margin: -4px 4px 0 0; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(45deg); }
+.ops-history[open] summary::after { margin-top: 4px; transform: rotate(-135deg); }
+.ops-history summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ops-history > .fine { margin: 0 0 6px; }
+.ops-versions > .ops-history-result { display: block; margin: 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--ink); color: var(--ink); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; list-style: none; }
+.ops-history-result .badge { margin-right: .6em; }
+.ops-version:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ops-version { gap: 4px; }
+.ops-version-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; }
+.ops-version-head .badge { margin: 0 0 0 .6em; }
+.ops-version .fine { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.ops-version .link { align-self: flex-start; margin: 0; padding: 0 2px; white-space: normal; text-align: left; }
+.ops-version .link[aria-disabled="true"] { color: var(--muted); text-decoration: none; cursor: default; }
+.ops-version.broken { color: var(--muted); }
+
 /* 背の低い画面（320×568）: 大きさ未指定の文が 2 行になっても、最初の画面に「大きさを合わせる」が入るよう、上の余白を詰める */
 @media (max-height: 620px) {
   .ops-body { padding-top: 6px; }
@@ -836,6 +854,8 @@ dialog.view {
 .sample .work-title { font-size: 22px; }
 .view > #samples-label { margin-top: 44px; }
 .work-list.samples { margin-top: 12px; }
+/* 設計の見出しが出ているときだけ、見出しと一覧の間を Mesh・Samples の節（12px）に揃える（見出しが無いときの一覧の上の余白 24px は変えない） */
+#design-works-label:not([hidden]) + #work-list { margin-top: 12px; }
 /* 生成したメッシュ: 入口は作品一覧の末尾に 1 行。一覧の行は作品と同じ罫線・明朝の名前（縮小表示は付けない） */
 .assets-entry { margin-top: 28px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .assets-entry[hidden] { display: none; }

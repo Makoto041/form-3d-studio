@@ -119,6 +119,17 @@ test('作品と資産の関係: token が同じときだけ版の番号を出す
   assert.equal(changed.warning, 'v2 のあとに、作品に入っていない変更があります。');
   assert.equal(changed.subtitle, '作品: 猫の置物 ・ v2 のあとに、作品に入っていない変更があります。');
   for (const token of [null, undefined, 5]) { const n = workNote(w, token); assert.deepEqual([n.kind, n.title, n.subtitle], ['unknown', '猫の置物', '作品: 猫の置物']); assert.doesNotMatch(n.subtitle + n.title, /v2/); }
+  // 過去の保存済みの版と同じ形（戻したあと）: 注意は付けず、「vN と同じ形（最新は vM）」。複数一致なら最も新しい版。壊れた版は使わない
+  const P = 'd'.repeat(64);
+  const wv = { ...w, versions: [{ seq: 2, token: T }, { seq: 1, token: P }, { seq: 0, token: P }, { seq: 3, broken: true }] };
+  const past = workNote(wv, P);
+  assert.deepEqual(past, { kind: 'past', title: '猫の置物 ・ v1 と同じ形（最新は v2）', warning: null, subtitle: '作品: 猫の置物 ・ v1 と同じ形（最新は v2）' });
+  assert.equal(workNote({ ...wv, versions: [{ seq: 4, token: P }, { seq: 1, token: P }] }, P).title, '猫の置物 ・ v4 と同じ形（最新は v2）');
+  assert.equal(workNote({ ...wv, versions: [{ seq: 1, broken: true, token: P }] }, P).kind, 'changed');
+  assert.equal(workNote(wv, 'e'.repeat(64)).kind, 'changed', 'どの版とも違えば従来どおり注意');
+  assert.equal(workNote(wv, T).kind, 'same', '最新と一致なら従来どおり');
+  assert.equal(workNote(wv, null).kind, 'unknown');
+  assert.doesNotMatch(JSON.stringify(past), /確定|下書き|token/);
   assert.equal(workNote(null, T), null);
   assert.equal(workNote({ name: 'a', seq: 1 }, T).kind, 'unknown', '作品の版の token が無ければ同じとは言わない');
   assert.match(workNote({ ...w, name: 'あ'.repeat(30) }, T).title, /^あ{20}… ・ v2$/);

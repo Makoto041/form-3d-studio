@@ -2,7 +2,7 @@
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
 // 小さな絵は描かない（実メッシュを偽らない）。中立の枠に線のアイコンを置く。画面の文言に「確定」「下書き」「token」は使わない。
 import { icon } from './icons.js';
-import { sizedDimensions } from './mesh-ops.js';
+import { OPERATIONS_MAX, operationLabel, readOperation, sizedDimensions } from './mesh-ops.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const LIST_MAX = 100;
@@ -67,11 +67,64 @@ export function readMeshWork(raw, expectedId) {
   return { id: w.id, name: w.name, versionCount: w.versionCount, head: { seq: head.seq, assetId: head.assetId, token: head.token, mock: head.source.mock } };
 }
 
+/**
+ * 作品 1 件の応答から、版の履歴の元になる一覧を読む（seq の降順）。readMeshWork が通る応答だけ（同じ関門）。
+ * 版ごとに検証し、読めない版・模擬でない版・最新の版と資産が違う版（戻す先の資産が別）・操作の一覧が不正な版は { seq, broken: true }（選べない行。ほかの版は生かす）。seq が重複していれば null。
+ * 戻すときに送る operations は、画面が知っている操作だけに正規化したもの。
+ */
+export function readMeshVersions(raw, expectedId) {
+  const work = readMeshWork(raw, expectedId);
+  if (work === null) return null;
+  const seen = new Set();
+  const out = [];
+  for (const v of raw.work.versions) {
+    if (seen.has(v.seq)) return null;
+    seen.add(v.seq);
+    const ops = isObject(v) && Array.isArray(v.operations) && v.operations.length <= OPERATIONS_MAX ? v.operations.map(readOperation) : null;
+    const dims = isObject(v.check) ? v.check.dimensions : null;
+    const ok = v.broken !== true && v.assetId === work.head.assetId && ops !== null && ops.every((op) => op !== null) && isDate(v.savedAt) && typeof v.token === 'string' && HEX64.test(v.token) && isText(v.name, NAME_LIMIT)
+      && isObject(v.source) && v.source.mock === true && isText(v.source.provider, 80) && Array.isArray(dims) && dims.length === 3 && dims.every(isDim);
+    out.push(ok ? { seq: v.seq, broken: false, savedAt: v.savedAt, token: v.token, name: v.name, operations: ops, provider: v.source.provider, dimensions: [...dims] } : { seq: v.seq, broken: true });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
+}
+
+/** 操作の要約: 先頭の操作と「ほか n 件」。無ければ元の形のまま。 */
+export const opsSummary = (operations) => (operations.length === 0 ? '操作なし（元の形のまま）' : `${operationLabel(operations[0])}${operations.length > 1 ? ` ほか ${operations.length - 1} 件` : ''}`);
+
 const formatDate = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 /** 行の小さな文の部分: 「最新 v3」「100 × 80 × 60 mm」「12/12 10:30」。寸法の丸めは既存の画面（開いたあとの表示）と同じ関数。 */
 const metaParts = (row) => [`最新 v${row.head.seq}`, sizedDimensions(row.head.dimensions), formatDate(row.updatedAt)];
 export const rowMeta = (row) => metaParts(row).join(' ・ ');
+
+/**
+ * 版の履歴の表示用（パネルが使う）。work は開いたときの作品の情報（versions は readMeshVersions の結果）、token・name は資産のいまの値。
+ *  - current: 版の token がいまの token と同じ（戻す必要がない）。名前は見ない
+ *  - exportSeq: 書き出しのファイル名に付ける版の番号。token と名前の両方が一致する版のうち最も新しいもの。無ければ null（版の名前はつけない）
+ * 履歴が無ければ null。
+ */
+export function historyView(work, token, name) {
+  if (!work || !Array.isArray(work.versions) || work.versions.length === 0) return null;
+  const same = (v) => typeof token === 'string' && v.token === token;
+  const rows = work.versions.map((v) => {
+    const head = v.seq === work.seq;
+    if (v.broken) return { seq: v.seq, broken: true, head };
+    // 模擬の識別子（mock-creative など）は内部の名前なので、ラベルと重ねて出さない。模擬でない名前のときだけ添える
+    const origin = /^mock(-|$)/.test(v.provider) ? TEXT.label : `${TEXT.label} ・ ${v.provider}`;
+    return { seq: v.seq, broken: false, head, current: same(v), token: v.token, operations: v.operations, summary: opsSummary(v.operations), meta: [formatDate(v.savedAt), sizedDimensions(v.dimensions), origin].join(' ・ ') };
+  });
+  const hit = work.versions.filter((v) => !v.broken && same(v) && typeof name === 'string' && v.name === name).map((v) => v.seq);
+  const count = Number.isSafeInteger(work.versionCount) ? work.versionCount : rows.length;
+  const mismatch = typeof token === 'string' && rows.length > 0 && !rows.some((r) => r.current);
+  const notes = [...(count > rows.length ? [`新しい ${rows.length} 件を表示しています。`] : []), ...(mismatch ? ['いまの形はどの版とも違います。'] : [])];
+  return {
+    title: `版の履歴（${count} 件）`,
+    note: notes.length ? notes.join('') : null,
+    rows,
+    exportSeq: hit.length ? Math.max(...hit) : null,
+  };
+}
 
 const NAME_SHORT = 20;
 const short = (name) => { const chars = Array.from(String(name).replace(/\s+/g, ' ').trim()); return `${chars.slice(0, NAME_SHORT).join('')}${chars.length > NAME_SHORT ? '…' : ''}`; };
@@ -79,20 +132,26 @@ const short = (name) => { const chars = Array.from(String(name).replace(/\s+/g, 
 /**
  * 開いた作品と、いま見えている形の関係。token は、開いたあとに資産から読んだ版の識別子（読めていなければ null）。
  *  - same: 作品の最新の版と同じ形。「名前 ・ v2」
- *  - changed: 最新の版のあとに、作品に入っていない変更がある。版の番号だけを出さない
+ *  - past: 最新ではない保存済みの版と同じ形（戻したあと）。「vN と同じ形（最新は vM）」
+ *  - changed: どの版とも違う（作品に入っていない変更がある）。版の番号だけを出さない
  *  - unknown: まだ確かめていない。版の番号は出さない（fail closed）
  * work が無ければ null。名前は長ければ省略（描くときは textContent だけ）。
  */
 export function workNote(work, token) {
   if (!work || typeof work.name !== 'string' || !Number.isInteger(work.seq)) return null;
   const name = short(work.name);
-  const kind = typeof token !== 'string' || typeof work.token !== 'string' ? 'unknown' : token === work.token ? 'same' : 'changed';
+  const known = typeof token === 'string' && typeof work.token === 'string';
+  // 最新ではないが、保存済みの過去の版のどれかと同じ形（戻したあと）: 注意ではなく「vN と同じ形」。複数あれば最も新しい版
+  const past = known && token !== work.token && Array.isArray(work.versions)
+    ? Math.max(0, ...work.versions.filter((v) => v && !v.broken && v.token === token && Number.isInteger(v.seq)).map((v) => v.seq)) : 0;
+  const kind = !known ? 'unknown' : token === work.token ? 'same' : past > 0 ? 'past' : 'changed';
   const changed = `v${work.seq} のあとに、作品に入っていない変更があります。`;
+  const pastText = `v${past} と同じ形（最新は v${work.seq}）`;
   return {
     kind,
-    title: kind === 'same' ? `${name} ・ v${work.seq}` : name,
+    title: kind === 'same' ? `${name} ・ v${work.seq}` : kind === 'past' ? `${name} ・ ${pastText}` : name,
     warning: kind === 'changed' ? changed : null,
-    subtitle: kind === 'same' ? `作品: ${name} ・ v${work.seq}` : kind === 'changed' ? `作品: ${name} ・ ${changed}` : `作品: ${name}`,
+    subtitle: kind === 'same' ? `作品: ${name} ・ v${work.seq}` : kind === 'past' ? `作品: ${name} ・ ${pastText}` : kind === 'changed' ? `作品: ${name} ・ ${changed}` : `作品: ${name}`,
   };
 }
 

@@ -194,7 +194,7 @@ for (const [file, expected, reason] of REJECTED) {
   });
 }
 
-test('コーパス（拒否）: 切れたファイルは、どの長さで切っても例外は MeshInputError だけで、一部だけ読んだ結果を返さない', () => {
+test('コーパス（拒否）: 切れたファイルは、どの長さで切っても例外は MeshInputError だけ。バイナリ（STL / GLB）は一部だけ読んだ結果を返さない（ASCII STL は判定していない: 未検出の既知の不具合）', () => {
   for (const file of ['nodes-box.glb', 'bin-plate-hole.stl', 'ascii-box-crlf.stl', 'two-meshes-16-32bit.glb']) {
     const bytes = load(file);
     // 全体の長さの 5% ごと（ASCII は行の途中も含む）。切った位置が偶然ちょうど終わりになる 100% は含めない。
@@ -205,7 +205,8 @@ test('コーパス（拒否）: 切れたファイルは、どの長さで切っ
         assert.ok(error instanceof MeshInputError, `${file} を ${at} バイトで切ると ${error?.name}: ${error?.message}`);
         result = error.code;
       }
-      // バイナリ（STL / GLB）の切れたものは必ず拒否する。ASCII は facet の境目で切れると、読めた分だけの正しい形に見えうる（未検出）。
+      // バイナリ（STL / GLB）の切れたものは必ず拒否する。ASCII STL は facet の境目で切れると、読めた分だけの正しい形に見えうる。
+      // これは正しい挙動として固定していない（ここでは判定しない）。未閉鎖の solid は全体を拒否する方針（FORM-INTAKE-TRUNCATION-01）で、是正と回帰試験は別の PR で入れる。
       if (!file.endsWith('.stl') || file.startsWith('bin-')) assert.notEqual(result, 'parsed', `${file} を ${at} バイトで切ったのに読めた`);
     }
   }

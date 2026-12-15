@@ -663,21 +663,26 @@ export class GenJobs {
    * 操作の一覧を置き換える（向き・大きさ・修復・平坦化・穴あけ。生成はやり直さない。空にすれば元のメッシュに戻る）。
    * 適用してみて成立しない一覧（閉じていない形への穴あけ、形に当たらない穴など）は保存しない（400）。組み立てがタスクの失敗で
    * 終わったときも保存しない（タスクのエラー）。同じ資産への置き換えは直列に行う。
+   * baseToken: 利用者が見た版の識別子（assetToken）。直列の自分の番の始め（組み立ての前）で、いまの版と違えば 409 conflict（何も書かない）。
+   * baseToken は必須（64 文字の小文字 16 進。API 層で止めるが、ここでも無ければ組み立てる前に同じ 400 で断る。「照合しない」分岐は無い）。書き込みは常に、番の始めに読んだ行（doc_json・updated_at・confirmed_json）との 3 値の比較つきの更新（違えば 409。何も書かない）。
+   * 内容から計算するので、A → B → A に戻った版は同じ token になり、検知しない。
    */
-  setOperations(id, input) {
+  setOperations(id, input, { baseToken } = {}) {
+    if (typeof baseToken !== 'string' || !/^[0-9a-f]{64}$/.test(baseToken)) return Promise.reject(new AppError(400, 'invalid_request', '画面が古いか、版の情報がありません。画面を読み込み直してください。'));
     const previous = this.serial.get(id) ?? Promise.resolve();
-    const run = previous.then(() => this.#setOperationsInChild(id, input));
+    const run = previous.then(() => this.#setOperationsInChild(id, input, baseToken));
     const tail = run.catch(() => {});
     this.serial.set(id, tail);
     tail.then(() => { if (this.serial.get(id) === tail) this.serial.delete(id); });
     return run;
   }
 
-  #nextAsset(id, input) {
-    const { asset } = this.#assetRow(id);
+  #nextAsset(id, input, baseToken) {
+    const { row, asset } = this.#assetRow(id);
     const operations = validateOperations(input);
     if (!operations.ok) throw new AppError(400, 'invalid_request', operations.message);
-    return { asset, next: { ...asset, operations: operations.operations } };
+    if (baseToken !== assetToken(asset)) throw new AppError(409, 'conflict', '確かめた内容と、いまの内容が違います。最新の状態を開き直してください。');
+    return { row, asset, next: { ...asset, operations: operations.operations } };
   }
 
   /**
@@ -686,21 +691,26 @@ export class GenJobs {
    * 検査を行えなかった場合・大きさ未指定などを含む）、未確定の下書きとして doc_json だけを保存し、確定版は上書きしない。
    * 応答の version.state と report（blocking・issues）で、下書きであることと理由を伝える。
    */
-  #saveOperations(id, next, entry) {
+  #saveOperations(id, next, entry, row) {
     const updatedAt = this.now().toISOString();
     const docJson = JSON.stringify(next);
+    // 番の始めに読んだ行（doc_json・updated_at・confirmed_json の 3 値）と一致するときだけ書く。違えば（組み立て中に別の書き手が
+    // 変えた。confirm は confirmed_json だけを書く）409 で何も書かない（比べる・書く・読み直すの間に await を入れない）。
+    // confirmed_json は旧行で NULL のことがあるので、= ではなく IS で比べる。
+    let changes;
     if (entry.report.exportable === true && typeof entry.digest === 'string') {
       const confirmedJson = JSON.stringify({ operations: next.operations, shape: entry.digest, savedAt: updatedAt });
-      this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ?, confirmed_json = ? WHERE id = ?').run(docJson, updatedAt, confirmedJson, id);
+      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ?, confirmed_json = ? WHERE id = ? AND doc_json = ? AND updated_at = ? AND confirmed_json IS ?').run(docJson, updatedAt, confirmedJson, id, row.doc_json, row.updated_at, row.confirmed_json));
     } else {
-      this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ?').run(docJson, updatedAt, id);
+      ({ changes } = this.db.prepare('UPDATE mesh_assets SET doc_json = ?, updated_at = ? WHERE id = ? AND doc_json = ? AND updated_at = ? AND confirmed_json IS ?').run(docJson, updatedAt, id, row.doc_json, row.updated_at, row.confirmed_json));
     }
+    if (changes !== 1) throw new AppError(409, 'conflict', '保存している間に、別の画面で変更されました。最新の状態を開き直してください。');
     const { confirmed_json: confirmedJson } = this.db.prepare('SELECT confirmed_json FROM mesh_assets WHERE id = ?').get(id);
     return { id, asset: next, steps: entry.steps, report: entry.report, updatedAt, version: this.#version(confirmedJson, next, entry) };
   }
 
-  async #setOperationsInChild(id, input) {
-    const { next } = this.#nextAsset(id, input);
+  async #setOperationsInChild(id, input, baseToken) {
+    const { row, next } = this.#nextAsset(id, input, baseToken);
     let entry;
     try {
       entry = await this.#built(next, true);
@@ -710,7 +720,7 @@ export class GenJobs {
       if (error instanceof AppError && error.code === 'asset_broken') throw new AppError(400, 'invalid_request', error.message);
       throw error;
     }
-    return this.#saveOperations(id, next, entry);
+    return this.#saveOperations(id, next, entry, row);
   }
 }
 

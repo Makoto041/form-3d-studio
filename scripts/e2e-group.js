@@ -6,8 +6,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/flow.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/gen-assets-list.test.js', 'e2e/gen-mesh-works.test.js']),
-  b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/gen-mesh-save.test.js']),
+  a: Object.freeze(['e2e/flow.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/gen-assets-list.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-mesh-save.test.js']),
+  b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/open-race.test.js', 'e2e/save-race.test.js']),
 });
 
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる

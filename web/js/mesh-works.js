@@ -177,12 +177,18 @@ export const SAVE_TEXT_SET = Object.freeze({
   historyExplain: '戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。',
   historyExplainSave: '戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。',
   unknownOutcome: '通信が途切れたため、保存できたか分かりません。',
+  cutLead: '通信が途切れましたが、', // 読み直して事実（保存されていた・別の保存が先）が分かったときの前置き。「分かりません」と言った直後に言い切らない
+  timeoutLead: 'サーバーの応答が時間内に届きませんでしたが、',
+  cutCheckFailed: '通信が途切れたため、保存できたかを確かめられませんでした。', // 読み直しにも失敗したときの 1 文
+  timeoutCheckFailed: 'サーバーの応答が時間内に届かなかったため、保存できたかを確かめられませんでした。',
   verifyFailed: '保存できたかを確かめられませんでした。',
   notThere: '保存されていませんでした。もう一度押せます。',
   notYet: 'いまのところ作品には見当たりません（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。',
   serverReplied: 'サーバーがエラーを返しました。',
   serverNotThere: '読み直したところ、作品には見当たりません。もう一度押せます。',
-  notThereOther: '別の保存が先に入っていて、この保存は反映されていません。もう一度押せます。',
+  notThereOther: '別の保存が先に入っていて、この保存は反映されていません。もう一度押せます。', // 最新の資産が自分の形のまま（押し直しが成立する）ときだけ
+  notThereOtherUnchecked: '別の画面の保存が先に入っていて、この保存は反映されていません。最新を確かめられませんでした。「もう一度確かめる」で確かめてください。',
+  replacedByOther: '別の画面の保存が先に入っていて、この保存は反映されていません。最新の内容を表示しました。',
   unclear: '読み直しましたが、この保存が反映されたかは識別できません。作品の履歴で確かめてください。',
   serverButSaved: '応答はエラーでしたが、読み直したところ、',
 });
@@ -325,7 +331,7 @@ export function saveFailure(error) {
  * 保存の要求の結果を、読み直した作品の版の履歴で照合する。要求は { token, workId, baseSeq? }。成立したなら、版 seq = baseSeq + 1（新規は 1）が同じ token で履歴にある。
  *  - saved（seq つき）: その版が送った token と一致する / other: その番号に別の token の版がある（先に別の保存が入った。送った baseSeq では成立しない） /
  *  - absent: 最新の版がまだその番号に届いていない（遅れて反映される可能性は、呼び出し側が通信断かで判断する）/ unknown: 履歴の範囲が足りない・読めない版などで、識別できない
- * 最新の版の token だけでは判断しない（別の画面が足した版に隠れる・同じ token が過去の版にもある）。
+ * 最新の版の token だけでは判断しない（別の画面が足した版に隠れる・同じ token が過去の版にもある）。ただし、番号が baseSeq + 1 以降で最新の版の token が送った token と同じなら、サーバーの冪等の判定で成立している（saved。seq は最新の版）。
  */
 export function saveOutcome(send, work) {
   const unknown = { kind: 'unknown' };
@@ -335,7 +341,10 @@ export function saveOutcome(send, work) {
   if (work.id === null) return send.workId === null ? { kind: 'absent' } : unknown;
   if (send.workId !== null && work.id !== send.workId) return unknown;
   const hit = Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === want) : undefined;
-  if (hit) return hit.broken ? unknown : hit.token === send.token ? { kind: 'saved', seq: want } : { kind: 'other' };
+  if (hit && !hit.broken && hit.token === send.token) return { kind: 'saved', seq: want };
+  // サーバーの冪等の判定と同じ条件: 作品の最新の版の token が送った token と同じなら、要求は 200（created: false）で成立している（別の画面が同じ形に戻して足した場合）
+  if (Number.isSafeInteger(work.seq) && work.seq >= want && work.token === send.token) return { kind: 'saved', seq: work.seq };
+  if (hit) return hit.broken ? unknown : { kind: 'other' };
   return Number.isSafeInteger(work.seq) && work.seq < want ? { kind: 'absent' } : unknown;
 }
 

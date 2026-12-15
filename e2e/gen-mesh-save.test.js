@@ -293,7 +293,7 @@ test('5. 通信断のあと: 作品を読み直して事実を言う。届いて
     await page.route('**/save', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
     await pressSave(page);
     await waitResult(page, /保存されていました（v1）。/);
-    assert.match(await resultText(page), /^通信が途切れたため、保存できたか分かりません。読み直したところ、保存されていました（v1）。$/);
+    assert.match(await resultText(page), /^通信が途切れましたが、読み直したところ、保存されていました（v1）。$/);
     assert.equal((await meshWorks(arrived)).length, 1);
     assert.equal(saves.length, 3);
     assert.equal(await saveButton(page).isVisible(), false, '保存済みなので、もう一度保存する操作は出さない');
@@ -428,7 +428,7 @@ test('7b. 既存の作品へ次の版を保存中に閉じる → サーバー�
     await page.locator('#close-ops').tap();
     await page.locator('#gen-back').tap();
     const toast = (await page.locator('#toast, .toast').allInnerTexts()).join('\n');
-    assert.match(toast, /設計に戻りました。/);
+    assert.equal(toast.trim(), '設計に戻りました。', '印が外れているので、通知は「設計に戻りました。」だけ');
     assert.doesNotMatch(toast, /保存していません/, '保存済みの形では「保存していません」と言わない');
     assert.equal(saves.length, 1);
     assert.deepEqual(problems, []);
@@ -639,11 +639,11 @@ for (const mode of ['cut', 500, 502]) {
   });
 }
 
-test('T1b. 二つの画面: A の要求はサーバーに届かず、別の画面が先に v2 を足した: 「別の保存が先に入っていて、この保存は反映されていません」（成立しないと分かる）', async () => {
+test('T1b. 二つの画面: A の要求はサーバーに届かず、別の画面が先に v2 を足した: 「別の画面の保存が先に入っていて、この保存は反映されていません。最新の内容を表示しました。」（409 と同じ扱い。「もう一度押せます」とは言わない）', async () => {
   const assetId = await makeAsset();
   const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
   const workId = first.data.work.id;
-  const { context, page, problems } = await openApp();
+  const { context, page, problems, saves } = await openApp();
   try {
     await openReady(page, assetId);
     await addOrient(page, '+x');
@@ -652,8 +652,94 @@ test('T1b. 二つの画面: A の要求はサーバーに届かず、別の画�
       assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token, workId, baseSeq: 1 })).status, 201);
     }, 'cut', false);
     await pressSave(page);
-    await waitResult(page, /別の保存が先に入っていて、この保存は反映されていません。/);
-    assert.doesNotMatch(await resultText(page), /保存されていました/);
+    await waitResult(page, /別の画面の保存が先に入っていて、この保存は反映されていません。/);
+    assert.equal(await resultText(page), '注意通信が途切れましたが、読み直したところ、別の画面の保存が先に入っていて、この保存は反映されていません。最新の内容を表示しました。');
+    assert.doesNotMatch(await resultText(page), /保存されていました|もう一度押せます/);
+    // 最新（別の画面の v2）を取り込んでいる: 自分の古い形をもう一度送る導線は残らない（押しても 409 にならない・自分の加工が消えない、の逆）
+    assert.match(await text(page), /の v2 と同じ形です。$/);
+    assert.equal(await saveButton(page).isVisible(), false);
+    assert.equal(saves.length, 1, '自動では送り直さない');
+    assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 2);
+    // 事実が分かったので、印は残らない（閉じて開き直して戻っても「分かりません」と言わない）
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.doesNotMatch(await toastText(page), /分かりません/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('T1c. 二つの画面: 別の画面が v2（別の形）を足したあと元の形に戻していた（最新の資産は自分の形のまま）: 押し直しが成立するので「もう一度押せます」のまま。押すと v3 で保存され、409 にならない', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  const workId = first.data.work.id;
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await addOrient(page, '+x');
+    const mine = await tokenOf(assetId);
+    await loseResponseAfter(page, async () => {
+      const token = await putOps(assetId, [...SCALE, { op: 'orient', up: '-x' }]);
+      assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token, workId, baseSeq: 1 })).status, 201);
+      assert.equal(await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]), mine, '自分の形に戻った');
+    }, 'cut', false);
+    await pressSave(page);
+    await waitResult(page, /読み直したところ、別の保存が先に入っていて、この保存は反映されていません。もう一度押せます。/);
+    assert.equal(await saveButton(page).innerText(), 'v3 として保存');
+    await page.unroute('**/save');
+    await pressSave(page);
+    await waitResult(page, /を v3 として作品に保存しました。/);
+    assert.deepEqual(saves.at(-1), { token: mine, workId, baseSeq: 2 });
+    assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 3);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('T1d. 二つの画面: A の要求は冪等の 200（created: false）で成立したが応答が切れた。別の画面が別の形（v2）のあと A と同じ形（v3）を足していた: 「保存されていました（v3）」（「反映されていません」と言わない）', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  const workId = first.data.work.id;
+  const { context, page, problems, saves } = await openApp();
+  try {
+    await openReady(page, assetId);
+    await addOrient(page, '+x');
+    const mine = await tokenOf(assetId);
+    let status = null;
+    await page.route('**/save', async (route) => {
+      const tY = await putOps(assetId, [...SCALE, { op: 'orient', up: '-x' }]);
+      assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token: tY, workId, baseSeq: 1 })).status, 201);
+      assert.equal(await putOps(assetId, [...SCALE, { op: 'orient', up: '+x' }]), mine);
+      assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token: mine, workId, baseSeq: 2 })).status, 201);
+      status = (await route.fetch()).status(); // A の要求は、同じ token の最新の版があるので 200（created: false）
+      await route.abort('connectionreset');
+    });
+    await pressSave(page);
+    await waitResult(page, /保存されていました（v3）。/);
+    assert.equal(status, 200);
+    assert.match(await resultText(page), /通信が途切れましたが、読み直したところ、保存されていました（v3）。$/);
+    assert.doesNotMatch(await resultText(page), /反映されていません|もう一度押せます/);
+    assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 3, '版は増えていない');
+    assert.equal(saves.length, 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('T1e. 320×568: いちばん長い結果の文（作品に見当たらない・処理が続く場合がある）の最後の行（次にすること）が、本文の見える範囲に入る', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page, problems } = await openApp(SMALL);
+  try {
+    await openReady(page, assetId);
+    await addOrient(page, '+x');
+    await page.route('**/save', (route) => route.abort('connectionreset'));
+    await pressSave(page);
+    await waitResult(page, /もう一度押しても版は重複しません。/);
+    await page.waitForTimeout(300);
+    const m = await page.evaluate(() => { const r = document.getElementById('ops-work-result').getBoundingClientRect(); const b = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return { bottom: r.bottom, top: r.top, bodyBottom: b.bottom, bodyTop: b.top }; });
+    assert.ok(m.bottom <= m.bodyBottom + 1 && m.top >= m.bodyTop - 1, `結果の文が本文の見える範囲に入る ${JSON.stringify(m)}`);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -689,7 +775,7 @@ test('T2. 切断のあと遅れて保存が反映される: 「作品なし」�
 });
 
 for (const status of [502, 503, 504]) {
-  test(`T3(${status}). JSON の本文つきの中継の ${status}: 結果不明として扱う（「保存できませんでした」と言わず、設計に戻っても言い切らない）。要求が遅れて届けば押し直しは冪等`, async () => {
+  test(`T3(${status}). JSON の本文つきの中継の ${status}: 結果不明として扱う（「保存できませんでした」と言わず、読み直しても見当たらないときは処理が続く場合を言い、設計に戻っても言い切らない）`, async () => {
     const assetId = await makeAsset();
     const { context, page, problems, saves } = await openApp();
     try {
@@ -708,7 +794,7 @@ for (const status of [502, 503, 504]) {
   });
 }
 
-test('T4. 既知の「書かない」エラー（409 conflict・422 not_confirmed）は従来どおり確定の文で、設計に戻っても「分かりません」とは言わない', async () => {
+test('T4. 既知の「書かない」エラー（422 not_confirmed）は従来どおり確定の文で、設計に戻っても「分かりません」とは言わない', async () => {
   const assetId = await makeAsset();
   const { context, page, problems } = await openApp();
   try {
@@ -882,7 +968,7 @@ test('11. 応答の版の token が送った token と違えば「保存しま�
       await route.fulfill({ response: res, json: body });
     });
     await pressSave(page);
-    await waitResult(page, /通信が途切れたため、保存できたか分かりません。/);
+    await waitResult(page, /通信が途切れましたが、読み直したところ/);
     assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
     assert.match(await resultText(page), /読み直したところ、保存されていました（v1）。/, '事実（作品を読み直した結果）を言う');
     assert.deepEqual(problems, []);
@@ -901,7 +987,7 @@ test('11b. 応答の版の assetId が違えば「保存しました」と言わ
       await route.fulfill({ response: res, json: body });
     });
     await pressSave(page);
-    await waitResult(page, /通信が途切れたため、保存できたか分かりません。/);
+    await waitResult(page, /通信が途切れましたが、読み直したところ/);
     assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
     assert.match(await resultText(page), /読み直したところ、保存されていました（v1）。/, '事実（作品を読み直した結果）を言う');
     assert.deepEqual(problems, []);

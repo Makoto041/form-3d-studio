@@ -808,7 +808,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const lines = mine ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
     $('ops-work-result').replaceChildren(...lines);
     $('ops-work-result').hidden = lines.length === 0;
-    if (lines.length) box.scrollIntoView({ block: 'nearest' }); // 欄の見出しから結果の文まで見せる（320 幅で見出しが画面の外へ出ない）
+    if (lines.length) { box.scrollIntoView({ block: 'nearest' }); $('ops-work-result').scrollIntoView({ block: 'nearest' }); } // 欄の見出しから結果の文まで見せる（320 幅で見出しが画面の外へ出ない）。そのうえで、結果の文の最後の行（次にすること）を見える範囲に入れる
     // 押したボタンが消えた（保存できて「同じ形です」になった・文が変わった）ときは、欄の見出しへフォーカスを戻す
     if (lostFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-work-title').focus({ preventScroll: true });
   }
@@ -1276,6 +1276,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (failed.kind === 'unknown' || failed.kind === 'server') {
         // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
         const T = works.SAVE_TEXT_SET;
+        const timedOut = failed.kind === 'unknown' && failed.text !== T.unknownOutcome; // 時間切れ（通信断・応答の形の違いは unknownOutcome の文）
+        const factLead = failed.kind !== 'unknown' ? failed.text : timedOut ? T.timeoutLead : T.cutLead; // 事実が分かったときの前置き（「分かりません」と言った直後に言い切らない）
         let after = null;
         try { after = send.workId === null ? await works.findFor(api, assetId, signal) : await works.loadById(api, send.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
         if (!live()) return;
@@ -1289,15 +1291,23 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
           onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
-          say(`${failed.text}${T.verifyFailed}`, 'warn');
+          say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn');
         } else {
           captured.work = after;
           resolve = null;
           onShown(captured);
           if (verified) {
-            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${failed.text}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
           } else if (outcome.kind === 'other') {
-            say(`${failed.text}読み直したところ、${T.notThereOther}`, 'warn');
+            // 別の画面の保存が先に入っている: 409 conflict と同じ扱い（最新の資産を取り込み、保存先を読み直す）。押し直しが成立するのは、最新の資産が自分の形のままのときだけ
+            const lead = `${factLead}読み直したところ、`;
+            const gone = await refreshAsset();
+            if (gone.gone) return;
+            await resolveWork({ force: true });
+            if (!live()) return;
+            if (!gone.latest) say(`${lead}${T.notThereOtherUnchecked}`, 'warn', { recheck: true });
+            else if (gone.latest.version.token === send.token && saveNow().button?.action === 'save') say(`${lead}${T.notThereOther}`, 'warn');
+            else say(`${lead}${T.replacedByOther}`, 'warn');
           } else if (outcome.kind === 'unknown') {
             say(`${failed.text}${T.unclear}`, 'warn');
           } else if (failed.kind === 'server') {

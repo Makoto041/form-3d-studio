@@ -231,5 +231,10 @@ test('saveOutcome: 版の履歴の seq（baseSeq + 1。新規は 1）と token �
   assert.deepEqual(saveOutcome(fresh, work([v(2, Y), v(1, X)])), { kind: 'saved', seq: 1 });
   assert.deepEqual(saveOutcome(fresh, work([v(1, Y)])), { kind: 'other' });
   assert.deepEqual(saveOutcome(send, { id: null }), { kind: 'unknown' });
+  // 冪等の 200: 番号の版が別の token でも、最新の版の token が送った token と同じなら成立している（サーバーの判定と同じ条件）
+  assert.deepEqual(saveOutcome(send, work([v(3, X), v(2, Y), v(1, PAST)])), { kind: 'saved', seq: 3 });
+  assert.deepEqual(saveOutcome(fresh, work([v(2, X), v(1, Y)])), { kind: 'saved', seq: 2 });
+  assert.deepEqual(saveOutcome(send, work([v(3, X), { seq: 2, broken: true }, v(1, PAST)])), { kind: 'saved', seq: 3 }, '番号の版が読めなくても、最新の版の token で成立が分かる');
+  assert.deepEqual(saveOutcome(send, work([v(1, X)])), { kind: 'absent' }, '最新の版が番号に届いていなければ、同じ token でも成立とは言わない');
   assert.deepEqual(saveOutcome(null, work([v(1, X)])), { kind: 'unknown' });
 });

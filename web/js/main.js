@@ -1644,7 +1644,13 @@ async function exportModel(kind) {
 
 async function confirmDiscard() {
   if (!hasUnsavedWork()) return true;
-  return confirmDialog('保存していない変更があります。\n破棄すると、いまの形は元に戻せません。', '変更を破棄する');
+  // 確認の間に、先に送っていた AI の返答の適用などで設計が変わったら、利用者が見ていない変更まで捨てないよう、破棄しない。
+  const { spec, work } = state;
+  if (!(await confirmDialog('保存していない変更があります。\n破棄すると、いまの形は元に戻せません。', '変更を破棄する'))) return false;
+  // 確認の間に保存が終わり失うものが無くなったなら、そのまま進む（保存の応答で state.spec が同じ中身の別オブジェクトになるため）。
+  if ((state.spec === spec && state.work === work) || !hasUnsavedWork()) return true;
+  toast('確認の間に変更が入ったため、まだ何もしていません。もう一度操作してください。');
+  return false;
 }
 
 // 作品一覧の縮小表示。保存してある最新の版の設計から実メッシュを作り、画面と同じビューアで描く（絵や写真は使わない）。

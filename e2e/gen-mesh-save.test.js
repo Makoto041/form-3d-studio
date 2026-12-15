@@ -469,7 +469,7 @@ test('7c. 保存中に閉じてそのまま設計に戻る: 「保存してい�
 
 const toastText = (page) => page.locator('#toast, .toast').allInnerTexts().then((a) => a.join('\n'));
 const UNSURE_TOAST = /保存できたかは分かりません。作品一覧で確かめてください。/;
-const RESTATE_UNSURE_TOAST = /設計に戻りました。再保存は、保存できたか分かりません。この形をもう一度開くと確かめ直します。/; // 再保存の印のときは、どの保存の話かを言う
+const RESTATE_UNSURE_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。この形を開き直すと、作品の最新の版を読み直します。/; // 再保存の印のときは、どの保存の話かを言う
 
 test('R1. 保存の要求は届いたが応答が切れ、読み直しも切れた: ドック・ステージは「作品に保存」と言わず、設計に戻る通知も「保存していません」と言い切らない', async () => {
   const assetId = await makeAsset();
@@ -2276,7 +2276,7 @@ test('RS2b. RS2 の変種: 別の保存が先に入ったが、資産の読み�
   } finally { await context.close(); }
 });
 
-test('RS5. 再保存の通信断（読み直し時は v2。印が立つ）→ 自分の再保存は遅れて届き v3 → 別の画面が v4 を足す → 開き直して設計に戻ると、印は外れる（最新の版だけでは照合しない）', async () => {
+test('RS5. 再保存の通信断（読み直し時は v2。印が立つ）→ 自分の再保存は遅れて届き v3 → 別の画面が v4 を足す → 開き直して設計に戻ると、印は外れる（別の版が足されても外れる）', async () => {
   const { context, page, problems } = await openApp();
   try {
     const a = await mismatchScene(page, withPrinter);

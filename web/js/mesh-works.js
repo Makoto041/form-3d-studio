@@ -226,6 +226,14 @@ export function workContext(work, resolve = null) {
   return { status: 'work', id: work.id, name: work.name, seq: work.seq, token: work.token, versions: Array.isArray(work.versions) ? work.versions : [] };
 }
 
+/** 409 のあと、最新の版と token は同じだが中身が違うときの欄の本文。differs は違いの種類の一覧（check / printer / shape）か true（種類が分からない） */
+function differsSavedText(name, seq, differs) {
+  const kinds = Array.isArray(differs) ? DIFF_ORDER.filter((k) => differs.includes(k)).map((k) => KIND_LABEL[k]).join('・') : '';
+  if (!kinds) return `作品「${short(name)}」の v${seq} と同じ加工です（中身は保存したときと違います）。`; // 違いの種類が分からないとき
+  const form = differs.includes('shape') ? '同じ加工' : '同じ形';
+  return `作品「${short(name)}」の v${seq} と${form}です（保存したときの${kinds}はいまと違います）。`;
+}
+
 /**
  * 「作品に保存」の欄の見え方。表の 1 行を返す（本文・札・ボタン・送る内容）。
  *  - view: 資産の読み取り結果（readAssetView）。sizing: sizingOf(view)。stale: 形の表示が古い。saving: 保存中
@@ -253,7 +261,8 @@ export function saveView({ view, sizing, stale = false, work, saving = false, di
     text0 = T.fresh; label = T.freshLabel; send = { token, workId: null };
   } else {
     // differs: 409 で、最新の版は同じ加工だが中身が保存したときと違うと分かっている間は、「同じ形」と言わない
-    if (token === ctx.token) return text(differs ? `作品「${short(ctx.name)}」の v${ctx.seq} と同じ加工です（中身は保存したときと違います）。` : `作品「${short(ctx.name)}」の v${ctx.seq} と同じ形です。`);
+    // differs が違いの種類の一覧（check / printer / shape）なら、種類を言う（形のデータが違うときだけ「同じ加工」。プリンターや検査の違いは形が同じ）
+    if (token === ctx.token) return text(differs ? differsSavedText(ctx.name, ctx.seq, differs) : `作品「${short(ctx.name)}」の v${ctx.seq} と同じ形です。`);
     const past = Math.max(0, ...ctx.versions.filter((v) => v && !v.broken && v.token === token && Number.isSafeInteger(v.seq) && v.seq !== ctx.seq).map((v) => v.seq));
     text0 = past > 0 ? `v${past} と同じ形です。保存すると v${ctx.seq + 1} として残ります。` : `「${short(ctx.name)}」に v${ctx.seq + 1} として残します（いまは v${ctx.seq}）。`;
     label = saveLabel(ctx.seq + 1);

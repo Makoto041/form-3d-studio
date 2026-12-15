@@ -78,6 +78,8 @@ button:disabled { cursor: default; }
 }
 /* 従属的な文字ボタン（シートの中の補助的な入口） */
 .link.minor { font-size: 13px; font-weight: 500; }
+/* 再保存の案内の「やめる」だけ弱める（主操作との差を付ける。ほかの従属的な文字ボタンの色は変えない）。主操作が押せない間は弱めない（押せない主操作と同じ灰色に並べない） */
+.ops-restate #ops-restate-go:not([aria-disabled="true"]):not(:disabled) ~ .link.minor { color: var(--muted); }
 .link:disabled { color: var(--muted); text-decoration: none; }
 /* 塗りのボタンは、シートの中でいちばん大事な操作 1 つにだけ使う。 */
 .primary {

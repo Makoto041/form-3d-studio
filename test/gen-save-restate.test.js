@@ -411,6 +411,8 @@ test('20 入力: restate が true・null・短い・大文字・workId が null�
   const s = await saved(23);
   try {
     const { token, workId } = s;
+    // 組み立てのキャッシュを空にする: 入力の検証が組み立ての前にあることを固定する（温まったままだと、検証を外しても組み立てが走らず見逃す）
+    s.app.jobs.builds.clear();
     const before = dump(s.app);
     const calls = s.calls.length;
     for (const body of [

@@ -1109,6 +1109,9 @@ test('22. 409 のあと、相違の種類・対象の版・保存時といまの
     assert.equal(await page.locator('#ops-work-text').isVisible(), false, '案内があるときは、同じ意味の欄の本文を重ねない');
     assert.equal(await page.locator('#ops-work-result').isVisible(), false, '案内があるときは、結果の複写を重ねない');
     assert.equal(await page.locator('#ops-restate').getAttribute('role'), 'group');
+    assert.equal(await page.locator('#ops-restate').getAttribute('aria-label'), '再保存の確認');
+    assert.equal(await page.locator('#ops-restate').getAttribute('aria-describedby'), 'ops-restate-text');
+    assert.equal(await page.locator('#ops-restate').getAttribute('aria-labelledby'), null);
     assert.equal(await goButton(page).getAttribute('aria-describedby'), 'ops-restate-hint');
     assert.equal(await goButton(page).innerText(), GO3);
     assert.equal(await goButton(page).getAttribute('aria-disabled'), null, '形の違いが無いので、最初から押せる');
@@ -1633,7 +1636,7 @@ test('37. 409 で中身が違うと分かっている間は、パネル先頭の
     assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /保存済み/);
     await cancelButton(page).tap();
     await page.waitForSelector('#ops-restate', { state: 'hidden' });
-    assert.match(await text(page), /^作品「.+」の v2 と同じ加工です（中身は保存したときと違います）。$/, '欄の本文');
+    assert.match(await text(page), /^作品「.+」の v2 と同じ加工です（保存したときの形のデータはいまと違います）。$/, '欄の本文（違いの種類を言う）');
     assert.doesNotMatch(await text(page), /同じ形/);
     // パネルを開き直すと、409 を受けていない通常の文に戻る（読み直しで事実を確かめる前の推測はしない）
     await page.locator('#close-ops').tap();
@@ -1949,3 +1952,27 @@ test('49. restate_stale の details はあるが読めない: 「違いがある
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
+  test(`50. ${label}: 保存を画面の下端で押して初めて案内が出たとき、案内の先頭と主のボタン・「やめる」が本文の見える範囲に入る。フォーカスは欄の見出しのまま`, async () => {
+    const { context, page, problems } = await openApp(viewport);
+    try {
+      await mismatchScene(page, withPrinter);
+      await saveButton(page).evaluate((b) => b.scrollIntoView({ block: 'end' }));
+      await pressSave(page);
+      await offerShown(page);
+      await page.waitForTimeout(600);
+      const m = await page.evaluate(() => {
+        const r = (id) => document.getElementById(id).getBoundingClientRect();
+        const body = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect();
+        return { body: [body.top, body.bottom], text: [r('ops-restate-text').top, r('ops-restate-text').bottom], go: [r('ops-restate-go').top, r('ops-restate-go').bottom], cancel: [r('ops-restate-cancel').top, r('ops-restate-cancel').bottom] };
+      });
+      const inBody = (key) => m[key][0] >= m.body[0] - 1 && m[key][1] <= m.body[1] + 1;
+      assert.ok(inBody('go'), `主のボタンが見える範囲にある ${JSON.stringify(m)}`);
+      assert.ok(inBody('cancel'), `「やめる」が見える範囲にある ${JSON.stringify(m)}`);
+      assert.ok(inBody('text'), `案内の先頭（違いが 1 種類）が見える範囲にある ${JSON.stringify(m)}`);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-work-title', 'フォーカスは欄の見出しのまま');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}

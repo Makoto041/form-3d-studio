@@ -45,8 +45,9 @@ if (scenario === 'idle-exit') {
   await pool.run('echo', 1);
   if (process.argv[3] === 'spin') { pool.run('spin', null).catch(() => {}); await new Promise((r) => setTimeout(r, 300)); }
   out({ pid: process.pid });
-  // 3 つ目の引数が 'spin' のあとの 4 つ目が 'throw' なら、親は未捕捉の例外で落ちる。
-  if (process.argv[4] === 'throw') setTimeout(() => { throw new Error('boom'); }, 20);
+  // 3 つ目の引数が 'spin' のあとの 4 つ目が 'throw' なら、親は stdin に 1 行（試験の合図）が来たら未捕捉の例外で落ちる。
+  // 落ちる時機は試験が決める（時間待ちにすると、遅い環境で子を数える前に親が落ちる）。
+  if (process.argv[4] === 'throw') process.stdin.once('data', () => { throw new Error('boom'); });
   else setInterval(() => {}, 1 << 30);
 } else if (scenario === 'badexec') {
   // 子を起動できない（存在しない execPath）。未捕捉の例外を出さず task_crashed になり、close() が戻るはず。

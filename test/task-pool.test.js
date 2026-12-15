@@ -435,8 +435,10 @@ test('close(): 待ち行列・実行中（無限ループ中）の子まで、�
 });
 
 // 親（task-child.fixture.js の orphan 場面）を起こし、親が close() を待たずに終わったあとに、子が消えるかを見る。
+// 'throw' 場面の親は stdin に 1 行が来るまで落ちない（end が合図を送る）。子を数える前に親が落ちる競合を避ける。
 const orphanCase = async (args, end) => {
-  const parent = spawn(process.execPath, [CHILD.pathname, 'orphan', ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const stdin = args.includes('throw') ? 'pipe' : 'ignore';
+  const parent = spawn(process.execPath, [CHILD.pathname, 'orphan', ...args], { stdio: [stdin, 'pipe', 'ignore'] });
   let kids = [];
   try {
     const line = await new Promise((resolve, reject) => {
@@ -464,7 +466,7 @@ test('親が SIGKILL で落ちたら、無限ループ中の子も見張りで�
 });
 
 test('親が未捕捉の例外で落ちたら、無限ループ中の子も見張りで終了する', async () => {
-  await orphanCase(['spin', 'throw'], async (parent) => { await exited(parent); });
+  await orphanCase(['spin', 'throw'], async (parent) => { parent.stdin.write('throw\n'); await exited(parent); });
 });
 
 test('試験用のワーカー差し替えは、製品のコードから import されない（server/ と shared/ の全ファイル）', async () => {

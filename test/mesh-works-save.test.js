@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, saveOutcome, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -132,9 +132,10 @@ test('saveFailure: 区分と固定の文（サーバーの文は出さない）'
   assert.equal(saveFailure(err('not_found', 404)).kind, 'not_found');
   for (const code of Object.keys(TASK_TEXT)) assert.deepEqual(saveFailure(err(code, 503)), { kind: 'task', text: `${TASK_TEXT[code]}作品には保存していません。` }, code);
   // 5xx は、書いた後に失敗し得る: 作品を読み直して事実を言う区分（server）
-  assert.deepEqual(saveFailure(err('http_error', 500)), { kind: 'server', text: '作品に保存できませんでした。' });
-  assert.deepEqual(saveFailure(err('internal', 500)), { kind: 'server', text: '作品に保存できませんでした。' });
-  assert.equal(saveFailure(err('internal', 502)).kind, 'server');
+  assert.deepEqual(saveFailure(err('http_error', 500)), { kind: 'server', text: 'サーバーがエラーを返しました。' });
+  assert.deepEqual(saveFailure(err('internal', 500)), { kind: 'server', text: 'サーバーがエラーを返しました。' });
+  assert.equal(saveFailure(err('internal', 500)).kind, 'server');
+  assert.equal(saveFailure(err('internal', 501)).kind, 'server');
   assert.deepEqual(saveFailure(err('invalid_request', 400)), { kind: 'failed', text: '作品に保存できませんでした。' });
   assert.equal(saveFailure(err('cancelled', undefined)).kind, 'cancelled');
 });
@@ -503,4 +504,44 @@ test('saveView / saveStanding: 409 で中身が違うと分かっている間は
   const base = { sizing: { ...sizing(), confirmed: true }, work: workOf({ token: NOW }), token: NOW };
   assert.deepEqual(saveStanding(base), { kind: 'saved', seq: 3 });
   assert.deepEqual(saveStanding({ ...base, differs: true }), { kind: 'other' });
+});
+
+test('saveFailure: JSON の本文つきの中継の 502 / 503 / 504 は、結果不明（cut）。確定の失敗（server）にしない。既知の「書かない」エラーは従来どおり', () => {
+  for (const status of [502, 503, 504]) {
+    assert.deepEqual(saveFailure(err('bad_gateway', status)), { kind: 'unknown', text: T.unknownOutcome, cut: true }, String(status));
+    assert.deepEqual(saveFailure(err('http_error', status)), { kind: 'unknown', text: T.unknownOutcome, cut: true }, String(status));
+  }
+  assert.equal(saveFailure(err('conflict', 409)).kind, 'conflict');
+  assert.equal(saveFailure(err('not_confirmed', 422)).kind, 'not_confirmed');
+  assert.equal(saveFailure(err('not_found', 404)).kind, 'not_found');
+  assert.equal(saveFailure(err('version_broken', 500)).kind, 'server');
+});
+
+test('saveOutcome: 版の履歴の seq（baseSeq + 1。新規は 1）と token で、要求の成立を照合する（最新の版だけでは判断しない）', () => {
+  const X = 'e'.repeat(64);
+  const Y = 'f'.repeat(64);
+  const send = { token: X, workId: WORK, baseSeq: 1 };
+  const work = (versions, seq = Math.max(...versions.map((v) => v.seq))) => ({ id: WORK, name: 'n', seq, token: versions.find((v) => v.seq === seq).token, versionCount: seq, versions });
+  const v = (seq, token) => ({ seq, token });
+  // 別の画面が v3 を足しても、v2 が自分の token なら成立
+  assert.deepEqual(saveOutcome(send, work([v(3, Y), v(2, X), v(1, PAST)])), { kind: 'saved', seq: 2 });
+  // 最新の版が自分の token でも、seq が違う（過去の版と同じ token）なら成立とは言わない
+  assert.deepEqual(saveOutcome(send, work([v(2, Y), v(1, X)])), { kind: 'other' });
+  assert.deepEqual(saveOutcome(send, work([v(1, PAST)])), { kind: 'absent' });
+  // 履歴の範囲が足りない・読めない版: 識別できない
+  assert.deepEqual(saveOutcome(send, work([v(5, Y), v(4, PAST)])), { kind: 'unknown' });
+  assert.deepEqual(saveOutcome(send, work([v(3, Y), { seq: 2, broken: true }, v(1, PAST)])), { kind: 'unknown' });
+  assert.deepEqual(saveOutcome(send, { ...work([v(2, X), v(1, PAST)]), id: ASSET }), { kind: 'unknown' });
+  // 新規の保存: v1
+  const fresh = { token: X, workId: null };
+  assert.deepEqual(saveOutcome(fresh, { id: null }), { kind: 'absent' });
+  assert.deepEqual(saveOutcome(fresh, work([v(2, Y), v(1, X)])), { kind: 'saved', seq: 1 });
+  assert.deepEqual(saveOutcome(fresh, work([v(1, Y)])), { kind: 'other' });
+  assert.deepEqual(saveOutcome(send, { id: null }), { kind: 'unknown' });
+  // 冪等の 200: 番号の版が別の token でも、最新の版の token が送った token と同じなら成立している（サーバーの判定と同じ条件）
+  assert.deepEqual(saveOutcome(send, work([v(3, X), v(2, Y), v(1, PAST)])), { kind: 'saved', seq: 3 });
+  assert.deepEqual(saveOutcome(fresh, work([v(2, X), v(1, Y)])), { kind: 'saved', seq: 2 });
+  assert.deepEqual(saveOutcome(send, work([v(3, X), { seq: 2, broken: true }, v(1, PAST)])), { kind: 'saved', seq: 3 }, '番号の版が読めなくても、最新の版の token で成立が分かる');
+  assert.deepEqual(saveOutcome(send, work([v(1, X)])), { kind: 'absent' }, '最新の版が番号に届いていなければ、同じ token でも成立とは言わない');
+  assert.deepEqual(saveOutcome(null, work([v(1, X)])), { kind: 'unknown' });
 });

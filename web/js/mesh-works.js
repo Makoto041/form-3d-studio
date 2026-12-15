@@ -180,8 +180,10 @@ export const SAVE_TEXT_SET = Object.freeze({
   verifyFailed: '保存できたかを確かめられませんでした。',
   notThere: '保存されていませんでした。もう一度押せます。',
   notYet: 'いまのところ作品には見当たりません（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。',
-  serverError: '作品に保存できませんでした。',
+  serverReplied: 'サーバーがエラーを返しました。',
   serverNotThere: '読み直したところ、作品には見当たりません。もう一度押せます。',
+  notThereOther: '別の保存が先に入っていて、この保存は反映されていません。もう一度押せます。',
+  unclear: '読み直しましたが、この保存が反映されたかは識別できません。作品の履歴で確かめてください。',
   serverButSaved: '応答はエラーでしたが、読み直したところ、',
 });
 
@@ -314,8 +316,27 @@ export function saveFailure(error) {
   if (code === 'invalid_response') return { kind: 'unknown', text: T.unknownOutcome };
   if (code === 'offline') return { kind: 'unknown', text: T.unknownOutcome, cut: true }; // cut: 要求がサーバーに届いて処理が続いている場合がある（読み直しで「ない」と言い切らない）
   if (code === 'timeout') return { kind: 'unknown', text: 'サーバーの応答が時間内に届かなかったため、保存できたか分かりません。', cut: true };
-  if (Number.isInteger(status) && status >= 500) return { kind: 'server', text: T.serverError }; // 書いた後に 500 になり得る: 作品を読み直して事実を言う
+  if (code !== 'version_broken' && status >= 502 && status <= 504) return { kind: 'unknown', text: T.unknownOutcome, cut: true }; // 中継（プロキシ）の 502〜504 は JSON の本文つきでも、サーバーで処理が続いている場合がある（既知の「書かない」エラーは上で返している）
+  if (Number.isInteger(status) && status >= 500) return { kind: 'server', text: T.serverReplied }; // 「保存できませんでした」とは言わない。書いた後に 500 になり得る: 作品を読み直して事実を言う
   return { kind: 'failed', text: '作品に保存できませんでした。' };
+}
+
+/**
+ * 保存の要求の結果を、読み直した作品の版の履歴で照合する。要求は { token, workId, baseSeq? }。成立したなら、版 seq = baseSeq + 1（新規は 1）が同じ token で履歴にある。
+ *  - saved（seq つき）: その版が送った token と一致する / other: その番号に別の token の版がある（先に別の保存が入った。送った baseSeq では成立しない） /
+ *  - absent: 最新の版がまだその番号に届いていない（遅れて反映される可能性は、呼び出し側が通信断かで判断する）/ unknown: 履歴の範囲が足りない・読めない版などで、識別できない
+ * 最新の版の token だけでは判断しない（別の画面が足した版に隠れる・同じ token が過去の版にもある）。
+ */
+export function saveOutcome(send, work) {
+  const unknown = { kind: 'unknown' };
+  if (!send || typeof send.token !== 'string' || !work) return unknown;
+  const want = send.workId === null ? 1 : send.baseSeq + 1;
+  if (!Number.isSafeInteger(want) || want < 1) return unknown;
+  if (work.id === null) return send.workId === null ? { kind: 'absent' } : unknown;
+  if (send.workId !== null && work.id !== send.workId) return unknown;
+  const hit = Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === want) : undefined;
+  if (hit) return hit.broken ? unknown : hit.token === send.token ? { kind: 'saved', seq: want } : { kind: 'other' };
+  return Number.isSafeInteger(work.seq) && work.seq < want ? { kind: 'absent' } : unknown;
 }
 
 /** 結果の表示から設計に戻るときの文。作品から開いた形は「保存していない」とは言わない（同じなら戻っただけ、違えば最新の版のあとの変更だけを伝える）。 */

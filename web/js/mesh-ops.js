@@ -650,6 +650,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
   let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
   let unsureShown = null; // 保存できたか分からない結果（保存の途中で閉じた・応答のあと確かめられなかった。開き直すとき保存先を必ず読み直す）
+  let unsureSend = null; // 未確定の印を立てた保存の要求（{ token, workId, baseSeq? }）。読み直しで、この要求の成立が確かめられたときだけ印を外す
+  let savingSend = null; // 保存中の要求の内容（保存の途中で閉じたとき、unsureSend に移す）
   let unsureWhy = null; // 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）
   let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
   const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
@@ -1201,7 +1203,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live()) return false;
       captured.work = found;
       resolve = null;
-      if (unsureShown === captured) unsureShown = null; // 読み直せて、欄が事実（保存されていた・作品なし）を言うので、印を外す
+      // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
+      if (unsureShown === captured && unsureSend !== null && ['saved', 'other'].includes(works.outcome(unsureSend, found).kind)) unsureShown = null;
       onShown(captured); // 副題（作品名と版）を描き直す
       render();
       return true;
@@ -1230,6 +1233,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const id = begin();
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
+    savingSend = { ...send };
     if (state === 'rejected') state = 'ready';
     note = null;
     render();
@@ -1275,11 +1279,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         let after = null;
         try { after = send.workId === null ? await works.findFor(api, assetId, signal) : await works.loadById(api, send.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
         if (!live()) return;
-        // 確かめられなかった（読み直せない・通信断のあと最新の版が送った版と違う）間は、設計に戻るときも「保存していません」と言い切らない
-        const verified = after !== null && after.id !== null && after.token === send.token;
-        // 欄が「保存されていませんでした」と確定して言う場合（応答の形の違い・5xx のあと読み直して見当たらない）は、印を立てない（戻る通知と揃える）
-        const definite = after !== null && !verified && !failed.cut;
-        if (verified || definite) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; }
+        // この要求の成立を、版の履歴の seq（baseSeq + 1。新規は 1）と token で照合する。最新の版だけでは、別の画面が足した版に隠れて見誤る
+        const outcome = after === null ? null : works.outcome(send, after);
+        const verified = outcome?.kind === 'saved';
+        // 成立しないと分かった（別の版が先に入った・5xx のあと読み直しても作品に見当たらない）ときだけ確定。通信断・時間切れの「見当たらない」と、識別できない場合は確定にしない
+        const definite = outcome !== null && (outcome.kind === 'other' || (outcome.kind === 'absent' && !failed.cut));
+        if (verified || definite) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; unsureSend = { ...send }; }
         if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
@@ -1290,7 +1295,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           resolve = null;
           onShown(captured);
           if (verified) {
-            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(after.seq)}` : `${failed.text}読み直したところ、${works.verifiedText(after.seq)}`, 'info');
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${failed.text}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
+          } else if (outcome.kind === 'other') {
+            say(`${failed.text}読み直したところ、${T.notThereOther}`, 'warn');
+          } else if (outcome.kind === 'unknown') {
+            say(`${failed.text}${T.unclear}`, 'warn');
           } else if (failed.kind === 'server') {
             say(`${failed.text}${T.serverNotThere}`, 'warn');
           } else {
@@ -1330,6 +1339,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     } finally {
       if (saving === id) {
         saving = null;
+        savingSend = null;
         if (open) render();
       }
     }
@@ -1680,7 +1690,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
-    if (open && saving !== null) { unsureShown = shownOf(); unsureWhy = 'closed'; notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
+    if (open && saving !== null) { unsureShown = shownOf(); unsureWhy = 'closed'; unsureSend = savingSend; notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
     if (force) { exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;

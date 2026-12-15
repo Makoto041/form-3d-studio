@@ -680,7 +680,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       restate = null;
       note = { text: `${works.RESTATE_TEXT.dropped(note.droppedSeq)}${confirmed && exportOffered(sizingOf(confirmed)) ? works.RESTATE_TEXT.noOffer : ''}`, kind: 'info', scope: 'save' };
     }
-    // 案内は、見える状態で形（token）が変わっていたら捨てる（元の token に戻っても、「確かめた」状態で再び出さない）
+    // 案内は、見える状態で形（token）が変わっていたら捨てる（注: これは冗長な守り。restateComputed の照合など、ほかの守りでも外れる。ここだけに頼らない）（元の token に戻っても、「確かめた」状態で再び出さない）
     if (restate !== null && state !== 'loading' && confirmed && confirmed.version.token !== restate.token) restate = null;
     root.dataset.state = state;
     if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || saving !== null || reading) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
@@ -819,7 +819,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   function saveNow(view = confirmed) {
     if (!saveOffered() || !view) return { hidden: true };
     const shown = shownOf();
-    return works.view({ view, sizing: sizingOf(view), stale: shown?.previewStale === true, work: works.context(shown?.work, resolve), saving: saving !== null, differs: differsNow(view) });
+    return works.view({ view, sizing: sizingOf(view), stale: shown?.previewStale === true, work: works.context(shown?.work, resolve), saving: saving !== null, differs: differsNow(view) ? (differsMark.kinds ?? true) : false });
   }
 
   /** 作品に保存の欄。保存先（どの作品の何版か）を押す前に示す。結果の文は欄の中にも複写する（読み上げは #ops-result だけ）。 */
@@ -1333,7 +1333,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     render();
     const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
     const say = (text, kind, extra = {}) => { note = { text, kind, scope: 'save', ...extra }; };
-    let reveal = null; // 描き直したあとに見せる場所: 'stale'（置き換わった案内の先頭）| 'result'（案内の下の結果の文）
+    let reveal = null; // 描き直したあとに見せる場所: 'stale'（置き換わった案内の先頭）| 'offer'（初めて出た案内の先頭）| 'result'（案内の下の結果の文）
     const aborted = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
     /** 資産の最新の状態を読んで取り込む（取り込めたか・見えた資産を返す。通信の失敗は null） */
     const refreshAsset = async () => {
@@ -1489,7 +1489,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
             const unknownNow = stalled && (error.details === null || error.details === undefined); // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）。詳細はあるが読めなかったときは、サーバーが違いを言っているので印を残す（安全側）
             if (unknownNow) differsMark = null;
-            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
+            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token, kinds: next?.differs ?? null }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
             if (differsMark !== null || unknownNow) onShown(captured); // ドック・ステージの文も描き直す
             if (stalled) {
               say(restate !== null ? works.staleNotice(previous, next) : failed.text, 'warn', restate !== null ? { dup: true, droppedSeq: next.seq } : {});
@@ -1499,7 +1499,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             else {
               // 案内を出さない（details が無い・照合が外れた）ときは、次にできること（書き出し）を添える
               const next1 = restate === null && confirmed && exportOffered(sizingOf(confirmed)) ? works.RESTATE_TEXT.noOffer : '';
-                            say(`${noted.text}${offered}${next1}`, 'warn', restate !== null ? { dup: true, droppedSeq: reread.work.seq } : {});
+              say(`${noted.text}${offered}${next1}`, 'warn', restate !== null ? { dup: true, droppedSeq: reread.work.seq } : {});
+              if (restate !== null) reveal = 'offer';
             }
           } else {
             captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
@@ -1547,6 +1548,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             $('ops-restate').scrollIntoView({ block: 'start' });
             $('ops-restate-recheck').focus({ preventScroll: true });
             fitRestateAction($('ops-restate-recheck'));
+          } else if (reveal === 'offer' && restate !== null && !$('ops-restate').hidden) {
+            // 初めて出た案内: 案内の先頭（今の行）へ揃え、「やめる」（主のボタンの下）まで入らなければ違いの行の表の上端へ。フォーカスは今の見出しのまま
+            const lead = $('ops-restate-notice').hidden ? $('ops-restate-text') : $('ops-restate-notice');
+            lead.scrollIntoView({ block: 'start' });
+            fitRestateAction($('ops-restate-cancel'));
           } else if (reveal === 'result' && !$('ops-work-result').hidden) $('ops-work-result').scrollIntoView({ block: 'nearest' });
         }
       }

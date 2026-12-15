@@ -497,6 +497,9 @@ test('saveView / saveStanding: 409 で中身が違うと分かっている間は
   assert.equal(sv({ work: w }).text, '作品「猫の置物」の v3 と同じ形です。');
   assert.equal(sv({ work: w, differs: true }).text, '作品「猫の置物」の v3 と同じ加工です（中身は保存したときと違います）。');
   assert.equal(sv({ work: w, differs: true }).button, null);
+  assert.equal(sv({ work: w, differs: ['printer'] }).text, '作品「猫の置物」の v3 と同じ形です（保存したときのプリンターの設定はいまと違います）。');
+  assert.equal(sv({ work: w, differs: ['shape', 'check'] }).text, '作品「猫の置物」の v3 と同じ加工です（保存したときの検査の結果・形のデータはいまと違います）。');
+  assert.equal(sv({ work: w, differs: ['check'] }).text, '作品「猫の置物」の v3 と同じ形です（保存したときの検査の結果はいまと違います）。');
   const base = { sizing: { ...sizing(), confirmed: true }, work: workOf({ token: NOW }), token: NOW };
   assert.deepEqual(saveStanding(base), { kind: 'saved', seq: 3 });
   assert.deepEqual(saveStanding({ ...base, differs: true }), { kind: 'other' });

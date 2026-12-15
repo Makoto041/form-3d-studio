@@ -77,7 +77,7 @@ button:disabled { cursor: default; }
   white-space: nowrap;
 }
 /* 従属的な文字ボタン（シートの中の補助的な入口） */
-.link.minor { font-size: 13px; font-weight: 500; }
+.link.minor { font-size: 13px; font-weight: 500; color: var(--muted); }
 .link:disabled { color: var(--muted); text-decoration: none; }
 /* 塗りのボタンは、シートの中でいちばん大事な操作 1 つにだけ使う。 */
 .primary {

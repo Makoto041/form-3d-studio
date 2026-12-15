@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, saveOutcome, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, saveOutcome, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -105,7 +105,8 @@ test('readSaved: 正しい応答は必要な項目だけ取り出す（asset を
   assert.equal(readSaved(saved({ top: { created: false } })).created, false);
   assert.equal(savedText(readSaved(saved())), '「猫の置物」を v4 として作品に保存しました。');
   assert.equal(savedText(readSaved(saved({ top: { created: false } }))), 'すでに v4 として保存されています。');
-  assert.equal(verifiedText(4), '保存されていました（v4）。');
+  assert.equal(verifiedText(4), '作品の v4 はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。');
+  assert.doesNotMatch(verifiedText(4), /保存されていました|保存しました/);
   assert.equal(savedText({ created: true, name: 'あ'.repeat(30), seq: 2 }), `「${'あ'.repeat(20)}…」を v2 として作品に保存しました。`);
 });
 
@@ -420,10 +421,15 @@ test('restateReread: 通信断のあとは、token ではなく最新の版の s
   assert.deepEqual(restateReread({ offer, work: w() }), { kind: 'unchanged', text: 'v2 のままです。もう一度押せます。' });
   assert.deepEqual(restateReread({ offer, work: w(), cut: true }), { kind: 'unchanged', text: 'いまのところ v2 のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。' });
   // 同じ token の v3 ができていても、「保存されていました」とは言わず、v3 があるという事実だけ
-  const added = restateReread({ offer, work: w({ seq: 3, headId: NEW }) });
+  const added = restateReread({ offer, work: w({ seq: 3, headId: NEW }), token: NOW });
   assert.deepEqual(added, { kind: 'added', text: '作品には v3 があります（v2 は残っています）。' });
   assert.doesNotMatch(added.text, /保存されていました|保存しました/);
-  assert.equal(restateReread({ offer, work: w({ seq: 3, headId: VID }) }).kind, 'other', 'seq が進んだのに id が同じは、断定しない');
+  // token が違う v3 は、別の保存が先に入った（自分の版ではない）。token を渡さないときも「成立した」とは言わない
+  const foreign = restateReread({ offer, work: w({ seq: 3, headId: NEW, token: 'f'.repeat(64) }), token: NOW });
+  assert.equal(foreign.kind, 'foreign');
+  assert.doesNotMatch(foreign.text, /保存されていました|保存しました|作品には v3 があります/);
+  assert.equal(restateReread({ offer, work: w({ seq: 3, headId: NEW }) }).kind, 'other', 'token を渡さなければ added にしない');
+  assert.equal(restateReread({ offer, work: w({ seq: 3, headId: VID }), token: NOW }).kind, 'other', 'seq が進んだのに id が同じは、断定しない');
   assert.equal(restateReread({ offer, work: w({ seq: 2, headId: NEW }) }).kind, 'other', 'seq が同じで id が違うは、断定しない');
   assert.equal(restateReread({ offer, work: w({ seq: 5, headId: NEW }) }).text, '作品の最新は v5 です。');
   assert.equal(restateReread({ offer, work: w({ seq: 2, headId: null }) }).kind, 'other');
@@ -544,4 +550,18 @@ test('saveOutcome: 版の履歴の seq（baseSeq + 1。新規は 1）と token �
   assert.deepEqual(saveOutcome(send, work([v(3, X), { seq: 2, broken: true }, v(1, PAST)])), { kind: 'saved', seq: 3 }, '番号の版が読めなくても、最新の版の token で成立が分かる');
   assert.deepEqual(saveOutcome(send, work([v(1, X)])), { kind: 'absent' }, '最新の版が番号に届いていなければ、同じ token でも成立とは言わない');
   assert.deepEqual(saveOutcome(null, work([v(1, X)])), { kind: 'unknown' });
+});
+
+test('restateMarkOutcome: 再保存の印は、基にした版の id が同じで v(N+1) がある（token が同じ=成立 / 違う=別の保存が先）ときだけ外す。v(N) が同じ token なだけでは外さない', () => {
+  const NEW = '44444444-4444-4444-8444-444444444444';
+  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW };
+  const w = (over = {}) => ({ id: WORK, seq: 3, token: NOW, headId: NEW, ids: { 2: VID, 3: NEW }, ...over });
+  assert.equal(restateMarkOutcome(mark, w()), 'established');
+  assert.equal(restateMarkOutcome(mark, w({ token: 'f'.repeat(64) })), 'foreign');
+  assert.equal(restateMarkOutcome(mark, w({ seq: 2, headId: VID, ids: { 2: VID } })), 'unknown', 'v2 のまま（同じ token）では外さない');
+  assert.equal(restateMarkOutcome(mark, w({ ids: { 2: NEW, 3: NEW } })), 'unknown', '基にした版の id が違えば外さない');
+  assert.equal(restateMarkOutcome(mark, w({ ids: undefined })), 'unknown');
+  assert.equal(restateMarkOutcome(mark, w({ seq: 4 })), 'unknown');
+  assert.equal(restateMarkOutcome(mark, w({ id: '99999999-9999-4999-8999-999999999999' })), 'unknown');
+  assert.equal(restateMarkOutcome(null, w()), 'unknown');
 });

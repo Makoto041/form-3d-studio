@@ -303,8 +303,8 @@ test('5. 通信断のあと: 作品を読み直して事実を言う。届いて
     await openReady(page, arrived);
     await page.route('**/save', async (route) => { await route.fetch(); await route.abort('connectionreset'); });
     await pressSave(page);
-    await waitResult(page, /保存されていました（v1）。/);
-    assert.match(await resultText(page), /^通信が途切れましたが、読み直したところ、保存されていました（v1）。$/);
+    await waitResult(page, /作品の v1 はいまと同じ形です。/);
+    assert.match(await resultText(page), /^通信が途切れましたが、読み直したところ、作品の v1 はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。$/);
     assert.equal((await meshWorks(arrived)).length, 1);
     assert.equal(saves.length, 3);
     assert.equal(await saveButton(page).isVisible(), false, '保存済みなので、もう一度保存する操作は出さない');
@@ -637,7 +637,7 @@ for (const mode of ['cut', 500, 502]) {
         assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token, workId, baseSeq: 2 })).status, 201);
       }, mode);
       await pressSave(page);
-      await waitResult(page, /保存されていました（v2）。/);
+      await waitResult(page, /作品の v2 はいまと同じ形です。/);
       const result = await resultText(page);
       assert.doesNotMatch(result, /見当たりません|保存されていませんでした|保存できませんでした|作品には保存していません/);
       assert.equal(saves.length, 1, '自動では送り直さない');
@@ -727,9 +727,9 @@ test('T1d. 二つの画面: A の要求は冪等の 200（created: false）で�
       await route.abort('connectionreset');
     });
     await pressSave(page);
-    await waitResult(page, /保存されていました（v3）。/);
+    await waitResult(page, /作品の v3 はいまと同じ形です。/);
     assert.equal(status, 200);
-    assert.match(await resultText(page), /通信が途切れましたが、読み直したところ、保存されていました（v3）。$/);
+    assert.match(await resultText(page), /通信が途切れましたが、読み直したところ、作品の v3 はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。$/);
     assert.doesNotMatch(await resultText(page), /反映されていません|もう一度押せます/);
     assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 3, '版は増えていない');
     assert.equal(saves.length, 1);
@@ -981,7 +981,7 @@ test('11. 応答の版の token が送った token と違えば「保存しま�
     await pressSave(page);
     await waitResult(page, /通信が途切れましたが、読み直したところ/);
     assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
-    assert.match(await resultText(page), /読み直したところ、保存されていました（v1）。/, '事実（作品を読み直した結果）を言う');
+    assert.match(await resultText(page), /読み直したところ、作品の v1 はいまと同じ形です。/, '事実（作品を読み直した結果）を言う');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -1000,7 +1000,7 @@ test('11b. 応答の版の assetId が違えば「保存しました」と言わ
     await pressSave(page);
     await waitResult(page, /通信が途切れましたが、読み直したところ/);
     assert.doesNotMatch(await resultText(page), /として作品に保存しました/);
-    assert.match(await resultText(page), /読み直したところ、保存されていました（v1）。/, '事実（作品を読み直した結果）を言う');
+    assert.match(await resultText(page), /読み直したところ、作品の v1 はいまと同じ形です。/, '事実（作品を読み直した結果）を言う');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -2206,3 +2206,91 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
     } finally { await context.close(); }
   });
 }
+
+test('RS1. 通常の保存: 要求は届いて 409 version_mismatch（同じ token・確認結果が違う。何も書かない）だが応答が失われた: 「保存されていました」「v2 と同じ形」で言い切らず、いまの内容で保存されたかは確かめていないと言う', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    let status = null;
+    await page.route('**/save', async (route) => { const r = await route.fetch(); status = r.status(); await route.abort('connectionreset'); });
+    await pressSave(page);
+    await waitResult(page, /読み直/);
+    assert.equal(status, 409);
+    assert.equal(await resultText(page), '通信が途切れましたが、読み直したところ、作品の v2 はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。');
+    assert.doesNotMatch(await resultText(page), /保存されていました|保存済み|保存しました/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2], '何も書かれていない');
+    assert.equal(saves.length, 1, '自動では送り直さない');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('RS2. 再保存の要求は届かず、別の画面が別の形で v3 を足した: 「作品には v3 があります」と言わず（token が違う）、成立していないと言い、印は外す。最新を取り込む', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await loseResponseAfter(page, async () => {
+      const token = await putOps(a.assetId, [...SCALE, { op: 'orient', up: '-x' }]);
+      assert.equal((await post(`/api/gen/assets/${a.assetId}/save`, { token, workId: a.workId, baseSeq: 2 })).status, 201);
+    }, 'cut', false);
+    await goButton(page).tap();
+    await waitResult(page, /この再保存の版ではありません/);
+    const result = await resultText(page);
+    assert.match(result, /^注意通信が途切れましたが、読み直したところ、作品の最新は v3 ですが、この再保存の版ではありません（別の保存が先に入っています）。v2 は残っています。$/);
+    assert.doesNotMatch(result, /作品には v3 があります|保存されていました|保存しました/);
+    assert.equal(await goButton(page).isVisible(), false);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.doesNotMatch(await toastText(page), /分かりません/, '別の保存が先に入った（token の不一致）と分かったので、印は外れる');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('RS3. 再保存の通信断（読み直し時は v2）のあと、遅れて同じ要求が v3 を書く: 開き直すと印が外れ、戻る通知は「保存できたかは分かりません」と言わない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    let later;
+    await page.route('**/save', async (route) => {
+      const body = route.request().postData();
+      later = new Promise((resolve) => { setTimeout(async () => resolve(await post(`/api/gen/assets/${a.assetId}/save`, JSON.parse(body))), 1000); });
+      await route.abort('connectionreset');
+    });
+    await goButton(page).tap();
+    await waitResult(page, /いまのところ v2 のままです/);
+    assert.equal((await later).status, 201);
+    await page.unroute('**/save');
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    assert.match(await text(page), /v3 と同じ形です/);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.doesNotMatch(await toastText(page), /分かりません/, '成立が確かめられた（同じ token の v3・基にした v2 の id が同じ）ので、印は外れる');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('RS4. 再保存の通信断（v2 のまま）: 開き直しても、v2 が同じ token なだけでは印は外れない。戻る通知は「保存できたかは分かりません」のまま', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    await page.route('**/save', (route) => route.abort('connectionreset'));
+    await goButton(page).tap();
+    await waitResult(page, /いまのところ v2 のままです/);
+    await page.unroute('**/save');
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.match(await toastText(page), /保存できたかは分かりません/, 'v2 のままの間は印が残る（token の一致で外さない）');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

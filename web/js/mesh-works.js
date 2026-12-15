@@ -300,7 +300,8 @@ export function workFromRaw(raw, id, assetId) {
   const versions = work ? readMeshVersions(raw, id) : null;
   if (!work || !work.head.mock || versions === null || (assetId && work.head.assetId !== assetId)) throw new ApiError('invalid_response', '作品の応答の形が想定と違います。');
   const headId = raw.work.versions.find((v) => v.seq === work.head.seq)?.id;
-  return { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, headId: isUuid(headId) ? headId : null, versionCount: work.versionCount, versions };
+  const ids = Object.fromEntries(raw.work.versions.filter((v) => isUuid(v.id)).map((v) => [v.seq, v.id])); // 版の番号 → id（再保存の印の照合で、基にした版 N が同じ版かを確かめる）
+  return { id: work.id, name: work.name, seq: work.head.seq, token: work.head.token, headId: isUuid(headId) ? headId : null, ids, versionCount: work.versionCount, versions };
 }
 
 /** 作品 1 件を読んで、パネルが持つ形（shown.work）にする（workFromRaw と同じ。読めなければ例外）。 */
@@ -319,8 +320,11 @@ export async function findWorkFor(api, assetId, signal) {
 /** 保存の結果の文（201 は「…として作品に保存しました」、200 の再送は「すでに…として保存されています」）。 */
 export const savedText = (saved) => (saved.created ? savedAs(saved.name, saved.seq) : alreadyAs(saved.seq));
 
-/** 通信断の後に作品を読み直した結果の文。作品の最新の版の token が送った token と同じなら保存されていた。 */
-export const verifiedText = (seq) => `保存されていました（v${seq}）。`;
+/**
+ * 通信断の後に作品を読み直した結果の文。版の token が送った token と同じなことだけが分かる（「形の版が作品にある」）。
+ * 応答を失った画面は、冪等の 200（いまの内容で保存された）と、同じ token の 409 version_mismatch（確認結果・プリンターの写しが違い、何も書いていない）を区別できないので、「保存されていました」とは言わない。
+ */
+export const verifiedText = (seq) => `作品の v${seq} はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。`;
 
 /** 保存先の作品の最新の版が、保存したときと同じ形なのに確認結果だけ違う（409 version_mismatch のあとの読み直し）。新しい版は作っていない。 */
 export const mismatchSavedText = (seq) => `この形は v${seq} として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v${seq} はそのまま残っています。`;
@@ -577,16 +581,31 @@ export function restateSavedText(offer, saved) {
 
 /**
  * 再保存の通信断・時間切れ・5xx のあと、作品を読み直した結果の事実の文。再保存では版 N と N+1 が同じ token を持つので、token の一致では言わない。
- * 最新の版の seq と id（案内の版の id と同じか）だけで言う。
+ * 最新の版の seq と id（案内の版の id と同じか）だけで言う。token は「成立した」の証明には使わず、「別の保存が先に入った」の証拠（不一致）にだけ使う。
  *  - work: 読み直した作品（workFromRaw の形）/ broken: 最新の版を読めない / cut: 要求がサーバーに届いて処理が続いている場合がある
  */
-export function restateReread({ offer, work, broken = false, cut = false }) {
+export function restateReread({ offer, work, token = null, broken = false, cut = false }) {
   if (broken) return { kind: 'broken', text: BROKEN_HEAD_TEXT };
   if (!offer || !isObject(work) || work.id !== offer.workId || !isSeq(work.seq)) return { kind: 'unknown', text: '作品の状態を確かめられませんでした。' };
   const n = offer.seq;
   if (work.seq === n && work.headId === offer.versionId) return { kind: 'unchanged', text: cut ? `いまのところ v${n} のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。` : `v${n} のままです。もう一度押せます。` };
-  if (work.seq === n + 1 && work.headId !== offer.versionId) return { kind: 'added', text: `作品には v${n + 1} があります（v${n} は残っています）。` };
+  if (work.seq === n + 1 && work.headId !== offer.versionId) {
+    if (typeof token !== 'string') return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
+    if (work.token === token) return { kind: 'added', text: `作品には v${n + 1} があります（v${n} は残っています）。` };
+    return { kind: 'foreign', text: `作品の最新は v${n + 1} ですが、この再保存の版ではありません（別の保存が先に入っています）。v${n} は残っています。` }; // token の不一致は「自分の版ではない」の決定的な証拠
+  }
   return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
+}
+
+/**
+ * 再保存の通信断のあとの未確定の印（{ workId, seq, versionId, token }）を、読み直した作品で照合する。外してよいのは、確かめられたときだけ。
+ *  - established: v(seq+1) があり、基にした版（seq）の id が同じで、v(seq+1) の token が送った token と同じ / foreign: 同じ位置に別の token の版がある（別の保存が先に入った。成立しない）/ unknown: それ以外（印を残す）
+ * v(seq) だけが同じ token でも、成立の証明にはしない（再保存では版 N と N+1 が同じ token を持つ）。
+ */
+export function restateMarkOutcome(mark, work) {
+  if (!isObject(mark) || typeof mark.token !== 'string' || !isObject(work) || work.id !== mark.workId || work.seq !== mark.seq + 1) return 'unknown';
+  if (!isObject(work.ids) || work.ids[mark.seq] !== mark.versionId || work.headId === mark.versionId) return 'unknown';
+  return work.token === mark.token ? 'established' : 'foreign';
 }
 
 function el(tag, props = {}, ...children) {

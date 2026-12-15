@@ -6,6 +6,12 @@ import { createRequire } from 'node:module';
 import { startServer } from '../server/index.js';
 import { defaultSpec } from '../shared/spec.js';
 
+/** PUT .../operations は baseToken が必須。直前の GET の version.token を本文に足して送る（画面の通しの外から、別の書き手として置き換える試験用）。 */
+async function putWithBase(url, init) {
+  const token = (await (await fetch(url.replace(/\/operations$/, ''))).json()).asset.version.token;
+  return fetch(url, { ...init, body: JSON.stringify({ ...JSON.parse(init.body), baseToken: token }) });
+}
+
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const { defaultBrowserType, ...iphone } = devices['iPhone 14'];
 
@@ -29,7 +35,7 @@ let prepared = null;
 async function prepare() {
   if (prepared) return prepared;
   const assetId = (await post('/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'e2e-meshworks-0001' })).job.assetId;
-  const put = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 }] }) });
+  const put = await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 }] }) });
   assert.equal(put.status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   const saved = await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
@@ -250,7 +256,7 @@ test('7. 資産の一覧の注記は、作品に保存したものが作品一�
 
 test('8. 資産が作品の最新の版と違う形（保存していない加工）のとき、版の番号だけを出さず、副題とパネルの上部に注意が出る。読むだけ（PUT・POST なし）。320×568 でも見える', async () => {
   const assetId = (await post('/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: 'e2e-meshworks-0002' })).job.assetId;
-  const put = (z) => fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: z }] }) });
+  const put = (z) => putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: z }] }) });
   assert.equal((await put(100)).status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
@@ -319,7 +325,7 @@ async function prepareHistory() {
   const ops1 = [{ op: 'scale', axis: 'z', to: 100 }];
   const ops2 = [...ops1, { op: 'orient', up: '+x' }];
   const put = async (operations) => {
-    const res = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) });
+    const res = await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) });
     assert.equal(res.status, 200);
     return tokenOf(assetId);
   };
@@ -334,7 +340,7 @@ async function prepareHistory() {
   return { assetId, workId, t1, t2, ops1, ops2 };
 }
 const tokenOf = async (assetId) => (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
-const putAssetOps = async (assetId, operations) => assert.equal((await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status, 200);
+const putAssetOps = async (assetId, operations) => assert.equal((await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) })).status, 200);
 
 /** PUT の本文と、書き出しの要求の URL を記録する。 */
 function recordWrites(page) {
@@ -405,7 +411,7 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     await page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
     await settled(page);
     assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false, 'いまの形が保存した版と同じなら確認しない');
-    assert.deepEqual(log.puts, [{ operations: ops1 }], 'v1 の操作の一覧だけを送る');
+    assert.deepEqual(log.puts, [{ operations: ops1, baseToken: t2 }], 'v1 の操作の一覧だけを、押した時点の版（v2）を土台として送る');
     assert.equal(await tokenOf(assetId), t1, '資産の版が v1 と一致する');
     assert.equal(await rowOf(page, 1).locator('button').count(), 0);
     assert.match(await rowOf(page, 1).innerText(), /いまの形/);
@@ -433,7 +439,7 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     await rowOf(page, 2).locator('button').tap();
     await page.waitForFunction(() => /v2 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
     await settled(page);
-    assert.deepEqual(log.puts.at(-1), { operations: ops2 });
+    assert.deepEqual(log.puts.at(-1), { operations: ops2, baseToken: t1 });
     assert.equal(await tokenOf(assetId), t2);
     assert.equal(await page.locator('#ops-work').innerText(), await page.locator('#ops-work b').innerText(), '最新の版と同じ形に戻ったので、注意は消える');
     assert.doesNotMatch(await page.locator('#ops-result').innerText(), /作品に残すには/, '保存のボタンが出ていないときは、保存の案内を足さない');
@@ -479,7 +485,7 @@ test('12. 作品に入っていない加工があるとき（どの版とも違�
     await page.locator('#confirm-ok').tap();
     await page.waitForFunction(() => /v1 の形に戻しました。/.test(document.getElementById('ops-result').innerText));
     await settled(page);
-    assert.deepEqual(log.puts, [{ operations: ops1 }]);
+    assert.deepEqual(log.puts, [{ operations: ops1, baseToken: unsaved }], '押した時点の版（保存していない加工）を土台として送る');
     assert.equal(await tokenOf(assetId), t1);
     assert.match(await rowOf(page, 1).innerText(), /いまの形/);
     assert.deepEqual(problems, []);
@@ -494,7 +500,7 @@ test('13. 戻しの失敗: 別の操作が入ってしまい版の token と一�
     await expandHistory(page);
     let mode = 'mismatch';
     await page.route(`**/api/gen/assets/${assetId}/operations`, async (route) => {
-      if (mode === 'mismatch') await route.continue({ postData: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 120 }] }) }); // 版と違う操作が入った
+      if (mode === 'mismatch') await route.continue({ postData: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 120 }], baseToken: JSON.parse(route.request().postData()).baseToken }) }); // 版と違う操作が入った（土台の版は画面が送ったまま）
       else await route.fulfill(json(400, { error: { code: 'invalid_request', message: 'SERVER-TEXT' } }));
     });
     await rowOf(page, 1).locator('button').tap();
@@ -669,12 +675,19 @@ test('18. 戻す前に資産を読み直す: 他の端末で加工が入って�
     assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 1, '開いた時点では v2 が いまの形');
     // 他の端末が、保存しない加工を入れた（この画面はまだ知らない）
     await putAssetOps(assetId, [{ op: 'scale', axis: 'z', to: 140 }]);
+    // 押した時点の画面（v2 がいまの形）と、読み直した状態（別の加工が入った）が違う: 確認も PUT も出さずに断る
+    await rowOf(page, 1).locator('button').tap();
+    await page.waitForFunction(() => /v1 の形には戻していません。/.test((document.getElementById('ops-history-result')?.innerText ?? '')));
+    await settled(page);
+    assert.equal(await page.locator('#confirm').evaluate((el) => el.open), false, '押した時点に無かった加工の確認は出さない');
+    assert.deepEqual(log.puts, [], '版が替わっていれば PUT しない');
+    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0, '読み直した状態で履歴が新しくなる');
+    // 新しい画面からもう一度押す: 保存していない加工があるので確認が出る。やめれば何も送らない
     await rowOf(page, 1).locator('button').tap();
     await page.waitForSelector('#confirm[open]');
     await page.locator('#confirm-cancel').tap();
     await page.waitForFunction(() => !document.getElementById('confirm').open);
     assert.deepEqual(log.puts, [], 'やめれば何も送らない');
-    assert.equal(await page.locator('#ops-history-list .ops-version').filter({ hasText: 'いまの形' }).count(), 0, '読み直した状態で履歴が新しくなる');
     assert.match(await page.locator('#ops-history-note').innerText(), /いまの形はどの版とも違います。/);
     assert.equal(await page.evaluate(() => document.activeElement?.closest('li[data-seq]')?.dataset.seq ?? null), '1', 'やめたあとのフォーカスは同じ版に戻る（パネルの先頭へ飛ばない）');
     // 読み直せない
@@ -698,7 +711,7 @@ let extra = 0;
 async function makeWork() {
   extra += 1;
   const assetId = (await post('/api/gen/jobs', { prompt: `形${extra}`, providerId: 'mock-creative', idempotencyKey: `e2e-meshworks-x${String(extra).padStart(4, '0')}` })).job.assetId;
-  const put = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 + extra }] }) });
+  const put = await putWithBase(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations: [{ op: 'scale', axis: 'z', to: 100 + extra }] }) });
   assert.equal(put.status, 200);
   const token = (await (await fetch(`${server.url}/api/gen/assets/${assetId}`)).json()).asset.version.token;
   await post(`/api/gen/assets/${assetId}/save`, { token, workId: null });
@@ -1425,10 +1438,10 @@ test('41. 戻す途中で PUT が通信断: 読み直して結果が分かれば
     let puts = 0;
     await page.route(OPS_URL(assetId), (route) => { puts += 1; return route.abort('connectionfailed'); });
     await rowOf(page, 1).locator('button').tap();
-    await page.waitForFunction(() => /通信が途切れたため、v1 の形には戻せませんでした。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
+    await page.waitForFunction(() => /通信が途切れました。いまの時点では v1 の形に戻っていません（いまの形は v2 です）。遅れて反映されることがあります。/.test(document.getElementById('ops-history-result')?.innerText ?? ''));
     await settled(page);
     await historyShown(page);
-    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です。/);
+    assert.match(await page.locator('#ops-history-result').innerText(), /いまの形は v2 です）。/);
     assert.doesNotMatch(await page.locator('#ops-history-result').innerText(), /確かめてください|確かめます/, '分かっている結果を、利用者に確かめさせない');
     assert.equal(puts, 1, '1 回押すごとに PUT は 1 回（自動の再送なし）');
     // 届いていたが応答が切れた

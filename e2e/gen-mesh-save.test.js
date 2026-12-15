@@ -26,7 +26,7 @@ const json = (status, body) => ({ status, contentType: 'application/json', body:
 const post = async (path, body) => { const res = await fetch(`${server.url}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); return { status: res.status, data: await res.json() }; };
 const getJson = async (path) => (await fetch(`${server.url}${path}`)).json();
 const tokenOf = async (assetId) => (await getJson(`/api/gen/assets/${assetId}`)).asset.version.token;
-const putOps = async (assetId, operations) => { const res = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations }) }); assert.equal(res.status, 200); return tokenOf(assetId); };
+const putOps = async (assetId, operations) => { const baseToken = await tokenOf(assetId); const res = await fetch(`${server.url}/api/gen/assets/${assetId}/operations`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operations, baseToken }) }); assert.equal(res.status, 200); return tokenOf(assetId); };
 const SCALE = [{ op: 'scale', axis: 'z', to: 100 }];
 const meshWorks = async (assetId) => (await getJson(`/api/gen/mesh-works?limit=50${assetId ? `&asset=${assetId}` : ''}`)).works;
 

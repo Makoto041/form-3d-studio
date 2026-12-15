@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateSavedText, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, resultCostLine, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -2075,6 +2075,7 @@ function repaintGenResult() {
 
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
+  const restateUnsure = meshOps?.saveUnsureRestate?.() ?? false; // 再保存の未確定の印（どの保存の話かを通知で言う）
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
@@ -2088,7 +2089,7 @@ function leaveGenResult({ quiet = false } = {}) {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? SAVE_TEXT_SET.leftUnsure : SAVE_TEXT_SET.closedWhileSaving}` : leaveText(shown?.work, shown?.token ?? null));
+  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? (restateUnsure ? SAVE_TEXT_SET.leftUnsureRestate : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : leaveText(shown?.work, shown?.token ?? null), unsure === 'unsure' && restateUnsure ? 'caution' : 'info');
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }
@@ -2355,7 +2356,7 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
-    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, RESTATE_TEXT, staleNotice },
+    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, RESTATE_TEXT, staleNotice },
     notify: (text) => toast(text),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

@@ -1290,7 +1290,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       captured.work = found;
       resolve = null;
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
-      if (unsureShown === captured && unsureSend !== null && ['saved', 'other'].includes(works.outcome(unsureSend, found).kind)) unsureShown = null;
+      if (unsureShown === captured && unsureSend !== null && (unsureSend.restate ? works.restateMarkOutcome(unsureSend.restate, found) !== 'unknown' : ['saved', 'other'].includes(works.outcome(unsureSend, found).kind))) unsureShown = null; // 再保存の印は token の一致では外さない（成立: 同じ token の v(N+1)・基にした版の id が同じ / 不成立: 別の token の v(N+1)）
       onShown(captured); // 副題（作品名と版）を描き直す
       render();
       return true;
@@ -1331,7 +1331,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
     if (offer) restate.sending = true;
-    savingSend = offer ? null : { ...send }; // 再保存は同じ token の版を積むので、token・seq での成否の照合に使わない（閉じたあとも未確定の印を読み直しの成功だけでは外さない）
+    const restateMark = offer ? { restate: { workId: offer.workId, seq: offer.seq, versionId: offer.versionId, token: send.token } } : null; // 再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）には使わない。印は restateMarkOutcome だけで外す
+    savingSend = restateMark ?? { ...send };
     if (state === 'rejected') state = 'ready';
     note = null;
     render();
@@ -1408,8 +1409,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // 事実が分かった（作品に v(N+1) がある・5xx を返されたあと変わっていない）ときは外す（サーバーの保存は 5xx を返した時点で処理を終えている）
         const timedOut = failed.kind === 'unknown' && failed.text !== T.unknownOutcome;
         const factLead = failed.kind !== 'unknown' ? failed.text : timedOut ? T.timeoutLead : T.cutLead; // 「分かりません」と言った直後に言い切らない
-        const fact0 = reread.work && !reread.broken ? works.restateReread({ offer, work: reread.work, cut: failed.cut === true }) : null;
-        if (reread.broken || (fact0 && (fact0.kind === 'added' || (failed.cut !== true && (fact0.kind === 'unchanged' || fact0.kind === 'other'))))) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; unsureSend = null; } // 再保存は token・seq で成否を照合しない（印は読み直しの成功だけでは外れない）
+        const fact0 = reread.work && !reread.broken ? works.restateReread({ offer, work: reread.work, token: send.token, cut: failed.cut === true }) : null;
+        if (reread.broken || (fact0 && (fact0.kind === 'added' || fact0.kind === 'foreign' || (failed.cut !== true && (fact0.kind === 'unchanged' || fact0.kind === 'other'))))) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; unsureSend = restateMark; } // 再保存は token・seq で成否を照合しない（印は読み直しの成功だけでは外れない。開き直したとき restateMarkOutcome で照合する）
         if (reread.broken) { restate = null; closeBroken(); } else if (!reread.work) {
           restate = null;
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
@@ -1422,6 +1423,18 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           const fact = fact0;
           // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
           const lead = failed.kind === 'server' ? (fact.kind === 'added' ? T.serverButSaved : `${T.serverReplied}読み直したところ、`) : `${factLead}読み直したところ、`; // 5xx のあと v(N+2) 以上が見えるときも「保存できませんでした」と断定しない
+          if (fact.kind === 'foreign') {
+            // 別の保存が先に入っている（token が違う）: この再保存は成立しない。通常の保存の 409 と同じく、最新の資産を取り込み、保存先を読み直す
+            restate = null;
+            const gone = await refreshAsset();
+            if (gone.gone) return;
+            await resolveWork({ force: true });
+            if (!live()) return;
+            // 表示を最新に置き換えたと言えるのは取り込めたときだけ。取り込めなかったときは言わず、確かめ直しの入口を出す（通常の保存の other と同じ言い分け）
+            if (gone.latest) say(`${lead}${fact.text}${T.latestShown}`, 'warn');
+            else say(`${lead}${fact.text}${T.latestUnchecked}`, 'warn', { recheck: true });
+            return;
+          }
           say(`${lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : {});
           if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
         }
@@ -1460,7 +1473,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           resolve = null;
           onShown(captured);
           if (verified) {
-            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'warn'); // 形のデータ・確認結果・設定が同じかは確かめていない（不確かさを含むので注意の札）
           } else if (outcome.kind === 'other') {
             // 別の画面の保存が先に入っている: 409 conflict と同じ扱い（最新の資産を取り込み、保存先を読み直す）。押し直しが成立するのは、最新の資産が自分の形のままのときだけ
             const lead = `${factLead}読み直したところ、`;
@@ -2037,6 +2050,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : unsureShown !== null && unsureShown === shownOf() ? unsureWhy : null),
+    /** 再保存の通信断のあとの未確定の印があるか。設計に戻る通知で、どの保存の話かを言うために使う。 */
+    saveUnsureRestate: () => saving === null && unsureShown !== null && unsureShown === shownOf() && unsureWhy === 'unsure' && Boolean(unsureSend?.restate),
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

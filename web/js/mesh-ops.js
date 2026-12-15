@@ -1430,6 +1430,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             if (gone.gone) return;
             await resolveWork({ force: true });
             if (!live()) return;
+            // 表示を最新に置き換えたと言えるのは取り込めたときだけ。取り込めなかったときは言わず、確かめ直しの入口を出す（通常の保存の other と同じ言い分け）
+            if (gone.latest) say(`${lead}${fact.text}${T.latestShown}`, 'warn');
+            else say(`${lead}${fact.text}${T.latestUnchecked}`, 'warn', { recheck: true });
+            return;
           }
           say(`${lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : {});
           if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
@@ -1469,7 +1473,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           resolve = null;
           onShown(captured);
           if (verified) {
-            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'warn'); // 形のデータ・確認結果・設定が同じかは確かめていない（不確かさを含むので注意の札）
           } else if (outcome.kind === 'other') {
             // 別の画面の保存が先に入っている: 409 conflict と同じ扱い（最新の資産を取り込み、保存先を読み直す）。押し直しが成立するのは、最新の資産が自分の形のままのときだけ
             const lead = `${factLead}読み直したところ、`;
@@ -2046,6 +2050,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : unsureShown !== null && unsureShown === shownOf() ? unsureWhy : null),
+    /** 再保存の通信断のあとの未確定の印があるとき、その再保存の基の版の番号（無ければ null）。設計に戻る通知で、どの保存の話かを言うために使う。 */
+    saveUnsureRestateSeq: () => (saving === null && unsureShown !== null && unsureShown === shownOf() && unsureWhy === 'unsure' && unsureSend?.restate ? unsureSend.restate.seq : null),
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

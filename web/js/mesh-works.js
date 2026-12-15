@@ -176,6 +176,7 @@ export const SAVE_TEXT_SET = Object.freeze({
   again: 'もう一度押すと保存できます。',
   closedWhileSaving: '保存の途中で閉じました。保存できたかは、もう一度開くと分かります。',
   leftUnsure: '保存できたかは分かりません。作品一覧で確かめてください。',
+  leftUnsureRestate: (seq) => `いまの内容での再保存（v${seq + 1}）は、保存できたか分かりません。作品一覧で最新が v${seq + 1} か確かめてください。`,
   conflictNotChecked: '最新を確かめられませんでした。作品には保存していません。「もう一度確かめる」で確かめてください。',
   historyExplain: '戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。',
   historyExplainSave: '戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。',
@@ -192,6 +193,8 @@ export const SAVE_TEXT_SET = Object.freeze({
   notThereOther: '別の保存が先に入っていて、この保存は反映されていません。もう一度押せます。', // 最新の資産が自分の形のまま（押し直しが成立する）ときだけ
   notThereOtherUnchecked: '別の画面の保存が先に入っていて、この保存は反映されていません。最新を確かめられませんでした。「もう一度確かめる」で確かめてください。',
   replacedByOther: '別の画面の保存が先に入っていて、この保存は反映されていません。最新の内容を表示しました。',
+  latestShown: '最新の内容を表示しました。',
+  latestUnchecked: '最新を確かめられませんでした。「もう一度確かめる」で確かめてください。',
   unclear: '読み直しましたが、この保存が反映されたかは識別できません。作品の履歴で確かめてください。',
   serverButSaved: '応答はエラーでしたが、読み直したところ、',
 });
@@ -324,7 +327,7 @@ export const savedText = (saved) => (saved.created ? savedAs(saved.name, saved.s
  * 通信断の後に作品を読み直した結果の文。版の token が送った token と同じなことだけが分かる（「形の版が作品にある」）。
  * 応答を失った画面は、冪等の 200（いまの内容で保存された）と、同じ token の 409 version_mismatch（確認結果・プリンターの写しが違い、何も書いていない）を区別できないので、「保存されていました」とは言わない。
  */
-export const verifiedText = (seq) => `作品の v${seq} はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。`;
+export const verifiedText = (seq) => `同じ加工の版が作品の v${seq} として保存済みです。v${seq} の形のデータ・確認結果・プリンターの設定がいまと同じかは確かめていません。`;
 
 /** 保存先の作品の最新の版が、保存したときと同じ形なのに確認結果だけ違う（409 version_mismatch のあとの読み直し）。新しい版は作っていない。 */
 export const mismatchSavedText = (seq) => `この形は v${seq} として保存済みです。ただし、保存したときの確認結果といまの確認結果が違うため、新しい版にはしていません。v${seq} はそのまま残っています。`;
@@ -603,9 +606,12 @@ export function restateReread({ offer, work, token = null, broken = false, cut =
  * v(seq) だけが同じ token でも、成立の証明にはしない（再保存では版 N と N+1 が同じ token を持つ）。
  */
 export function restateMarkOutcome(mark, work) {
-  if (!isObject(mark) || typeof mark.token !== 'string' || !isObject(work) || work.id !== mark.workId || work.seq !== mark.seq + 1) return 'unknown';
+  if (!isObject(mark) || typeof mark.token !== 'string' || !isObject(work) || work.id !== mark.workId || !isSeq(work.seq) || work.seq < mark.seq + 1) return 'unknown';
   if (!isObject(work.ids) || work.ids[mark.seq] !== mark.versionId || work.headId === mark.versionId) return 'unknown';
-  return work.token === mark.token ? 'established' : 'foreign';
+  // 自分の再保存が書いた版は seq = N+1。あとに別の版（N+2 …）が足されていても、N+1 の版で照合する（履歴に無ければ unknown）
+  const mine = Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === mark.seq + 1) : null;
+  if (!mine || mine.broken || typeof mine.token !== 'string') return 'unknown';
+  return mine.token === mark.token ? 'established' : 'foreign';
 }
 
 function el(tag, props = {}, ...children) {

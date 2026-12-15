@@ -105,8 +105,8 @@ test('readSaved: 正しい応答は必要な項目だけ取り出す（asset を
   assert.equal(readSaved(saved({ top: { created: false } })).created, false);
   assert.equal(savedText(readSaved(saved())), '「猫の置物」を v4 として作品に保存しました。');
   assert.equal(savedText(readSaved(saved({ top: { created: false } }))), 'すでに v4 として保存されています。');
-  assert.equal(verifiedText(4), '作品の v4 はいまと同じ形です。いまの内容（確認結果・プリンターの設定）で保存されたかは確かめていません。');
-  assert.doesNotMatch(verifiedText(4), /保存されていました|保存しました/);
+  assert.equal(verifiedText(4), '同じ加工の版が作品の v4 として保存済みです。v4 の形のデータ・確認結果・プリンターの設定がいまと同じかは確かめていません。');
+  assert.doesNotMatch(verifiedText(4), /保存されていました|保存しました|同じ形/, '形のデータが違う 409 の応答を失った場合もあるので、「同じ形」と言わない');
   assert.equal(savedText({ created: true, name: 'あ'.repeat(30), seq: 2 }), `「${'あ'.repeat(20)}…」を v2 として作品に保存しました。`);
 });
 
@@ -555,13 +555,22 @@ test('saveOutcome: 版の履歴の seq（baseSeq + 1。新規は 1）と token �
 test('restateMarkOutcome: 再保存の印は、基にした版の id が同じで v(N+1) がある（token が同じ=成立 / 違う=別の保存が先）ときだけ外す。v(N) が同じ token なだけでは外さない', () => {
   const NEW = '44444444-4444-4444-8444-444444444444';
   const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW };
-  const w = (over = {}) => ({ id: WORK, seq: 3, token: NOW, headId: NEW, ids: { 2: VID, 3: NEW }, ...over });
+  const OTHER = 'f'.repeat(64);
+  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, ...extra });
+  const w = (over = {}) => ({ id: WORK, seq: 3, token: NOW, headId: NEW, ids: { 2: VID, 3: NEW }, versions: [ver(3, NOW), ver(2, NOW)], ...over });
   assert.equal(restateMarkOutcome(mark, w()), 'established');
-  assert.equal(restateMarkOutcome(mark, w({ token: 'f'.repeat(64) })), 'foreign');
-  assert.equal(restateMarkOutcome(mark, w({ seq: 2, headId: VID, ids: { 2: VID } })), 'unknown', 'v2 のまま（同じ token）では外さない');
+  assert.equal(restateMarkOutcome(mark, w({ token: OTHER, versions: [ver(3, OTHER), ver(2, NOW)] })), 'foreign');
+  assert.equal(restateMarkOutcome(mark, w({ seq: 2, headId: VID, ids: { 2: VID }, versions: [ver(2, NOW)] })), 'unknown', 'v2 のまま（同じ token）では外さない');
   assert.equal(restateMarkOutcome(mark, w({ ids: { 2: NEW, 3: NEW } })), 'unknown', '基にした版の id が違えば外さない');
   assert.equal(restateMarkOutcome(mark, w({ ids: undefined })), 'unknown');
-  assert.equal(restateMarkOutcome(mark, w({ seq: 4 })), 'unknown');
+  // 自分の再保存が v3 を書いたあと、別の版 v4 が足された: 最新ではなく v3 の版の token で照合する
+  const NEWER = '55555555-5555-4555-8555-555555555555';
+  const later = (v3) => w({ seq: 4, token: OTHER, headId: NEWER, ids: { 2: VID, 3: NEW, 4: NEWER }, versions: [ver(4, OTHER), v3, ver(2, NOW)] });
+  assert.equal(restateMarkOutcome(mark, later(ver(3, NOW))), 'established', 'v4 が足されても、v3 の版の token で成立が分かる');
+  assert.equal(restateMarkOutcome(mark, later(ver(3, OTHER))), 'foreign', 'v3 が別の token なら成立しない');
+  assert.equal(restateMarkOutcome(mark, later({ seq: 3, broken: true })), 'unknown', 'v3 が読めなければ決めない');
+  assert.equal(restateMarkOutcome(mark, w({ seq: 4, token: OTHER, headId: NEWER, ids: { 2: VID, 3: NEW, 4: NEWER }, versions: [ver(4, OTHER), ver(2, NOW)] })), 'unknown', '履歴に v3 が無い（100 版を超えて切れた等）ときは決めない');
+  assert.equal(restateMarkOutcome(mark, w({ versions: null })), 'unknown', '履歴を読めていなければ決めない');
   assert.equal(restateMarkOutcome(mark, w({ id: '99999999-9999-4999-8999-999999999999' })), 'unknown');
   assert.equal(restateMarkOutcome(null, w()), 'unknown');
 });

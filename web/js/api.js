@@ -76,7 +76,8 @@ const server = {
   // 確定版にする明示的な変更リクエスト（POST。同一オリジンの確認を受ける）。開き直し・「もう一度確かめる」で関門を通ったあとにだけ呼ぶ。
   // 自動の同期・再表示・再送からは呼ばない。
   genConfirm: (assetId, token, cancel) => request('POST', `/api/gen/assets/${encodeURIComponent(assetId)}/confirm`, { token }, 60000, cancel),
-  genSetOperations: (assetId, operations, cancel) => request('PUT', `/api/gen/assets/${encodeURIComponent(assetId)}/operations`, { operations }, 60000, cancel),
+  // baseToken: 一覧を作った元の版（読んだ時点の version.token）。いまの版と違えば、サーバーは何も書かずに 409 conflict を返す。値があるときだけ送る。
+  genSetOperations: (assetId, operations, cancel, { baseToken } = {}) => request('PUT', `/api/gen/assets/${encodeURIComponent(assetId)}/operations`, typeof baseToken === 'string' ? { operations, baseToken } : { operations }, 60000, cancel),
   // 書き出し（21-C）: 模擬の形のファイル。成功は { bytes: ArrayBuffer, type, token }。失敗は ApiError（422 not_exportable は { code, message } だけで、理由は asset の GET の report.blocking から読む）。
   // token: 画面が確かめた版（asset の GET の version.token）。サーバーは、ファイルの元にした版と違えば 409 でファイルを返さない。
   // 成功の応答の token は、サーバーが実際にファイルを作った版（X-Form-Asset-Token）。

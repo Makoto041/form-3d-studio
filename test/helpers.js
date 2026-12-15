@@ -9,6 +9,7 @@ import { createMockProvider } from '../server/providers/mock.js';
 import { createGenProviders } from '../server/gen/registry.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { createGenApi } from '../server/gen/api.js';
+import { assetToken } from '../server/gen/token.js';
 import { AppError } from '../server/errors.js';
 import { findTask } from '../shared/tasks.js';
 import { unpackMesh } from '../shared/mesh/pack.js';
@@ -66,7 +67,16 @@ export async function startTestApp({ env = {}, provider = createMockProvider(), 
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
 
-  const call = async (method, path, body, headers = {}) => {
+  // PUT .../operations は baseToken が必須。試験の本文に baseToken のキーが無ければ、その時点の DB の行から版の識別子を足す
+  // （GET は組み立てなどの副作用があるので使わない）。古い画面（token なし）を試すときは `baseToken: undefined` と明示する
+  // （キーがあれば足さない。JSON では落ちる）。行が無い id はそのまま送る。
+  const withBase = (method, path, body) => {
+    const m = method === 'PUT' && body !== null && typeof body === 'object' && !Object.hasOwn(body, 'baseToken') ? /^\/api\/gen\/assets\/([^/]+)\/operations$/.exec(path) : null;
+    const row = m && db.prepare('SELECT doc_json FROM mesh_assets WHERE id = ?').get(m[1]);
+    return row ? { ...body, baseToken: assetToken(JSON.parse(row.doc_json)) } : body;
+  };
+  const call = async (method, path, rawBody, headers = {}) => {
+    const body = withBase(method, path, rawBody);
     const response = await fetch(base + path, {
       method,
       headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },

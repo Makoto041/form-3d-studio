@@ -2561,6 +2561,88 @@ test('RV2. 再保存の通信断（届かず v2 のまま。印が立つ）→ �
   } finally { await context.close(); }
 });
 
+test('RV3. 再保存の途中で閉じ、要求がサーバーに届かない（v2 のまま）: 印は再保存の印として残り（開き直すと「再保存は、保存できたか分かりません」）、一覧から開き直しても外れない。遅れて届いて v3 ができれば外れる', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    // 要求をサーバーへ出さないまま（届かせない）保持し、送信中にパネルを閉じる。そのあと切断する
+    let arrived;
+    const reached = new Promise((resolve) => { arrived = resolve; });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let settledRoute;
+    const routeDone = new Promise((resolve) => { settledRoute = resolve; });
+    const sent = [];
+    await page.route('**/save', async (route) => { sent.push(JSON.parse(route.request().postData())); arrived(); await gate; await route.abort('connectionreset').catch(() => {}); settledRoute(); });
+    await goButton(page).tap();
+    await reached;
+    await page.locator('#close-ops').tap();
+    await page.waitForFunction(() => /保存の途中で閉じました。/.test(document.body.innerText));
+    release();
+    await routeDone; // 切断を返し終えてから外す（外す時に待機中の要求を通さない）
+    await page.unroute('**/save');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2], '要求は届いていない');
+
+    // 設計に戻る: 「保存していません」と言い切らず、保存の途中で閉じた旨（通常の保存の文）
+    await backToDesign(page);
+    const left = await toastText(page);
+    assert.match(left, /保存の途中で閉じました。保存できたかは分かりません。/, `toast: ${left}`);
+    assert.doesNotMatch(left, /保存していません|v3/);
+    // 一覧から開き直す（v2 のまま。v2 が同じ token なだけでは外れない）。何度開き直しても、保存済みとは言わず、印は残る。
+    // 読み直して確かめられなかった印は、再保存の印として「再保存は、保存できたか分かりません」と言う（通常の保存の文に変わらない）
+    for (let i = 0; i < 2; i += 1) {
+      const toast = await reopenFromListAndLeave(page, a.assetId);
+      assert.match(toast, RESTATE_UNSURE_TOAST, `再保存の印が残っている（${i + 1} 回目）: ${toast}`);
+      assert.doesNotMatch(toast, /保存できたかは分かりません。もう一度開いて保存を押しても|保存していません|v3 と同じ形/);
+    }
+    assert.deepEqual(await versionsOf(a.workId), [1, 2], '自動では送り直さない');
+
+    // 切断した要求が、遅れてサーバーに届いて v3 を書いた: 一覧から開き直すと、再保存の成立が確かめられて印が外れる
+    assert.equal((await post(`/api/gen/assets/${a.assetId}/save`, sent[0])).status, 201, '遅れてサーバーに届いた');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    await clearToast(page);
+    await openAsset(page, a.assetId);
+    await settled(page);
+    assert.match(await text(page), /v3 と同じ形です/);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    const t = await toastText(page);
+    assert.doesNotMatch(t, /分かりません|途中で閉じました/, `toast: ${t}`);
+    assert.equal(t.trim(), '設計に戻りました。');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+
+test('RV4. 同じ資産に再保存の印があるまま、通常の保存の通信断のあと最新の版が壊れていると分かった: 通常の保存の確定（壊れた版の文）で、再保存の印は消えない（戻る通知は再保存の「分かりません」のまま）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    // 1. 再保存が届かず（v2 のまま）、再保存の印が立つ
+    await page.route('**/save', (route) => route.abort('connectionreset'));
+    await goButton(page).tap();
+    await waitResult(page, /いまのところ v2 のままです/);
+    // 2. 同じ資産で形を変えて、通常の保存を押す。切断を返すと同時に最新の版（v2）が壊れる
+    await page.unroute('**/save');
+    await addOrient(page, '-x');
+    await page.route('**/save', async (route) => { breakVersion(a.workId, 2); await route.abort('connectionreset'); });
+    await pressSave(page);
+    await waitResult(page, /最新の版を読めないため、版を足せません/);
+    assert.equal((await page.locator('#ops-work-save').isVisible()), false, '版を足せない');
+    // 3. 設計に戻る: 壊れた版の確定で外れるのは、その通常の保存の印だけ。再保存の印は、成否が確かめられていないので残る
+    await page.unroute('**/save');
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    const t = await toastText(page);
+    assert.match(t, RESTATE_UNSURE_TOAST, `再保存の印が残っている: ${t}`);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
 
 // ---------------------------------------------------------------- 保存できたか分からない要求の印: 資産 ID と要求に結び付ける（表示中の結果の参照には結び付けない）
 

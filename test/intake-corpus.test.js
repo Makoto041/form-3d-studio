@@ -150,9 +150,9 @@ test('コーパス（現状の挙動・仕様は未決定）: 末尾に 1 バイ
   assert.equal(parseMesh(withoutComment).mesh.f.length, 1);
 });
 
-test('コーパス（現状の挙動・仕様は未決定）: ヘッダーが "solid" のバイナリ STL が途中で切れると、ASCII として読んで「三角形がない」で拒否する', () => {
-  // 拒否はされる（安全側）が、理由は「切れている」ではなく empty。ヘッダーが solid でなければ unknown_format になる。
-  assert.equal(codeOf(load('reject-bin-truncated-solid-header.stl')), 'empty');
+test('コーパス（現状の挙動・仕様は未決定）: ヘッダーが "solid" のバイナリ STL が途中で切れると、ASCII として読んで「閉じていない solid」で拒否する', () => {
+  // 拒否はされる（安全側）。ASCII として読み、endsolid で閉じていないので malformed（未閉鎖の solid は全体を拒否する。FORM-INTAKE-TRUNCATION-01）。ヘッダーが solid でなければ unknown_format になる。
+  assert.equal(codeOf(load('reject-bin-truncated-solid-header.stl')), 'malformed');
   assert.equal(codeOf(load('reject-bin-truncated.stl')), 'unknown_format');
 });
 
@@ -194,7 +194,7 @@ for (const [file, expected, reason] of REJECTED) {
   });
 }
 
-test('コーパス（拒否）: 切れたファイルは、どの長さで切っても例外は MeshInputError だけ。バイナリ（STL / GLB）は一部だけ読んだ結果を返さない（ASCII STL は判定していない: 未検出の既知の不具合）', () => {
+test('コーパス（拒否）: 切れたファイルは、どの長さで切っても例外は MeshInputError だけ。バイナリ（STL / GLB）も ASCII STL も、一部だけ読んだ結果を返さない', () => {
   for (const file of ['nodes-box.glb', 'bin-plate-hole.stl', 'ascii-box-crlf.stl', 'two-meshes-16-32bit.glb']) {
     const bytes = load(file);
     // 全体の長さの 5% ごと（ASCII は行の途中も含む）。切った位置が偶然ちょうど終わりになる 100% は含めない。
@@ -205,9 +205,8 @@ test('コーパス（拒否）: 切れたファイルは、どの長さで切っ
         assert.ok(error instanceof MeshInputError, `${file} を ${at} バイトで切ると ${error?.name}: ${error?.message}`);
         result = error.code;
       }
-      // バイナリ（STL / GLB）の切れたものは必ず拒否する。ASCII STL は facet の境目で切れると、読めた分だけの正しい形に見えうる。
-      // これは正しい挙動として固定していない（ここでは判定しない）。未閉鎖の solid は全体を拒否する方針（FORM-INTAKE-TRUNCATION-01）で、是正と回帰試験は別の PR で入れる。
-      if (!file.endsWith('.stl') || file.startsWith('bin-')) assert.notEqual(result, 'parsed', `${file} を ${at} バイトで切ったのに読めた`);
+      // 切れたものは必ず拒否する。ASCII STL が facet の境目で切れた場合も、endsolid で閉じていない solid として全体を拒否する（FORM-INTAKE-TRUNCATION-01）。
+      assert.notEqual(result, 'parsed', `${file} を ${at} バイトで切ったのに読めた`);
     }
   }
 });

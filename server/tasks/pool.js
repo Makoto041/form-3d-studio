@@ -4,10 +4,13 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../errors.js';
 import { findTask } from '../../shared/tasks.js';
-import { readProcMemory, isProcDead } from './procmem.js';
+import { readProcMemory, procLiveness } from './procmem.js';
 
 // ポーリングで読めなくなった（null）とき、子の終了（close）を待つために見逃す連続の回数。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していない。
 const POLL_NULL_GRACE = 3;
+
+// 猶予を使い切ったとき、子が 'dying'（終了したが片付け中）と確かめられれば、追加で待つ連続の回数（既定 100ms で約 2 秒）。生きて計測不能な子には与えない。
+const POLL_DYING_GRACE = 20;
 
 const DEFAULT_WORKER = fileURLToPath(new URL('./worker.js', import.meta.url));
 
@@ -88,15 +91,15 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
- * isDead は子が死んでいるかの判定（pid → boolean）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
+ * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, isDead, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, isDead });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, isDead = isProcDead }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, liveness = procLiveness }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -109,7 +112,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
   const onEvent = options.onEvent ?? ((event) => { process.stderr.write(`${JSON.stringify({ level: 'warn', ...event })}\n`); });
   const maxRssBytes = maxRssMb * MB;
   let warnedUnmeasured = false;
-  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null, pollTimer: null, nullPolls: 0 }));
+  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null, pollTimer: null, nullPolls: 0, dyingPolls: 0 }));
   const queue = [];
   const alive = new Set(); // 起動してから終了（close）するまでの子。捨てた子も、終了を確かめるまで入れておく。
   let closed = false;
@@ -140,6 +143,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     }
     slot.ready = false;
     slot.nullPolls = 0;
+    slot.dyingPolls = 0;
     slot.startTimer = setTimeout(() => {
       // 起動の知らせが来ない。上限を確かめられないので実行しない。子は捨てるので、次の割り当てで新しい子を起動して確かめ直す。
       if (slot.worker === worker && !slot.ready) discard(slot, ERRORS.unlimited());
@@ -206,8 +210,13 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     if (m === null) {
       if (phase === 'poll' && ++slot.nullPolls <= POLL_NULL_GRACE) return false;
       // 猶予を使い切っても、子が死んでいる（ゾンビ）と /proc で確かめられれば、終了の処理（close）に任せる。
-      // 高負荷で親が子の終了を処理するのが遅れただけで、死んだ子は実入力を処理できない（生きて計測不能な子の猶予は延ばさない）。
-      if (phase === 'poll' && isDead(worker.pid)) return false;
+      // 高負荷で親が子の終了を処理するのが遅れただけで、死んだ子は実入力を処理できない。
+      // 'dying'（終了の片付け中）は POLL_DYING_GRACE 回だけ追加で待つ。'alive'（生きて計測不能の子）の猶予は延ばさない。
+      if (phase === 'poll') {
+        const state = liveness(worker.pid);
+        if (state === 'dead') return false;
+        if (state === 'dying' && ++slot.dyingPolls <= POLL_DYING_GRACE) return false;
+      }
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
         discard(slot, ERRORS.unmeasured());
@@ -217,6 +226,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       return false;
     }
     slot.nullPolls = 0;
+    slot.dyingPolls = 0;
     if (m.rssBytes <= maxRssBytes && m.hwmBytes <= maxRssBytes) return false;
     const reason = phase !== 'result' && m.rssBytes > maxRssBytes ? 'rss_poll' : 'rss_peak';
     emit({ reason, phase, rssMb: Math.round(m.rssBytes / MB), peakMb: Math.round(m.hwmBytes / MB) });

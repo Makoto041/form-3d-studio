@@ -39,22 +39,25 @@ export function readProcMemory(pid) {
   }
 }
 
-// 子が終了済み（ゾンビ = 死んだが親がまだ回収していない）かを /proc/<pid>/status の本文で判定する純関数。
-// State が Z / X で、かつ Threads が 1 のときだけ true。主スレッドだけ終了して別スレッドが動いているプロセスも State Z になるため、
-// Threads が 1 以外・読めないときは false（死んだと推測しない）。
-export function parseProcDead(text) {
-  if (typeof text !== 'string' || text.length > MAX_STATUS_CHARS) return false;
+// 子の生死を /proc/<pid>/status の本文で 3 値に分ける純関数。
+// 'dead': State が Z / X で Threads が 1（終了していて、親がまだ回収していないだけ）。
+// 'dying': State が Z / X だが Threads が 1 でない・読めない（先頭スレッドは終了したが、ほかのスレッドの片付け中の過渡状態。
+//          主スレッドだけ終了して別スレッドが動き続けているプロセスも同じ見た目になるため、死んだとは断じない）。
+// 'alive': それ以外（読めない本文を含む。死んだと推測しない）。
+export function parseProcLiveness(text) {
+  if (typeof text !== 'string' || text.length > MAX_STATUS_CHARS) return 'alive';
   const state = /^State:[ \t]*([A-Za-z])/m.exec(text);
+  if (state === null || (state[1] !== 'Z' && state[1] !== 'X')) return 'alive';
   const threads = /^Threads:[ \t]*([0-9]{1,9})[ \t]*$/m.exec(text);
-  return state !== null && (state[1] === 'Z' || state[1] === 'X') && threads !== null && Number(threads[1]) === 1;
+  return threads !== null && Number(threads[1]) === 1 ? 'dead' : 'dying';
 }
 
-export function isProcDead(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+export function procLiveness(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'alive';
   try {
-    return parseProcDead(readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return parseProcLiveness(readFileSync(`/proc/${pid}/status`, 'utf8'));
   } catch {
-    return false;
+    return 'alive';
   }
 }
 

@@ -351,6 +351,8 @@ export function saveOutcome(send, work) {
 
 /** 結果の表示から設計に戻るときの文。作品から開いた形は「保存していない」とは言わない（同じなら戻っただけ、違えば最新の版のあとの変更だけを伝える）。 */
 export function leaveText(work, token) {
+  // 保存先を読めていない（undefined）ときは、保存していないと言い切らない（別の画面や、読み込み直す前の保存が入っている場合がある）
+  if (work === undefined) return '設計に戻りました。作品に保存されているかは確かめていません。';
   const note = workNote(work, token);
   if (note === null) return '設計に戻りました。模擬の形は作品に保存していません。';
   if (note.kind === 'changed') return `設計に戻りました。v${work.seq} のあとの変更は作品に入っていません。`;

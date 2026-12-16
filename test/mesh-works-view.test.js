@@ -172,7 +172,7 @@ test('資産を開き直す失敗の文: 端末の側の文だけを使い、サ
 
 test('設計に戻るときの文: 作品から開いていなければ従来のまま。同じ版なら戻っただけ。違えば最新の版のあとの変更だけを伝える', () => {
   const w = { name: '猫の置物', seq: 2, token: T };
-  assert.equal(leaveText(undefined, T), '設計に戻りました。模擬の形は作品に保存していません。');
+  assert.equal(leaveText(undefined, T), '設計に戻りました。作品に保存されているかは確かめていません。', '保存先を読めていないときは、保存していないと言い切らない');
   assert.equal(leaveText(null, null), '設計に戻りました。模擬の形は作品に保存していません。');
   assert.equal(leaveText(w, T), '設計に戻りました。');
   assert.equal(leaveText(w, 'c'.repeat(64)), '設計に戻りました。v2 のあとの変更は作品に入っていません。');

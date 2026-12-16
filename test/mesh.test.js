@@ -814,7 +814,8 @@ test('読み取り（OBJ）: キーワードの後の区切りはタブなど任
     空白の混在: 'v \t 0\t0  0\nv  1 0 0\n  v\t0 1 0 \nv\f0 0 1\nf\t 1 3 2\nf 1 2 4\t\nf 1\t4 3\nf 2 3 4\n',
     CRLF: plain.replace(/\n/g, '\r\n'),
     CRだけ: plain.replace(/\n/g, '\r'),
-    継続行: 'v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 0 0 1\nf 1 3 \\\n 2\nf 1 \\\r\n2 \\\n4\nf 1 4 3\nf 2 3 4\\\n',
+    // （最後の行の行末の \ は、続く行が無いと切れたファイルの跡として拒否する〔下〕。最後の行は続く行のある継続行にした）
+    継続行: 'v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 0 0 1\nf 1 3 \\\n 2\nf 1 \\\r\n2 \\\n4\nf 1 4 3\nf 2 3\\\n4\n',
     // vn / vt / vp（法線・テクスチャ・曲線のパラメータ）を頂点と取り違えない。番号もずれない。
     似たキーワード: 'v 0 0 0\nvn\t0 0 1\nvt\t0 0\nvp\t0.5\nv 1 0 0\nvn 9 9 9\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n',
   };
@@ -830,6 +831,8 @@ test('読み取り（OBJ）: キーワードの後の区切りはタブなど任
   assert.equal(code(() => parseMesh(encode(plain.replace('v 1 0 0\n', 'v 1 0 0 \\\n')))), 'malformed');
   assert.equal(code(() => parseMesh(encode(plain.replace('f 1 3 2\n', 'f 1 3 2 \\\n')))), 'malformed');
   assert.equal(code(() => parseMesh(encode(`v\n${plain}`))), 'malformed');
+  // 行末の \ の後に続く行が無いままファイルが終わるもの（以前は読めた分だけを読んでいた）も拒否する
+  assert.equal(code(() => parseMesh(encode(plain.replace(/\n$/, '\\\n')))), 'malformed');
   // 修正前の不具合の形: タブの行を読み飛ばすと、後ろの頂点の番号がずれて別の形になっていた
   const shifted = parseMesh(encode('v 0 0 0\nv 1 0 0\nv 0 1 0\nv\t0 0 1\nv 9 9 9\nf 1 3 2\nf 1 2 4\nf\t1 4 3\nf 2 3 4\n'));
   assert.equal(shifted.mesh.f.length, 4);

@@ -395,7 +395,7 @@ test('7. 保存中にパネルを閉じると、保存できたかは開き直�
     await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
     await reached; // 要求はサーバーに届いている（応答は止めてある）
     await page.locator('#close-ops').tap();
-    await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/.test(document.body.innerText));
+    await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/.test(document.body.innerText));
     release();
     await waitSaved(assetId); // この資産の作品ができるまで待つ（ほかの試験の作品では待ち終えない）
     await page.unroute('**/save');
@@ -423,7 +423,7 @@ test('7b. 既存の作品へ次の版を保存中に閉じる → サーバー�
     await page.waitForFunction(() => document.getElementById('ops-work-save').getAttribute('aria-disabled') === 'true');
     await reached; // 要求はサーバーに届いている（応答は止めてある）
     await page.locator('#close-ops').tap();
-    await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/.test(document.body.innerText));
+    await page.waitForFunction(() => /保存の途中で閉じました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/.test(document.body.innerText));
     release();
     for (let i = 0; i < 100 && (await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal((await getJson(`/api/gen/mesh-works/${workId}`)).work.versionCount, 2, 'サーバーに v2 ができた');
@@ -460,7 +460,7 @@ test('7c. 保存中に閉じてそのまま設計に戻る: 「保存してい�
     await page.locator('#gen-back').tap();
     await page.waitForFunction(() => /設計に戻りました。/.test(document.body.innerText));
     const toast = (await page.locator('#toast, .toast').allInnerTexts()).join('\n');
-    assert.match(toast, /保存の途中で閉じました。保存できたかは、もう一度開くと分かります。/);
+    assert.match(toast, /保存の途中で閉じました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/);
     assert.doesNotMatch(toast, /作品に保存していません/);
     release(); // 設計に戻ったあと（応答は捨てられる）。サーバーに届くかは、この試験では問わない
     assert.deepEqual(problems, []);
@@ -585,6 +585,10 @@ test('L1b. 保存の途中で閉じ、通信断のまま開き直して読めず
     await backToDesign(page);
     assert.match(await toastText(page), /設計に戻りました。保存の途中で閉じました。/);
     assert.doesNotMatch(await toastText(page), /作品に保存していません/);
+    // 注意の札は黒い通知の上で見える色（地と同じ色にしない）
+    const seen = await page.evaluate(() => { const t = document.querySelector('.toast'); const b = t.querySelector('.badge'); return { badge: getComputedStyle(b).color, ground: getComputedStyle(t).backgroundColor, text: getComputedStyle(t).color }; });
+    assert.notEqual(seen.badge, seen.ground, '注意の札の文字が通知の地と同じ色');
+    assert.equal(seen.badge, seen.text, '注意の札の文字は通知の本文と同じ明るい色');
     // 読める状態で一覧から開き直し、作品が見当たらなくても、保存の途中で閉じた要求の成否は分からないまま（要求が遅れて届く場合がある）。「保存していません」と言わない
     await page.unroute('**/api/gen/mesh-works**');
     await clearToast(page);

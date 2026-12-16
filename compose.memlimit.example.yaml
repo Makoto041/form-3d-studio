@@ -1,0 +1,30 @@
+# 【案・暫定・実測前】コンテナ全体のメモリ上限の追加分（Phase 6 の④。FORM-P6-MEMLIMIT-01）。
+# 既定では読み込まれない（compose.yaml だけで従来どおり動く）。実環境ゲート（docs/deploy.md の 7 章）を通すまで、
+# この値で外部の実入力・実生成の出力を処理しない。数値は実測と独立した安全レビューのあとに決め直す。
+#
+# 使い方（本人または後日の作業者。この環境では実行していない）:
+#   docker compose -f compose.yaml -f compose.memlimit.example.yaml config    # 合成結果の確認だけ（起動しない）
+#   docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d     # 7 章の手順 A〜B のあと
+#
+# 数値の根拠（既定の FORM_TASK_WORKERS=1・FORM_TASK_RSS_MB=768 のとき。docs/deploy.md の 7.2）:
+#   子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬） + 親 512MB（仮定・未測定） = 2048MB、
+#   その 25% の余裕を足して 2560MB。FORM_TASK_RSS_MB と FORM_TASK_WORKERS を上げるなら、この式で上限も計算し直す
+#   （子の RSS 上限を緩めない。上限を下げる方向の変更は別）。
+#
+# これは個々の子の強制上限ではない。上限に達すると、親（サーバー本体）と子は同じ cgroup なので、
+# カーネルの OOM killer が親を選んで落とす可能性がある。落ちた場合は restart で再起動する（作業中の処理は失われる）。
+services:
+  studio:
+    mem_limit: 2560m        # 暫定。コンテナ全体の上限（子ごとではない）
+    memswap_limit: 2560m    # mem_limit と同じ値 = swap を使わせない
+    pids_limit: 256         # 暫定。スレッドも数える。fork 爆発の歯止め（通常は node 2 プロセスで数十）
+    init: true              # Docker 同梱の init（tini）。孤児・ゾンビの回収。追加の特権は要らない
+    # restart: unless-stopped は compose.yaml のまま（OOM で落ちたら再起動）。on-failure:N などへの変更は未採用（理由は 7.2）
+    #
+    # 未採用（追加の権限・設定が要る。本人の承認なしには足さない）:
+    #   - 子の oom_score_adj を上げて「先に殺される側」にする: 引き上げ（+）に特権は要らないが、親の生存の保証にはならず、
+    #     子の起動側のコード変更も要る（このブランチには未実装。本番必須フラグで OOM 設定不可なら拒否する設計も未実装）
+    #   - privileged / cap_add（SYS_RESOURCE など）で oom_score_adj を下げる・特権で cgroup を操作する
+    #   - ホストの cgroup（/sys/fs/cgroup）の書き込みマウント、cgroup の委譲による子ごとの cgroup
+    #   - 子を別コンテナに分ける構成（別の mem_limit を持てる。親の生存に最も強いが、構成が大きく変わる。比較は実測後）
+    #   - ulimit（as / data）: 仮想アドレスの上限は V8・WASM の予約で誤停止の見込み。実測まで保留

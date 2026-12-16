@@ -70,13 +70,30 @@ function isPlain(value) {
   return proto === Object.prototype || proto === null;
 }
 
-/** 自身のプロパティを一度だけ読んで写し取る（値は {v}、アクセサ・列挙不可・読めないものは null）。素のオブジェクトでなければ null。 */
-function capture(value) {
+/**
+ * 自身のプロパティを一度だけ読んで写し取る（値は {v}、アクセサ・列挙不可・読めないものは null）。素のオブジェクトでなければ null。
+ * 許可していないキー・アクセサ・非列挙のプロパティを見た時点で写すのをやめ、entries.problem に理由（'unknown_key' / 'accessor'）を残す
+ * （未知のキーが大量にある入力で、最後まで写して時間を使わないため）。優先して見たい項目（priorityKey、版）は、やめる前に 1 回だけ写す。
+ * 理由のコードの 'accessor' は、アクセサだけでなく非列挙のプロパティにも使う（名前は互換のため変えない）。
+ */
+function capture(value, allowed, priorityKey) {
   if (!isPlain(value)) return null;
   const entries = new Map();
-  for (const name of Reflect.ownKeys(value)) {
+  // Reflect.ownKeys は全キーを並べるので、未知のキーが大量にあると遅い。まず for...in で、許可していない列挙可能な自身のキーを最初の 1 個で見つけて止める。
+  // （列挙順は自身のキーの順と同じ。複数の問題が重なる入力で理由のコードが変わりうるのは、この早期の拒否が先に働く場合だけ）
+  for (const name in value) {
+    if (Object.hasOwn(value, name) && !allowed.includes(name)) entries.problem = 'unknown_key';
+    if (entries.problem) break;
+  }
+  for (const name of entries.problem ? [] : Reflect.ownKeys(value)) {
+    if (typeof name !== 'string' || !allowed.includes(name)) { entries.problem = 'unknown_key'; break; }
     const descriptor = Object.getOwnPropertyDescriptor(value, name);
-    entries.set(name, descriptor && 'value' in descriptor && descriptor.enumerable ? { v: descriptor.value } : null);
+    if (descriptor && 'value' in descriptor && descriptor.enumerable) entries.set(name, { v: descriptor.value });
+    else { entries.set(name, null); entries.problem = 'accessor'; break; }
+  }
+  if (entries.problem && priorityKey !== undefined && !entries.has(priorityKey)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, priorityKey);
+    if (descriptor) entries.set(priorityKey, 'value' in descriptor && descriptor.enumerable ? { v: descriptor.value } : null);
   }
   return entries;
 }
@@ -84,16 +101,13 @@ function capture(value) {
 /** 写しを許可したキーで検査し、値だけの写し（原型なし）を返す。問題があれば { problem }。 */
 function shape(entries, allowed, required = allowed) {
   if (!entries) return { problem: 'type' };
+  if (entries.problem) return { problem: entries.problem };
   const data = Object.create(null);
-  for (const [name, cell] of entries) {
-    if (typeof name !== 'string' || !allowed.includes(name)) return { problem: 'unknown_key' };
-    if (!cell) return { problem: 'accessor' };
-    data[name] = cell.v;
-  }
+  for (const [name, cell] of entries) data[name] = cell.v;
   for (const key of required) if (!entries.has(key)) return { problem: 'missing_key' };
   return { data };
 }
-const take = (value, allowed, required) => shape(capture(value), allowed, required);
+const take = (value, allowed, required) => shape(capture(value, allowed), allowed, required);
 
 const isInt = (value, min, max) => typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 const isText = (value) => typeof value === 'string' && value.length >= 1 && value.length <= LIMITS.textMax && value.trim() === value && !CONTROL.test(value);
@@ -144,7 +158,10 @@ export const isCostFinal = (cost) => cost?.status === 'final';
 
 // ---- プロバイダーの申告
 
-/** normalizeDeclaration が返した申告だけを印で覚える（外から偽造できない）。 */
+/**
+ * normalizeDeclaration が返した申告だけを印で覚える（外から偽造できない）。
+ * WeakSet なので、比較は正規化と同じプロセスの中で行う前提（IPC や保存を挟んだ申告は、同じ形でも拒否される）。
+ */
 const NORMALIZED = new WeakSet();
 
 /**
@@ -161,7 +178,7 @@ export function normalizeDeclaration(input) {
 }
 
 function normalizeInner(input) {
-  const entries = capture(input);
+  const entries = capture(input, DECLARATION_KEYS, 'contract');
   if (!entries) return violation('declaration_type');
   // 版は最初に見る。新しい版・不正な版は、他の項目（新しい版で増えた項目を含む）を解釈せずに拒否する（fail closed）。
   const versionCell = entries.get('contract');

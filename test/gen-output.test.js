@@ -297,3 +297,17 @@ test('入力を書き換えず、返り値は深く凍結される', () => {
   assert.equal(Object.isFrozen(FAILURE_KINDS) && Object.isFrozen(FAILURE_POLICY.provider_refused) && Object.isFrozen(LIMITS), true);
   assert.equal(Object.isFrozen(failure('provider_refused', 'x')), true);
 });
+
+test('未知のキーが 100 万個ある入力は、最後まで写さず短時間（1 秒未満）で拒否する。版の判定は先のまま', () => {
+  const big = valid();
+  for (let i = 0; i < 1_000_000; i++) big[`k${i}`] = 1;
+  const t0 = performance.now();
+  const result = normalizeDeclaration(big);
+  const elapsed = performance.now() - t0;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'declaration_unknown_key');
+  assert.ok(elapsed < 1000, `${elapsed}ms`);
+  // 未知のキーが版より前にあっても、新しい版は版の理由で拒否する（既存の優先順位）。
+  const newer = { extra: 1, ...valid(), contract: 2 };
+  assert.equal(normalizeDeclaration(newer).code, 'unsupported_contract_version');
+});

@@ -59,7 +59,7 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.deepEqual(Object.keys(view).sort(), ['blocking', 'dimensions', 'exportable', 'id', 'issues', 'mock', 'name', 'operations', 'repair', 'sized', 'steps', 'unverified', 'updatedAt', 'version']);
     assert.deepEqual(view.version, { state: 'draft', confirmed: null, token: t.initial.asset.version.token }, '生成直後（大きさ未指定）は未確定の下書き。確定版は無い');
     assert.equal(sizeText(sizingOf(view)), '大きさ未指定（単位なし）', '単位が無いので数字を出さない');
-    assert.equal(blockedText(sizingOf(view)), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります', '未指定は、保存できない旨と次の操作（入口は出さない）');
+    assert.equal(blockedText(sizingOf(view)), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります', '未指定は、次の操作（入口は出さない）');
     assert.equal(exportOffered(sizingOf(view)), false);
     assert.ok(view.issues.some((issue) => issue.id === 'unsized' && issue.level === 'error'));
     // PUT の応答も同じ形
@@ -94,7 +94,12 @@ test('応答の確認: 実際の GET / PUT の応答を、画面が使う項目�
     assert.ok(big.issues.some((issue) => issue.id === 'build' && issue.level === 'error'));
     assert.deepEqual(issueRows(big).find((row) => /造形範囲/.test(row.text)), { level: 'error', text: big.issues.find((issue) => issue.id === 'build').text }, '造形範囲の超過は「問題」の行に出る');
     assert.deepEqual(dockParts(sizingOf(big)), ['この形は保存・書き出しできません'], '大きさ指定済みでも書き出せない形は、書き出せない旨');
-    assert.deepEqual(dockParts(sizingOf(sized)), ['保存はできません。STL / GLB を書き出せます'], '書き出せる形は、保存だけできない旨');
+    assert.deepEqual(dockParts(sizingOf(sized), { save: { kind: 'offer' } }), ['作品に保存・STL / GLB の書き出しができます'], '保存のボタンが出る形は、作品に保存できる旨');
+    assert.equal(sizingOf(sized).confirmed, true);
+    assert.deepEqual(dockParts(sizingOf(sized), { save: { kind: 'saved', seq: 3 } }), ['作品の v3 として保存済み・STL / GLB を書き出せます'], '作品の最新の版と同じ形は、保存済みと版を言う');
+    assert.deepEqual(dockParts(sizingOf(sized), { save: { kind: 'other' } }), ['STL / GLB を書き出せます'], '過去の版と同じ形・確認中・確認失敗は、作品に保存できるとは言わない');
+    assert.deepEqual(dockParts(sizingOf(sized)), ['STL / GLB を書き出せます'], '保存の欄の状態を渡さなければ（保存の機能が無い版）、書き出しだけ');
+    assert.deepEqual(dockParts({ ...sizingOf(sized), confirmed: false }, { save: { kind: 'other' } }), ['STL / GLB を書き出せます'], '確かめていない形は、作品に保存できるとは言わない');
     assert.equal(exportOffered(sizingOf(big)), false);
     assert.equal(exportOffered(sizingOf(sized)), true, '大きさ指定済みで exportable のときだけ入口を出す');
     assert.equal(dockParts(sizingOf(view)), null, '未指定は gen.js の文に任せる');
@@ -399,7 +404,7 @@ test('状態の文: 通信と要求の失敗を、パネルの状態に分ける
   assert.equal(failureState(new ApiError('preview_too_large', 'サーバーの文', 422)).text, '形の表示を更新できませんでした。');
   assert.equal(CONFLICT_TEXT, '別の画面で変更されています。最新の内容を表示しました。');
   assert.deepEqual(failureState(new ApiError('conflict', 'サーバーの文 <b>x</b>', 409), 'orient'), { state: 'conflict', text: '別の画面で変更されていました。' }, '409 は「開けません」ではない・サーバーの文は出さない');
-  assert.equal(KEEP_TEXT, '作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。');
+  assert.equal(KEEP_TEXT, '再読み込みすると、この形と加工の内容は開けなくなります。');
 });
 
 test('ドックの文: 書き出せない理由は、検査のコードから画面側の文にする。知らないコードは一般的な文', () => {
@@ -411,7 +416,12 @@ test('ドックの文: 書き出せない理由は、検査のコードから画
   assert.equal(blockingText(['zzz']), '書き出せない理由があります');
   assert.equal(blockingText(['self_intersection']), '面どうしが交差・接触しています');
   for (const sizing of [{ sized: true, exportable: false, blocking: ['build', 'thin'], dimensions: [1, 1, 1] }, { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] }, { sized: false, exportable: false, blocking: ['unsized'], dimensions: [1, 1, 1] }]) {
-    assert.equal(blockedText(sizing), sizing.sized && sizing.exportable ? '保存はできません。STL / GLB を書き出せます' : sizing.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT, '書き出せるのは、大きさ指定済みで exportable のときだけ');
+    assert.equal(blockedText(sizing), sizing.sized && sizing.exportable ? 'STL / GLB を書き出せます' : sizing.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT, '書き出せるのは、大きさ指定済みで exportable のときだけ');
+    if (sizing.sized && sizing.exportable) {
+      assert.equal(blockedText({ ...sizing, confirmed: true }), 'STL / GLB を書き出せます', '保存の欄の状態を渡さなければ、作品に保存できるとは言わない');
+      assert.equal(blockedText({ ...sizing, confirmed: true }, { save: { kind: 'offer' } }), '作品に保存・STL / GLB の書き出しができます');
+      assert.equal(blockedText({ ...sizing, confirmed: true }, { save: { kind: 'saved', seq: 2 } }), '作品の v2 として保存済み・STL / GLB を書き出せます');
+    } else assert.equal(blockedText(sizing, { save: { kind: 'offer' } }), sizing.sized ? 'この形は保存・書き出しできません' : UNSIZED_TEXT, '書き出せない形は、保存の欄の状態にかかわらず保存できるとは言わない');
     assert.equal(blockedText(sizing, { stale: true }), 'この形は保存・書き出しできません', '表示が古いときは、書き出せるとも「決めると書き出せる」とも言わない');
   }
   // 大きさ未指定の文は変えない
@@ -649,8 +659,12 @@ test('書き出し（21-C）: 入口の条件・文言・ファイル名・フ�
   assert.equal(exportOffered({ ...ok, exportable: false, blocking: ['build'] }), false);
   assert.equal(exportOffered({ ...ok, sized: false }), false, '大きさ未指定では出さない（exportable が真でも）');
   assert.equal(exportOffered(null), false);
-  assert.equal(EXPORT_NOTE, '保存はできません。STL / GLB を書き出せます');
-  assert.match(stageLabel(ok), /STL \/ GLB を書き出せます/);
+  assert.equal(EXPORT_NOTE, '作品に保存・STL / GLB の書き出しができます');
+  assert.equal(stageLabel(ok), '3D プレビュー（模擬の形。STL / GLB を書き出せます）', '確かめていない形は、作品に保存できるとは言わない');
+  assert.equal(stageLabel({ ...ok, confirmed: true }, { save: { kind: 'offer' } }), '3D プレビュー（模擬の形。作品に保存・STL / GLB の書き出しができます）');
+  assert.equal(stageLabel({ ...ok, confirmed: true }, { save: { kind: 'saved', seq: 1 } }), '3D プレビュー（模擬の形。作品の v1 として保存済み・STL / GLB を書き出せます）');
+  assert.equal(stageLabel({ ...ok, confirmed: true }), '3D プレビュー（模擬の形。STL / GLB を書き出せます）', '保存の欄の状態が無ければ、書き出しだけ');
+  assert.equal(stageLabel(ok, { stale: true, save: { kind: 'offer' } }), '3D プレビュー（模擬の形。保存・書き出しはできません）', '表示が古ければ、保存の欄の状態にかかわらず言わない');
   assert.equal(stageLabel(ok, { stale: true }), '3D プレビュー（模擬の形。保存・書き出しはできません）', '表示が古いときは書き出せるとは言わない');
   assert.equal(stageLabel({ ...ok, exportable: false }), '3D プレビュー（模擬の形。保存・書き出しはできません）');
   assert.equal(exportBlockedText(['build', 'thin']), '書き出せません（造形範囲に収まりません・平均の厚みの目安が薄すぎます）。');
@@ -694,6 +708,9 @@ test('書き出し（21-C 修正）: 次の操作つきの文・大きさを合�
   assert.ok(!/\d/.test(exportBlockedNext(['build'])), '造形範囲の数値は、画面が持たないので書かない');
   const ok = { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] };
   assert.equal(exportAfterScale(ok), '下の「書き出し」から STL / GLB を書き出せます。');
+  assert.equal(exportAfterScale(ok, { kind: 'other' }), '下の「書き出し」から STL / GLB を書き出せます。', '保存のボタンが出ていなければ、書き出しだけ');
+  assert.equal(exportAfterScale(ok, { kind: 'offer' }), '下の「作品に保存」「書き出し」から、作品に保存・STL / GLB の書き出しができます。', '保存のボタンが出る形は、保存もできると言う');
+  assert.equal(exportAfterScale({ ...ok, exportable: false, blocking: ['build'] }, { kind: 'offer' }), '書き出せません（造形範囲に収まりません）。');
   assert.equal(exportAfterScale({ ...ok, exportable: false, blocking: ['build'] }), '書き出せません（造形範囲に収まりません）。');
   assert.equal(exportAfterScale({ ...ok, sized: false, exportable: false, blocking: ['unsized'] }), '');
   assert.equal(EXPORT_STALE_NEXT, '「もう一度確かめる」で、表示を取り直せます。');

@@ -50,20 +50,23 @@ function defaultErrors(Anthropic) {
  * @param {{client?: object, errors?: object}} deps テスト用の差し替え。省略時は公式 SDK を遅延読み込みする。
  */
 /**
- * 応答の usage を厳格に読む。入力・出力は 0 以上の安全な整数のときだけ採用し、キャッシュ分は無ければ 0、あれば同じ条件。
+ * 応答の usage を厳格に読む。入力・出力は 0 以上の安全な整数のときだけ採用する。入力の合計が 0 の応答は異常として不明に倒す
+ * （送った要求には必ず入力がある）。出力 0 は本文の無い拒否であり得るので、本文があるのに出力 0 かどうかは呼び出し側が確かめる。
+ * キャッシュ分は無い・null なら 0（SDK の型は number | null）、数値なら入力と同じ条件。
  * 1 つでも満たさなければ null（利用量は不明。一部だけ採用しない）。合計が安全な整数を超えるときも不明。
  * 異常に大きい値は上限で切らない: 記録される費用が予約の最大額を超えても過小計上ではなく、実際の請求額に近い方へ倒れるため。
- * 実際の usage の項目は実 API での確認が要る。
+ * 各項目は 1 回だけ読む（読むたびに値が変わる応答で小さい方を採用しないため）。実際の usage の項目は実 API での確認が要る。
  */
 export function readUsage(u) {
   if (u === null || typeof u !== 'object') return null;
   const ok = (v) => Number.isSafeInteger(v) && v >= 0;
-  const cache = (v) => (v === undefined ? 0 : v);
+  const cache = (v) => (v === undefined || v === null ? 0 : v);
+  const outputTokens = u.output_tokens;
   const parts = [u.input_tokens, cache(u.cache_creation_input_tokens), cache(u.cache_read_input_tokens)];
-  if (!ok(u.output_tokens) || !parts.every(ok)) return null;
+  if (!ok(outputTokens) || !parts.every(ok)) return null;
   const inputTokens = parts[0] + parts[1] + parts[2];
-  if (!Number.isSafeInteger(inputTokens)) return null;
-  return { inputTokens, outputTokens: u.output_tokens };
+  if (!Number.isSafeInteger(inputTokens) || inputTokens === 0) return null;
+  return { inputTokens, outputTokens };
 }
 
 export async function createAnthropicProvider(ai, deps = {}) {
@@ -95,7 +98,12 @@ export async function createAnthropicProvider(ai, deps = {}) {
     billable: true,
     vision: true,
     /** 1 回の generate で発生し得る最大コスト。失敗した試行にも課金される前提で再試行ぶんを掛ける。 */
-    worstCaseUsd: (spec, image = null) => costUsd(worstCaseUsage(spec, image), ai.price) * (ai.maxRetries + 1),
+    worstCaseUsd: (spec, image = null) => {
+      const one = costUsd(worstCaseUsage(spec, image), ai.price);
+      // null（見積もれない）を掛け算で 0 にしない: 予約額 0 は上限の検査をすり抜ける。
+      if (one === null) throw new Error('worst-case cost is not computable');
+      return one * (ai.maxRetries + 1);
+    },
 
     async generate({ prompt, spec, image = null }) {
       const payload = JSON.stringify({ instruction: prompt, current_design: shown(spec), reference_image: image ? 'attached' : 'none' });
@@ -129,7 +137,9 @@ export async function createAnthropicProvider(ai, deps = {}) {
       }
 
       // 利用量は信用しない。読めなければ null（不明）にして、精算側が最大額を estimated で記録する（過小計上しない）。
-      const usage = readUsage(response?.usage);
+      let usage = readUsage(response?.usage);
+      // 本文があるのに出力 0 は矛盾（出力ぶんの過小計上になる）。不明として扱う。
+      if (usage && usage.outputTokens === 0 && Array.isArray(response.content) && response.content.length > 0) usage = null;
       const unknownUsage = usage === null ? { billed: 'unknown' } : { usage };
       // stop_reason を確認してから content を読む（拒否や打ち切りではスキーマどおりとは限らない）。
       if (response.stop_reason === 'refusal') {

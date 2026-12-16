@@ -11,7 +11,7 @@ import path from 'node:path';
 import { startTestApp } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { resolveProvider, createProvider } from '../server/providers/index.js';
-import { buildSystemPrompt, createAnthropicProvider } from '../server/providers/anthropic.js';
+import { buildSystemPrompt, createAnthropicProvider, readUsage } from '../server/providers/anthropic.js';
 import { startServer } from '../server/index.js';
 import { AppError } from '../server/errors.js';
 import { costUsd } from '../server/budget.js';
@@ -251,7 +251,7 @@ test('応答: プランの検証で落ちる出力でも、費用は usage ど�
 // ---------------------------------------------------------------- 4. 拒否・打ち切り
 
 test('応答: 拒否・打ち切りは、画像つきでも usage どおりに精算される（キャッシュ分の入力も足す）。本文が正しくても適用しない', async () => {
-  const usage = { input_tokens: 5000, output_tokens: 0, cache_creation_input_tokens: 40, cache_read_input_tokens: 2 };
+  const usage = { input_tokens: 5000, output_tokens: 9, cache_creation_input_tokens: 40, cache_read_input_tokens: 2 };
   const cases = [
     { stop: 'refusal', status: 422, code: 'ai_refused', content: [] },
     { stop: 'refusal', status: 422, code: 'ai_refused', content: [{ type: 'text', text: JSON.stringify(aiPlan()) }] }, // 本文が正しくても拒否として扱う
@@ -262,7 +262,7 @@ test('応答: 拒否・打ち切りは、画像つきでも usage どおりに�
   const { app, ai, provider } = await boot(() => response);
   try {
     const worst = provider.worstCaseUsd(null, readyImage);
-    const expected = costUsd({ inputTokens: 5042, outputTokens: 0 }, ai.price);
+    const expected = costUsd({ inputTokens: 5042, outputTokens: 9 }, ai.price);
     assert.ok(expected < worst);
     let n = 0;
     for (const c of cases) {
@@ -273,7 +273,7 @@ test('応答: 拒否・打ち切りは、画像つきでも usage どおりに�
       assert.equal(data.spec, undefined);
       n += 1;
       assert.equal(usageRows(app).length, n);
-      assert.deepEqual(usageRows(app).at(-1), { status: c.code, input: 5042, output: 0, cost: expected, estimated: 0 });
+      assert.deepEqual(usageRows(app).at(-1), { status: c.code, input: 5042, output: 9, cost: expected, estimated: 0 });
     }
     assert.equal(app.budget.status().spentUsd, Number((expected * n).toFixed(6)));
   } finally { await app.close(); }
@@ -640,6 +640,8 @@ const BAD_USAGES = {
   出力が無い: { input_tokens: 10 },
   キャッシュだけ不正: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: -1 },
   キャッシュが文字列: { input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: '3' },
+  すべて0: { input_tokens: 0, output_tokens: 0 },
+  入力の合計が0: { input_tokens: 0, output_tokens: 5, cache_read_input_tokens: null },
   合計が安全でない: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1, cache_read_input_tokens: 5 },
 };
 const KINDS = {
@@ -649,7 +651,7 @@ const KINDS = {
   不正な出力: { stop: 'end_turn', content: () => [{ type: 'text', text: 'JSON ではない' }], status: 502, code: 'ai_invalid_output' },
 };
 
-test('利用量: 読めない usage（16 通り）× 応答の種類（4 通り）は、最大額を estimated で記録し、予算の残りがその分だけ減る。負・NaN は DB に入らない', async () => {
+test('利用量: 読めない usage（18 通り）× 応答の種類（4 通り）は、最大額を estimated で記録し、予算の残りがその分だけ減る。負・NaN は DB に入らない', async () => {
   for (const [label, usage] of Object.entries(BAD_USAGES)) {
     for (const [kind, k] of Object.entries(KINDS)) {
       const name = `${label} × ${kind}`;
@@ -672,9 +674,10 @@ test('利用量: 読めない usage（16 通り）× 応答の種類（4 通り�
   }
 });
 
-test('利用量: 読める usage（0・キャッシュの項目なし・巨大な安全な整数）は estimated なしで実費どおり。巨大な値は最大額を超えても記録する（過小計上ではない）', async () => {
+test('利用量: 読める usage（キャッシュの項目が null・なし・巨大な安全な整数）は estimated なしで実費どおり。巨大な値は最大額を超えても記録する（過小計上ではない）', async () => {
   const cases = [
-    { usage: { input_tokens: 0, output_tokens: 0 }, input: 0, output: 0 },
+    { usage: { input_tokens: 100, output_tokens: 7, cache_creation_input_tokens: null, cache_read_input_tokens: null }, input: 100, output: 7 }, // SDK の型は number | null
+    { usage: { input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 90 }, input: 90, output: 7 },
     { usage: { input_tokens: 100, output_tokens: 7 }, input: 100, output: 7 },
     { usage: { input_tokens: 1e9, output_tokens: 1e6, cache_read_input_tokens: 3 }, input: 1e9 + 3, output: 1e6 },
   ];
@@ -697,6 +700,39 @@ test('利用量: costUsd は負・非数・非整数・欠けた利用量で負�
     assert.equal(costUsd(bad, null), 0);
   }
   assert.equal(costUsd({ inputTokens: 1000000, outputTokens: 0 }, price), 3);
+});
+
+test('利用量: 出力 0 は本文の無い拒否なら実費どおり、本文があるなら不明（最大額を estimated）。項目は 1 回だけ読む', async () => {
+  const usage = { input_tokens: 100, output_tokens: 0 };
+  const empty = await boot(() => ({ stop_reason: 'refusal', usage, content: [] }));
+  try {
+    assert.equal((await generate(empty.app, { prompt: 'x' })).status, 422);
+    assert.deepEqual(usageRows(empty.app), [{ status: 'ai_refused', input: 100, output: 0, cost: costUsd({ inputTokens: 100, outputTokens: 0 }, empty.ai.price), estimated: 0 }]);
+  } finally { await empty.app.close(); }
+  for (const stop of ['end_turn', 'max_tokens', 'refusal']) {
+    const b = await boot(() => ({ stop_reason: stop, usage, content: [{ type: 'text', text: JSON.stringify(aiPlan()) }] }));
+    try {
+      const worst = b.provider.worstCaseUsd(null, null);
+      await generate(b.app, { prompt: 'x' });
+      const [row] = usageRows(b.app);
+      assert.deepEqual({ cost: row.cost, estimated: row.estimated }, { cost: worst, estimated: 1 }, stop);
+    } finally { await b.app.close(); }
+  }
+  let reads = 0;
+  const shifting = { input_tokens: 10, get output_tokens() { reads += 1; return reads === 1 ? 500 : 1; } };
+  assert.deepEqual(readUsage(shifting), { inputTokens: 10, outputTokens: 500 });
+  assert.equal(reads, 1);
+});
+
+test('利用量: 予約なしの記録（record）も負・NaN を DB に入れない（0 と estimated にする）', async () => {
+  const app = await startTestApp({});
+  try {
+    for (const bad of [{ costUsd: -1 }, { costUsd: NaN }, { inputTokens: -2 }, { outputTokens: 1.5 }]) {
+      app.budget.record({ provider: 'mock', model: 'm', status: 'ok', ...bad });
+      const row = { ...app.db.prepare('SELECT input_tokens AS i, output_tokens AS o, cost_usd AS cost, estimated FROM usage ORDER BY id DESC LIMIT 1').get() };
+      assert.deepEqual(row, { i: 0, o: 0, cost: 0, estimated: 1 }, JSON.stringify(bad));
+    }
+  } finally { await app.close(); }
 });
 
 test('利用量: 精算（settle）に負・NaN の費用が来ても DB に入れず、予約の最大額を残して estimated にする', async () => {

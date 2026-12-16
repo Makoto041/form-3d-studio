@@ -8,7 +8,7 @@
 #
 # 数値の根拠（既定の FORM_TASK_WORKERS=1・FORM_TASK_RSS_MB=768 のとき。docs/deploy.md の 7.2）:
 #   子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬） + 親 512MB（仮定・未測定） = 2048MB、
-#   その 25% の余裕を足して 2560MB。FORM_TASK_RSS_MB と FORM_TASK_WORKERS を上げるなら、この式で上限も計算し直す
+#   その 25% の余裕を足して 2560MB。FORM_TASK_RSS_MB と FORM_TASK_WORKERS を上げるなら、子の項を 768MB × 2n（n = 同時数）にして上限も計算し直す
 #   （子の RSS 上限を緩めない。上限を下げる方向の変更は別）。
 #
 # これは個々の子の強制上限ではない。上限に達すると、親（サーバー本体）と子は同じ cgroup なので、

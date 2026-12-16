@@ -284,9 +284,9 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 
 ### 7.2 Compose 案（`compose.memlimit.example.yaml`）
 
-- **別ファイルの案にした理由**: `compose.yaml` を変えると、`docker compose up` の既定の挙動（と 2 章の手順）が、実測前の暫定値で変わってしまう。別ファイルは自動で読み込まれない（自動で読まれるのは `compose.override.yaml` だけ）ので、既定は不変。使うときは `-f compose.yaml -f compose.memlimit.example.yaml` と明示する。実測と安全レビューのあと、確定した値を `compose.yaml` に取り込む。
+- **別ファイルの案にした理由**: `compose.yaml` を変えると、`docker compose up` の既定の挙動（と 2 章の手順）が、実測前の暫定値で変わってしまう。別ファイルは自動で読み込まれない（自動で読まれるのは `compose.override.yaml` / `.yml` と `docker-compose.override.yaml` / `.yml` だけで、このリポジトリには無い）ので、既定は不変。使うときは `-f compose.yaml -f compose.memlimit.example.yaml` と明示する。実測と安全レビューのあと、確定した値を `compose.yaml` に取り込む。
 - **値（すべて暫定・実測前）**: `mem_limit: 2560m`、`memswap_limit: 2560m`（swap を使わせない）、`pids_limit: 256`、`init: true`。
-- **計算**（既定の 1 体・RSS 768MB のとき）: 子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬を想定）＋ 親 512MB（**仮定。未測定**。親は SQLite・設計の組み立て・最大 32MiB の取り込みを持つ）＝ 2048MB。25% の余裕を足して 2560MB。ヒープ 256MB < RSS 768MB（`server/config.js` が強制）なので、子 1 体の上限と矛盾しない。`FORM_TASK_WORKERS` を n にするなら、子 768MB × (n + 1) ＋ 親 512MB ＋ 余裕で計算し直す（最大 8 体では 6GB を超えるので、ホストの実メモリと照らす）。**既存のヒープ・時間・同時数・RSS の上限は緩めない。**
+- **計算**（既定の 1 体・RSS 768MB のとき）: 子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬を想定）＋ 親 512MB（**仮定。未測定**。親は SQLite・設計の組み立て・最大 32MiB の取り込みを持つ。30 秒ごとの HEALTHCHECK の `node -e` や `docker exec` も同じ cgroup で動くが、この仮定には入れておらず、余裕の 25% で吸収する想定）＝ 2048MB。25% の余裕を足して 2560MB。ヒープ 256MB < RSS 768MB（`server/config.js` が強制）なので、子 1 体の上限と矛盾しない。`FORM_TASK_WORKERS` を n にするなら、子 768MB × 2n ＋ 親 512MB ＋ 余裕で計算し直す（捨てた子の終了を待たずに次の子を起動するので、n 体が同時に捨てられると最大 2n 体が重なる。最大 8 体では 12GB を超えるので、ホストの実メモリと照らす）。**既存のヒープ・時間・同時数・RSS の上限は緩めない。**
 - **この上限が意味しないこと**: 個々の子の強制上限ではない（コンテナ全体の合計）。親と子は同じ cgroup なので、上限に達すると OOM killer が**親を選んで落とす可能性がある**（`oom_score_adj` で子を先に選ばれやすくしても保証にならない）。落ちると、処理中の要求は失われ、`restart` で再起動する。確定済みの版は SQLite にあるので不変のはずだが、**これは 7.3 で実測する**。
 - **再起動の方針**: 現状の `unless-stopped` のまま。`on-failure:N` で再起動を打ち切る案は、落ち続けても気づきにくい面と、サーバーが止まったままになる面があり、実測前には決めない。
 - **未採用（追加の権限・構成が要る。本人の承認なしには足さない）**: privileged / `cap_add`、ホストの cgroup の書き込みマウント・委譲による子ごとの cgroup、子を別コンテナに分ける構成（親の生存には最も強いが構成が大きく変わる。実測後に比較）、`ulimit` の `as` / `data`。
@@ -298,7 +298,7 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 
 **記録の作り方**: 結果は「コマンド名・出力の該当する数行・日付」だけを記録する。`docker inspect` や `docker compose config` の全文、`env`、`.env` の中身は貼らない（環境変数に鍵が入りうる）。ホスト名・tailnet 名・IP・利用者のファイル名は、記録の前に消す。確認用の出力は `--format` や `grep` で絞る。
 
-**中止の条件**（どれか 1 つでも）: ホストのメモリの空きが 1GB を切った／ホストの swap が増え続ける／ssh や Tailscale が応答しない／期待と違う結果が出た。中止したら、7.4 で戻す。
+**中止の条件**（どれか 1 つでも）: ホストのメモリの空き（`free -m` の available）が 1GB を切った／ホストの swap が増え続ける／ssh や Tailscale が応答しない／期待と違う結果が出た。中止したら、7.4 で戻す。
 
 **手順 A: 読み取りだけ（何も起動しない）**
 
@@ -314,13 +314,13 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 1. `docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d --build` → `docker compose ps` が healthy。
 2. `docker compose exec studio cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max` — 期待: `2684354560`（= 2560MiB）、`0`、`256`。**記録: この 3 行。** 値が `max` なら上限が効いていないので、そこで中止（7.4）。
 3. `docker compose exec studio cat /sys/fs/cgroup/memory.events` — 期待: `oom_kill 0`（基準値として記録。`server/tasks/procmem.js` が読むのと同じファイル）。
-4. `docker compose exec studio ps -o pid,ppid,comm` — 期待: PID 1 が init（`docker-init`）で、node がその子。ゾンビ（`Z`）が無い。
+4. `docker compose exec studio cat /proc/1/comm` — 期待: `docker-init`。続けてホストから `docker compose top studio` — 期待: node が init の子として並び、`<defunct>`（ゾンビ）が無い。（イメージに `ps` が入っていない見込みなので、コンテナ内の `ps` は使わない。未確認）
 
 **手順 C: 上限が効くことの確認（上限より少し大きい確保を 1 回）**
 
-**実行してよい条件**: 手順 B の 2 で `memory.max` と `memory.swap.max`（= 0）が期待どおりに確認できたとき**だけ**。OS の強制上限が確認できなければ実行しない。
+**実行してよい条件**（すべて）: ① 手順 B の 2 で `memory.max` と `memory.swap.max`（= 0）が期待どおりに確認できた。OS の強制上限が確認できなければ実行しない。② 先に `docker compose stop studio` で `studio` を止めた（動かしたままだと、2 つのコンテナの合計で最大約 5GB を使いうる）。③ 止めたあとの `free -m` の available が 3584MB（上限 2560MB ＋ 余裕 1024MB）以上。足りなければ実行しない。この確保は数秒で終わるので、実行中に人が中止の条件を見て止めることは当てにしない（事前の条件で守る）。終わったら `docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d` で `studio` を起こす。
 
-使い捨ての別コンテナで、同じ上限を持つもの（動いている `studio` の cgroup は使わない）。ホストのメモリを触らない小さな確保を、上限の 2560MiB より 256MiB 大きい 1 回だけ行う:
+使い捨ての別コンテナで、同じ上限を持つもの（動いている `studio` の cgroup は使わない）。上限の 2560MiB より 256MiB 大きい確保を 1 回だけ行う（上限に達して止められるまで、**ホストの実メモリを最大 2560MiB 使う**）:
 
 ```bash
 docker compose -f compose.yaml -f compose.memlimit.example.yaml run --rm --no-deps --entrypoint node studio \

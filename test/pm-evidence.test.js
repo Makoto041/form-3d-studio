@@ -553,3 +553,51 @@ test('decision words in a request heading or body never make it a decision',()=>
   assert.equal(p.requests.length,1);
   assert.equal(p.requests[0].decision,null);
 });
+
+// ---- review follow-ups: supersedes is same-type only; answers to replaced requests are not silently dropped ----
+const rq=(id,fid,type,pr,extra='',head=sha)=>owner(id,'## PM_REQUEST — '+fid+': x\n```json\n{"pm_request":1,"id":"'+fid+'"'+(type?',"type":"'+type+'"':'')+(pr?',"pr":'+pr:'')+',"head":"'+head+'"'+extra+'}\n```');
+const dc=(id,fid,word,reqc,head=sha,extra='')=>owner(id,'## PM_DECISION — '+fid+': '+word+'\n```json\n{"pm_decision":1,"id":"'+fid+'","request_comment":'+reqc+',"head":"'+head+'","decision":"'+word+'"'+extra+'}\n```');
+const qOf=(pairing,n)=>buildQueue({finishedAt:'t',main:{sha:'c'.repeat(40)},mainChangedDuringRead:false,pullRequests:[{number:n,head:sha,draft:false}]},{pairings:{[n]:pairing}}).pullRequests[0];
+test('P2: a design request (or a misspelled type) cannot replace a merge request; its HOLD stays visible',()=>{
+  for (const other of ['design','merge-req',null]) {
+    const cs=[rq(1,'FORM-9-M','merge',9),dc(2,'FORM-9-M','HOLD',1),rq(3,'FORM-9-D',other,9,',"supersedes":"FORM-9-M"'),dc(4,'FORM-9-D','APPROVE',3)];
+    const p=pmPairing(cs);
+    assert.equal(p.requests[0].supersededBy,null,String(other));
+    const q=qOf(p,9);
+    assert.equal(q.gates.decisionCurrent,'FAIL');
+    assert.deepEqual(q.pm.attention.map(a=>[a.kind,a.id]).filter(a=>a[1]==='FORM-9-M'),[['HOLD','FORM-9-M']]);
+    assert.notEqual(q.next.actor,'UNKNOWN');
+  }
+});
+test('P2: the latest merge request stays in attention even if flagged superseded',()=>{
+  const q=qOf({state:'OBSERVED',scope:{},requests:[{id:'FORM-9-M',commentId:1,type:'merge',pr:9,head:sha,supersededBy:{id:'X',commentId:5},
+    decision:{commentId:2,decision:'HOLD',head:sha,requestComment:1,mapping:'EXPLICIT'}}]},9);
+  assert.equal(q.pm.attention[0].kind,'HOLD');
+});
+test('a request that names a NEWER request (same PR, same type) does not replace it',()=>{
+  const r=pmPairing([rq(10,'FORM-9-A','merge',9,',"supersedes":"FORM-9-B"'),rq(11,'FORM-9-B','merge',9)]).requests;
+  assert.deepEqual(r.map(x=>x.supersededBy),[null,null]);
+});
+test('supersededBy hides a replaced non-merge request from attention (history), same type only',()=>{
+  const p=pmPairing([rq(10,'FORM-D-1','design',null),rq(11,'FORM-D-2','design',null,',"supersedes":"FORM-D-1"')]);
+  assert.deepEqual(p.requests[0].supersededBy,{id:'FORM-D-2',commentId:11});
+  const a=qOf(p,5).pm.attention;
+  assert.deepEqual(a.map(x=>x.id),['FORM-D-2']);
+  // a ci request cannot replace a design request
+  assert.equal(pmPairing([rq(10,'FORM-D-1','design',null),rq(11,'FORM-C-1','ci',null,',"supersedes":"FORM-D-1"')]).requests[0].supersededBy,null);
+});
+test('P3: an answer written after the replacement, aimed at the replaced request, is flagged for recheck',()=>{
+  const cs=[rq(1,'FORM-9-OLD','merge',9),rq(2,'FORM-9-NEW','merge',9,',"supersedes":"FORM-9-OLD"'),dc(3,'FORM-9-OLD','HOLD',1)];
+  const a=qOf(pmPairing(cs),9).pm.attention.filter(x=>x.id==='FORM-9-OLD');
+  assert.deepEqual(a.map(x=>[x.kind,x.reason]),[['RECHECK','answer_to_superseded_request']]);
+  // an answer written BEFORE the replacement is history
+  const h=[rq(1,'FORM-9-OLD','merge',9),dc(2,'FORM-9-OLD','HOLD',1),rq(3,'FORM-9-NEW','merge',9,',"supersedes":"FORM-9-OLD"')];
+  assert.deepEqual(qOf(pmPairing(h),9).pm.attention.filter(x=>x.id==='FORM-9-OLD'),[]);
+});
+test('conditions limits: 20 items / 2000 chars pass, 21 items / 2001 chars are INVALID',()=>{
+  const cond=c=>pmPairing([rq(1,'FORM-9-M','merge',9),dc(2,'FORM-9-M','APPROVE',1,sha,',"conditions":'+JSON.stringify(c))]).requests[0].decision.conditions;
+  assert.equal(cond(Array(20).fill('a')).length,20);
+  assert.equal(cond(Array(21).fill('a')),'INVALID');
+  assert.equal(cond(['a'.repeat(2000)])[0].length,2000);
+  assert.equal(cond(['a'.repeat(2001)]),'INVALID');
+});

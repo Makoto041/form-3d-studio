@@ -158,8 +158,8 @@ export function pmPairing(comments) {
   }
   const all = [...reqs.values()].sort((a, b) => a.commentId - b.commentId);
   const requests = all.map(q => {
-    // A later request of the same PR (or both without a PR) that names this id replaces it; history, not a pending item.
-    const by = all.find(n => n.supersedes === q.id && n.commentId > q.commentId && n.pr === q.pr);
+    // A later request of the same PR and the same type (merge only replaces merge; an unreadable type replaces nothing) that names this id replaces it; history, not a pending item.
+    const by = all.find(n => n.supersedes === q.id && n.commentId > q.commentId && n.pr === q.pr && n.type !== null && n.type === q.type);
     // Only answers written after this very request count; an answer to an earlier request with the same id never does.
     const later = (decs.get(q.id) ?? []).filter(x => x.commentId > q.commentId);
     // An answer filed under another id that points at this very request is a stray answer to it as well.
@@ -277,9 +277,13 @@ function pmAttention(pm, number) {
   const latest = mergeRequest(pm, number);
   const items = [];
   for (const q of pm.requests) {
-    if (q.type === 'merge' && q.pr === number && q !== latest) continue;
-    if (q.supersededBy) continue;
     const add = (kind, reason) => items.push({ kind, id: q.id, commentId: q.commentId, reason });
+    if (q.supersededBy && q !== latest) {
+      // History. But an answer written after the replacement may be aimed at the wrong request: shown, never silently dropped.
+      if (q.decision && q.decision.commentId > q.supersededBy.commentId) add('RECHECK', 'answer_to_superseded_request');
+      continue;
+    }
+    if (q.type === 'merge' && q.pr === number && q !== latest) continue;
     if (q.misdirectedAfter && q.decision?.decision === 'APPROVE') { add('RECHECK', 'misdirected_answer_after_decision'); continue; }
     if (!q.decision) { if (q.requestValidity === 'STALE') add('RE_REQUEST', 'request_head_not_current'); else add('ANSWER', q.requestValidity === 'UNKNOWN' ? 'request_head_unknown' : 'unanswered'); continue; }
     if (q.judgement === 'STALE' || q.judgement === 'MISMATCH') { add('RE_REQUEST', q.judgement === 'STALE' ? 'decision_head_not_current' : 'request_decision_head_mismatch'); continue; }

@@ -105,7 +105,7 @@ test('readSaved: 正しい応答は必要な項目だけ取り出す（asset を
   assert.equal(readSaved(saved({ top: { created: false } })).created, false);
   assert.equal(savedText(readSaved(saved())), '「猫の置物」を v4 として作品に保存しました。');
   assert.equal(savedText(readSaved(saved({ top: { created: false } }))), 'すでに v4 として保存されています。');
-  assert.equal(verifiedText(4), '保存されていました（v4）。');
+  assert.equal(verifiedText(4), '同じ加工の版が作品の v4 として保存済みです。v4 の形のデータ・確認結果・プリンターの設定がいまと同じかは確かめていません。');
   assert.equal(savedText({ created: true, name: 'あ'.repeat(30), seq: 2 }), `「${'あ'.repeat(20)}…」を v2 として作品に保存しました。`);
 });
 

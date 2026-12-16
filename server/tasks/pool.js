@@ -4,7 +4,7 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../errors.js';
 import { findTask } from '../../shared/tasks.js';
-import { readProcMemory } from './procmem.js';
+import { readProcMemory, isProcDead } from './procmem.js';
 
 // ポーリングで読めなくなった（null）とき、子の終了（close）を待つために見逃す連続の回数。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していない。
 const POLL_NULL_GRACE = 3;
@@ -205,6 +205,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     const m = exited ? null : readMemory(worker.pid);
     if (m === null) {
       if (phase === 'poll' && ++slot.nullPolls <= POLL_NULL_GRACE) return false;
+      // 猶予を使い切っても、子が死んでいる（ゾンビ）と /proc で確かめられれば、終了の処理（close）に任せる。
+      // 高負荷で親が子の終了を処理するのが遅れただけで、死んだ子は実入力を処理できない（生きて計測不能な子の猶予は延ばさない）。
+      if (phase === 'poll' && isProcDead(worker.pid)) return false;
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
         discard(slot, ERRORS.unmeasured());

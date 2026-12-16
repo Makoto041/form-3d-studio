@@ -246,3 +246,10 @@ test('実際の /proc: 数十 MB の Buffer（ヒープ外）の保持を RSS �
     assert.ok(pid > 0);
   } finally { await pool.close(); }
 });
+
+test('isProcDead: 生きているプロセスと、不正な pid は false（死んだと推測しない）', { skip: NO_PROC }, async () => {
+  const { isProcDead } = await import('../server/tasks/procmem.js');
+  assert.equal(isProcDead(process.pid), false);
+  for (const bad of [0, -1, 1.5, NaN, '1', undefined]) assert.equal(isProcDead(bad), false);
+  assert.equal(isProcDead(2 ** 22 + 12345), false); // 存在しない pid（読めない = false）
+});

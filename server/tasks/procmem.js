@@ -39,6 +39,20 @@ export function readProcMemory(pid) {
   }
 }
 
+// 子が終了済み（ゾンビ = 死んだが親がまだ回収していない、または回収の途中）かを /proc/<pid>/status の State 行で確かめる。
+// 死んでいると確認できたときだけ true。読めない・不明・生きているときは false（死んだと推測しない）。
+export function isProcDead(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    const text = readFileSync(`/proc/${pid}/status`, 'utf8');
+    if (text.length > MAX_STATUS_CHARS) return false;
+    const m = /^State:[ \t]*([A-Za-z])/m.exec(text);
+    return m !== null && (m[1] === 'Z' || m[1] === 'X');
+  } catch {
+    return false;
+  }
+}
+
 // memory.events（v2）/ memory.oom_control（v1）の本文から oom_kill の累計を読む。無い・不正なら null。
 export function parseOomKills(text) {
   if (typeof text !== 'string' || text.length > MAX_EVENTS_CHARS) return null;

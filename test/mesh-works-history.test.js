@@ -131,3 +131,17 @@ test('戻す途中の失敗のあと、読み直して分かった結果の文: 
   assert.equal(restoreOutcomeText(3, { cause: 'server', same: false, current: null }), 'サーバーで問題が起きたため、v3 の形には戻せませんでした。いまの形はどの版とも違います。');
   for (const cause of ['offline', 'server']) for (const same of [true, false]) assert.doesNotMatch(restoreOutcomeText(1, { cause, same, current: 2 }), /確かめて|確定|下書き|token/i);
 });
+
+test('readMeshVersions: 版の確認結果とプリンターの要約（content）を読む。読めなければ null で、版そのものは壊れ扱いにしない', () => {
+  const ok = version(1, T1);
+  ok.check = { level: 'ok', warnings: [], unverified: ['肉厚'], dimensions: [100, 80, 60] };
+  ok.printer = { name: 'Bambu Lab X2D', build: [256, 256, 260] };
+  const noPrinter = version(2, T2);
+  noPrinter.check = { ...ok.check };
+  delete noPrinter.printer;
+  const v = readMeshVersions(work([ok, noPrinter]), ID);
+  assert.deepEqual(v.find((x) => x.seq === 1).content, { level: 'ok', dimensions: [100, 80, 60], warnings: [], unverified: ['肉厚'], printer: { name: 'Bambu Lab X2D', build: [256, 256, 260] } });
+  const second = v.find((x) => x.seq === 2);
+  assert.equal(second.content, null);
+  assert.equal(second.broken, false);
+});

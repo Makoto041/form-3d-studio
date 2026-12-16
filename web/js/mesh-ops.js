@@ -1359,7 +1359,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
     if (offer) restate.sending = true;
-    const restateMark = offer ? { workId: offer.workId, seq: offer.seq, versionId: offer.versionId, token: send.token } : null; // 再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）には使わない。印は restateMarkOutcome だけで外す
+    const restateMark = offer ? { workId: offer.workId, seq: offer.seq, versionId: offer.versionId, token: send.token, content: offer.current, prev: offer.saved } : null; // 再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）には使わない。印は restateMarkOutcome だけで外す
     savingSend = { assetId, send: { ...send }, restate: restateMark };
     if (state === 'rejected') state = 'ready';
     note = null;

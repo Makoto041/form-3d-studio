@@ -417,7 +417,9 @@ test('restateSavedText: 201 は「v{N+1} として保存しました（v{N} は�
 test('restateReread: 通信断のあとは、token ではなく最新の版の seq と id だけで事実を言う（N と N+1 は同じ token）', () => {
   const offer = readRestateOffer(details());
   const NEW = '44444444-4444-4444-8444-444444444444';
-  const w = (over = {}) => ({ id: WORK, seq: 2, token: NOW, headId: VID, ...over });
+  const v3 = { seq: 3, broken: false, token: NOW, content: summary() }; // この再保存が積むはずの中身（offer.current）と同じ
+  const w0 = (over = {}) => ({ id: WORK, seq: 2, token: NOW, headId: VID, ...over });
+  const w = (over = {}) => (over.seq === 3 && !('versions' in over) ? w0({ versions: [v3], ...over }) : w0(over));
   assert.deepEqual(restateReread({ offer, work: w() }), { kind: 'unchanged', text: 'v2 のままです。もう一度押せます。' });
   assert.deepEqual(restateReread({ offer, work: w(), cut: true }), { kind: 'unchanged', text: 'いまのところ v2 のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。' });
   // 同じ token の v3 ができていても、「保存されていました」とは言わず、v3 があるという事実だけ
@@ -429,6 +431,17 @@ test('restateReread: 通信断のあとは、token ではなく最新の版の s
   assert.equal(foreign.kind, 'foreign');
   assert.doesNotMatch(foreign.text, /保存されていました|保存しました|作品には v3 があります/);
   assert.equal(restateReread({ offer, work: w({ seq: 3, headId: NEW }) }).kind, 'other', 'token を渡さなければ added にしない');
+  // 同じ token でも、中身が違う・照合できない v3（別の端末が積んだ版かもしれない）は成立と言わず、確かめられていないと言う
+  const other = summary({ printer: { name: '別の端末の設定', build: [150, 150, 150] } });
+  for (const versions of [[{ ...v3, content: other }], [{ ...v3, content: null }], [{ seq: 3, broken: true }], [], null]) {
+    const r = restateReread({ offer, work: w({ seq: 3, headId: NEW, versions }), token: NOW });
+    assert.equal(r.kind, 'unverified', JSON.stringify(versions));
+    assert.equal(r.text, '作品の最新は v3 ですが、この再保存による版かどうかは確かめられていません。v2 は残っています。');
+    assert.doesNotMatch(r.text, /保存されていました|保存しました|作品には v3 があります/);
+  }
+  // 違いが形のデータ（shape）だけで、要約が保存したときと同じなら、要約では他の保存と区別できない
+  const shapeOnly = readRestateOffer(details({ differs: ['shape'], saved: summary() }));
+  assert.equal(restateReread({ offer: shapeOnly, work: w({ seq: 3, headId: NEW }), token: NOW }).kind, 'unverified');
   assert.equal(restateReread({ offer, work: w({ seq: 3, headId: VID }), token: NOW }).kind, 'other', 'seq が進んだのに id が同じは、断定しない');
   assert.equal(restateReread({ offer, work: w({ seq: 2, headId: NEW }) }).kind, 'other', 'seq が同じで id が違うは、断定しない');
   assert.equal(restateReread({ offer, work: w({ seq: 5, headId: NEW }) }).text, '作品の最新は v5 です。');
@@ -554,13 +567,18 @@ test('saveOutcome: 版の履歴の seq（baseSeq + 1。新規は 1）と token �
 
 test('restateMarkOutcome: 再保存の印は、基にした版の id が同じで v(N+1) がある（token が同じ=成立 / 違う=別の保存が先）ときだけ外す。v(N) が同じ token なだけでは外さない', () => {
   const NEW = '44444444-4444-4444-8444-444444444444';
-  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW };
+  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW, content: summary(), prev: summary({ printer: { name: '古い設定', build: [200, 200, 200] } }) };
   const OTHER = 'f'.repeat(64);
-  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, ...extra });
+  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, content: seq === 2 ? mark.prev : mark.content, ...extra });
   const w = (over = {}) => ({ id: WORK, seq: 3, token: NOW, headId: NEW, ids: { 2: VID, 3: NEW }, versions: [ver(3, NOW), ver(2, NOW)], ...over });
   assert.equal(restateMarkOutcome(mark, w()), 'established');
   assert.equal(restateMarkOutcome(mark, w({ token: OTHER, versions: [ver(3, OTHER), ver(2, NOW)] })), 'foreign');
   assert.equal(restateMarkOutcome(mark, w({ seq: 2, headId: VID, ids: { 2: VID }, versions: [ver(2, NOW)] })), 'unknown', 'v2 のまま（同じ token）では外さない');
+  // 同じ token でも、別の端末が積んだ内容の違う v3 や、要約では区別できない再保存では外さない（成立と言えない）
+  const elsewhere = summary({ printer: { name: '別の端末の設定', build: [150, 150, 150] } });
+  assert.equal(restateMarkOutcome(mark, w({ versions: [ver(3, NOW, { content: elsewhere }), ver(2, NOW)] })), 'unknown', '同じ token・中身が違う v3 は成立と言わない');
+  assert.equal(restateMarkOutcome(mark, w({ versions: [ver(3, NOW, { content: null }), ver(2, NOW)] })), 'unknown', '中身が読めない v3 は成立と言わない');
+  assert.equal(restateMarkOutcome({ ...mark, prev: mark.content }, w()), 'unknown', '要約が変わらない再保存（形のデータだけの違い）は区別できない');
   assert.equal(restateMarkOutcome(mark, w({ ids: { 2: NEW, 3: NEW } })), 'unknown', '基にした版の id が違えば外さない');
   assert.equal(restateMarkOutcome(mark, w({ ids: undefined })), 'unknown');
   // 自分の再保存が v3 を書いたあと、別の版 v4 が足された: 最新ではなく v3 の版の token で照合する
@@ -578,8 +596,8 @@ test('restateMarkOutcome: 再保存の印は、基にした版の id が同じ�
 test('restateMarkOutcome: v(N+1) が読めない・履歴から切れているとき、後の最新の版が同じ token でも外さない（saveOutcome は最新の版の token で saved と言うが、再保存の印はそれで外さない）', () => {
   const NEW = '44444444-4444-4444-8444-444444444444';
   const NEWER = '55555555-5555-4555-8555-555555555555';
-  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW };
-  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, ...extra });
+  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW, content: summary(), prev: summary({ printer: { name: '古い設定', build: [200, 200, 200] } }) };
+  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, content: mark.content, ...extra });
   // v4 が最新で、同じ token（別の画面が同じ形に戻して足した）。v3 は壊れている / 履歴に無い
   const base = { id: WORK, seq: 4, token: NOW, headId: NEWER, ids: { 2: VID, 3: NEW, 4: NEWER } };
   const brokenMid = { ...base, versions: [ver(4, NOW), { seq: 3, broken: true }, ver(2, NOW)] };

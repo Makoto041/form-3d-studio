@@ -1229,3 +1229,58 @@ test('RV4. 同じ資産に再保存の印があるまま、通常の保存の通
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+test('RS8. 再保存の応答を失い、読み直すと同じ token の v3 があるが中身が違う（別の端末が積んだ版かもしれない）: 「作品には v3 があります」と言わず、この再保存による版かは確かめられていないと言う。印は残り、自動では送り直さない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    // 要求は届いて v3 ができるが、v3 の中身は、この再保存が積むはずのものと違う（同じ token のまま別のプリンター設定）
+    await loseResponseAfter(page, async () => { rewrite(a.workId, 3, withPrinterC); });
+    let posts = 0;
+    page.on('request', (req) => { if (/\/save$/.test(req.url()) && req.method() === 'POST') posts += 1; });
+    await goButton(page).tap();
+    await waitResult(page, /この再保存による版かどうかは確かめられていません/);
+    const result = await resultText(page);
+    assert.match(result, /作品の最新は v3 ですが、この再保存による版かどうかは確かめられていません。v2 は残っています。/);
+    assert.doesNotMatch(result, /作品には v3 があります|保存されていました|保存しました/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    await page.waitForTimeout(500);
+    assert.equal(posts, 1, '自動では送り直さない（再保存の POST は 1 回だけ）');
+    await page.unroute('**/save');
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.match(await toastText(page), RESTATE_UNSURE_TOAST, '成立が確かめられていないので、印は残る');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('RS9. 再保存の応答を失い（読み直しでは v2 のまま）、要求は遅れて届いて v3 ができた: 案内のまま「再保存」を押し直すと 200（created:false）の応答で「すでに v3 として保存されています」と言い、版は増えない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await mismatchScene(page, withPrinter);
+    await pressSave(page);
+    await offerShown(page);
+    let later;
+    let status = null;
+    await page.route('**/save', async (route) => {
+      const body = route.request().postData();
+      later = new Promise((resolve) => { setTimeout(async () => resolve(await post(`/api/gen/assets/${a.assetId}/save`, JSON.parse(body))), 1000); });
+      await route.abort('connectionreset');
+    });
+    await goButton(page).tap();
+    await waitResult(page, /いまのところ v2 のままです/);
+    assert.equal((await later).status, 201);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    await page.unroute('**/save');
+    page.on('response', (res) => { if (/\/save$/.test(res.url()) && res.request().method() === 'POST') status = res.status(); });
+    // 案内は残っている（読み直しでは v2 のままだったため）。同じ要求を明示の操作で押し直す: 冪等の応答（200）で、版は増えない
+    await goButton(page).tap();
+    await waitResult(page, /すでに v3 として保存されています/);
+    assert.equal(await resultText(page), 'すでに v3 として保存されています。');
+    assert.equal(status, 200, '冪等の応答（created:false）');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

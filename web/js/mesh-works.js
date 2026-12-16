@@ -73,6 +73,16 @@ export function readMeshWork(raw, expectedId) {
  * 版ごとに検証し、読めない版・模擬でない版・最新の版と資産が違う版（戻す先の資産が別）・操作の一覧が不正な版は { seq, broken: true }（選べない行。ほかの版は生かす）。seq が重複していれば null。
  * 戻すときに送る operations は、画面が知っている操作だけに正規化したもの。
  */
+/** 版の確認結果とプリンターの要約（再保存の照合用。読めなければ null で、版そのものは壊れ扱いにしない）。 */
+function contentOf(v) {
+  const c = v.check;
+  const p = v.printer;
+  const list = (a) => Array.isArray(a) && a.length <= 64 && a.every((t) => typeof t === 'string');
+  if (!isObject(c) || !isObject(p) || !['ok', 'warn'].includes(c.level) || !list(c.warnings) || !list(c.unverified) || !Array.isArray(c.dimensions) || c.dimensions.length !== 3 || !c.dimensions.every(isDim)) return null;
+  if (!isText(p.name, 80) || !Array.isArray(p.build) || p.build.length !== 3 || !p.build.every(isDim)) return null;
+  return { level: c.level, dimensions: [...c.dimensions], warnings: [...c.warnings], unverified: [...c.unverified], printer: { name: p.name, build: [...p.build] } };
+}
+
 export function readMeshVersions(raw, expectedId) {
   const work = readMeshWork(raw, expectedId);
   if (work === null) return null;
@@ -85,7 +95,7 @@ export function readMeshVersions(raw, expectedId) {
     const dims = isObject(v.check) ? v.check.dimensions : null;
     const ok = v.broken !== true && v.assetId === work.head.assetId && ops !== null && ops.every((op) => op !== null) && isDate(v.savedAt) && typeof v.token === 'string' && HEX64.test(v.token) && isText(v.name, NAME_LIMIT)
       && isObject(v.source) && v.source.mock === true && isText(v.source.provider, 80) && Array.isArray(dims) && dims.length === 3 && dims.every(isDim);
-    out.push(ok ? { seq: v.seq, broken: false, savedAt: v.savedAt, token: v.token, name: v.name, operations: ops, provider: v.source.provider, dimensions: [...dims] } : { seq: v.seq, broken: true });
+    out.push(ok ? { seq: v.seq, broken: false, savedAt: v.savedAt, token: v.token, name: v.name, operations: ops, provider: v.source.provider, dimensions: [...dims], content: contentOf(v) } : { seq: v.seq, broken: true });
   }
   return out.sort((a, b) => b.seq - a.seq);
 }
@@ -581,6 +591,18 @@ export function restateSavedText(offer, saved) {
   return saved.created ? `v${saved.seq} として保存しました（v${offer.seq} は残っています）。` : alreadyAs(saved.seq);
 }
 
+const sameContent = (a, b) => isObject(a) && isObject(b) && a.level === b.level && sameList(a.dimensions, b.dimensions) && sameList(a.warnings, b.warnings) && sameList(a.unverified, b.unverified)
+  && isObject(a.printer) && isObject(b.printer) && a.printer.name === b.printer.name && sameList(a.printer.build, b.printer.build);
+
+/**
+ * 読み直した v(N+1) の中身（確認結果とプリンターの要約）が、この再保存で積むはずの内容（current）と一致し、v(N) の内容（saved）と違うときだけ true。
+ * 違いが形のデータ（shape）だけのときは、要約では他の保存と区別できないので false。
+ */
+export function contentMatches(offer, version) {
+  if (!isObject(offer) || !isObject(version) || version.broken || !isObject(version.content)) return false;
+  return sameContent(version.content, offer.current) && !sameContent(offer.current, offer.saved);
+}
+
 /**
  * 再保存の通信断・時間切れ・5xx のあと、作品を読み直した結果の事実の文。再保存では版 N と N+1 が同じ token を持つので、token の一致では言わない。
  * 最新の版の seq と id（案内の版の id と同じか）だけで言う。token は「成立した」の証明には使わず、「別の保存が先に入った」の証拠（不一致）にだけ使う。
@@ -593,7 +615,11 @@ export function restateReread({ offer, work, token = null, broken = false, cut =
   if (work.seq === n && work.headId === offer.versionId) return { kind: 'unchanged', text: cut ? `いまのところ v${n} のままです（サーバーで処理が続いている場合があります）。もう一度押しても版は重複しません。` : `v${n} のままです。もう一度押せます。` };
   if (work.seq === n + 1 && work.headId !== offer.versionId) {
     if (typeof token !== 'string') return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
-    if (work.token === token) return { kind: 'added', text: `作品には v${n + 1} があります（v${n} は残っています）。` };
+    if (work.token === token) {
+      // 同じ token の版は、別の端末が積んだ別の内容の v(N+1) かもしれない。版の確認結果・プリンターが、この再保存で積むはずの内容（offer.current）と一致し、v(N)（offer.saved）とは違う（照合に足る）ときだけ「added」
+      if (contentMatches(offer, Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === n + 1) : null)) return { kind: 'added', text: `作品には v${n + 1} があります（v${n} は残っています）。` };
+      return { kind: 'unverified', text: `作品の最新は v${n + 1} ですが、この再保存による版かどうかは確かめられていません。v${n} は残っています。` };
+    }
     return { kind: 'foreign', text: `作品の最新は v${n + 1} ですが、この再保存の版ではありません（別の保存が先に入っています）。v${n} は残っています。` }; // token の不一致は「自分の版ではない」の決定的な証拠
   }
   return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
@@ -602,6 +628,7 @@ export function restateReread({ offer, work, token = null, broken = false, cut =
 /**
  * 再保存の通信断のあとの未確定の印（{ workId, seq, versionId, token }）を、読み直した作品で照合する。外してよいのは、確かめられたときだけ。
  *  - established: v(seq+1) があり、基にした版（seq）の id が同じで、v(seq+1) の token が送った token と同じ / foreign: 同じ位置に別の token の版がある（別の保存が先に入った。成立しない）/ unknown: それ以外（印を残す）
+ * token が同じでも、v(seq+1) の中身が mark.content（この再保存で積むはずの確認結果・プリンター）と一致し、mark.prev（v(seq) の中身）と違うのでなければ established にしない（別の端末が同じ token で積んだ版と区別できない）→ unknown（印を残す）。
  * v(seq) だけが同じ token でも、成立の証明にはしない（再保存では版 N と N+1 が同じ token を持つ）。
  */
 export function restateMarkOutcome(mark, work) {
@@ -610,7 +637,8 @@ export function restateMarkOutcome(mark, work) {
   // 自分の再保存が書いた版は seq = N+1。あとに別の版（N+2 …）が足されていても、N+1 の版で照合する（履歴に無ければ unknown）
   const mine = Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === mark.seq + 1) : null;
   if (!mine || mine.broken || typeof mine.token !== 'string') return 'unknown';
-  return mine.token === mark.token ? 'established' : 'foreign';
+  if (mine.token !== mark.token) return 'foreign';
+  return isObject(mine.content) && sameContent(mine.content, mark.content) && !sameContent(mark.content, mark.prev) ? 'established' : 'unknown';
 }
 
 function el(tag, props = {}, ...children) {

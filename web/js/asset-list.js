@@ -1,7 +1,7 @@
 // 生成したメッシュの一覧（B-2）。読むだけの GET /api/gen/assets を表示し、行を押したら onOpen(id) に任せる
 // （開き直しは既存の流れ: gen.js の openAsset → 結果の表示 → 「大きさ・加工」パネルが ?recheck=1 で確かめる）。
 // サーバーから来た文字列は textContent だけで描く（innerHTML は使わない）。id は UUID の形だけ通す。
-// 画面の文言に「保存」「下書き」「確定」は使わない（Issue #41 の文言方針）。
+// 画面の文言に「下書き」「確定」「token」は使わない（Issue #41 の文言方針）。「作品に保存」は、保存の入口ができたので使ってよい。
 import { icon } from './icons.js';
 
 export const ASSET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -15,7 +15,7 @@ export const TEXT = Object.freeze({
   brokenName: '読み込めない項目',
   brokenNote: 'データが壊れているため開けません',
   more: `新しい ${LIST_LIMIT} 件を表示しています。それより古いものはここには出ません。`,
-  mockNote: '生成した模擬の形をすべて並べます。作品に入っているものは、作品一覧の「Mesh」にも並びます。',
+  mockNote: '生成した模擬の形をすべて並べます。作品に保存したものは、作品一覧の「Mesh」にも並びます。',
   notShown: '表示できない形式です',
   opening: '開いています…',
 });

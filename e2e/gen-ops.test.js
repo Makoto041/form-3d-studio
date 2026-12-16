@@ -148,7 +148,7 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.equal(await page.locator('#ops-empty').isVisible(), true);
     assert.equal(await page.locator('#ops-undo-box').isVisible(), false, '操作が無ければ、取り消しの欄ごと隠す');
     assert.equal(await page.locator('#ops-empty').innerText(), '操作はありません（元の形のままです）。');
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります', '未指定は、保存できない旨と次の操作');
+    assert.equal(await page.locator('#ops-save').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります', '未指定は、保存できない旨と次の操作');
     assert.equal(await page.locator('#ops-unverified li').count(), 0, '未検証は 1 行にまとめる');
     assert.match(await page.locator('#ops-unverified').innerText(), /^未検証: .+/);
     assert.equal(await page.locator('#ops-status [aria-live], #ops-status[aria-live]').count(), 1, '読み上げる領域は結果の文だけ');
@@ -170,7 +170,7 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.equal(await page.locator('#ops-issues li .badge.solid').first().innerText(), '問題', '問題は札と文字で区別する');
     assert.match(await page.locator('#ops-issues li').first().innerText(), /大きさ（mm）がまだ決まっていません/);
     assert.match(text, /検査は印刷できることを保証しません。/);
-    assert.match(text, /作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。/);
+    assert.match(text, /作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。/);
     assert.equal((text.match(/保証しません/g) ?? []).length, 1, '末尾の注記は 1 つ');
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-title');
     await checkLayout(page, '1 390');
@@ -181,7 +181,7 @@ test('1. 入口とパネル（大きさ未指定）: 塗りのボタンは 1 つ
     assert.equal(await page.locator('#gen-dock').isVisible(), true);
     assert.equal(await page.evaluate(() => document.activeElement.id), 'gen-ops', '開いた要素へフォーカスが戻る');
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります');
     assert.equal(puts(genRequests).length, 0);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
@@ -199,7 +199,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelector('#ops-list li') !== null);
     await ready(page);
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。STL / GLB を書き出せます', '100 mm（書き出せる形）のパネルは、保存だけできない旨');
+    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます', '100 mm（書き出せる形）のパネルは、作品に保存・書き出しができる旨（保存のボタンが出る形）');
     assert.equal(await page.locator('#ops-save').isVisible(), true);
     assert.equal(puts(genRequests).length, 1);
     const sentBody = JSON.parse(puts(genRequests)[0].body);
@@ -229,7 +229,7 @@ test('2. 長辺を 100mm に: mm 表示になり、ステージの形が更新�
     // 閉じると、ドックの文も更新されている（保存できないことは残り、書き出しのボタンは出ない）
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('#gen-dims-text').innerText(), expected);
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。STL / GLB を書き出せます');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), '作品に保存・STL / GLB の書き出しができます');
     assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#gen-dock button')].map((el) => el.id)), ['gen-detail', 'gen-back', 'gen-ops']);
     assert.equal(await page.locator('#gen-dock .primary').count(), 1);
     assert.equal(await page.locator('.gen-dims-badge').isVisible(), false, 'パネルを閉じれば、札は見出し（#gen-badge）に戻る');
@@ -477,7 +477,7 @@ test('8. 取り消し: 最後を外す（先頭部分を PUT）／元の形に�
     assert.equal(await page.locator('#ops-empty').isVisible(), true);
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ops-title', '隠れた欄からフォーカスを見出しへ戻す');
     await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります');
     const restored = await serverAsset(id);
     assert.deepEqual(restored.asset.operations, []);
     assert.deepEqual(restored.asset.original, original, '元のメッシュ（original.sha256 など）は変わらない');
@@ -749,7 +749,7 @@ test('15. 保存されたが形を取り直せなかったとき: ドックは m
     await openPanel(page);
     await page.waitForFunction(() => document.getElementById('gen-dims-text').innerText === '大きさ未指定（単位なし）');
     await page.keyboard.press('Escape');
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります');
     assert.equal(puts(genRequests).length, 2);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
@@ -895,7 +895,7 @@ test('18. 底面の平坦化: 深さを入れる → 一覧に「削った体積
     assert.match(await page.locator('#ops-status').innerText(), /底面を平らにしました。/);
     assert.notEqual(await page.locator('#gen-dims-text').innerText(), dims, '高さが減る');
     assert.notEqual((await page.evaluate(() => window.__form.probe())).checksum, checksum, 'ステージの形が変わる');
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。STL / GLB を書き出せます');
+    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます');
     await checkLayout(page, '18');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
@@ -1301,25 +1301,26 @@ test('27. 書き出しの入口: 大きさ未指定では出ない。scale の�
     await openPanel(page);
     assert.equal(await page.locator('#ops-export-box').isVisible(), false, '未指定では書き出しの欄ごと出さない');
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false]);
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
+    assert.equal(await page.locator('#ops-save').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります');
     await addScale(page, 100);
     await page.waitForFunction(() => document.querySelectorAll('#ops-list li').length === 1);
     await ready(page);
     // 入口と、模擬の札・保証しない旨が、同じ欄に見える
     const box = page.locator('#ops-export-box');
     assert.equal(await box.isVisible(), true);
-    assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。下の「書き出し」から STL \/ GLB を書き出せます。/);
+    assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。下の「作品に保存」「書き出し」から、作品に保存・STL \/ GLB の書き出しができます。/); // 保存のボタンが出る形なので、作品に保存もできると案内する
     assert.equal(await page.locator('#ops-result').evaluate((el) => el.getAttribute('aria-live')), 'polite', '読み上げは 1 か所');
     assert.equal(await page.locator('#ops-result-near').getAttribute('aria-hidden'), 'true');
-    assert.equal(await page.locator('#ops-foot').innerText(), '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。');
+    assert.equal(await page.locator('#ops-foot').innerText(), '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。');
     assert.doesNotMatch(await page.locator('#ops-foot').innerText(), /保証しません|保存されません/);
     assert.equal(await box.locator('.badge.mock').innerText(), '模擬');
     assert.match(await box.innerText(), /検査は印刷できることを保証しません/);
-    assert.match(await box.innerText(), /作品には保存されません/);
+    assert.match(await box.innerText(), /いま表示している形をファイルにします。/);
+    assert.doesNotMatch(await box.innerText(), /保存されません/, '作品に保存できるので、「保存されません」とは言わない');
     assert.deepEqual((await exportButtons(page)).map((b) => [b.visible, b.busy]), [[true, null], [true, null]]);
     assert.equal(await page.locator('#ops-export-stl').innerText(), 'STL を書き出す');
     assert.equal(await page.locator('#ops-export-box .primary, #ops-export-box .row-button').count(), 0, '塗りのボタンを増やさない');
-    assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。保存はできません。STL / GLB を書き出せます）');
+    assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。作品に保存・STL / GLB の書き出しができます）');
     const id = assetIdOf(genRequests);
     const files = countDownloads(page);
     // STL
@@ -1373,7 +1374,7 @@ test('28. 書き出せない形（500mm）: 入口は出さず、理由を出す
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [false, false], '入口は出さない');
     assert.match(await page.locator('#ops-export-text').innerText(), /^書き出せません（造形範囲に収まりません）。大きさを小さく合わせ直すか、操作を取り消してください。$/);
     assert.match(await page.locator('#ops-result').innerText(), /大きさを反映しました。書き出せません（造形範囲に収まりません）。/, '大きさを合わせた直後の結果の文に、書き出せない旨を添える');
-    assert.equal(await page.locator('#ops-foot').innerText(), '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄と重複する文は末尾から外す');
+    assert.equal(await page.locator('#ops-foot').innerText(), '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄と重複する文は末尾から外す');
     assert.equal(await page.locator('#ops-export-box .badge.mock').innerText(), '模擬');
     assert.equal(await page.locator('#ops-save').innerText(), 'この形は保存・書き出しできません');
     assert.equal(await page.locator('#stage').getAttribute('aria-label'), '3D プレビュー（模擬の形。保存・書き出しはできません）');
@@ -1596,7 +1597,7 @@ test('33. 書き出し中に別の結果に替わっても、遅れて届いた�
     assert.equal(files.length, 0);
     assert.ok(modelRequests(genRequests).length <= 1);
     assert.equal(await page.locator('#ops-export-box').isVisible(), false);
-    assert.equal(await page.locator('#gen-dock-status').innerText(), '保存はできません。大きさ（mm）を決めると、書き出せる場合があります', 'B は未指定のまま');
+    assert.equal(await page.locator('#gen-dock-status').innerText(), '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります', 'B は未指定のまま');
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -1719,7 +1720,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       await page.keyboard.press('Escape');
       await checkLayout(page, `35 dock ${label}`, '#gen-dock');
       const status = await page.locator('#gen-dock-status').evaluate((el) => ({ box: el.getBoundingClientRect().height, text: el.innerText, right: el.getBoundingClientRect().right, ops: document.getElementById('gen-ops').getBoundingClientRect().left }));
-      assert.equal(status.text, '保存はできません。STL / GLB を書き出せます');
+      assert.equal(status.text, '作品に保存・STL / GLB の書き出しができます');
       assert.ok(status.box <= 66, `状態の行の高さ ${status.box}`);
       assert.ok(status.right <= status.ops + 0.5, '入口のボタンと重ならない');
       const overflow = await page.evaluate(() => { const left = document.getElementById('gen-ops').getBoundingClientRect().left; return [...document.querySelectorAll('#gen-dock-status .part')].flatMap((el) => [...el.getClientRects()]).filter((r) => r.right > left + 0.5).length; });
@@ -1731,7 +1732,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
 
 // ---------------------------------------------------------------- 21-C の修正（独立レビューの指摘）
 
-const UNSIZED = '保存はできません。大きさ（mm）を決めると、書き出せる場合があります';
+const UNSIZED = '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります';
 const NOT_OFFERED = '保存・書き出しはできません';
 
 /** 5 か所（パネル上部・書き出しの欄・ドック・ステージの aria-label・詳細）が、書き出せるかどうかについて同じことを言っているか。 */
@@ -1818,14 +1819,14 @@ test('37. 形の表示を取り直せないとき（previewStale）: パネル�
     await page.unroute('**/api/gen/assets/*/preview');
     await page.locator('#gen-ops').tap();
     await ready(page);
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。STL / GLB を書き出せます');
+    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます');
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
     assert.equal(await page.locator('#ops-export-retry').isVisible(), false);
     await page.keyboard.press('Escape');
-    assert.match(await page.locator('#gen-dock-status').innerText(), /STL \/ GLB を書き出せます/);
-    assert.match(await page.locator('#stage').getAttribute('aria-label'), /STL \/ GLB を書き出せます/);
+    assert.match(await page.locator('#gen-dock-status').innerText(), /作品に保存・STL \/ GLB の書き出しができます/);
+    assert.match(await page.locator('#stage').getAttribute('aria-label'), /作品に保存・STL \/ GLB の書き出しができます/);
     await page.locator('#gen-detail').tap();
-    assert.match(await page.locator('#gen-detail-list').innerText(), /書き出し: 「大きさ・加工」から STL \/ GLB を書き出せます/);
+    assert.match(await page.locator('#gen-detail-list').innerText(), /書き出し: 「大きさ・加工」から作品への保存と STL \/ GLB の書き出しができます/);
     await page.locator('#close-gen').tap();
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
     assert.equal(puts(genRequests).length, 2);
@@ -1854,7 +1855,7 @@ test('38. 表示が古いまま開いたパネルでは、「もう一度確か�
     await page.locator('#ops-retry').tap();
     await ready(page);
     assert.equal(await page.locator('#ops-export-retry').isVisible(), false);
-    assert.equal(await page.locator('#ops-save').innerText(), '保存はできません。STL / GLB を書き出せます');
+    assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます');
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
@@ -1983,7 +1984,7 @@ for (const [label, viewport] of [['390×844', null], ['320×568', SMALL]]) {
       assert.equal(await page.locator('#stage').getAttribute('aria-label'), `3D プレビュー（模擬の形。${NOT_OFFERED}）`);
       await openPanel(page);
       assert.equal(await page.locator('#ops-save').innerText(), UNSIZED);
-      assert.equal(await page.locator('#ops-foot').innerText(), '検査は印刷できることを保証しません。作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄が無いときは、末尾に全文');
+      assert.equal(await page.locator('#ops-foot').innerText(), '検査は印刷できることを保証しません。作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。', '書き出しの欄が無いときは、末尾に全文');
       await checkLayout(page, `43 panel ${label}`);
       assert.deepEqual(problems, []);
     } finally { await context.close(); }

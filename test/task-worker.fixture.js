@@ -24,6 +24,15 @@ const TASKS = {
     const keep = [];
     for (;;) keep.push(new Array(1e6).fill(Math.random()));
   },
+  // 小さな合成の負荷（RSS の監視の試験用）: ヒープ外の Buffer を mb だけ確保して全ページに触れ、ms だけ保持してから返す。
+  hold: (input) => {
+    if (!Number.isInteger(input?.mb) || input.mb < 0 || input.mb > 256) throw new TypeError('invalid input');
+    const buf = Buffer.alloc(input.mb * 1048576, 1);
+    const end = Date.now() + input.ms;
+    while (Date.now() < end);
+    return buf.length;
+  },
+  pid: () => process.pid,
   bytes: (input) => input.buf.byteLength,
   slow: (input) => {
     const end = Date.now() + input.ms;

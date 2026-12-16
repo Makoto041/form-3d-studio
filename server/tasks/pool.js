@@ -4,6 +4,7 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../errors.js';
 import { findTask } from '../../shared/tasks.js';
+import { readProcMemory } from './procmem.js';
 
 const DEFAULT_WORKER = fileURLToPath(new URL('./worker.js', import.meta.url));
 
@@ -12,11 +13,12 @@ const ERRORS = {
   busy: () => fail(503, 'task_busy', '処理が混み合っています。しばらくしてからやり直してください。'),
   closed: () => fail(503, 'task_closed', '処理の受付を終了しています。'),
   timeout: () => fail(504, 'task_timeout', '処理が時間内に終わらなかったため、中止しました。'),
-  oom: () => fail(500, 'task_out_of_memory', '処理がメモリの上限を超えたため、中止しました。'),
+  oom: (reason = 'heap') => new AppError(500, 'task_out_of_memory', '処理がメモリの上限を超えたため、中止しました。', { reason }), // reason は内部の区別（heap / rss_poll / rss_peak）。HTTP の応答には出ない。
   crashed: () => fail(500, 'task_crashed', '処理が異常終了しました。'),
   unknown: () => fail(400, 'unknown_task', '未対応のタスクです。'),
   failed: () => fail(500, 'task_failed', 'タスクの実行に失敗しました。'),
   unlimited: () => fail(503, 'task_unlimited', '処理のメモリ上限を設定できないため、実行しません。'),
+  unmeasured: () => new AppError(503, 'task_unlimited', '処理のメモリ上限を設定できないため、実行しません。', { reason: 'rss_unmeasured' }),
   badInput: () => fail(400, 'task_bad_input', 'タスクの入力が不正です。'),
 };
 
@@ -35,6 +37,13 @@ const STDERR_TAIL_BYTES = 8192; // 子の標準エラーのうち、終了の理
 const SEMI_SPACE_MB = 16;
 const YOUNG_ALLOWANCE_MB = 64;
 const MB = 1048576;
+// RSS の監視（段階②）。親が実行中の子の VmRSS を rssPollMs ごとに /proc で読み、maxRssMb を超えたら子を kill して捨てる（再利用しない）。
+// 結果を受け取る時点でも VmHWM（ピーク）を確かめ、超えていれば出力を捨てる。
+// 限界: これは補助で、OS が強制する上限ではない。ポーリングの間隔のあいだの短時間のピーク、子孫プロセスの合算は保証しない
+// （VmHWM も子 1 体の分だけ）。OS による強制（コンテナの memory など）は別の段階で行う。
+// 既定値は実測と独立レビューのあとに決める暫定値。既存の制限（ヒープ 256MB など）は緩めない。
+const DEFAULT_MAX_RSS_MB = 768;
+const DEFAULT_RSS_POLL_MS = 100;
 
 /**
  * 上限が効いているかの判定（純粋な関数）。limitBytes は子の heap_size_limit。
@@ -58,11 +67,15 @@ function integer(name, value, min, max) {
  * @param {number} [options.maxOldGenerationSizeMb] 子 1 体の V8 ヒープ上限（16〜65536）。
  *   ヒープ外（ArrayBuffer・WASM のメモリ）は対象外。子の heap_size_limit が上限に合わないときは task_unlimited で拒否する。
  * @param {number} [options.maxQueue] 待ち行列の上限（0〜100000。超えたら task_busy で即拒否）
+ * @param {number} [options.maxRssMb] 子 1 体の常駐メモリ（RSS）の上限（64〜65536）。超えたら task_out_of_memory（内部の理由は rss_poll / rss_peak）。
+ * @param {number} [options.rssPollMs] RSS を読む間隔（10〜10000）
+ * @param {'reject'|'allow-dev'} [options.rssUnmeasured] 子のメモリを読めないとき（/proc が無いなど）の扱い。既定 reject = 実行しない（task_unlimited）。allow-dev は開発用の明示の解除（警告を出して実行）。
+ * @param {(event: object) => void} [options.onEvent] メモリの超過・計測不能などの内部の記録。既定は標準エラーに JSON 1 行。
  * 不正な値は TypeError / RangeError。
  */
 export function createTaskPool(options = {}) {
-  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue } = options;
-  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS });
+  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, rssUnmeasured, onEvent } = options;
+  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, rssUnmeasured, onEvent }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS });
 }
 
 /**
@@ -70,19 +83,28 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
+ * readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured の既定は allow-dev（/proc の無い開発機でも試験が動くように。製品の createTaskPool の既定は reject）。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool(options, { file, custom: true, checkHeap, startTimeoutMs });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
   const maxQueue = integer('maxQueue', options.maxQueue === undefined ? 16 : options.maxQueue, 0, 100000);
-  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null }));
+  const maxRssMb = integer('maxRssMb', options.maxRssMb === undefined ? DEFAULT_MAX_RSS_MB : options.maxRssMb, 64, 65536);
+  const rssPollMs = integer('rssPollMs', options.rssPollMs === undefined ? DEFAULT_RSS_POLL_MS : options.rssPollMs, 10, 10000);
+  const unmeasuredPolicy = options.rssUnmeasured === undefined ? 'reject' : options.rssUnmeasured;
+  if (unmeasuredPolicy !== 'reject' && unmeasuredPolicy !== 'allow-dev') throw new RangeError("rssUnmeasured は 'reject' か 'allow-dev' にしてください。");
+  if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('onEvent は関数にしてください。');
+  const onEvent = options.onEvent ?? ((event) => { process.stderr.write(`${JSON.stringify({ level: 'warn', ...event })}\n`); });
+  const maxRssBytes = maxRssMb * MB;
+  let warnedUnmeasured = false;
+  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null, pollTimer: null }));
   const queue = [];
   const alive = new Set(); // 起動してから終了（close）するまでの子。捨てた子も、終了を確かめるまで入れておく。
   let closed = false;
@@ -125,13 +147,17 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
           return;
         }
         clearTimeout(slot.startTimer);
+        if (checkMemory(slot, worker, 'ready')) return; // 件を送る前に、子のメモリを読めることを確かめる（読めなければ実入力を送らない）
         slot.ready = true;
         if (slot.job) dispatch(slot, slot.job);
         return;
       }
       const job = slot.job;
       if (!job || msg?.id !== job.id) return;
-      if (msg.ok) finish(slot, job, null, msg.result);
+      if (msg.ok) {
+        if (checkMemory(slot, worker, 'result')) return; // ピーク（VmHWM）が上限を超えていれば出力を捨て、子も再利用しない
+        finish(slot, job, null, msg.result);
+      }
       else {
         const code = msg.error?.code;
         finish(slot, job, code === 'unknown_task' ? ERRORS.unknown() : ERRORS.failed());
@@ -154,9 +180,44 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
     return worker;
   }
 
+  function emit(event) {
+    try { onEvent({ event: 'task_memory', limitMb: maxRssMb, ...event }); } catch { /* 記録の失敗で処理を止めない */ }
+  }
+
+  /**
+   * 子のメモリを 1 回読み、上限を超えていれば子を捨てて件を拒否する（true を返す）。phase は ready / poll / result。
+   * 読めない（null）ときは、既定では実行しない（task_unlimited）。allow-dev のときだけ警告を 1 回出して続ける。
+   * 終了済みの子は読まない（理由の判定は close の処理に任せる）。
+   */
+  function checkMemory(slot, worker, phase) {
+    if (slot.worker !== worker || worker.exitCode !== null || worker.signalCode !== null) return false;
+    const m = readMemory(worker.pid);
+    if (m === null) {
+      if (unmeasuredPolicy === 'reject') {
+        emit({ reason: 'rss_unmeasured', phase });
+        discard(slot, ERRORS.unmeasured());
+        return true;
+      }
+      if (!warnedUnmeasured) { warnedUnmeasured = true; emit({ reason: 'rss_unmeasured_allowed_dev', phase }); }
+      return false;
+    }
+    if (m.rssBytes <= maxRssBytes && m.hwmBytes <= maxRssBytes) return false;
+    const reason = phase !== 'result' && m.rssBytes > maxRssBytes ? 'rss_poll' : 'rss_peak';
+    emit({ reason, phase, rssMb: Math.round(m.rssBytes / MB), peakMb: Math.round(m.hwmBytes / MB) });
+    discard(slot, ERRORS.oom(reason)); // kill して slot から外す = 再利用しない
+    return true;
+  }
+
+  /** 実行中の件の間、rssPollMs ごとに子のメモリを読む。 */
+  function startPoll(slot, worker) {
+    clearInterval(slot.pollTimer);
+    slot.pollTimer = setInterval(() => { checkMemory(slot, worker, 'poll'); }, rssPollMs);
+  }
+
   /** 子が準備できたあとに、件を送る。 */
   function dispatch(slot, job) {
     const worker = slot.worker;
+    startPoll(slot, worker);
     try {
       worker.send({ id: job.id, task: job.task, input: job.input }, (error) => {
         if (error && slot.worker === worker && slot.job === job) discard(slot, ERRORS.crashed());
@@ -168,6 +229,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
       }
       // 複製（シリアライズ）できない入力など。子は無傷なので使い続ける。
       clearTimeout(job.timer);
+      clearInterval(slot.pollTimer);
       slot.job = null;
       job.reject(ERRORS.badInput());
       pump();
@@ -183,6 +245,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
     const worker = slot.worker;
     const job = slot.job;
     clearTimeout(slot.startTimer);
+    clearInterval(slot.pollTimer);
     slot.worker = null;
     slot.job = null;
     slot.ready = false;
@@ -197,6 +260,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
 
   function finish(slot, job, error, result) {
     clearTimeout(job.timer);
+    clearInterval(slot.pollTimer);
     slot.job = null;
     if (error) job.reject(error);
     else job.resolve(result);
@@ -249,6 +313,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs }) {
       for (const slot of slots) {
         const { worker, job } = slot;
         clearTimeout(slot.startTimer);
+        clearInterval(slot.pollTimer);
         slot.worker = null;
         slot.job = null;
         slot.ready = false;

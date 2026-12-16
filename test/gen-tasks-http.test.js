@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { startTestApp } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { assetToken } from '../server/gen/token.js';
-import { createTaskPool } from '../server/tasks/pool.js';
+import { createDevTaskPool as createTaskPool } from './task-dev-pool.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';

@@ -1,5 +1,6 @@
 // 試験専用: 子プロセスで動かし、終了の挙動・ヒープ上限を確かめるための小さなスクリプト。node test/task-child.fixture.js <場面>
-import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
+import { createTaskPoolForTest } from '../server/tasks/pool.js';
+import { createDevTaskPool as createTaskPool } from './task-dev-pool.js';
 
 const FIXTURE = new URL('./task-worker.fixture.js', import.meta.url);
 const cube = {

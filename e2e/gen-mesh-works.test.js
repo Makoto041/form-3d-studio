@@ -240,14 +240,14 @@ test('6. 320×568 で横スクロールが出ない（長い名前・多い行�
   } finally { await context.close(); }
 });
 
-test('7. 資産の一覧の注記は、作品一覧の「Mesh」を指す（利用者に保存の画面があるかのようには言わない）', async () => {
+test('7. 資産の一覧の注記は、作品に保存したものが作品一覧の「Mesh」にも並ぶことを言う', async () => {
   await prepare();
   const { context, page, problems } = await openApp();
   try {
     await page.locator('#open-collection').tap();
     await page.locator('#open-assets').tap();
     await page.waitForSelector('#assets .asset-note');
-    assert.equal(await page.locator('#assets .asset-note').innerText(), '生成した模擬の形をすべて並べます。作品に入っているものは、作品一覧の「Mesh」にも並びます。');
+    assert.equal(await page.locator('#assets .asset-note').innerText(), '生成した模擬の形をすべて並べます。作品に保存したものは、作品一覧の「Mesh」にも並びます。');
     assert.ok(await page.locator('#assets .asset-note').evaluate((el) => parseFloat(getComputedStyle(el).marginBottom) >= 12), '注記が罫線に接しない');
     assert.doesNotMatch(await page.locator('#assets').innerText(), FORBIDDEN);
     assert.deepEqual(problems, []);
@@ -378,7 +378,7 @@ test('10. 作品から開くと「版の履歴」が畳んで置かれ、開く�
     await expandHistory(page);
     assert.equal(await page.locator('#ops-history-list .ops-version').count(), 2);
     assert.equal(await page.locator('#ops-history-explain').isVisible(), true);
-    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻しても、保存した版は消えず、新しい版も増えません。いまの形だけが、その版の形に変わります。', '戻す前に、何が起きるかを言う');
+    assert.equal(await page.locator('#ops-history-explain').innerText(), '戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。', '戻す前に、何が起きるかを言う');
     const v2 = await rowOf(page, 2).innerText();
     assert.match(v2, /最新/);
     assert.match(v2, /いまの形/);
@@ -422,6 +422,8 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     assert.match(await page.locator('#gen-subtitle .sub-long').textContent(), /作品: 履歴の試験 \d+ ・ v1 と同じ形（最新は v2）/);
     assert.equal(await page.locator('#ops-history-note').isVisible(), false, 'どれかの版と一致しているので、「どの版とも違います」は出ない');
     assert.match(await page.locator('#ops-history-result').innerText(), /v1 の形に戻しました。/, '結果の文は履歴の欄の中にも見える');
+    assert.match(await page.locator('#ops-result').innerText(), /^v1 の形に戻しました。作品に残すには「v3 として保存」を押します。$/, '保存のボタンが出ているので、作品に残す方法を言う（ボタンの文言・番号と同じ）');
+    assert.equal(await page.locator('#ops-work-save').innerText(), 'v3 として保存');
     assert.equal(await page.locator('#ops-history-result').getAttribute('aria-hidden'), 'true', '複写は読み上げない');
     assert.equal(await page.locator('#ops-result-near').isVisible(), false, '操作を足す欄の上には出さない');
     assert.equal(await page.evaluate(() => document.activeElement?.closest('#ops-history-list') !== null), true, 'フォーカスは履歴の行に残る（パネルの先頭へ飛ばない）');
@@ -440,6 +442,7 @@ test('11. 「この版に戻す」: 版の操作を PUT で入れ直し、資産
     assert.deepEqual(log.puts.at(-1), { operations: ops2, baseToken: t1 });
     assert.equal(await tokenOf(assetId), t2);
     assert.equal(await page.locator('#ops-work').innerText(), await page.locator('#ops-work b').innerText(), '最新の版と同じ形に戻ったので、注意は消える');
+    assert.doesNotMatch(await page.locator('#ops-result').innerText(), /作品に残すには/, '保存のボタンが出ていないときは、保存の案内を足さない');
     await Promise.all([page.waitForEvent('download'), page.locator('#ops-export-glb').tap()]);
     await page.waitForFunction(() => /-v2-mock\.glb を書き出しました/.test(document.getElementById('ops-result').innerText));
     assert.deepEqual(log.models.at(-1), `model.glb?token=${t2}`);
@@ -584,17 +587,32 @@ test('15. 320×568 で履歴（開いたところ・長い名前）に横スク�
   } finally { await context.close(); }
 });
 
-test('16. 作品から開いていない（生成したメッシュの一覧から開いた）形には、版の履歴を出さない', async () => {
-  const { assetId } = await prepareHistory();
-  const { context, page, problems } = await openApp();
+test('16. 「生成したメッシュ」の一覧から開いた形: 作品のある資産には、その作品の版の履歴が出る（保存先が決まる）。作品の無い資産には版の履歴を出さない', async () => {
+  const { assetId, workId } = await prepareHistory();
+  const lone = (await post('/api/gen/jobs', { prompt: '作品に入れていない形', providerId: 'mock-creative', idempotencyKey: 'e2e-history-lone-0001' })).job.assetId;
+  await putAssetOps(lone, [{ op: 'scale', axis: 'z', to: 100 }]);
+  const { context, page, problems, requests } = await openApp();
   try {
-    await page.locator('#open-collection').tap();
-    await page.locator('#open-assets').tap();
-    await page.waitForSelector('#assets .asset-row button.open');
-    await page.locator('#assets .asset-row button.open').first().tap();
-    await page.waitForSelector('#mesh-ops[data-state=ready]');
-    assert.equal(await page.locator('#ops-history-box').isVisible(), false);
-    assert.ok(assetId);
+    const open = async (id) => {
+      await page.locator('#open-collection').tap();
+      await page.locator('#open-assets').tap();
+      await page.waitForSelector(`#assets .asset-row[data-id="${id}"] button.open`);
+      await page.locator(`#assets .asset-row[data-id="${id}"] button.open`).tap();
+      await page.waitForSelector('#mesh-ops[data-state=ready]');
+      await page.waitForFunction(() => document.getElementById('ops-work-text').innerText !== '' && !/確かめています/.test(document.getElementById('ops-work-text').innerText));
+    };
+    await open(assetId);
+    assert.equal(await page.locator('#ops-history-box').isVisible(), true, '作品のある資産は、その作品の履歴を出す');
+    assert.equal(await page.locator('#ops-history-title').innerText(), '版の履歴（2 件）');
+    assert.match(await page.locator('#ops-work-text').innerText(), /作品「.+」の v2 と同じ形です。/);
+    assert.ok(requests.some((r) => r === `GET /api/gen/mesh-works?limit=1&asset=${assetId}`), '保存先は、資産で絞った一覧と作品の GET で読む');
+    assert.deepEqual(requests.filter((r) => !r.startsWith('GET ') && !/\/confirm$/.test(r)), [], '開くだけでは保存の POST を送らない（確定の POST だけは既存の流れ）');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await open(lone);
+    assert.equal(await page.locator('#ops-history-box').isVisible(), false, '作品の無い資産には版の履歴を出さない');
+    assert.equal(await page.locator('#ops-work-text').innerText(), '新しい作品として作品一覧に入ります。');
+    assert.ok(workId);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
@@ -800,11 +818,13 @@ test('21. 作品の GET の待ち中に、生成物の一覧から別の資産�
     await page.locator(`#assets .asset-row[data-id="${b.assetId}"] button.open`).tap();
     await aborted(failedA, '別の資産を開いた時点');
     await page.waitForSelector('#mesh-ops[data-state=ready]');
-    assert.equal(await page.locator('#ops-work').isVisible(), false, '生成物から開いた形に、作品の行は無い');
+    await page.waitForFunction(() => /^形\d+ ・ v1/.test(document.getElementById('ops-work').innerText));
+    assert.doesNotMatch(await page.locator('#ops-work').innerText(), /猫の置物/, '生成物から開いた形の作品の行は、その資産の作品（B）で、作品 A ではない');
     const subtitle = await page.locator('#gen-subtitle .sub-long').textContent();
     gate.release();
     await settle(page);
-    assert.equal(await page.locator('#ops-work').isVisible(), false, '作品 A の応答で上書きしない');
+    assert.match(await page.locator('#ops-work').innerText(), /^形\d+ ・ v1/, '作品 A の応答で上書きしない');
+    assert.doesNotMatch(await page.locator('#ops-work').innerText(), /猫の置物/);
     assert.equal(await page.locator('#gen-subtitle .sub-long').textContent(), subtitle);
     assert.deepEqual(seenA, [], '遅れて届いた A の応答のあと、A の資産は開かない');
     assert.equal(await page.locator('#mesh-ops').isVisible(), true);

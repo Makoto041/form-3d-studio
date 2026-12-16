@@ -317,7 +317,7 @@ test('d-1. 競合がなければ、確認なしで今までどおり戻せる。
     assert.equal(await A.page.locator('#confirm').evaluate((el) => el.open), false);
     assert.deepEqual(A.puts, [{ operations: OPS[0], baseToken: tokens[2] }]);
     assert.equal(await tokenOf(assetId), tokens[0]);
-    assert.equal(await historyText(A.page), 'v1 の形に戻しました。');
+    assert.equal(await historyText(A.page), 'v1 の形に戻しました。作品に残すには「v4 として保存」を押します。');
     assert.doesNotMatch(await A.page.locator('#mesh-ops').innerText(), /戻していません/);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }

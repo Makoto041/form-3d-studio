@@ -661,6 +661,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
+  // この資産の保存先（作品）を確かめられていない印（資産 ID に結び付ける。unsure と同じ作法）。ページ内だけ。パネルの resolve は閉じる・開くで null に戻るので、読めていないことはこちらで覚える
+  const unread = new Set(); // assetId
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
   const sameSend = (a, b) => a.token === b.token && a.workId === b.workId && (a.baseSeq ?? null) === (b.baseSeq ?? null);
   /** 未確定の印を立てる（同じ要求の印は、理由だけ新しくする。古い要求の印は成否が確かめられるまで残す）。 */
@@ -1218,6 +1220,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live()) return false;
       captured.work = found;
       resolve = null;
+      unread.delete(assetId); // 読めた（作品が無いと確かめられた場合も含む）
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
       settleUnsure(assetId, found);
       // 読み直しても成否が決まらなかった印は、「もう一度開くと分かります」と言い続けない（開き直しても分からなかった）
@@ -1229,6 +1232,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live() || (error instanceof ApiError && error.code === 'cancelled')) return false;
       if (!(error instanceof ApiError)) console.error(error);
       resolve = 'failed';
+      unread.add(assetId);
       render();
       return false;
     }
@@ -1283,6 +1287,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       // 読み直せなかったときも、応答（サーバーが書いた版）は事実。履歴は出さずに、保存先だけ更新する
       captured.work = fresh ?? { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
       resolve = null;
+      unread.delete(assetId); // 保存が成立し、版が確かめられた（応答はサーバーが書いた版）
       // 応答を受けたこの要求と同じ要求の印は外す。ほかの要求の印は、読み直した作品で成立が確かめられたものだけ外す
       dropUnsure(assetId, (e) => sameSend(e.send, send));
       if (fresh) settleUnsure(assetId, fresh);
@@ -1311,11 +1316,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
+          unread.add(assetId);
           onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
           say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn');
         } else {
           captured.work = after;
           resolve = null;
+          unread.delete(assetId); // 作品を読めた
           onShown(captured);
           if (verified) {
             say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'warn'); // 形のデータ・確認結果・設定が同じかは確かめていない（不確かさを含むので注意の札）
@@ -1720,6 +1727,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
     if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed'); notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは分からない（開き直して保存を押しても版は重複しない）
+    if (resolve === 'resolving') { const id = assetIdOf(shownOf()); if (id) unread.add(id); } // 読み込み中に閉じた: 読めていないまま。資産に結び付けて覚える（resolve は次の形へ漏らさないため null に戻す）
     if (force) { resolve = null; exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
@@ -1801,8 +1809,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
-    /** 保存先を読んでいる途中・読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。設計に戻る（force で閉じる）と消える。次に表示する別の形には持ち越さない。 */
-    saveTargetUnread: () => resolve !== null,
+    /** 保存先を読んでいる途中・読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。資産 ID に結び付けて覚える（同じ形を見せ直しても残り、その資産の保存先を読めたときに消える。別の形には持ち越さない。ページ内だけ）。 */
+    saveTargetUnread: () => {
+      if (resolve !== null) return true;
+      const shown = shownOf();
+      const id = assetIdOf(shown);
+      return id ? unread.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
+    },
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

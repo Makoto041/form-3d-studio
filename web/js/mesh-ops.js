@@ -649,10 +649,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let reveal = false; // 戻した結果を履歴の欄の中で見える位置に出す（次に結果を描くとき 1 回だけ）
   let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
   let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
-  let unsureShown = null; // 保存できたか分からない結果（保存の途中で閉じた・応答のあと確かめられなかった。開き直すとき保存先を必ず読み直す）
-  let unsureSend = null; // 未確定の印を立てた保存の要求（{ token, workId, baseSeq? }）。読み直しで、この要求の成立が確かめられたときだけ印を外す
-  let savingSend = null; // 保存中の要求の内容（保存の途中で閉じたとき、unsureSend に移す）
-  let unsureWhy = null; // 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）
+  // 保存できたか分からない要求の印（保存の途中で閉じた・応答のあと確かめられなかった）。資産 ID ごとに、要求（{ token, workId, baseSeq? }）の一覧を持つ。
+  // 表示中の結果の参照には結び付けない（作品一覧から同じ資産を開き直すと、結果は新しい参照になる）。同じページの間だけ保持する（再読み込みでは消える）。
+  // 印を外すのは、その資産の作品を読み直して、その要求の成立が確かめられた（saved）か、成立しないと分かった（other）ときだけ。ほかの資産・ほかの要求の印には触れない。
+  const unsure = new Map(); // assetId -> [{ why: 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）, send }]
+  let savingSend = null; // 保存中の要求 { assetId, send }（保存の途中で閉じたとき、unsure に移す）
   let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
   const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
   let workAbort = null;
@@ -661,6 +662,20 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
+  const sameSend = (a, b) => a.token === b.token && a.workId === b.workId && (a.baseSeq ?? null) === (b.baseSeq ?? null);
+  /** 未確定の印を立てる（同じ要求の印は、理由だけ新しくする。古い要求の印は成否が確かめられるまで残す）。 */
+  function markUnsure(assetId, send, why) {
+    const rest = (unsure.get(assetId) ?? []).filter((e) => !sameSend(e.send, send));
+    unsure.set(assetId, [...rest, { why, send: { ...send } }]);
+  }
+  function dropUnsure(assetId, test) {
+    const rest = (unsure.get(assetId) ?? []).filter((e) => !test(e));
+    if (rest.length) unsure.set(assetId, rest); else unsure.delete(assetId);
+  }
+  /** 読み直した作品（この資産の作品）で成立が確かめられた（saved）・成立しないと分かった（other）要求の印だけを外す。読み直せただけでは外さない。 */
+  function settleUnsure(assetId, work) {
+    dropUnsure(assetId, (e) => ['saved', 'other'].includes(works.outcome(e.send, work).kind));
+  }
   const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
   const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null || restoring || saving !== null;
 
@@ -1204,7 +1219,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       captured.work = found;
       resolve = null;
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
-      if (unsureShown === captured && unsureSend !== null && ['saved', 'other'].includes(works.outcome(unsureSend, found).kind)) unsureShown = null;
+      settleUnsure(assetId, found);
+      // 読み直しても成否が決まらなかった印は、「もう一度開くと分かります」と言い続けない（開き直しても分からなかった）
+      for (const e of unsure.get(assetId) ?? []) e.why = 'unsure';
       onShown(captured); // 副題（作品名と版）を描き直す
       render();
       return true;
@@ -1233,7 +1250,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const id = begin();
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
-    savingSend = { ...send };
+    savingSend = { assetId, send: { ...send } };
     if (state === 'rejected') state = 'ready';
     note = null;
     render();
@@ -1266,7 +1283,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       // 読み直せなかったときも、応答（サーバーが書いた版）は事実。履歴は出さずに、保存先だけ更新する
       captured.work = fresh ?? { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
       resolve = null;
-      if (unsureShown === captured) unsureShown = null;
+      // 応答を受けたこの要求と同じ要求の印は外す。ほかの要求の印は、読み直した作品で成立が確かめられたものだけ外す
+      dropUnsure(assetId, (e) => sameSend(e.send, send));
+      if (fresh) settleUnsure(assetId, fresh);
       onShown(captured);
       say(`${works.savedText(saved)}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
     } catch (error) {
@@ -1284,9 +1303,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         // この要求の成立を、版の履歴の seq（baseSeq + 1。新規は 1）と token で照合する。最新の版だけでは、別の画面が足した版に隠れて見誤る
         const outcome = after === null ? null : works.outcome(send, after);
         const verified = outcome?.kind === 'saved';
-        // 成立しないと分かった（別の版が先に入った・5xx のあと読み直しても作品に見当たらない）ときだけ確定。通信断・時間切れの「見当たらない」と、識別できない場合は確定にしない
-        const definite = outcome !== null && (outcome.kind === 'other' || (outcome.kind === 'absent' && !failed.cut));
-        if (verified || definite) { if (unsureShown === captured) unsureShown = null; } else { unsureShown = captured; unsureWhy = 'unsure'; unsureSend = { ...send }; }
+        // 成立しないと分かった（別の版が先に入った）ときだけ確定。「見当たらない」（absent）では確定にしない: ここへ来るのは通信断・時間切れ・5xx・応答の形の違いで、サーバーが「書いていない」と答えたものではない
+        // （既知の無書込のエラー［409・422・404・500 asset_broken など］は、このあとの別の枝で確定の文になり、印は立たない）。サーバーで処理が続いて、遅れて反映される場合がある
+        const definite = outcome?.kind === 'other';
+        if (after !== null) settleUnsure(assetId, after); // この要求と、同じ資産のほかの要求のうち、読み直した作品で成否が確かめられたものの印を外す
+        if (!verified && !definite) markUnsure(assetId, send, 'unsure');
         if (after === null) {
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
@@ -1297,7 +1318,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           resolve = null;
           onShown(captured);
           if (verified) {
-            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'info');
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'warn'); // 形のデータ・確認結果・設定が同じかは確かめていない（不確かさを含むので注意の札）
           } else if (outcome.kind === 'other') {
             // 別の画面の保存が先に入っている: 409 conflict と同じ扱い（最新の資産を取り込み、保存先を読み直す）。押し直しが成立するのは、最新の資産が自分の形のままのときだけ
             const lead = `${factLead}読み直したところ、`;
@@ -1310,11 +1331,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             else say(`${lead}${T.replacedByOther}`, 'warn');
           } else if (outcome.kind === 'unknown') {
             say(`${failed.text}${T.unclear}`, 'warn');
-          } else if (failed.kind === 'server') {
-            say(`${failed.text}${T.serverNotThere}`, 'warn');
           } else {
-            // 通信が途切れた・時間切れのときは、サーバーが処理を続けている場合がある: 「保存されていません」と言い切らない
-            say(`${failed.text}読み直したところ、${failed.cut ? T.notYet : T.notThere}`, 'warn');
+            // 通信が途切れた・時間切れ・5xx・応答の形の違い: サーバーが処理を続けている場合がある。「保存されていません」と言い切らない
+            say(`${failed.text}読み直したところ、${T.notYet}`, 'warn');
           }
         }
       } else if (failed.kind === 'conflict' || failed.kind === 'work_exists' || failed.kind === 'asset_mismatch') {
@@ -1688,7 +1707,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saving = null;
     resolve = null;
     // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
-    if ((shown.work && shown.work.id === null) || unsureShown === shown) shown.work = undefined;
+    if ((shown.work && shown.work.id === null) || unsure.has(assetIdOf(shown))) shown.work = undefined;
     clearErrors(); // 「不確か」の印は、ここでは外さない（保存先を読めて事実が分かったときだけ外す）
     root.hidden = false;
     onOpen();
@@ -1700,8 +1719,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
-    if (open && saving !== null) { unsureShown = shownOf(); unsureWhy = 'closed'; unsureSend = savingSend; notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
-    if (force) { exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
+    if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed'); notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
+    if (force) { resolve = null; exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
     exporting = null; // 書き出し中なら、あとから届く応答では渡さない（live が open を見る）
@@ -1781,7 +1800,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     /** 保存先と書き出しの文に使う、保存の欄の状態（ドック・ステージの文用）。 */
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
-    saveUnsure: () => (saving !== null ? 'closed' : unsureShown !== null && unsureShown === shownOf() ? unsureWhy : null),
+    saveUnsure: () => (saving !== null ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
+    /** 保存先を読んでいる途中・読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。設計に戻る（force で閉じる）と消える。次に表示する別の形には持ち越さない。 */
+    saveTargetUnread: () => resolve !== null,
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

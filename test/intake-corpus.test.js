@@ -150,7 +150,7 @@ test('コーパス（現状の挙動・仕様は未決定）: 末尾に 1 バイ
   assert.equal(parseMesh(withoutComment).mesh.f.length, 1);
 });
 
-test('コーパス（現状の挙動・仕様は未決定）: ヘッダーが "solid" のバイナリ STL が途中で切れると、ASCII として読んで「閉じていない solid」で拒否する', () => {
+test('コーパス: ヘッダーが "solid" のバイナリ STL が途中で切れると、ASCII として読んで「閉じていない solid」で拒否する', () => {
   // 拒否はされる（安全側）。ASCII として読み、endsolid で閉じていないので malformed（未閉鎖の solid は全体を拒否する。FORM-INTAKE-TRUNCATION-01）。ヘッダーが solid でなければ unknown_format になる。
   assert.equal(codeOf(load('reject-bin-truncated-solid-header.stl')), 'malformed');
   assert.equal(codeOf(load('reject-bin-truncated.stl')), 'unknown_format');

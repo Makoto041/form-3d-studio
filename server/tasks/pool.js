@@ -88,15 +88,15 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
- * readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
+ * isDead は子が死んでいるかの判定（pid → boolean）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, isDead, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, isDead });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, isDead = isProcDead }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -207,7 +207,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       if (phase === 'poll' && ++slot.nullPolls <= POLL_NULL_GRACE) return false;
       // 猶予を使い切っても、子が死んでいる（ゾンビ）と /proc で確かめられれば、終了の処理（close）に任せる。
       // 高負荷で親が子の終了を処理するのが遅れただけで、死んだ子は実入力を処理できない（生きて計測不能な子の猶予は延ばさない）。
-      if (phase === 'poll' && isProcDead(worker.pid)) return false;
+      if (phase === 'poll' && isDead(worker.pid)) return false;
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
         discard(slot, ERRORS.unmeasured());

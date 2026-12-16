@@ -253,3 +253,51 @@ test('isProcDead: 生きているプロセスと、不正な pid は false（死
   for (const bad of [0, -1, 1.5, NaN, '1', undefined]) assert.equal(isProcDead(bad), false);
   assert.equal(isProcDead(2 ** 22 + 12345), false); // 存在しない pid（読めない = false）
 });
+
+test('parseProcDead: Z/X かつ Threads 1 だけ true。スレッドが残る Z・Threads 不明・生きている状態は false', async () => {
+  const { parseProcDead } = await import('../server/tasks/procmem.js');
+  const st = (state, threads) => `Name:\tx\nState:\t${state}\n${threads === undefined ? '' : `Threads:\t${threads}\n`}`;
+  assert.equal(parseProcDead(st('Z (zombie)', 1)), true);
+  assert.equal(parseProcDead(st('X (dead)', 1)), true);
+  assert.equal(parseProcDead(st('Z (zombie)', 2)), false);
+  assert.equal(parseProcDead(st('Z (zombie)', undefined)), false);
+  assert.equal(parseProcDead(st('Z (zombie)', 'x')), false);
+  for (const s of ['S (sleeping)', 'R (running)', 'D (disk sleep)', 'T (stopped)']) assert.equal(parseProcDead(st(s, 1)), false, s);
+  assert.equal(parseProcDead(undefined), false);
+});
+
+test('isProcDead: 本物のゾンビは true、眠っている生きたプロセスは false', { skip: NO_PROC }, async () => {
+  const { isProcDead } = await import('../server/tasks/procmem.js');
+  const { spawn } = await import('node:child_process');
+  // sleep 3 に exec した親は子（sleep 0）を回収しないので、子がゾンビのまま残る。
+  const sh = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 3'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    let out = '';
+    for await (const chunk of sh.stdout) { out += chunk; if (out.includes('\n')) break; }
+    const zombie = Number(out.trim());
+    assert.ok(Number.isInteger(zombie) && zombie > 0);
+    await waitUntil(() => isProcDead(zombie));
+    assert.equal(isProcDead(zombie), true);
+    assert.equal(isProcDead(sh.pid), false); // 眠っている（State S）
+  } finally { sh.kill('SIGKILL'); await new Promise((r) => (sh.exitCode !== null || sh.signalCode !== null ? r() : sh.once('close', r))); }
+});
+
+test('猶予を使い切っても、子が死んでいる（isDead）なら task_unlimited にしない（終了の処理に任せる）。生きていれば従来どおり拒否', async () => {
+  const read = fake((pid, nth) => (nth === 1 ? mem(20) : null));
+  const dead = make(read, { rssPollMs: 10, rssUnmeasured: 'reject', isDead: () => true });
+  try {
+    const error = await rejection(dead.pool.run('spin', null, { timeoutMs: 600 })); // 猶予（3 回 = 30ms）を十分に超えて待つ
+    assert.equal(error.code, 'task_timeout');
+  } finally { await dead.pool.close(); }
+  const live = make(fake((pid, nth) => (nth === 1 ? mem(20) : null)), { rssPollMs: 10, rssUnmeasured: 'reject', isDead: () => false });
+  try {
+    assert.equal((await rejection(live.pool.run('spin', null, { timeoutMs: 3000 }))).code, 'task_unlimited');
+  } finally { await live.pool.close(); }
+});
+
+test('結果の段階（result）では、子が死んでいる判定でも読めなければ拒否のまま', async () => {
+  const { pool } = make(fake((pid, nth) => (nth === 1 ? mem(20) : null)), { rssUnmeasured: 'reject', rssPollMs: 10000, isDead: () => true });
+  try {
+    assert.equal((await rejection(pool.run('echo', 1))).code, 'task_unlimited');
+  } finally { await pool.close(); }
+});

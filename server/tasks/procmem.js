@@ -39,15 +39,20 @@ export function readProcMemory(pid) {
   }
 }
 
-// 子が終了済み（ゾンビ = 死んだが親がまだ回収していない、または回収の途中）かを /proc/<pid>/status の State 行で確かめる。
-// 死んでいると確認できたときだけ true。読めない・不明・生きているときは false（死んだと推測しない）。
+// 子が終了済み（ゾンビ = 死んだが親がまだ回収していない）かを /proc/<pid>/status の本文で判定する純関数。
+// State が Z / X で、かつ Threads が 1 のときだけ true。主スレッドだけ終了して別スレッドが動いているプロセスも State Z になるため、
+// Threads が 1 以外・読めないときは false（死んだと推測しない）。
+export function parseProcDead(text) {
+  if (typeof text !== 'string' || text.length > MAX_STATUS_CHARS) return false;
+  const state = /^State:[ \t]*([A-Za-z])/m.exec(text);
+  const threads = /^Threads:[ \t]*([0-9]{1,9})[ \t]*$/m.exec(text);
+  return state !== null && (state[1] === 'Z' || state[1] === 'X') && threads !== null && Number(threads[1]) === 1;
+}
+
 export function isProcDead(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
-    const text = readFileSync(`/proc/${pid}/status`, 'utf8');
-    if (text.length > MAX_STATUS_CHARS) return false;
-    const m = /^State:[ \t]*([A-Za-z])/m.exec(text);
-    return m !== null && (m[1] === 'Z' || m[1] === 'X');
+    return parseProcDead(readFileSync(`/proc/${pid}/status`, 'utf8'));
   } catch {
     return false;
   }

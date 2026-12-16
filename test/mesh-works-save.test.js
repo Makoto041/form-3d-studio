@@ -574,3 +574,22 @@ test('restateMarkOutcome: 再保存の印は、基にした版の id が同じ�
   assert.equal(restateMarkOutcome(mark, w({ id: '99999999-9999-4999-8999-999999999999' })), 'unknown');
   assert.equal(restateMarkOutcome(null, w()), 'unknown');
 });
+
+test('restateMarkOutcome: v(N+1) が読めない・履歴から切れているとき、後の最新の版が同じ token でも外さない（saveOutcome は最新の版の token で saved と言うが、再保存の印はそれで外さない）', () => {
+  const NEW = '44444444-4444-4444-8444-444444444444';
+  const NEWER = '55555555-5555-4555-8555-555555555555';
+  const mark = { workId: WORK, seq: 2, versionId: VID, token: NOW };
+  const ver = (seq, token, extra = {}) => ({ seq, token, broken: false, ...extra });
+  // v4 が最新で、同じ token（別の画面が同じ形に戻して足した）。v3 は壊れている / 履歴に無い
+  const base = { id: WORK, seq: 4, token: NOW, headId: NEWER, ids: { 2: VID, 3: NEW, 4: NEWER } };
+  const brokenMid = { ...base, versions: [ver(4, NOW), { seq: 3, broken: true }, ver(2, NOW)] };
+  const cutMid = { ...base, versions: [ver(4, NOW), ver(2, NOW)] };
+  assert.equal(restateMarkOutcome(mark, brokenMid), 'unknown', 'v3 が壊れていれば、最新が同じ token でも established にしない');
+  assert.equal(restateMarkOutcome(mark, cutMid), 'unknown', '履歴に v3 が無ければ、最新が同じ token でも established にしない');
+  // 対比: 通常の保存の照合（saveOutcome）は同じ作品を「成立」と言う。2 つが食い違うのはこの場合だけ
+  const send = { token: NOW, workId: WORK, baseSeq: 2 };
+  assert.equal(saveOutcome(send, brokenMid).kind, 'saved');
+  assert.equal(saveOutcome(send, cutMid).kind, 'saved');
+  // v3 が読めて同じ token なら established（上の 2 件が unknown なのは v3 が確かめられないためで、一律 unknown ではない）
+  assert.equal(restateMarkOutcome(mark, { ...base, versions: [ver(4, NOW), ver(3, NOW), ver(2, NOW)] }), 'established');
+});

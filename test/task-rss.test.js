@@ -1,7 +1,9 @@
 // プールの RSS 監視（段階②）。差し替えた読み取り（readMemory）で決定論的に、実際の /proc では数十 MB の小さな合成の負荷だけで確かめる。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
 import { loadConfig } from '../server/config.js';
 
@@ -30,24 +32,26 @@ const make = (readMemory, options = {}) => {
   return { pool, events };
 };
 
-test('RSS 設定: 既定値・環境変数・範囲・本番での解除の拒否', () => {
+test('RSS 設定: 既定値・環境変数・範囲・解除の設定が無いこと', () => {
   const t = loadConfig({}).tasks;
-  assert.deepEqual([t.maxRssMb, t.rssPollMs, t.rssUnmeasured], [768, 100, 'reject']);
-  const c = loadConfig({ FORM_TASK_RSS_MB: '1024', FORM_TASK_RSS_POLL_MS: '50', FORM_TASK_RSS_UNMEASURED: 'allow-dev' }).tasks;
-  assert.deepEqual([c.maxRssMb, c.rssPollMs, c.rssUnmeasured], [1024, 50, 'allow-dev']);
-  for (const bad of [{ FORM_TASK_RSS_MB: '63' }, { FORM_TASK_RSS_MB: '1.5' }, { FORM_TASK_RSS_MB: 'x' }, { FORM_TASK_RSS_MB: '256' }, { FORM_TASK_RSS_MB: '100', FORM_TASK_HEAP_MB: '100' }, { FORM_TASK_RSS_POLL_MS: '9' }, { FORM_TASK_RSS_POLL_MS: '10001' }, { FORM_TASK_RSS_UNMEASURED: 'yes' }, { FORM_TASK_RSS_UNMEASURED: 'ALLOW-DEV' }]) {
+  assert.deepEqual([t.maxRssMb, t.rssPollMs], [768, 100]);
+  const c = loadConfig({ FORM_TASK_RSS_MB: '1024', FORM_TASK_RSS_POLL_MS: '50' }).tasks;
+  assert.deepEqual([c.maxRssMb, c.rssPollMs], [1024, 50]);
+  assert.ok(!('rssUnmeasured' in t), '製品の設定に、メモリ計測不能の解除は無い');
+  for (const bad of [{ FORM_TASK_RSS_MB: '63' }, { FORM_TASK_RSS_MB: '1.5' }, { FORM_TASK_RSS_MB: 'x' }, { FORM_TASK_RSS_MB: '256' }, { FORM_TASK_RSS_MB: '100', FORM_TASK_HEAP_MB: '100' }, { FORM_TASK_RSS_POLL_MS: '9' }, { FORM_TASK_RSS_POLL_MS: '10001' }]) {
     assert.throws(() => loadConfig(bad), Error, JSON.stringify(bad));
   }
   assert.equal(loadConfig({ FORM_TASK_RSS_MB: '100', FORM_TASK_HEAP_MB: '64' }).tasks.maxRssMb, 100);
-  assert.throws(() => loadConfig({ FORM_TASK_RSS_UNMEASURED: 'allow-dev', NODE_ENV: 'production' }), /本番/);
-  assert.equal(loadConfig({ NODE_ENV: 'production' }).tasks.rssUnmeasured, 'reject');
+  // 解除の環境変数は無い。設定されても効かない（読めない環境では実行しない）。
+  assert.ok(!('rssUnmeasured' in loadConfig({ FORM_TASK_RSS_UNMEASURED: 'allow-dev' }).tasks));
+  assert.ok(!('rssUnmeasured' in loadConfig({ FORM_TASK_RSS_UNMEASURED: 'allow-dev', NODE_ENV: 'production' }).tasks));
 });
 
 test('RSS 設定: プールの options の検証', () => {
-  for (const bad of [{ maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { rssPollMs: 10001 }, { rssUnmeasured: 'x' }, { rssUnmeasured: true }, { onEvent: 1 }]) {
+  for (const bad of [{ maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { rssPollMs: 10001 }, { rssUnmeasured: 'allow-dev' }, { rssUnmeasured: 'reject' }, { rssUnmeasured: true }, { onEvent: 1 }]) {
     assert.throws(() => createTaskPool(bad), (e) => e instanceof RangeError || e instanceof TypeError, JSON.stringify(bad));
   }
-  assert.doesNotThrow(() => createTaskPool({ maxRssMb: 64, rssPollMs: 10, rssUnmeasured: 'allow-dev' }).close());
+  assert.doesNotThrow(() => createTaskPool({ maxRssMb: 64, rssPollMs: 10 }).close());
 });
 
 test('ポーリング: RSS が上限を超えたら子を kill して task_out_of_memory（内部の理由は rss_poll）。その子は再利用せず、次の件は新しい子で動く', async () => {
@@ -56,12 +60,14 @@ test('ポーリング: RSS が上限を超えたら子を kill して task_out_o
   try {
     const first = await pool.run('pid', null); // 上限内の件は通る
     assert.equal(typeof first, 'number');
-    const error = await rejection(pool.run('spin', null, { timeoutMs: 20000 }));
+    const error = await rejection(pool.run('spin', null, { timeoutMs: 3000 })); // kill しなければ時間切れ（task_timeout）で落ちる
     assert.equal(error.code, 'task_out_of_memory');
     assert.equal(error.status, 500);
     assert.equal(error.extra.reason, 'rss_poll');
     assert.equal(pool.stats().workers, 0); // 子は slot から外れている（再利用されない）
-    const spinPid = read.pids().find((p) => p !== first);
+    const spinPid = first; // 同じ子が spin を実行して超過した（pool.run('pid') の結果）
+    assert.deepEqual(read.pids(), [first], '監視していた子はこの 1 体だけ');
+    assert.ok(Number.isInteger(spinPid) && spinPid > 0);
     await waitUntil(() => !alive(spinPid));
     assert.equal(alive(spinPid), false, '超過した子は回収されている（ゾンビを残さない）');
     const next = await pool.run('pid', null);
@@ -120,6 +126,98 @@ test('計測不能: allow-dev（開発用の明示の解除）なら実行し、
   try {
     assert.equal((await rejection(over.pool.run('echo', 1))).code, 'task_out_of_memory'); // 読めて超過していれば、解除でも拒否
   } finally { await over.pool.close(); }
+});
+
+// 子が死んで親がまだ回収していない（ゾンビ）状態になるまで、親を同期で忙しくする（レビュアーの再現: 子が自分を SIGKILL、親を忙しくする）。
+const busyUntilZombie = (pid) => {
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    try { if (/^State:\s*Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8'))) return; } catch { return; }
+  }
+};
+// ready の読み取りは正常。件の最中の最初のポーリングで、親が子の死を処理する前に（ゾンビを）読む = 読み取りは null。
+const zombiePoll = (alarm = 'once') => fake((pid, nth) => {
+  if (nth === 1) return mem(20);
+  if (nth === 2 || alarm === 'always') busyUntilZombie(pid);
+  return null;
+});
+
+test('子が死んだ直後のポーリング（まだ回収されていない）で null でも、異常終了は task_crashed のまま（task_unlimited に化けない）', { skip: NO_PROC }, async () => {
+  for (let i = 0; i < 5; i++) {
+    const { pool } = make(zombiePoll(), { rssPollMs: 10, rssUnmeasured: 'reject' });
+    try {
+      const error = await rejection(pool.run('dieLater', null));
+      assert.equal(error.code, 'task_crashed', `${i}`);
+      assert.equal(error.extra?.reason, undefined);
+    } finally { await pool.close(); }
+  }
+});
+
+test('子が死んだ直後のポーリングで null でも、ヒープ超過は task_out_of_memory（heap）のまま', { skip: NO_PROC }, async () => {
+  const { pool } = make(zombiePoll(), { rssUnmeasured: 'reject', rssPollMs: 10, maxOldGenerationSizeMb: 16, maxRssMb: 512 });
+  try {
+    const error = await rejection(pool.run('alloc', null, { timeoutMs: 20000 }));
+    assert.equal(error.code, 'task_out_of_memory');
+    assert.equal(error.extra.reason, 'heap');
+  } finally { await pool.close(); }
+});
+
+test('ポーリングで読めない状態が続く（子は生きている）なら、短い猶予のあと task_unlimited で止める', async () => {
+  const { pool, events } = make(fake((pid, nth) => (nth === 1 ? mem(20) : null)), { rssPollMs: 10, rssUnmeasured: 'reject' });
+  try {
+    const error = await rejection(pool.run('spin', null, { timeoutMs: 3000 }));
+    assert.equal(error.code, 'task_unlimited');
+    assert.equal(error.extra.reason, 'rss_unmeasured');
+    assert.ok(events.some((e) => e.phase === 'poll'));
+  } finally { await pool.close(); }
+});
+
+test('計測不能: 件が子に送られていない（ready の時点で止める）', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-rss-'));
+  const mark = path.join(dir, 'touched');
+  const { pool } = make(fake(() => null), { rssUnmeasured: 'reject' });
+  try {
+    const error = await rejection(pool.run('touch', { path: mark }));
+    assert.equal(error.code, 'task_unlimited');
+    await new Promise((r) => setTimeout(r, 400)); // 送られていれば、この間に子が印を書く
+    assert.equal(existsSync(mark), false, '件は子に届いていない');
+  } finally { await pool.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('件が終わったらポーリングのタイマーが止まる（子は生きたまま、読み取りが増え続けない）', async () => {
+  let reads = 0;
+  const { pool } = make(fake(() => { reads += 1; return mem(20); }), { rssPollMs: 10 });
+  try {
+    await pool.run('slow', { ms: 120, tag: 'a' });
+    assert.ok(reads >= 3, `件の最中は読み取りが重なる（${reads}）`);
+    await new Promise((r) => setTimeout(r, 30)); // 完了の直後の取りこぼしを待つ
+    const settled = reads;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(reads, settled, '完了後に読み取りが続いていない');
+  } finally { await pool.close(); }
+});
+
+test('プールの既定は拒否: メモリを読めなければ、解除を指定しない限り実行しない（試験の解除も既定ではない）', async () => {
+  const read = fake(() => null);
+  const events = [];
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, readMemory: read, rssUnmeasured: undefined, onEvent: (e) => events.push(e) });
+  try {
+    assert.equal((await rejection(pool.run('echo', 1))).code, 'task_unlimited');
+  } finally { await pool.close(); }
+});
+
+test('製品のコードに、メモリ計測不能の解除への経路が無い（環境変数・設定・createTaskPool の options）', () => {
+  const root = path.resolve(new URL('..', import.meta.url).pathname);
+  const hits = [];
+  for (const dir of ['server', 'shared', 'web', 'scripts']) {
+    for (const f of readdirSync(path.join(root, dir), { recursive: true })) {
+      if (!/\.(m?js|cjs)$/.test(f) || f.includes('vendor')) continue;
+      const code = readFileSync(path.join(root, dir, f), 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+      if (/FORM_TASK_RSS_UNMEASURED|allow-dev/.test(code)) hits.push(`${dir}/${f}`);
+    }
+  }
+  assert.deepEqual(hits, ['server/tasks/pool.js'], '解除の語が出るのは、試験だけが届く createTaskPoolForTest の側（pool.js）だけ');
+  assert.throws(() => createTaskPool({ rssUnmeasured: 'allow-dev' }), TypeError);
 });
 
 test('実際の /proc: 数十 MB の Buffer（ヒープ外）の保持を RSS の上限（64MB）で止める。上限内の件は通り、子は回収される', { skip: NO_PROC }, async () => {

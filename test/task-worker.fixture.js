@@ -1,5 +1,6 @@
 // 試験専用の子プロセスの入口。製品の一覧（shared/tasks.js）には入れない危険なタスクを持つ。
 import { getHeapStatistics } from 'node:v8';
+import { writeFileSync } from 'node:fs';
 import { serveTasks } from '../server/tasks/serve.js';
 
 let tally = 0; // この子が実行した tally の件数（断られた件が子へ届いていないことを確かめる）
@@ -20,6 +21,7 @@ const TASKS = {
   exit: () => process.exit(3),
   abort: () => process.abort(), // SIGABRT だが、ヒープ超過ではない（標準エラーに理由が出ない）
   selfkill: () => process.kill(process.pid, 'SIGKILL'), // コンテナの OOM kill 相当
+  dieLater: () => { const end = Date.now() + 60; while (Date.now() < end); process.kill(process.pid, 'SIGKILL'); }, // 少し動いてから自分を SIGKILL（親のポーリングが 1 回入ったあとに死ぬ）
   alloc: () => {
     const keep = [];
     for (;;) keep.push(new Array(1e6).fill(Math.random()));
@@ -32,6 +34,7 @@ const TASKS = {
     while (Date.now() < end);
     return buf.length;
   },
+  touch: (input) => { writeFileSync(input.path, 'x'); return 1; }, // 件が子に届いたことの印（届いてはならない件の確認用）
   pid: () => process.pid,
   bytes: (input) => input.buf.byteLength,
   slow: (input) => {

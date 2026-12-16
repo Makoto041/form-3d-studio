@@ -128,7 +128,7 @@ test('決定 2: 製品のコードに、同じプロセスで形を組み立て�
 
 test('決定 2: 製品の起動（startServer）は、自由造形の取り込み・組み立て・自己交差の検査を子プロセスで行い、close で子を残さない', { timeout: 120_000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-fail-closed-'));
-  const running = await startServer({ FORM_PORT: '0', FORM_TASK_RSS_UNMEASURED: 'allow-dev', FORM_DB_FILE: path.join(dir, 'db.sqlite') }, { log: () => {} });
+  const running = await startServer({ FORM_PORT: '0', FORM_DB_FILE: path.join(dir, 'db.sqlite') }, { log: () => {} });
   try {
     assert.deepEqual(childrenOf(), [], '前提: 子はまだ無い（最初の件で起動する）');
     const response = await fetch(`${running.url}/api/gen/jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: running.url }, body: JSON.stringify({ prompt: '猫の置物', providerId: 'mock-creative', idempotencyKey: key(900) }) });

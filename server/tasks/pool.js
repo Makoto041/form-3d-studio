@@ -6,6 +6,9 @@ import { AppError } from '../errors.js';
 import { findTask } from '../../shared/tasks.js';
 import { readProcMemory } from './procmem.js';
 
+// ポーリングで読めなくなった（null）とき、子の終了（close）を待つために見逃す連続の回数。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していない。
+const POLL_NULL_GRACE = 3;
+
 const DEFAULT_WORKER = fileURLToPath(new URL('./worker.js', import.meta.url));
 
 const fail = (status, code, message) => new AppError(status, code, message);
@@ -69,13 +72,15 @@ function integer(name, value, min, max) {
  * @param {number} [options.maxQueue] 待ち行列の上限（0〜100000。超えたら task_busy で即拒否）
  * @param {number} [options.maxRssMb] 子 1 体の常駐メモリ（RSS）の上限（64〜65536）。超えたら task_out_of_memory（内部の理由は rss_poll / rss_peak）。
  * @param {number} [options.rssPollMs] RSS を読む間隔（10〜10000）
- * @param {'reject'|'allow-dev'} [options.rssUnmeasured] 子のメモリを読めないとき（/proc が無いなど）の扱い。既定 reject = 実行しない（task_unlimited）。allow-dev は開発用の明示の解除（警告を出して実行）。
  * @param {(event: object) => void} [options.onEvent] メモリの超過・計測不能などの内部の記録。既定は標準エラーに JSON 1 行。
+ * 子のメモリを読めないとき（/proc が無いなど）は、常に実行しない（task_unlimited）。製品には解除が無い。
+ * 限界: 停止は子だけで、子の子孫には及ばない（いまの worker は子孫を作らない）。
  * 不正な値は TypeError / RangeError。
  */
 export function createTaskPool(options = {}) {
-  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, rssUnmeasured, onEvent } = options;
-  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, rssUnmeasured, onEvent }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS });
+  if (options.rssUnmeasured !== undefined) throw new TypeError('rssUnmeasured という options は無い（製品のプールは、メモリを読めなければ常に実行しない）。');
+  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent } = options;
+  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS });
 }
 
 /**
@@ -83,7 +88,7 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
- * readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured の既定は allow-dev（/proc の無い開発機でも試験が動くように。製品の createTaskPool の既定は reject）。
+ * readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
 export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
@@ -104,7 +109,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
   const onEvent = options.onEvent ?? ((event) => { process.stderr.write(`${JSON.stringify({ level: 'warn', ...event })}\n`); });
   const maxRssBytes = maxRssMb * MB;
   let warnedUnmeasured = false;
-  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null, pollTimer: null }));
+  const slots = Array.from({ length: size }, () => ({ worker: null, job: null, ready: false, startTimer: null, pollTimer: null, nullPolls: 0 }));
   const queue = [];
   const alive = new Set(); // 起動してから終了（close）するまでの子。捨てた子も、終了を確かめるまで入れておく。
   let closed = false;
@@ -134,6 +139,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       worker.stderr.on('data', (chunk) => { stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_BYTES); });
     }
     slot.ready = false;
+    slot.nullPolls = 0;
     slot.startTimer = setTimeout(() => {
       // 起動の知らせが来ない。上限を確かめられないので実行しない。子は捨てるので、次の割り当てで新しい子を起動して確かめ直す。
       if (slot.worker === worker && !slot.ready) discard(slot, ERRORS.unlimited());
@@ -186,13 +192,19 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
 
   /**
    * 子のメモリを 1 回読み、上限を超えていれば子を捨てて件を拒否する（true を返す）。phase は ready / poll / result。
-   * 読めない（null）ときは、既定では実行しない（task_unlimited）。allow-dev のときだけ警告を 1 回出して続ける。
-   * 終了済みの子は読まない（理由の判定は close の処理に任せる）。
+   * 読めない（null）ときは、既定では実行しない（task_unlimited）。allow-dev（試験だけ）のときは警告を 1 回出して続ける。
+   * - ready: 読めなければ即拒否（件を送る前）。
+   * - poll: ready で読めた子が読めなくなっても、すぐには断じない。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していないだけのことがある
+   *   （断じると、異常終了・ヒープ超過が task_unlimited に化ける）。終了の処理（close）に任せ、連続 POLL_NULL_GRACE 回を超えたら拒否する。
+   * - result: 読めなければ、また子がすでに終了済みなら、ピークを確かめられないので拒否する（出力を通さない）。
    */
   function checkMemory(slot, worker, phase) {
-    if (slot.worker !== worker || worker.exitCode !== null || worker.signalCode !== null) return false;
-    const m = readMemory(worker.pid);
+    if (slot.worker !== worker) return false;
+    const exited = worker.exitCode !== null || worker.signalCode !== null;
+    if (exited && phase !== 'result') return false; // 理由の判定は close の処理に任せる
+    const m = exited ? null : readMemory(worker.pid);
     if (m === null) {
+      if (phase === 'poll' && ++slot.nullPolls <= POLL_NULL_GRACE) return false;
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
         discard(slot, ERRORS.unmeasured());
@@ -201,6 +213,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       if (!warnedUnmeasured) { warnedUnmeasured = true; emit({ reason: 'rss_unmeasured_allowed_dev', phase }); }
       return false;
     }
+    slot.nullPolls = 0;
     if (m.rssBytes <= maxRssBytes && m.hwmBytes <= maxRssBytes) return false;
     const reason = phase !== 'result' && m.rssBytes > maxRssBytes ? 'rss_poll' : 'rss_peak';
     emit({ reason, phase, rssMb: Math.round(m.rssBytes / MB), peakMb: Math.round(m.hwmBytes / MB) });

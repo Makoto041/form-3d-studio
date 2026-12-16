@@ -40,9 +40,6 @@ export function loadConfig(env = process.env) {
   const build = (env.FORM_PRINTER_BUILD_MM || '256,256,260').split(',').map(Number);
   if (build.length !== 3 || build.some((n) => !Number.isFinite(n) || n <= 0)) throw new Error('FORM_PRINTER_BUILD_MM は "256,256,260" の形式です。');
 
-  const rssUnmeasured = env.FORM_TASK_RSS_UNMEASURED === undefined || env.FORM_TASK_RSS_UNMEASURED === '' ? 'reject' : env.FORM_TASK_RSS_UNMEASURED;
-  if (!['reject', 'allow-dev'].includes(rssUnmeasured)) throw new Error('FORM_TASK_RSS_UNMEASURED は reject か allow-dev です。');
-  if (rssUnmeasured === 'allow-dev' && env.NODE_ENV === 'production') throw new Error('FORM_TASK_RSS_UNMEASURED=allow-dev は本番（NODE_ENV=production）では使えません。');
   const heapMb = number(env, 'FORM_TASK_HEAP_MB', 256, { min: 64, max: 4096, integer: true });
   if (number(env, 'FORM_TASK_RSS_MB', 768, { min: 64, max: 65536, integer: true }) <= heapMb) throw new Error('FORM_TASK_RSS_MB は FORM_TASK_HEAP_MB より大きくしてください。');
 
@@ -79,8 +76,7 @@ export function loadConfig(env = process.env) {
       // 子 1 体の常駐メモリ（RSS）の上限と、読む間隔。既定は実測と独立レビューのあとに決める暫定値（既存のヒープ上限は緩めない）。
       maxRssMb: number(env, 'FORM_TASK_RSS_MB', 768, { min: 64, max: 65536, integer: true }),
       rssPollMs: number(env, 'FORM_TASK_RSS_POLL_MS', 100, { min: 10, max: 10000, integer: true }),
-      // 子のメモリを読めない環境（/proc の無い macOS など）の扱い。既定は reject = 実行しない。allow-dev は開発用の明示の解除で、本番では使えない。
-      rssUnmeasured,
+      // 子のメモリを読めない環境（/proc の無い macOS など）では、常に実行しない（task_unlimited）。解除の設定は無い。
     },
     gen: {
       creative,

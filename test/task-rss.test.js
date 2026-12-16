@@ -269,14 +269,14 @@ test('parseProcDead: Z/X かつ Threads 1 だけ true。スレッドが残る Z�
 test('isProcDead: 本物のゾンビは true、眠っている生きたプロセスは false', { skip: NO_PROC }, async () => {
   const { isProcDead } = await import('../server/tasks/procmem.js');
   const { spawn } = await import('node:child_process');
-  // sleep 3 に exec した親は子（sleep 0）を回収しないので、子がゾンビのまま残る。
-  const sh = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 3'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  // sleep 60 に exec した親は子（sleep 0）を回収しないので、子がゾンビのまま残る。
+  const sh = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     let out = '';
     for await (const chunk of sh.stdout) { out += chunk; if (out.includes('\n')) break; }
     const zombie = Number(out.trim());
     assert.ok(Number.isInteger(zombie) && zombie > 0);
-    await waitUntil(() => isProcDead(zombie));
+    for (let i = 0; i < 1000 && !isProcDead(zombie); i++) await new Promise((r) => setTimeout(r, 20)); // 高負荷でも待てるよう最長 20 秒（親は finally で止める）
     assert.equal(isProcDead(zombie), true);
     assert.equal(isProcDead(sh.pid), false); // 眠っている（State S）
   } finally { sh.kill('SIGKILL'); await new Promise((r) => (sh.exitCode !== null || sh.signalCode !== null ? r() : sh.once('close', r))); }

@@ -6,6 +6,7 @@
 //   gen-restore-conflict 75 / save-race 66 / gen-assets-list 57 / compare 54 / open-race 37 / static 36 / discard-race 28
 // 「昇順に 3 本ずつ」で積むと、下の分け方の見込みは a 351 秒 / b 362 秒（gen-ops-conflict を b に置いた分け方の実測は a 318 / b 430）。
 // 見込みは 1 回の実測からの推定で、所要は日によって 1.4 倍ほど動く。ジョブの上限は 600 秒（準備は通常 20〜40 秒）。
+// この余裕は、準備のやり直し（scripts/ci-browser-deps.sh。最大で 75 秒 + 後始末）を含まない。やり直しが入った遅い日は、上限に届き得る。
 // 後続の gen-mesh-restate（約 45 件）を足すと 2 組では余裕が足りなくなる見込みなので、足す PR で組を増やす（必須チェックの名前の変更が要るため、本人の判断）。
 // e2e/ にテストのファイルを足したら、ここのどちらかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。
 import { spawnSync } from 'node:child_process';

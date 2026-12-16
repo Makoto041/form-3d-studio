@@ -45,7 +45,7 @@
 | 変更操作（プラン）と差分表示 | `shared/model/edit.js` `plan.js` | 触れていない値が変わらないこと、不正な操作 1 つで全体を適用しないこと |
 | モック解釈（指示例 7 つを含む） | `shared/model/interpret.js` | `test/assistant.test.js`: 指示例ごとの変更範囲・前提・未対応の明示 |
 | 実 API アダプタ（プラン方式・画像ブロック） | `server/providers/anthropic.js` | **偽クライアントのみ**。スキーマが閉じた集合であること、不正な出力 15 種の拒否 |
-| 予算管理（予約 → 清算、月間・日次上限、同時実行） | `server/budget.js` | `test/provider.test.js` `test/server.test.js`（前回レビュー指摘の回帰を含む。画像ぶんの最悪値も予約） |
+| 予算管理（予約 → 清算、月間・日次上限、同時実行。応答の usage は厳格に検証し、不明なら最大額を estimated で記録） | `server/budget.js` | `test/provider.test.js` `test/server.test.js`（前回レビュー指摘の回帰を含む。画像ぶんの最悪値も予約） |
 | 参考画像の受け口（種類・大きさをバイト列で検証、保存・ログなし） | `server/image.js` `web/js/attach.js` | `test/server-model.test.js`、通しテスト（非画像の拒否、1 回かぎりで外れる、下書きに残さない） |
 | 品質レポート（実測 / 推定 / 未検証の区別） | `shared/model/report.js` | `test/model.test.js`、通しテスト（画面の表示） |
 | 書き出しの可否の規則を 1 つに（「問題」が 1 つでもあれば止める。画面とサーバーで共通） | `report.js` の `exportable` / `blocking`、`server/app.js`（422 `not_exportable`） | `test/model-limits.test.js`「書き出しの可否」「肉厚の判定」、`test/server-model.test.js`「API を直接呼んでも書き出せない」 |

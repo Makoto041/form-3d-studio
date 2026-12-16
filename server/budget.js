@@ -4,9 +4,14 @@
 // （過小計上して次の有料呼び出しを通すことがない）。
 import { AppError } from './errors.js';
 
+const count = (v) => Number.isSafeInteger(v) && v >= 0;
+
+/** 費用（USD）。単価が無ければ 0。利用量が読めない（無い・負・非数・非整数）ときは null（呼び出し側が最大額で扱う）。 */
 export function costUsd(usage, price) {
   if (!price) return 0;
-  return (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1e6;
+  if (!usage || !count(usage.inputTokens) || !count(usage.outputTokens)) return null;
+  const cost = (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1e6;
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
 }
 
 export class Budget {
@@ -71,14 +76,23 @@ export class Budget {
     }
   }
 
-  /** 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。 */
+  /**
+   * 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。
+   * 費用が負・非数のとき、またはトークン数が不正なときは、DB に入れず予約の額を残して estimated にする（過小計上・負の費用を作らない）。
+   */
   settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
+    const valid = count(inputTokens) && count(outputTokens) && typeof cost === 'number' && Number.isFinite(cost) && cost >= 0;
+    if (!valid) {
+      this.db.prepare('UPDATE usage SET estimated = 1, status = ? WHERE id = ?').run(status, id);
+      return;
+    }
     this.db.prepare('UPDATE usage SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?')
       .run(inputTokens, outputTokens, cost, estimated ? 1 : 0, status, id);
   }
 
   /** 予約を伴わない記録（課金されないモックの利用）。 */
   record({ provider, model, inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
+    if (!count(inputTokens) || !count(outputTokens) || !Number.isFinite(cost) || cost < 0) { inputTokens = 0; outputTokens = 0; cost = 0; estimated = true; }
     this.db.prepare('INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(this.now().toISOString(), provider, model, inputTokens, outputTokens, cost, estimated ? 1 : 0, status);
   }

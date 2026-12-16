@@ -196,14 +196,19 @@ export async function createApp({ config, works, budget, provider, providerReaso
         result = await provider.generate({ prompt: body.prompt.trim(), spec: current, image });
       } catch (error) {
         const extra = error instanceof AppError ? error.extra : {};
-        if (extra.usage) settle({ ...extra.usage, costUsd: costUsd(extra.usage, price), status: error.code });
-        // 利用量が不明な失敗は、最大コストを使ったものとして記録する（過小計上しない）。
-        else if (provider.billable && extra.billed !== 'none') settle({ costUsd: worstCase, estimated: true, status: error.code || 'error' });
+        const known = extra.usage ? costUsd(extra.usage, price) : null;
+        if (known !== null) settle({ ...extra.usage, costUsd: known, status: error.code });
+        // 利用量が不明な失敗（読めない usage を含む）は、最大コストを使ったものとして記録する（過小計上しない）。
+        else if (provider.billable && (extra.usage || extra.billed !== 'none')) settle({ costUsd: worstCase, estimated: true, status: error.code || 'error' });
         else settle({ status: error.code || 'error' });
         throw error instanceof AppError ? error : new AppError(500, 'generate_failed', '生成に失敗しました。もう一度試してください。');
       }
-      const cost = costUsd(result.usage, price);
-      settle({ ...result.usage, costUsd: cost, status: 'ok' });
+      // 成功でも利用量が読めないときは最大額を estimated で記録する。プランは後段で検証するので、結果は返す。
+      const measured = costUsd(result.usage, price);
+      const cost = measured ?? worstCase;
+      const usage = measured === null ? { costUsd: cost, estimated: true } : { ...result.usage, costUsd: cost };
+      if (measured === null) settle({ costUsd: cost, estimated: true, status: 'ok' });
+      else settle({ ...result.usage, costUsd: cost, status: 'ok' });
 
       // プロバイダーの出力は信頼しない。構造を厳格に検証し、実際にメッシュが成立することまで確認する。
       const invalid = (detail) => new AppError(502, 'ai_invalid_output', `AI の出力が仕様に合いませんでした。現在の形は変更していません。${detail ? `（${detail}）` : ''}`);
@@ -242,7 +247,7 @@ export async function createApp({ config, works, budget, provider, providerReaso
         image: result.image ?? null,
         provider: provider.name,
         model: provider.model,
-        usage: { ...result.usage, costUsd: cost },
+        usage,
         budget: budget.status(),
       };
     } finally {

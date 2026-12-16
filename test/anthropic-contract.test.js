@@ -622,26 +622,95 @@ test('予算: 日次の上限が 0 なら最初の呼び出しから止まる。
 // 以下は「いまの実装の挙動」の記録。不具合の可能性がある点なので、安全側の挙動だけを固定している。
 // 安全でない挙動（usage の欠落・負の値・文字列で費用が 0 や負になる等）は、固定せず PR / 報告に再現手順を書く。
 
-test('現状: usage の項目が数値として読めない（文字列 abc・オブジェクト）ときは 500 になるが、予約は最大額のまま残り、費用は過小にならない', async () => {
-  // 理由: 利用量が不正でも「安い方」に倒れていない（NOT NULL / 型の制約で精算が失敗し、予約が残る）。
-  // ただし利用者には内部エラー（500）が返り、実際には課金された応答の結果を捨てる。将来は「不明な利用量は最大額で精算し、AI の出力として拒否する」へ意図して変える。
-  const broken = [{ input_tokens: 'abc', output_tokens: 1 }, { input_tokens: 1, output_tokens: {} }, { input_tokens: {}, output_tokens: 1 }];
-  for (const usage of broken) {
-    const { app, provider } = await boot(() => okResponse({}, { usage }));
+// 利用量（usage）は信用しない。読めない（無い・{}・null・負・文字列・小数・NaN・Infinity・一部だけ不正）ときは、
+// 成功でも失敗でも、予約した最大額を estimated で記録する。成功（プランが正しい）の結果は返す（検証済みで、費用は安全側に記録されるため）。
+const BAD_USAGES = {
+  無い: undefined,
+  空: {},
+  null: null,
+  文字列そのもの: 'abc',
+  負の入力: { input_tokens: -5, output_tokens: 1 },
+  負の出力: { input_tokens: 1, output_tokens: -1 },
+  文字列の数: { input_tokens: '100', output_tokens: 1 },
+  文字列abc: { input_tokens: 'abc', output_tokens: 1 },
+  オブジェクト: { input_tokens: 1, output_tokens: {} },
+  小数: { input_tokens: 1.5, output_tokens: 1 },
+  NaN: { input_tokens: NaN, output_tokens: 1 },
+  Infinity: { input_tokens: 1, output_tokens: Infinity },
+  出力が無い: { input_tokens: 10 },
+  キャッシュだけ不正: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: -1 },
+  キャッシュが文字列: { input_tokens: 10, output_tokens: 1, cache_creation_input_tokens: '3' },
+  合計が安全でない: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1, cache_read_input_tokens: 5 },
+};
+const KINDS = {
+  成功: { stop: 'end_turn', content: () => [{ type: 'text', text: JSON.stringify(aiPlan()) }], status: 200, code: 'ok' },
+  拒否: { stop: 'refusal', content: () => [], status: 422, code: 'ai_refused' },
+  打ち切り: { stop: 'max_tokens', content: () => [{ type: 'text', text: '{"reply":"途中' }], status: 502, code: 'ai_truncated' },
+  不正な出力: { stop: 'end_turn', content: () => [{ type: 'text', text: 'JSON ではない' }], status: 502, code: 'ai_invalid_output' },
+};
+
+test('利用量: 読めない usage（16 通り）× 応答の種類（4 通り）は、最大額を estimated で記録し、予算の残りがその分だけ減る。負・NaN は DB に入らない', async () => {
+  for (const [label, usage] of Object.entries(BAD_USAGES)) {
+    for (const [kind, k] of Object.entries(KINDS)) {
+      const name = `${label} × ${kind}`;
+      const { app, provider } = await boot(() => ({ stop_reason: k.stop, ...(usage === undefined ? {} : { usage }), content: k.content() }));
+      try {
+        const worst = provider.worstCaseUsd(null, readyImage);
+        const before = app.budget.status().remainingUsd;
+        const { status, data } = await generate(app, { prompt: 'ひみつの指示-ZXQ-7731', image: IMAGE });
+        assert.equal(status, k.status, name);
+        if (kind === '成功') {
+          assert.ok(data.spec, name);
+          assert.deepEqual(data.usage, { costUsd: worst, estimated: true }, name);
+        } else assert.equal(data.error.code, k.code, name);
+        assert.deepEqual(usageRows(app), [{ status: k.code, input: 0, output: 0, cost: worst, estimated: 1 }], name);
+        assert.equal(app.budget.status().spentUsd, Number(worst.toFixed(6)), name);
+        assert.equal(app.budget.status().remainingUsd, Number((before - Number(worst.toFixed(6))).toFixed(6)), name);
+        assert.ok(!JSON.stringify(app.logs).includes('ZXQ-7731'), name);
+      } finally { await app.close(); }
+    }
+  }
+});
+
+test('利用量: 読める usage（0・キャッシュの項目なし・巨大な安全な整数）は estimated なしで実費どおり。巨大な値は最大額を超えても記録する（過小計上ではない）', async () => {
+  const cases = [
+    { usage: { input_tokens: 0, output_tokens: 0 }, input: 0, output: 0 },
+    { usage: { input_tokens: 100, output_tokens: 7 }, input: 100, output: 7 },
+    { usage: { input_tokens: 1e9, output_tokens: 1e6, cache_read_input_tokens: 3 }, input: 1e9 + 3, output: 1e6 },
+  ];
+  for (const c of cases) {
+    const { app, ai } = await boot(() => okResponse({}, { usage: c.usage }));
     try {
-      const response = await generate(app, { prompt: 'ひみつの指示-ZXQ-7731', image: IMAGE });
-      assert.equal(response.status, 500, JSON.stringify(usage));
-      assert.equal(response.data.error.code, 'internal');
-      assert.ok(!JSON.stringify(response.data).includes('ZXQ-7731'));
-      const worst = provider.worstCaseUsd(null, readyImage);
-      assert.deepEqual(usageRows(app), [{ status: 'reserved', input: 0, output: 0, cost: worst, estimated: 1 }], JSON.stringify(usage));
-      assert.equal(app.budget.status().spentUsd, Number(worst.toFixed(6)));
-      assert.equal(app.budget.status().requestsToday, 1);
-      // 内部エラーのログにも、画像・指示文・鍵は出ない
-      const logged = JSON.stringify(app.logs);
-      for (const needle of [PNG_1X1.slice(0, 24), 'ZXQ-7731', KEY]) assert.ok(!logged.includes(needle));
+      const { status, data } = await generate(app, { prompt: 'x' });
+      assert.equal(status, 200);
+      const cost = costUsd({ inputTokens: c.input, outputTokens: c.output }, ai.price);
+      assert.deepEqual(usageRows(app), [{ status: 'ok', input: c.input, output: c.output, cost, estimated: 0 }]);
+      assert.equal(data.usage.costUsd, cost);
     } finally { await app.close(); }
   }
+});
+
+test('利用量: costUsd は負・非数・非整数・欠けた利用量で負や NaN を返さず null（不明）を返す。単価が無ければ 0', () => {
+  const price = { input: 3, output: 15 };
+  for (const bad of [undefined, null, {}, { inputTokens: -1, outputTokens: 1 }, { inputTokens: 1, outputTokens: NaN }, { inputTokens: '1', outputTokens: 1 }, { inputTokens: 1.5, outputTokens: 1 }, { inputTokens: Infinity, outputTokens: 1 }]) {
+    assert.equal(costUsd(bad, price), null, JSON.stringify(bad));
+    assert.equal(costUsd(bad, null), 0);
+  }
+  assert.equal(costUsd({ inputTokens: 1000000, outputTokens: 0 }, price), 3);
+});
+
+test('利用量: 精算（settle）に負・NaN の費用が来ても DB に入れず、予約の最大額を残して estimated にする', async () => {
+  const app = await startTestApp({ env: REAL, provider: await createAnthropicProvider(loadConfig(REAL).ai, { client: fakeClient(() => okResponse()), errors }) });
+  try {
+    for (const bad of [-1, NaN, Infinity, '5', null]) {
+      const id = app.budget.reserve({ provider: 'anthropic', model: 'm', worstCaseUsd: 0.5 });
+      app.budget.settle(id, { costUsd: bad, status: 'x' });
+      assert.deepEqual({ ...app.db.prepare('SELECT cost_usd AS cost, estimated FROM usage WHERE id = ?').get(id) }, { cost: 0.5, estimated: 1 }, String(bad));
+    }
+    const id = app.budget.reserve({ provider: 'anthropic', model: 'm', worstCaseUsd: 0.5 });
+    app.budget.settle(id, { inputTokens: -3, outputTokens: 1, costUsd: 0.1, status: 'x' });
+    assert.equal(app.db.prepare('SELECT cost_usd AS cost FROM usage WHERE id = ?').get(id).cost, 0.5);
+  } finally { await app.close(); }
 });
 
 test('現状: stop_reason が欠けている・知らない値でも、本文が検証を通れば受理する。通らなければ拒否する（検証が最後の門）', async () => {

@@ -49,6 +49,23 @@ function defaultErrors(Anthropic) {
  * @param {object} ai config.ai
  * @param {{client?: object, errors?: object}} deps テスト用の差し替え。省略時は公式 SDK を遅延読み込みする。
  */
+/**
+ * 応答の usage を厳格に読む。入力・出力は 0 以上の安全な整数のときだけ採用し、キャッシュ分は無ければ 0、あれば同じ条件。
+ * 1 つでも満たさなければ null（利用量は不明。一部だけ採用しない）。合計が安全な整数を超えるときも不明。
+ * 異常に大きい値は上限で切らない: 記録される費用が予約の最大額を超えても過小計上ではなく、実際の請求額に近い方へ倒れるため。
+ * 実際の usage の項目は実 API での確認が要る。
+ */
+export function readUsage(u) {
+  if (u === null || typeof u !== 'object') return null;
+  const ok = (v) => Number.isSafeInteger(v) && v >= 0;
+  const cache = (v) => (v === undefined ? 0 : v);
+  const parts = [u.input_tokens, cache(u.cache_creation_input_tokens), cache(u.cache_read_input_tokens)];
+  if (!ok(u.output_tokens) || !parts.every(ok)) return null;
+  const inputTokens = parts[0] + parts[1] + parts[2];
+  if (!Number.isSafeInteger(inputTokens)) return null;
+  return { inputTokens, outputTokens: u.output_tokens };
+}
+
 export async function createAnthropicProvider(ai, deps = {}) {
   let { client, errors } = deps;
   if (!client) {
@@ -111,26 +128,24 @@ export async function createAnthropicProvider(ai, deps = {}) {
         throw new AppError(502, 'ai_error', 'AI の呼び出しに失敗しました。もう一度試してください。', { billed: 'unknown' });
       }
 
-      const u = response.usage ?? {};
-      const usage = {
-        inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0),
-        outputTokens: u.output_tokens ?? 0,
-      };
+      // 利用量は信用しない。読めなければ null（不明）にして、精算側が最大額を estimated で記録する（過小計上しない）。
+      const usage = readUsage(response?.usage);
+      const unknownUsage = usage === null ? { billed: 'unknown' } : { usage };
       // stop_reason を確認してから content を読む（拒否や打ち切りではスキーマどおりとは限らない）。
       if (response.stop_reason === 'refusal') {
-        throw new AppError(422, 'ai_refused', 'AI がこの指示への対応を見送りました。表現を変えて試してください。', { usage });
+        throw new AppError(422, 'ai_refused', 'AI がこの指示への対応を見送りました。表現を変えて試してください。', unknownUsage);
       }
       if (response.stop_reason === 'max_tokens') {
-        throw new AppError(502, 'ai_truncated', 'AI の応答が途中で打ち切られました。指示を短くして試してください。', { usage });
+        throw new AppError(502, 'ai_truncated', 'AI の応答が途中で打ち切られました。指示を短くして試してください。', unknownUsage);
       }
       const text = (response.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
       let output;
       try {
         output = JSON.parse(text);
       } catch {
-        throw new AppError(502, 'ai_invalid_output', 'AI の出力を解釈できませんでした。現在の形は変更していません。', { usage });
+        throw new AppError(502, 'ai_invalid_output', 'AI の出力を解釈できませんでした。現在の形は変更していません。', unknownUsage);
       }
-      const invalid = () => new AppError(502, 'ai_invalid_output', 'AI の出力が仕様に合いませんでした。現在の形は変更していません。', { usage });
+      const invalid = () => new AppError(502, 'ai_invalid_output', 'AI の出力が仕様に合いませんでした。現在の形は変更していません。', unknownUsage);
       if (output === null || typeof output !== 'object' || typeof output.reply !== 'string') throw invalid();
       const observations = Array.isArray(output.observations) ? output.observations : [];
       const okObservation = (o) => o && typeof o.feature === 'string' && typeof o.value === 'string' && ['seen', 'inferred', 'unknown'].includes(o.certainty);
@@ -143,7 +158,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
         plan,
         // 画像を送っていないのに「読み取った特徴」が返っても採用しない。
         image: image ? { received: true, analyzed: true, observations: observations.slice(0, 8).map((o) => ({ feature: o.feature.slice(0, 60), value: o.value.slice(0, 200), certainty: o.certainty })) } : null,
-        usage,
+        usage, // 不明のときは null（アプリが最大額で精算する）
       };
     },
   };

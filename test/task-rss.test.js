@@ -172,6 +172,17 @@ test('ポーリングで読めない状態が続く（子は生きている）�
   } finally { await pool.close(); }
 });
 
+test('読めたら猶予の回数を戻す: 連続 3 回の null → 読める → 連続 3 回の null でも拒否されない（通算なら拒否される）', async () => {
+  // 読み取りの列: 1=ready（読める）, 2-4=null, 5=読める, 6-8=null, 9 以降=読める（result の確認を含む）
+  const read = fake((pid, nth) => ((nth >= 2 && nth <= 4) || (nth >= 6 && nth <= 8) ? null : mem(20)));
+  const { pool, events } = make(read, { rssPollMs: 10, rssUnmeasured: 'reject' });
+  try {
+    assert.deepEqual(await pool.run('slow', { ms: 400, tag: 'a' }), await pool.run('slow', { ms: 0, tag: 'a' }));
+    assert.ok(!events.some((e) => e.reason === 'rss_unmeasured'), '拒否の記録が無い');
+  } finally { await pool.close(); }
+});
+
+// 未検証: 「結果の段階（result）で子がすでに終了していれば拒否」は、親が子の終了を処理する順序が非決定的で、プールの内部を差し替えずには決定論的に作れないため、試験が無い。
 test('計測不能: 件が子に送られていない（ready の時点で止める）', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-rss-'));
   const mark = path.join(dir, 'touched');
@@ -213,7 +224,7 @@ test('製品のコードに、メモリ計測不能の解除への経路が無�
     for (const f of readdirSync(path.join(root, dir), { recursive: true })) {
       if (!/\.(m?js|cjs)$/.test(f) || f.includes('vendor')) continue;
       const code = readFileSync(path.join(root, dir, f), 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
-      if (/FORM_TASK_RSS_UNMEASURED|allow-dev/.test(code)) hits.push(`${dir}/${f}`);
+      if (/FORM_TASK_RSS_UNMEASURED|allow-dev|createTaskPoolForTest/.test(code)) hits.push(`${dir}/${f}`);
     }
   }
   assert.deepEqual(hits, ['server/tasks/pool.js'], '解除の語が出るのは、試験だけが届く createTaskPoolForTest の側（pool.js）だけ');

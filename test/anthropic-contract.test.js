@@ -718,10 +718,34 @@ test('利用量: 出力 0 は本文の無い拒否なら実費どおり、本文
       assert.deepEqual({ cost: row.cost, estimated: row.estimated }, { cost: worst, estimated: 1 }, stop);
     } finally { await b.app.close(); }
   }
+  // 本文が配列でない壊れた応答でも、出力 0 を実費として認めない。
+  for (const content of [JSON.stringify(aiPlan()), {}, null]) {
+    for (const stop of ['refusal', 'max_tokens']) {
+      const b = await boot(() => ({ stop_reason: stop, usage, content }));
+      try {
+        const worst = b.provider.worstCaseUsd(null, null);
+        await generate(b.app, { prompt: 'x' });
+        const [row] = usageRows(b.app);
+        assert.deepEqual({ cost: row.cost, estimated: row.estimated }, { cost: worst, estimated: 1 }, `${stop} ${JSON.stringify(content)}`);
+      } finally { await b.app.close(); }
+    }
+  }
   let reads = 0;
   const shifting = { input_tokens: 10, get output_tokens() { reads += 1; return reads === 1 ? 500 : 1; } };
   assert.deepEqual(readUsage(shifting), { inputTokens: 10, outputTokens: 500 });
   assert.equal(reads, 1);
+});
+
+test('利用量: 最大額を見積もれない設定（費用が有限でない）では、予約額を 0 にせず呼び出し前に止まる（行なし・API 呼び出しなし・busy も残らない）', async () => {
+  const { app, client } = await boot(() => okResponse(), { env: { ...REAL, FORM_AI_PRICE_INPUT_PER_MTOK: '1e306' } });
+  try {
+    for (let i = 0; i < 2; i += 1) {
+      const { status } = await generate(app, { prompt: 'x' });
+      assert.equal(status, 500);
+    }
+    assert.equal(usageRows(app).length, 0);
+    assert.equal(client.calls.length, 0);
+  } finally { await app.close(); }
 });
 
 test('利用量: 予約なしの記録（record）も負・NaN を DB に入れない（0 と estimated にする）', async () => {

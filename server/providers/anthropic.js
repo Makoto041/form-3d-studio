@@ -138,8 +138,8 @@ export async function createAnthropicProvider(ai, deps = {}) {
 
       // 利用量は信用しない。読めなければ null（不明）にして、精算側が最大額を estimated で記録する（過小計上しない）。
       let usage = readUsage(response?.usage);
-      // 本文があるのに出力 0 は矛盾（出力ぶんの過小計上になる）。不明として扱う。
-      if (usage && usage.outputTokens === 0 && Array.isArray(response.content) && response.content.length > 0) usage = null;
+      // 出力 0 を実費として認めるのは、本文が空の配列のときだけ。本文がある・配列でないのに出力 0 は矛盾なので不明として扱う。
+      if (usage && usage.outputTokens === 0 && !(Array.isArray(response.content) && response.content.length === 0)) usage = null;
       const unknownUsage = usage === null ? { billed: 'unknown' } : { usage };
       // stop_reason を確認してから content を読む（拒否や打ち切りではスキーマどおりとは限らない）。
       if (response.stop_reason === 'refusal') {

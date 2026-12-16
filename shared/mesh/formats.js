@@ -109,18 +109,23 @@ function badFacet(text, at, k) {
  * ASCII の STL を facet（facet … outer loop … endloop … endfacet）の単位で読む。
  * 頂点を 3 つずつ数えるだけの読み方では、規格外の facet（4 頂点など）があると以降の組が黙ってずれ、別の形になる。
  * そこで 1 つの facet の頂点が 3 つでない・閉じていない・facet の外に語がある場合は、ファイル全体を拒否する。
- * solid / endsolid の行の残りは名前として読まない（名前の中の vertex などを拾わない）。
+ * solid / endsolid の行の残りは名前として読まない（名前の中の vertex などを拾わない。名前の一致も見ない）。
+ * solid … endsolid の対応も確かめる: endsolid で閉じない solid（facet の境目で切れたファイルは、読めた分だけで
+ * 閉じた殻に見えることがある）・solid の外の facet・対応する solid の無い endsolid は、ファイル全体を拒否する。
+ * solid … endsolid が複数並ぶのはよい（入れ子は無い）。
  */
 function parseAsciiStl(text, limits) {
   const out = builder(limits);
   let pos = 0;
   let facets = 0;
+  let open = false; // solid の中か
   for (;;) {
     STL_WORD.lastIndex = pos;
     const word = STL_WORD.exec(text);
     if (!word) break; // 残りは空白だけ
     const at = STL_WORD.lastIndex - word[1].length;
     if (word[1] === 'facet') {
+      if (!open) bad('malformed', `STL の facet が solid … endsolid の外にあります（${facets + 1} 番目の facet）。`);
       facets += 1;
       STL_FACET.lastIndex = at;
       const m = STL_FACET.exec(text);
@@ -131,6 +136,10 @@ function parseAsciiStl(text, limits) {
       out.triangle(a, b, c);
       pos = STL_FACET.lastIndex;
     } else if (STL_SOLID.test(word[1])) {
+      const end = word[1].startsWith('end');
+      if (end && !open) bad('malformed', `STL の endsolid に対応する solid がありません（${facets} 番目の facet の後）。`);
+      if (!end && open) bad('malformed', `STL の solid が endsolid で閉じないまま、次の solid が始まっています（${facets} 番目の facet の後）。`);
+      open = !end;
       LINE_END.lastIndex = at;
       pos = LINE_END.exec(text) ? LINE_END.lastIndex : text.length;
     } else {
@@ -138,6 +147,8 @@ function parseAsciiStl(text, limits) {
       bad('malformed', `STL の facet の外に、読めない語があります（${facets} 番目の facet の後）。`);
     }
   }
+  // 読めた分だけの形を返さない（部分的な成功にしない）
+  if (open) bad('malformed', `STL の solid が endsolid で閉じていません（${facets} 番目の facet の後で終わっています。ファイルが途中で切れている可能性があります）。`);
   return out;
 }
 
@@ -211,6 +222,8 @@ const SPACE = /\s/;
  * - 行の区切りは LF・CRLF・CR のどれでもよい。行末の \ は次の行へ続く（OBJ の仕様の継続行。間は空白 1 つとして扱う）。
  * - キーワードと値の区切りは任意の空白（タブを含む）。「v」「f」とちょうど一致する語だけを読み、vn・vt・vp などと取り違えない。
  *   区切りを空白 1 文字に限ると、タブの行が黙って読み飛ばされ、以降の頂点の番号もずれて別の形になる。
+ * - OBJ には終わりの印が無いので、文の境目で切れたファイルは見分けられない。見分けられる切れ方（値の足りない v・f の行、
+ *   面の中で終わり方のそろわない / で終わる頂点の指定、続く行の無い行末の \）は、ファイル全体を拒否する。
  */
 function parseObj(text, limits) {
   const out = builder(limits);
@@ -237,7 +250,8 @@ function parseObj(text, limits) {
     while (row.endsWith('\\')) {
       continued = true;
       row = row.slice(0, -1);
-      if (start >= text.length) break;
+      // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
+      if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
       row = `${row} ${nextRow()}`;
     }
     if (continued) row = row.trim();
@@ -254,6 +268,12 @@ function parseObj(text, limits) {
     } else {
       const parts = row.split(/\s+/).slice(1);
       if (parts.length < 3 || parts.length > limits.maxFaceVertices) bad('malformed', `OBJ の面の頂点数が不正です（3〜${limits.maxFaceVertices}）。`);
+      // 「1/」「1/2/」「1//」は頂点の指定の途中で終わっている（v・v/vt・v/vt/vn・v//vn のどれでもない。切れたファイルの跡）。
+      // ただし、面のすべての頂点が同じ形で / で終わる書き方（「1// 2// 3//」など。番号を省いて書き出すツールがある）は、切れた跡と見分けられないので読む。
+      const tail = (part) => (part.endsWith('/') ? part.split('/').length : 0);
+      if (parts.some((part) => tail(part) !== tail(parts[0]))) {
+        bad('malformed', `OBJ の ${line} 行目の面の頂点の指定が、途中で終わっています（/ の後に番号がありません）。`);
+      }
       const corner = parts.map((part) => {
         const raw = Number(part.split('/')[0]);
         if (!Number.isInteger(raw) || raw === 0) bad('malformed', 'OBJ の面の頂点番号が不正です。');

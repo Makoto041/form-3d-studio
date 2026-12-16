@@ -1449,10 +1449,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           restate = null;
           captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
           resolve = 'failed';
+          unread.add(assetId);
+          onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
           say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn'); // 読み直せないときは「保存できませんでした」と断定しない
         } else {
           captured.work = reread.work;
+          noteWork(assetId, reread.work);
           resolve = null;
+          unread.delete(assetId); // 作品を読めた
           onShown(captured);
           const fact = fact0;
           // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
@@ -1548,7 +1552,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           if (reread.broken) closeBroken();
           else if (reread.work) {
             captured.work = reread.work;
+            noteWork(assetId, reread.work);
             resolve = null;
+            unread.delete(assetId); // 作品を読めた
             onShown(captured);
             // 案内: 409 の error.details を厳格に読み、読み直した作品・資産と照合が通ったときだけ（通らなければ出さない）
             const next = works.readRestateOffer(error.details);
@@ -1577,6 +1583,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           } else {
             captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
             resolve = 'failed';
+            unread.add(assetId);
+            onShown(captured);
             say(`${failed.text}${works.SAVE_TEXT_SET.verifyFailed}`, 'warn');
           }
         }

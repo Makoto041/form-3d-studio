@@ -265,3 +265,9 @@ test('金額の丸め: 負担する側（上限・見積もり・費用）は 1 
   const down = [[0.4, '$0.40'], [0.29, '$0.29'], [0.57, '$0.57'], [0.399, '$0.39'], [0.409, '$0.40'], [1.005, '$1.00'], [0.1 + 0.2, '$0.30'], [1.6, '$1.60'], [0.009, '$0.00'], [0, '$0.00']];
   for (const [value, text] of down) assert.equal(usdDown(value), text, `切り捨て ${value}`);
 });
+
+test('失敗したジョブが承認の code を返したときは、「費用は記録されていません」と言わない（ジョブは記録されている）', () => {
+  const v = paidFailureView('quote_expired', 'm', { fromJob: true, cost: { usd: 0.4 } });
+  assert.doesNotMatch(v.text, /費用は記録されていません/);
+  assert.match(paidFailureView('quote_expired', 'm').text, /費用は記録されていません。/); // HTTP の拒否（予約・記録より前）では言う
+});

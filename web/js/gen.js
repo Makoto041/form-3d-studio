@@ -356,8 +356,8 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
     return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry', badge: '未受信', solid: false }; // 結果が分からないだけ（開き直したときと同じ札）。サーバーが失敗と答えたときだけ「失敗」
   }
   // 見積もり・承認の確認で止まった（サーバーは費用の予約・ジョブの記録より前に判定する）ので、この要求では記録されていない（server/gen/jobs.js の #checkQuote → 予約）。
-  // quote_used だけは、その見積もりを使った別の実行が記録されているので、この一文は足さない。
-  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}${step === 'job' && code !== 'quote_used' ? '\n費用は記録されていません。' : ''}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
+  // quote_used だけは、その見積もりを使った別の実行が記録されているので、この一文は足さない。失敗したジョブ（fromJob）が同じ code を返した場合も、ジョブは記録されているので足さない。
+  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}${step === 'job' && !fromJob && code !== 'quote_used' ? '\n費用は記録されていません。' : ''}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
   if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || STOP_TEXT}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${STOP_TEXT}${detail}` };
   if (kind === 'wait') return failed('使っていない見積もりが多すぎます。しばらく時間を置いてから、見積もり直してください。');
   if (kind === 'precision') return failed('寸法や機能で決まる依頼なので、有料の方式は使いません。精密設計で作れます。入力欄で寸法を指定してください。');

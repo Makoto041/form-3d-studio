@@ -1814,6 +1814,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (resolve !== null) return true;
       const shown = shownOf();
       const id = assetIdOf(shown);
+      if (id && shown?.work != null) { unread.delete(id); return false; } // 保存先が分かっている（作品の行から開いたときなど、解決を経ずに分かる場合。{ id: null } は「作品なし」と読めたとき）: 読めた扱い
       return id ? unread.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
     },
     close: closePanel,

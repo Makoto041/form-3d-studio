@@ -382,8 +382,9 @@ test('結果の表示: 大きさ未指定の形に mm を出さず、寸法を�
   assert.equal(sizeLine(preview), '大きさ未指定（単位なし）');
   assert.ok(!/mm/.test(sizeLine(preview)));
   assert.equal(dockStatus(preview), UNSIZED_TEXT, '大きさ未指定の文は、次の操作つき（大きさを決めても書き出せない形はあるので断定しない）');
-  assert.equal(UNSIZED_TEXT, '保存はできません。大きさ（mm）を決めると、書き出せる場合があります');
+  assert.equal(UNSIZED_TEXT, '大きさ（mm）を決めると、作品への保存と、書き出しができる場合があります');
   assert.equal(dockStatus({ ...preview, sized: true }), 'この形は保存・書き出しできません');
+  assert.equal(dockStatus({ ...preview, sized: true, exportable: true }), '「大きさ・加工」で、作品への保存と書き出しを確かめられます', '書き出せる形を「保存・書き出しできません」とは言わない');
   const lines = resultDetail({ method: '自由造形（模擬）', note: 'メモの全文', preview, job: { components: 2 } });
   assert.ok(lines.includes('大きさ: 未指定（単位なし）'));
   assert.ok(lines.includes('書き出し: できません（大きさ（mm）が決まっていません）'), 'blocking のコードから、この画面の文にする');
@@ -407,10 +408,12 @@ test('結果の表示: 大きさ未指定の形に mm を出さず、寸法を�
 test('詳細: 表示が古い（stale）ときは「書き出せます」と言わない。サーバーの最新の状態（sizing）を優先する', () => {
   const { preview } = validatePreview(tetra());
   const sized = { ...preview, sized: true, unit: 'mm', exportable: true, report: { ...preview.report, blocking: [] } };
-  const sizing = { sized: true, exportable: true, blocking: [], dimensions: [1, 1, 1] };
-  assert.ok(resultDetail({ method: 'm', preview: sized, sizing }).includes('書き出し: 「大きさ・加工」から STL / GLB を書き出せます（保存はできません）'));
+  const sizing = { sized: true, exportable: true, confirmed: true, blocking: [], dimensions: [1, 1, 1] };
+  assert.ok(resultDetail({ method: 'm', preview: sized, sizing }).includes('書き出し: 「大きさ・加工」から作品への保存と STL / GLB の書き出しができます'));
+  assert.ok(resultDetail({ method: 'm', preview: sized, sizing: { ...sizing, confirmed: false } }).includes('書き出し: 「大きさ・加工」から STL / GLB を書き出せます'), '確かめていない形は、作品に保存できるとは言わない');
+  assert.ok(!resultDetail({ method: 'm', preview: sized, sizing: { ...sizing, confirmed: false } }).join('').includes('作品への保存'));
   assert.ok(resultDetail({ method: 'm', preview: sized, sizing, stale: true }).includes('書き出し: できません（形の表示を更新できていません）'));
   // 古い preview は未指定のままでも、最新の sizing が書き出せるなら、そちらに従う（stale でなければ）
-  assert.ok(resultDetail({ method: 'm', preview, sizing }).includes('書き出し: 「大きさ・加工」から STL / GLB を書き出せます（保存はできません）'));
+  assert.ok(resultDetail({ method: 'm', preview, sizing }).includes('書き出し: 「大きさ・加工」から作品への保存と STL / GLB の書き出しができます'));
   assert.ok(resultDetail({ method: 'm', preview: sized, sizing: { ...sizing, exportable: false, blocking: ['build'] } }).includes('書き出し: できません（造形範囲に収まりません）'));
 });

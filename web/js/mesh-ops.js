@@ -1720,7 +1720,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
     if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed'); notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは開き直すと分かる
-    if (force) { exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
+    if (force) { resolve = null; exporting = null; saving = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
     exporting = null; // 書き出し中なら、あとから届く応答では渡さない（live が open を見る）
@@ -1801,8 +1801,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
-    /** 保存先の読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。 */
-    saveTargetUnread: () => resolve === 'failed',
+    /** 保存先を読んでいる途中・読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。設計に戻る（force で閉じる）と消える。次に表示する別の形には持ち越さない。 */
+    saveTargetUnread: () => resolve !== null,
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

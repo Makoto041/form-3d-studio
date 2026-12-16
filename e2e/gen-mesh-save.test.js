@@ -886,6 +886,56 @@ test('8z. 保存先を読めないまま設計に戻る: 「保存していま�
   } finally { await context.close(); }
 });
 
+test('8y. 保存先を読めないまま戻ったあと、指示から新しく作った形で戻る: 前の資産の「確かめていません」を持ち越さない（従来どおり「保存していません」）', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page } = await openApp();
+  try {
+    await page.route('**/api/gen/mesh-works?*', (route) => route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })));
+    await openAsset(page, assetId);
+    await settled(page);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /確かめていません。/.test(document.getElementById('toast')?.innerText ?? ''));
+    await page.unroute('**/api/gen/mesh-works?*');
+    // 指示から新しい形を作り、パネルを開かずに戻る
+    const count = await page.locator('.msg.assistant').count();
+    await page.fill('#prompt', '猫の置物を作って');
+    await page.click('#send');
+    await page.waitForFunction((n) => document.querySelectorAll('.msg.assistant').length > n && !window.__form.state().busy, count);
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /保存していません。/.test(document.getElementById('toast')?.innerText ?? ''));
+    const toast = await toastText(page);
+    assert.match(toast, /^設計に戻りました。模擬の形は作品に保存していません。/);
+    assert.doesNotMatch(toast, /確かめていません|注意/);
+  } finally { await context.close(); }
+});
+
+test('8x. 保存先を読んでいる途中で設計に戻る: 保存済みの作品があっても「保存していません」と言い切らず、「確かめていません」と言う', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page } = await openApp();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  try {
+    await page.route('**/api/gen/mesh-works?*', async (route) => { await gate; await route.abort().catch(() => {}); });
+    await openAsset(page, assetId);
+    await page.waitForFunction(() => /保存先を確かめています/.test(document.getElementById('mesh-ops')?.innerText ?? ''));
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /設計に戻りました。/.test(document.getElementById('toast')?.innerText ?? ''));
+    const toast = await toastText(page);
+    assert.match(toast, /^注意\s*設計に戻りました。作品に保存されているかは確かめていません。/);
+    assert.doesNotMatch(toast, /保存していません/);
+  } finally { release(); await context.close(); }
+});
+
 test('8. 保存先が分からないときは保存を出さない（POST は 0 回）。「もう一度確かめる」で読み直せる。workId: null に倒さない', async () => {
   const assetId = await makeAsset();
   const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });

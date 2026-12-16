@@ -269,8 +269,8 @@ test('parseProcDead: Z/X かつ Threads 1 だけ true。スレッドが残る Z�
 test('isProcDead: 本物のゾンビは true、眠っている生きたプロセスは false', { skip: NO_PROC }, async () => {
   const { isProcDead } = await import('../server/tasks/procmem.js');
   const { spawn } = await import('node:child_process');
-  // sleep 60 に exec した親は子（sleep 0）を回収しないので、子がゾンビのまま残る。
-  const sh = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  // sleep 60 に exec した親は子を回収しないので、子がゾンビのまま残る。子は親が exec を終えたあとに死ぬよう 2 秒眠らせる（先に死ぬと、sh が exec の前に回収してしまうことがある）。
+  const sh = spawn('sh', ['-c', 'sleep 2 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     let out = '';
     for await (const chunk of sh.stdout) { out += chunk; if (out.includes('\n')) break; }

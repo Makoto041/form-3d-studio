@@ -2071,7 +2071,8 @@ function repaintGenResult() {
 
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
-  const restateUnsure = meshOps?.saveUnsureRestate?.() ?? false; // 再保存の未確定の印（どの保存の話かを通知で言う）
+  const restateUnsure = meshOps?.saveUnsureRestate?.() ?? false; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
+  const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
@@ -2085,7 +2086,8 @@ function leaveGenResult({ quiet = false } = {}) {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? (restateUnsure ? SAVE_TEXT_SET.leftUnsureRestate : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : leaveText(shown?.work, shown?.token ?? null), unsure === 'unsure' && restateUnsure ? 'caution' : 'info');
+  // 結果が分からない・保存先を読めていないときは、保存していないと言い切らない（注意の札つきで、長めに出す）
+  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? (restateUnsure ? SAVE_TEXT_SET.leftUnsureRestate : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `設計に戻りました。${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null), unsure || unread ? 'caution' : 'info');
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }

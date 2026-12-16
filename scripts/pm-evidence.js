@@ -143,16 +143,23 @@ export function pmPairing(comments) {
       const head = SHA.test(j?.head) ? j.head : null;
       // absent → null (matched by order); present but not a valid id → 'INVALID' (matches no request; never loosened to "absent")
       const requestComment = j?.request_comment === undefined ? null : validId(j.request_comment) ? j.request_comment : 'INVALID';
-      const list = decs.get(d[1]) ?? []; list.push({ commentId: c.id, at, format, decision: DECISIONS.includes(d[2]) && (j?.decision === undefined || j.decision === d[2]) ? d[2] : 'UNKNOWN', head, requestComment });
+      // conditions are the PM's words, kept as written (never interpreted): null = absent, 'INVALID' = not a short list of strings.
+      const conditions = j?.conditions === undefined ? null : Array.isArray(j.conditions) && j.conditions.length <= 20 && j.conditions.every(x => typeof x === 'string' && x.length <= 2000) ? j.conditions : 'INVALID';
+      const list = decs.get(d[1]) ?? []; list.push({ commentId: c.id, at, format, conditions, decision: DECISIONS.includes(d[2]) && (j?.decision === undefined || j.decision === d[2]) ? d[2] : 'UNKNOWN', head, requestComment });
       decs.set(d[1], list);
     } else if (r) {
       const { format, o: j } = jsonBlock(c.body, 'pm_request', r[1]);
       reqCount.set(r[1], (reqCount.get(r[1]) ?? 0) + 1);
       reqs.set(r[1], { id: r[1], commentId: c.id, at, format, head: SHA.test(j?.head) ? j.head : null,
-        type: typeof j?.type === 'string' && /^[a-z_]{1,40}$/.test(j.type) ? j.type : null, pr: validId(j?.pr) ? j.pr : null });
+        // "MERGE" and "merge" are the same kind; anything else that is not a short word is null (unknown).
+        type: typeof j?.type === 'string' && /^[A-Za-z_]{1,40}$/.test(j.type) ? j.type.toLowerCase() : null, pr: validId(j?.pr) ? j.pr : null,
+        supersedes: typeof j?.supersedes === 'string' && /^FORM-[A-Z0-9-]{1,60}$/.test(j.supersedes) ? j.supersedes : null });
     }
   }
-  const requests = [...reqs.values()].sort((a, b) => a.commentId - b.commentId).map(q => {
+  const all = [...reqs.values()].sort((a, b) => a.commentId - b.commentId);
+  const requests = all.map(q => {
+    // A later request of the same PR (or both without a PR) that names this id replaces it; history, not a pending item.
+    const by = all.find(n => n.supersedes === q.id && n.commentId > q.commentId && n.pr === q.pr);
     // Only answers written after this very request count; an answer to an earlier request with the same id never does.
     const later = (decs.get(q.id) ?? []).filter(x => x.commentId > q.commentId);
     // An answer filed under another id that points at this very request is a stray answer to it as well.
@@ -165,7 +172,7 @@ export function pmPairing(comments) {
     // A later answer with this id that maps to no request (or to another one) may be the PM's newest word:
     // the earlier answer must not be read as still standing.
     const misdirectedAfter = [...foreign, ...later.filter(x => !mine.includes(x))].some(x => x.commentId > (last?.commentId ?? 0));
-    return { ...q, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length, misdirectedAfter };
+    return { ...q, supersededBy: by ? { id: by.id, commentId: by.commentId } : null, decision: last ? { ...last, mapping } : null, misdirectedAnswer: later.length > mine.length, misdirectedAfter };
   });
   return { state: 'OBSERVED', requests, scope };
 }
@@ -271,6 +278,7 @@ function pmAttention(pm, number) {
   const items = [];
   for (const q of pm.requests) {
     if (q.type === 'merge' && q.pr === number && q !== latest) continue;
+    if (q.supersededBy) continue;
     const add = (kind, reason) => items.push({ kind, id: q.id, commentId: q.commentId, reason });
     if (q.misdirectedAfter && q.decision?.decision === 'APPROVE') { add('RECHECK', 'misdirected_answer_after_decision'); continue; }
     if (!q.decision) { if (q.requestValidity === 'STALE') add('RE_REQUEST', 'request_head_not_current'); else add('ANSWER', q.requestValidity === 'UNKNOWN' ? 'request_head_unknown' : 'unanswered'); continue; }

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {ciEvidence,codexEvidence,threadEvidence,collectSnapshot,REPO,pmPairing,decisionValidity,validateOverlay,buildQueue,prMeta} from '../scripts/pm-evidence.js';
 const sha='a'.repeat(40), old='b'.repeat(40);
@@ -458,4 +459,97 @@ test('a current REVISE / REJECT / HOLD on a non-merge request stays in attention
     const r=bq([cm(1,'## PM_REQUEST — FORM-B-1: t'+jb({pm_request:1,id:'FORM-B-1',head:sha,type:'budget',pr:5})),dec(2,w,sha,'FORM-B-1')]);
     assert.deepEqual(r.pm.attention.map(a=>[a.kind,a.id]),[[w,'FORM-B-1']],w); assert.notEqual(r.next.actor,'UNKNOWN',w);
   }
+});
+
+// ---- Real PM comments (fixtures copied verbatim from #69/#73) as regression cases ----
+const fx=n=>readFileSync(new URL('./fixtures/pm-evidence/'+n,import.meta.url),'utf8');
+const owner=(id,body)=>({id,author_association:'OWNER',created_at:'2026-12-16T00:00:00Z',body});
+const H69='f687127a58b3e3a36708050a851cfeb3208338e8', H73='295a08cd1c63a89f6bbd849bfee2a2b5e02d11fe';
+const real=()=>[
+  owner(7767872602,fx('hold-7767872602.md')),
+  owner(7771852637,fx('request-7771852637.md')),
+  owner(7775109964,fx('decision-7775109964.md'))
+];
+test('real #69 request ("HOLD の是正後" in the heading) is a REQUEST, not a decision; it pairs with its APPROVE',()=>{
+  const p=pmPairing(real());
+  assert.equal(p.state,'OBSERVED');
+  // the old HOLD (for -03) has no request in this page: it is not turned into anything
+  assert.deepEqual(p.requests.map(q=>q.id),['FORM-69-MERGE-04']);
+  const q=p.requests[0];
+  assert.equal(q.commentId,7771852637);
+  assert.equal(q.type,'merge'); // written as "MERGE" in the comment
+  assert.equal(q.pr,69);
+  assert.equal(q.head,H69);
+  assert.equal(q.supersedes,'FORM-69-MERGE-03');
+  assert.equal(q.decision.decision,'APPROVE');
+  assert.equal(q.decision.requestComment,7771852637);
+  assert.equal(q.decision.mapping,'EXPLICIT');
+  assert.equal(q.decision.head,H69);
+  assert.equal(q.decision.conditions.length,2);
+});
+test('the real APPROVE is current only at the latest head; a newer head makes it stale and needs a re-request',()=>{
+  const snap=(head)=>({finishedAt:'t',main:{sha:'c'.repeat(40),ci:{state:'completed',conclusion:'success'}},mainChangedDuringRead:false,
+    pullRequests:[{number:69,head,base:'d'.repeat(40),draft:false,mergeable:true}]});
+  const gate=head=>buildQueue(snap(head),{pairings:{69:pmPairing(real())}}).pullRequests[0];
+  const cur=gate(H69);
+  assert.equal(cur.gates.decisionCurrent,'PASS');
+  assert.equal(cur.pm.requests[0].judgement,'CURRENT');
+  assert.equal(cur.pm.attention.length,0);
+  const stale=gate(sha);
+  assert.equal(stale.gates.decisionCurrent,'STALE');
+  assert.equal(stale.pm.attention[0].kind,'RE_REQUEST');
+});
+test('before the answer exists, the real request is a pending merge request, not an answer',()=>{
+  const p=pmPairing(real().slice(0,2));
+  assert.equal(p.requests[0].decision,null);
+  assert.equal(p.requests[0].type,'merge');
+});
+test('a request that names an older id replaces it (same PR); the older one is history',()=>{
+  const older=owner(7756348437,'## PM_REQUEST — FORM-69-MERGE-03: 保存 UI\n\n```json\n{"pm_request":1,"id":"FORM-69-MERGE-03","type":"merge","pr":69,"head":"'+'1'.repeat(40)+'"}\n```');
+  const p=pmPairing([older,...real()]);
+  const [a,b]=p.requests;
+  assert.equal(a.id,'FORM-69-MERGE-03');
+  assert.deepEqual(a.supersededBy,{id:'FORM-69-MERGE-04',commentId:7771852637});
+  assert.equal(a.decision.decision,'HOLD'); // the real HOLD answers the older request
+  assert.equal(a.decision.requestComment,7756348437);
+  assert.equal(b.supersededBy,null);
+  const q=buildQueue({finishedAt:'t',main:{sha:'c'.repeat(40)},mainChangedDuringRead:false,pullRequests:[{number:69,head:H69,draft:false}]},{pairings:{69:p}}).pullRequests[0];
+  assert.equal(q.gates.decisionCurrent,'PASS'); // the latest merge request decides; the old HOLD does not block it
+  assert.equal(q.pm.attention.length,0);
+});
+test('a supersedes naming another PR or an earlier-than-self id never hides a request',()=>{
+  const a=owner(10,'## PM_REQUEST — FORM-1-X: a\n```json\n{"pm_request":1,"id":"FORM-1-X","type":"merge","pr":1,"head":"'+sha+'"}\n```');
+  const b=owner(11,'## PM_REQUEST — FORM-2-X: b\n```json\n{"pm_request":1,"id":"FORM-2-X","type":"merge","pr":2,"head":"'+sha+'","supersedes":"FORM-1-X"}\n```');
+  const c=owner(5,'## PM_REQUEST — FORM-3-X: c\n```json\n{"pm_request":1,"id":"FORM-3-X","type":"design","head":"'+sha+'","supersedes":"FORM-1-X"}\n```');
+  const r=pmPairing([a,b,c]).requests;
+  assert.deepEqual(r.map(x=>x.supersededBy),[null,null,null]);
+});
+test('real conditional APPROVE: conditions are kept as written; its request is needed to pair it',()=>{
+  const req=owner(7770371942,'## PM_REQUEST — FORM-73-MERGE-01: 取り込み\n```json\n{"pm_request":1,"id":"FORM-73-MERGE-01","type":"merge","pr":73,"head":"'+H73+'"}\n```');
+  const dec=owner(7775142526,fx('decision-conditional-7775142526.md'));
+  const q=pmPairing([req,dec]).requests[0];
+  assert.equal(q.decision.decision,'APPROVE');
+  assert.equal(q.decision.requestComment,7770371942);
+  assert.equal(q.decision.head,H73);
+  assert.equal(q.decision.conditions.length,2);
+  assert.match(q.decision.conditions[0],/CI run 49826809783/);
+  // without its request the answer is not turned into a request or an approval
+  assert.deepEqual(pmPairing([dec]).requests,[]);
+  // a malformed conditions value is INVALID, never dropped silently
+  const bad=owner(7775142526,fx('decision-conditional-7775142526.md').replace(/"conditions":\[/,'"conditions":[1,'));
+  assert.equal(pmPairing([req,bad]).requests[0].decision.conditions,'INVALID');
+});
+test('design and ci requests (no PR) are kept apart from merge requests and never feed a merge gate',()=>{
+  const d=owner(20,'## PM_REQUEST — FORM-D-01: 設計\n```json\n{"pm_request":1,"id":"FORM-D-01","type":"design","head":"'+sha+'"}\n```');
+  const c=owner(21,'## PM_REQUEST — FORM-C-01: CI\n```json\n{"pm_request":1,"id":"FORM-C-01","type":"CI","head":"'+sha+'"}\n```');
+  const r=pmPairing([d,c]).requests;
+  assert.deepEqual(r.map(x=>[x.type,x.pr]),[['design',null],['ci',null]]);
+  const q=buildQueue({finishedAt:'t',main:{sha:'c'.repeat(40)},mainChangedDuringRead:false,pullRequests:[{number:5,head:sha,draft:false}]},{pairings:{5:pmPairing([d,c])}}).pullRequests[0];
+  assert.equal(q.gates.decisionCurrent,'UNKNOWN');
+  assert.equal(q.mergeCandidate,false);
+});
+test('decision words in a request heading or body never make it a decision',()=>{
+  const p=pmPairing([owner(30,'## PM_REQUEST — FORM-X-01: APPROVE と HOLD の是正後\n\nPM_DECISION — FORM-X-01: APPROVE\n```json\n{"pm_request":1,"id":"FORM-X-01","type":"merge","pr":1,"head":"'+sha+'"}\n```')]);
+  assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].decision,null);
 });

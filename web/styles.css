@@ -935,6 +935,8 @@ dialog.prompt {
   white-space: pre-line;
   z-index: 20;
 }
+/* 通知は黒地なので、枠だけの札（注意）も文字と枠を明るい色にする。既定の墨色のままだと地と同じ色で見えない。 */
+.toast .badge { color: var(--on-dark); box-shadow: inset 0 0 0 1.5px var(--on-dark); }
 .toast .badge.solid { background: var(--on-dark); color: var(--ink); }
 
 /* 中くらいの高さ（Safari のツールバーが出ているとき等）: 余白を詰めて、キャンバスを半分以上に保つ。 */

@@ -1098,6 +1098,76 @@ test('8t. 読めなかった資産を、作品一覧の行から開いた（保�
   } finally { await context.close(); }
 });
 
+const rerunSame = async (page, assetId) => {
+  const jobResp = page.waitForResponse((r) => r.url().includes('/api/gen/jobs') && r.request().method() === 'POST');
+  await page.locator('#note-action').tap();
+  await page.waitForSelector('#gen[data-state=mock]');
+  await page.locator('#gen-run').tap();
+  await page.waitForSelector('#app[data-gen=result]');
+  assert.equal((await (await jobResp).json()).job.assetId, assetId, '同じ指示は同じ資産 ID');
+};
+const openWorkRow = async (page, workId) => {
+  await page.locator('#open-collection').tap();
+  await page.waitForSelector(`#mesh-work-list .mesh-row[data-id="${workId}"] button.open`);
+  await page.locator(`#mesh-work-list .mesh-row[data-id="${workId}"] button.open`).tap();
+  await ready(page);
+  await settled(page);
+};
+
+test('8r. 読めなかった資産を作品の行から開いて戻ったあと、同じ指示をもう一度実行（同じ資産 ID・作品の欄が空の新しい表示）してパネルを開かずに戻る: 言い切らない', async () => {
+  const { context, page } = await openApp();
+  try {
+    const assetId = await generateFromPrompt(page, 'RC の置物を作って');
+    await putOps(assetId, SCALE);
+    assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null })).status, 201);
+    const workId = (await meshWorks(assetId))[0].id;
+    await failWorkRead(page);
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    await page.locator('#close-ops').tap();
+    assert.match(await leaveAndToast(page), LEFT_UNREAD_TOAST);
+    await page.unroute('**/api/gen/mesh-works?*');
+    await openWorkRow(page, workId);
+    await page.locator('#close-ops').tap();
+    const viaRow = await leaveAndToast(page);
+    assert.doesNotMatch(viaRow, /確かめていません|保存していません|注意/);
+    await rerunSame(page, assetId);
+    const again = await leaveAndToast(page);
+    assert.match(again, LEFT_UNREAD_TOAST);
+    assert.doesNotMatch(again, /保存していません/);
+  } finally { await context.close(); }
+});
+
+test('8q. パネルから保存に成功し、作品の行から開いて戻ったあと、同じ指示をもう一度実行してパネルを開かずに戻る: 言い切らない。開いて読めたあとは通常の案内に戻る', async () => {
+  const { context, page } = await openApp();
+  try {
+    const assetId = await generateFromPrompt(page, 'RQ の置物を作って');
+    await putOps(assetId, SCALE);
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    await pressSave(page);
+    await page.locator('#close-ops').tap();
+    await leaveAndToast(page);
+    const workId = (await meshWorks(assetId))[0].id;
+    await openWorkRow(page, workId);
+    await page.locator('#close-ops').tap();
+    await leaveAndToast(page);
+    await rerunSame(page, assetId);
+    const again = await leaveAndToast(page);
+    assert.match(again, LEFT_UNREAD_TOAST);
+    assert.doesNotMatch(again, /保存していません/);
+    await reshow(page, assetId);
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    await page.locator('#close-ops').tap();
+    const normal = await leaveAndToast(page);
+    assert.doesNotMatch(normal, /確かめていません|保存していません|注意/);
+  } finally { await context.close(); }
+});
+
 test('8s. 保存先を読んでいる途中でパネルを閉じず、直接戻る（force で閉じる）: 見せ直してパネルを開かずに戻っても、2 回とも「確かめていません」', async () => {
   const { context, page } = await openApp();
   let release;

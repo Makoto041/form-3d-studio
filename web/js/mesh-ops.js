@@ -663,6 +663,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
   // この資産の保存先（作品）を確かめられていない印（資産 ID に結び付ける。unsure と同じ作法）。ページ内だけ。パネルの resolve は閉じる・開くで null に戻るので、読めていないことはこちらで覚える
   const unread = new Set(); // assetId
+  const known = new Set(); // このページの中で、作品があると分かった資産 ID（読めない・未確定のとき「保存されていません」と言い切らないため）。「作品なし」と読めたら外す
+  const noteWork = (assetId, work) => { if (work?.id != null) known.add(assetId); else if (work) known.delete(assetId); };
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
   const sameSend = (a, b) => a.token === b.token && a.workId === b.workId && (a.baseSeq ?? null) === (b.baseSeq ?? null);
   /** 未確定の印を立てる（同じ要求の印は、理由だけ新しくする。古い要求の印は成否が確かめられるまで残す）。 */
@@ -1219,6 +1221,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const found = await works.findFor(api, assetId, signal);
       if (!live()) return false;
       captured.work = found;
+      noteWork(assetId, found);
       resolve = null;
       unread.delete(assetId); // 読めた（作品が無いと確かめられた場合も含む）
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
@@ -1286,6 +1289,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live()) return;
       // 読み直せなかったときも、応答（サーバーが書いた版）は事実。履歴は出さずに、保存先だけ更新する
       captured.work = fresh ?? { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
+      known.add(assetId);
       resolve = null;
       unread.delete(assetId); // 保存が成立し、版が確かめられた（応答はサーバーが書いた版）
       // 応答を受けたこの要求と同じ要求の印は外す。ほかの要求の印は、読み直した作品で成立が確かめられたものだけ外す
@@ -1321,6 +1325,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn');
         } else {
           captured.work = after;
+          noteWork(assetId, after);
           resolve = null;
           unread.delete(assetId); // 作品を読めた
           onShown(captured);
@@ -1814,8 +1819,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (resolve !== null) return true;
       const shown = shownOf();
       const id = assetIdOf(shown);
-      if (id && shown?.work != null) { unread.delete(id); return false; } // 保存先が分かっている（作品の行から開いたときなど、解決を経ずに分かる場合。{ id: null } は「作品なし」と読めたとき）: 読めた扱い
-      return id ? unread.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
+      if (id && shown?.work != null) { noteWork(id, shown.work); return false; } // 保存先が分かっている（作品の行から開いたときなど、解決を経ずに分かる場合。{ id: null } は「作品なし」と読めたとき）: 読めた扱い
+      return id ? unread.has(id) || known.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
     },
     close: closePanel,
     syncOnShow,

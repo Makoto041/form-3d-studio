@@ -8,6 +8,10 @@
 //   - サーバー由来の来歴（方式・所要時間・入力の要約のハッシュ・由来区分）は、プロバイダーの申告とは別に validateProvenance で検査する。
 //   - エラーの返り値には、入力の値（指示文・画像・申告の文字列・未知のキー名）を含めない。
 //   - 契約の版が自分より新しいときは読まない（fail closed）。保存データには触れない。
+//   - 入力は各階層で、自身のデータプロパティの値を一度だけ写し取り、検証した値と使う値を同じにする（検査と使用の間のすり替えを防ぐ）。
+//     Proxy は見分けて拒否できない。読み取りを 1 回にすることで対処する。想定外の例外は固定のコードの契約違反にする。
+//   - 重複課金を防ぐ冪等キーはサーバーが持つもので、プロバイダーの申告には含めない。サーバー由来の来歴への追加は結線の PR で設計する。
+//   - 上限を超える金額などで申告全体が拒否されても、費用の記録を失わないことは結線の PR の責任（この PR では実装しない）。
 
 import { MESH_LIMITS } from '../mesh/formats.js';
 
@@ -27,8 +31,9 @@ export const FAILURE_KINDS = Object.freeze([
 export const FAILURE_POLICY = Object.freeze(Object.fromEntries(FAILURE_KINDS.map((kind) => [kind, Object.freeze({ retryGeneration: false, retryValidationOfReceivedBytes: kind === 'intake_unavailable' })])));
 
 export const FORMATS = Object.freeze(['glb', 'stl', 'obj']);
+/** ライセンスの語彙は法務・規約の確認（Issue #72）で決める暫定。値は申告で、確認済みを意味しない。 */
 export const LICENSE_KINDS = Object.freeze(['unknown', 'personal_use', 'commercial_ok', 'restricted']);
-export const CURRENCIES = Object.freeze(['USD', 'JPY']);
+export const CURRENCIES = Object.freeze(['USD']); // 既存の予算が USD だけで、ほかの通貨は為替の推測が要るため
 /** unknown = 費用が分からない / estimated = 見積もり（未確定） / final = 確定 */
 export const COST_STATUSES = Object.freeze(['unknown', 'estimated', 'final']);
 /** サーバーが決める由来区分と方式（プロバイダーは決められない）。 */
@@ -37,7 +42,6 @@ export const METHODS = Object.freeze(['design', 'mesh']);
 
 export const LIMITS = Object.freeze({
   textMax: 80, // モデル名・版
-  idempotencyKeyMax: 64,
   seedMax: Number.MAX_SAFE_INTEGER,
   amountMinorMax: 100_000_000, // 最小単位（セント・円）での金額の上限
   durationMsMax: 24 * 60 * 60 * 1000,
@@ -46,9 +50,9 @@ export const LIMITS = Object.freeze({
   maxTriangles: MESH_LIMITS.maxTriangles,
 });
 
-const DECLARATION_KEYS = Object.freeze(['contract', 'format', 'model', 'seed', 'billing', 'license', 'frame', 'claimed']);
+const DECLARATION_KEYS = Object.freeze(['contract', 'format', 'model', 'seed', 'billing', 'licenseClaim', 'frame', 'claimed']);
 const MODEL_KEYS = Object.freeze(['name', 'version']);
-const BILLING_KEYS = Object.freeze(['charged', 'cost', 'idempotencyKey']);
+const BILLING_KEYS = Object.freeze(['charged', 'cost']);
 const COST_KEYS = Object.freeze(['status', 'amountMinor', 'currency']);
 const FRAME_KEYS = Object.freeze(['units', 'up']);
 const CLAIMED_KEYS = Object.freeze(['bytes', 'triangles', 'vertices']);
@@ -59,25 +63,37 @@ const PROVENANCE_KEYS = Object.freeze(['method', 'origin', 'durationMs', 'inputD
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const violation = (code) => Object.freeze({ ok: false, failure: 'contract_violation', code });
 
-/** 既存の値を触らずに読める、素の（または原型なしの）オブジェクトか。配列・クラス・Proxy 的な物は拒否。 */
+/** 素の（または原型なしの）オブジェクトか。配列・クラスは拒否。 */
 function isPlain(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-/** 許可したキーだけを持つか（__proto__ などの自前のキーも「未知」になる）。アクセサ（getter）は拒否。 */
-function shapeProblem(value, allowed, required = allowed) {
-  if (!isPlain(value)) return 'type';
-  const names = Reflect.ownKeys(value);
-  for (const name of names) {
-    if (typeof name !== 'string' || !allowed.includes(name)) return 'unknown_key';
+/** 自身のプロパティを一度だけ読んで写し取る（値は {v}、アクセサ・列挙不可・読めないものは null）。素のオブジェクトでなければ null。 */
+function capture(value) {
+  if (!isPlain(value)) return null;
+  const entries = new Map();
+  for (const name of Reflect.ownKeys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, name);
-    if (!descriptor || !('value' in descriptor)) return 'accessor';
+    entries.set(name, descriptor && 'value' in descriptor && descriptor.enumerable ? { v: descriptor.value } : null);
   }
-  for (const key of required) if (!names.includes(key)) return 'missing_key';
-  return null;
+  return entries;
 }
+
+/** 写しを許可したキーで検査し、値だけの写し（原型なし）を返す。問題があれば { problem }。 */
+function shape(entries, allowed, required = allowed) {
+  if (!entries) return { problem: 'type' };
+  const data = Object.create(null);
+  for (const [name, cell] of entries) {
+    if (typeof name !== 'string' || !allowed.includes(name)) return { problem: 'unknown_key' };
+    if (!cell) return { problem: 'accessor' };
+    data[name] = cell.v;
+  }
+  for (const key of required) if (!entries.has(key)) return { problem: 'missing_key' };
+  return { data };
+}
+const take = (value, allowed, required) => shape(capture(value), allowed, required);
 
 const isInt = (value, min, max) => typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 const isText = (value) => typeof value === 'string' && value.length >= 1 && value.length <= LIMITS.textMax && value.trim() === value && !CONTROL.test(value);
@@ -92,10 +108,11 @@ function deepFreeze(value) {
 
 // ---- 失敗
 
-/** 失敗の分類と理由のコードだけを持つ結果（値は含めない）。 */
+/** 失敗の分類と理由のコードだけを持つ結果（値は含めない）。不正な分類・コードは固定の値に置き換える（例外にしない）。 */
 export function failure(kind, code) {
-  if (!FAILURE_KINDS.includes(kind)) throw new RangeError('unknown failure kind');
-  return Object.freeze({ ok: false, failure: kind, code: String(code).slice(0, 64) });
+  if (typeof kind !== 'string' || !FAILURE_KINDS.includes(kind)) return Object.freeze({ ok: false, failure: 'contract_violation', code: 'invalid_failure_kind' });
+  if (typeof code !== 'string' || !/^[a-z0-9_]{1,64}$/.test(code)) return Object.freeze({ ok: false, failure: kind, code: 'invalid_failure_code' });
+  return Object.freeze({ ok: false, failure: kind, code });
 }
 
 /**
@@ -113,8 +130,9 @@ export function classifyResponseSize(byteLength) {
 /** 不明な費用。金額・通貨は推測で補わない。 */
 export const UNKNOWN_COST = deepFreeze({ status: 'unknown', amountMinor: null, currency: null });
 
-function normalizeCost(cost) {
-  if (shapeProblem(cost, COST_KEYS)) return null;
+function normalizeCost(raw) {
+  const { data: cost } = take(raw, COST_KEYS);
+  if (!cost) return null;
   if (!COST_STATUSES.includes(cost.status)) return null;
   if (cost.status === 'unknown') return cost.amountMinor === null && cost.currency === null ? UNKNOWN_COST : null;
   if (!isInt(cost.amountMinor, 0, LIMITS.amountMinorMax) || !CURRENCIES.includes(cost.currency)) return null;
@@ -126,93 +144,126 @@ export const isCostFinal = (cost) => cost?.status === 'final';
 
 // ---- プロバイダーの申告
 
+/** normalizeDeclaration が返した申告だけを印で覚える（外から偽造できない）。 */
+const NORMALIZED = new WeakSet();
+
 /**
  * プロバイダーの申告を検証して正規化する。申告は信用せず、結果には「申告」であることを示す
  * `declared: true` を付ける。合否の判断には使わない（compareDeclaredToMeasured と実測で決める）。
  * @returns {{ok: true, declaration: object} | {ok: false, failure: 'contract_violation', code: string}}
  */
 export function normalizeDeclaration(input) {
-  if (!isPlain(input)) return violation('declaration_type');
+  try {
+    return normalizeInner(input);
+  } catch {
+    return violation('unreadable_input'); // 入力の中身や例外の文は含めない
+  }
+}
+
+function normalizeInner(input) {
+  const entries = capture(input);
+  if (!entries) return violation('declaration_type');
   // 版は最初に見る。新しい版・不正な版は、他の項目（新しい版で増えた項目を含む）を解釈せずに拒否する（fail closed）。
-  const versionDescriptor = Object.getOwnPropertyDescriptor(input, 'contract');
-  if (!versionDescriptor || !('value' in versionDescriptor) || !isInt(versionDescriptor.value, 1, Number.MAX_SAFE_INTEGER)) return violation('bad_contract_version');
-  if (!SUPPORTED_CONTRACT_VERSIONS.includes(versionDescriptor.value)) return violation('unsupported_contract_version');
-  const top = shapeProblem(input, DECLARATION_KEYS);
-  if (top) return violation(`declaration_${top}`);
-  if (!FORMATS.includes(input.format)) return violation('bad_format');
+  const versionCell = entries.get('contract');
+  if (!versionCell || !isInt(versionCell.v, 1, Number.MAX_SAFE_INTEGER)) return violation('bad_contract_version');
+  if (!SUPPORTED_CONTRACT_VERSIONS.includes(versionCell.v)) return violation('unsupported_contract_version');
+  const { data: top, problem } = shape(entries, DECLARATION_KEYS);
+  if (problem) return violation(`declaration_${problem}`);
+  if (!FORMATS.includes(top.format)) return violation('bad_format');
 
-  if (shapeProblem(input.model, MODEL_KEYS)) return violation('bad_model');
-  for (const key of MODEL_KEYS) if (input.model[key] !== null && !isText(input.model[key])) return violation('bad_model');
+  const { data: model } = take(top.model, MODEL_KEYS);
+  if (!model) return violation('bad_model');
+  for (const key of MODEL_KEYS) if (model[key] !== null && !isText(model[key])) return violation('bad_model');
 
-  if (input.seed !== null && !isInt(input.seed, 0, LIMITS.seedMax)) return violation('bad_seed');
-  if (!LICENSE_KINDS.includes(input.license)) return violation('bad_license');
+  if (top.seed !== null && !isInt(top.seed, 0, LIMITS.seedMax)) return violation('bad_seed');
+  // ライセンスは申告であり、確認済みを意味しない。
+  if (!LICENSE_KINDS.includes(top.licenseClaim)) return violation('bad_license');
 
-  if (shapeProblem(input.billing, BILLING_KEYS)) return violation('bad_billing');
-  const { charged, idempotencyKey } = input.billing;
+  const { data: billing } = take(top.billing, BILLING_KEYS);
+  if (!billing) return violation('bad_billing');
+  const { charged } = billing;
   if (charged !== null && typeof charged !== 'boolean') return violation('bad_billing');
-  if (idempotencyKey !== null && !(typeof idempotencyKey === 'string' && idempotencyKey.length >= 1 && idempotencyKey.length <= LIMITS.idempotencyKeyMax && /^[A-Za-z0-9_-]+$/.test(idempotencyKey))) return violation('bad_billing');
-  const cost = normalizeCost(input.billing.cost);
+  const cost = normalizeCost(billing.cost);
   if (!cost) return violation('bad_cost');
+  // 確定の費用は、課金の有無が分かっているときだけ。不明（null）と確定の組み合わせは拒否。
+  if (cost.status === 'final' && charged === null) return violation('bad_cost');
+  // 課金なしと申告しながら 0 でない金額は矛盾。課金ありの確定 0 は受け入れる（無料枠など）。
   if (charged === false && cost.status !== 'unknown' && cost.amountMinor !== 0) return violation('bad_cost');
 
   // 単位と上方向は、プロバイダーからは決められない（常に未指定）。値が入っていたら契約違反。
-  if (shapeProblem(input.frame, FRAME_KEYS) || input.frame.units !== null || input.frame.up !== null) return violation('bad_frame');
+  const { data: frame } = take(top.frame, FRAME_KEYS);
+  if (!frame || frame.units !== null || frame.up !== null) return violation('bad_frame');
 
-  if (shapeProblem(input.claimed, CLAIMED_KEYS)) return violation('bad_claimed');
+  const { data: rawClaimed } = take(top.claimed, CLAIMED_KEYS);
+  if (!rawClaimed) return violation('bad_claimed');
   const claimed = {};
   for (const key of CLAIMED_KEYS) {
-    const value = input.claimed[key];
-    if (value !== null && !isInt(value, 0, key === 'bytes' ? Number.MAX_SAFE_INTEGER : LIMITS.triangleClaimMax)) return violation('bad_claimed');
+    const value = rawClaimed[key];
+    // bytes は 32MiB 超の申告を早めに拒否してよい（判定の本体は実測、という方針は変えない）。
+    if (value !== null && !isInt(value, 0, key === 'bytes' ? LIMITS.maxBytes : LIMITS.triangleClaimMax)) return violation('bad_claimed');
     claimed[key] = value;
   }
 
-  return deepFreeze({
+  const result = deepFreeze({
     ok: true,
     declaration: {
       declared: true, // プロバイダーの申告であり、実測ではない
-      contract: input.contract,
-      format: input.format,
-      model: { name: input.model.name, version: input.model.version },
-      seed: input.seed,
-      billing: { charged, cost, idempotencyKey },
-      license: input.license,
+      contract: versionCell.v,
+      format: top.format,
+      model: { name: model.name, version: model.version },
+      seed: top.seed,
+      billing: { charged, cost },
+      licenseClaim: top.licenseClaim,
       frame: { units: null, up: null },
       dimensionsMm: null, // 物理寸法は未指定
       claimed,
     },
   });
+  NORMALIZED.add(result.declaration);
+  return result;
 }
 
 /**
  * 申告と実測の突き合わせ。実測値（サーバーが受信・読み取りで得た値）が事実で、申告は参考。
  * 食い違いは理由のコードで返す（値は含めない）。申告が null の項目は比較しない。
- * @param {object} declaration normalizeDeclaration の結果の declaration
+ * 食い違いを契約違反として拒否するかは、この PR では決めない（一覧を返すだけ。扱いは結線の PR で決める）。
+ * @param {object} declaration normalizeDeclaration の結果の declaration（それ以外は拒否）
  * @param {{format: string, bytes: number, triangles: number, vertices: number}} measured
  */
 export function compareDeclaredToMeasured(declaration, measured) {
-  if (!declaration || declaration.declared !== true || !isPlain(declaration.claimed)) return violation('bad_declaration');
-  if (shapeProblem(measured, ['format', 'bytes', 'triangles', 'vertices'])) return violation('bad_measured');
-  if (!FORMATS.includes(measured.format) || !isInt(measured.bytes, 0, Number.MAX_SAFE_INTEGER) || !isInt(measured.triangles, 0, Number.MAX_SAFE_INTEGER) || !isInt(measured.vertices, 0, Number.MAX_SAFE_INTEGER)) return violation('bad_measured');
-  const mismatches = [];
-  if (declaration.format !== measured.format) mismatches.push('format');
-  for (const key of CLAIMED_KEYS) if (declaration.claimed[key] !== null && declaration.claimed[key] !== measured[key]) mismatches.push(key);
-  return deepFreeze({
-    ok: true,
-    matches: mismatches.length === 0,
-    mismatches,
-    // 以降の判定（表示上限・検査門）に使うのは実測だけ。
-    measured: { format: measured.format, bytes: measured.bytes, triangles: measured.triangles, vertices: measured.vertices },
-  });
+  try {
+    if (!NORMALIZED.has(declaration)) return violation('bad_declaration');
+    const { data: m } = take(measured, ['format', 'bytes', 'triangles', 'vertices']);
+    if (!m) return violation('bad_measured');
+    if (!FORMATS.includes(m.format) || !isInt(m.bytes, 0, Number.MAX_SAFE_INTEGER) || !isInt(m.triangles, 0, Number.MAX_SAFE_INTEGER) || !isInt(m.vertices, 0, Number.MAX_SAFE_INTEGER)) return violation('bad_measured');
+    const mismatches = [];
+    if (declaration.format !== m.format) mismatches.push('format');
+    for (const key of CLAIMED_KEYS) if (declaration.claimed[key] !== null && declaration.claimed[key] !== m[key]) mismatches.push(key);
+    return deepFreeze({
+      ok: true,
+      matches: mismatches.length === 0,
+      mismatches,
+      // 以降の判定（表示上限・検査門）に使うのは実測だけ。
+      measured: { format: m.format, bytes: m.bytes, triangles: m.triangles, vertices: m.vertices },
+    });
+  } catch {
+    return violation('unreadable_input');
+  }
 }
 
 // ---- サーバー由来の来歴（プロバイダー申告とは別。プロバイダーの値では上書きできない）
 
 /** @returns {{ok: true, provenance: object} | {ok: false, failure: 'contract_violation', code: string}} */
 export function validateProvenance(input) {
-  if (shapeProblem(input, PROVENANCE_KEYS)) return violation('bad_provenance');
-  if (!METHODS.includes(input.method) || !ORIGINS.includes(input.origin)) return violation('bad_provenance');
-  if (input.durationMs !== null && !isInt(input.durationMs, 0, LIMITS.durationMsMax)) return violation('bad_provenance');
-  // 入力（指示文・画像）そのものは持たず、要約のハッシュ（SHA-256 の 16 進 64 文字）だけを持つ。
-  if (input.inputDigest !== null && !(typeof input.inputDigest === 'string' && /^[0-9a-f]{64}$/.test(input.inputDigest))) return violation('bad_provenance');
-  return deepFreeze({ ok: true, provenance: { method: input.method, origin: input.origin, durationMs: input.durationMs, inputDigest: input.inputDigest } });
+  try {
+    const { data } = take(input, PROVENANCE_KEYS);
+    if (!data) return violation('bad_provenance');
+    if (!METHODS.includes(data.method) || !ORIGINS.includes(data.origin)) return violation('bad_provenance');
+    if (data.durationMs !== null && !isInt(data.durationMs, 0, LIMITS.durationMsMax)) return violation('bad_provenance');
+    // 入力（指示文・画像）そのものは持たず、要約のハッシュ（SHA-256 の 16 進 64 文字）だけを持つ。
+    if (data.inputDigest !== null && !(typeof data.inputDigest === 'string' && /^[0-9a-f]{64}$/.test(data.inputDigest))) return violation('bad_provenance');
+    return deepFreeze({ ok: true, provenance: { method: data.method, origin: data.origin, durationMs: data.durationMs, inputDigest: data.inputDigest } });
+  } catch {
+    return violation('unreadable_input');
+  }
 }

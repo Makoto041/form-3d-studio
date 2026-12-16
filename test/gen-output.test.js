@@ -9,13 +9,13 @@ import { MESH_LIMITS } from '../shared/mesh/formats.js';
 
 const valid = () => ({
   contract: 1, format: 'glb', model: { name: 'mock-model', version: '1.2' }, seed: 42,
-  billing: { charged: true, cost: { status: 'final', amountMinor: 50, currency: 'USD' }, idempotencyKey: 'job-1_a' },
-  license: 'personal_use', frame: { units: null, up: null }, claimed: { bytes: 1000, triangles: 200, vertices: 102 },
+  billing: { charged: true, cost: { status: 'final', amountMinor: 50, currency: 'USD' } },
+  licenseClaim: 'personal_use', frame: { units: null, up: null }, claimed: { bytes: 1000, triangles: 200, vertices: 102 },
 });
 const unknownDecl = () => ({
   contract: 1, format: 'stl', model: { name: null, version: null }, seed: null,
-  billing: { charged: null, cost: { status: 'unknown', amountMinor: null, currency: null }, idempotencyKey: null },
-  license: 'unknown', frame: { units: null, up: null }, claimed: { bytes: null, triangles: null, vertices: null },
+  billing: { charged: null, cost: { status: 'unknown', amountMinor: null, currency: null } },
+  licenseClaim: 'unknown', frame: { units: null, up: null }, claimed: { bytes: null, triangles: null, vertices: null },
 });
 const reject = (input, code) => {
   const result = normalizeDeclaration(input);
@@ -40,9 +40,9 @@ test('正常な申告を正規化し、申告であることと物理寸法が�
 
 test('不明な値は推測で補わず、null / unknown のまま保たれる', () => {
   const d = normalizeDeclaration(unknownDecl()).declaration;
-  assert.deepEqual([d.model.name, d.model.version, d.seed, d.billing.charged, d.billing.idempotencyKey], [null, null, null, null, null]);
+  assert.deepEqual([d.model.name, d.model.version, d.seed, d.billing.charged], [null, null, null, null]);
   assert.deepEqual(d.billing.cost, UNKNOWN_COST);
-  assert.equal(d.license, 'unknown');
+  assert.equal(d.licenseClaim, 'unknown');
   assert.deepEqual(d.claimed, { bytes: null, triangles: null, vertices: null });
   assert.equal(isCostFinal(d.billing.cost), false);
 });
@@ -84,7 +84,7 @@ test('型違いの入力全体を拒否する', () => {
 test('列挙値・seed・文字列・面数の境界', () => {
   const mutate = (fn) => { const d = valid(); fn(d); return d; };
   reject(mutate((d) => { d.format = 'fbx'; }), 'bad_format');
-  reject(mutate((d) => { d.license = 'public'; }), 'bad_license');
+  reject(mutate((d) => { d.licenseClaim = 'public'; }), 'bad_license');
   for (const seed of [-1, 1.5, NaN, Infinity, '1', Number.MAX_SAFE_INTEGER + 1]) reject(mutate((d) => { d.seed = seed; }), 'bad_seed');
   assert.equal(normalizeDeclaration(mutate((d) => { d.seed = 0; })).ok, true);
   assert.equal(normalizeDeclaration(mutate((d) => { d.seed = Number.MAX_SAFE_INTEGER; })).ok, true);
@@ -93,10 +93,13 @@ test('列挙値・seed・文字列・面数の境界', () => {
   assert.equal(normalizeDeclaration(mutate((d) => { d.claimed.triangles = 0; })).ok, true);
   assert.equal(normalizeDeclaration(mutate((d) => { d.claimed.triangles = LIMITS.triangleClaimMax; })).ok, true);
   for (const value of [-1, 1.2, LIMITS.triangleClaimMax + 1, '5']) reject(mutate((d) => { d.claimed.triangles = value; }), 'bad_claimed');
-  for (const key of ['a b', 'a'.repeat(LIMITS.idempotencyKeyMax + 1), '', '日本語']) reject(mutate((d) => { d.billing.idempotencyKey = key; }), 'bad_billing');
-  assert.equal(normalizeDeclaration(mutate((d) => { d.billing.idempotencyKey = 'a'.repeat(LIMITS.idempotencyKeyMax); })).ok, true);
+  // 冪等キーはプロバイダーの申告に含めない（来たら未知の項目）
+  reject(mutate((d) => { d.billing.idempotencyKey = 'job-1'; }), 'bad_billing');
+  // 申告の bytes は 32MiB 超を早めに拒否（上限ちょうどは通す）
+  assert.equal(normalizeDeclaration(mutate((d) => { d.claimed.bytes = LIMITS.maxBytes; })).ok, true);
+  reject(mutate((d) => { d.claimed.bytes = LIMITS.maxBytes + 1; }), 'bad_claimed');
   assert.deepEqual([...FORMATS], ['glb', 'stl', 'obj']);
-  for (const license of LICENSE_KINDS) assert.equal(normalizeDeclaration({ ...valid(), license }).ok, true);
+  for (const licenseClaim of LICENSE_KINDS) assert.equal(normalizeDeclaration({ ...valid(), licenseClaim }).ok, true);
 });
 
 test('単位・上方向をプロバイダーが決めることはできない', () => {
@@ -104,13 +107,13 @@ test('単位・上方向をプロバイダーが決めることはできない',
 });
 
 test('金額は整数の最小単位と通貨に分かれ、未確定と確定を区別する', () => {
-  const withCost = (cost, charged = true) => ({ ...valid(), billing: { charged, cost, idempotencyKey: null } });
-  const est = normalizeDeclaration(withCost({ status: 'estimated', amountMinor: 30, currency: 'JPY' })).declaration;
+  const withCost = (cost, charged = true) => ({ ...valid(), billing: { charged, cost } });
+  const est = normalizeDeclaration(withCost({ status: 'estimated', amountMinor: 30, currency: 'USD' })).declaration;
   assert.equal(isCostFinal(est.billing.cost), false);
   assert.equal(normalizeDeclaration(withCost({ status: 'final', amountMinor: LIMITS.amountMinorMax, currency: 'USD' })).ok, true);
   for (const cost of [
     { status: 'final', amountMinor: 0.5, currency: 'USD' }, { status: 'final', amountMinor: -1, currency: 'USD' },
-    { status: 'final', amountMinor: LIMITS.amountMinorMax + 1, currency: 'USD' }, { status: 'final', amountMinor: 1, currency: 'EUR' },
+    { status: 'final', amountMinor: LIMITS.amountMinorMax + 1, currency: 'USD' }, { status: 'final', amountMinor: 1, currency: 'EUR' }, { status: 'final', amountMinor: 1, currency: 'JPY' },
     { status: 'final', amountMinor: 1, currency: null }, { status: 'final', amountMinor: null, currency: 'USD' },
     { status: 'unknown', amountMinor: 0, currency: null }, { status: 'unknown', amountMinor: null, currency: 'USD' },
     { status: 'paid', amountMinor: 1, currency: 'USD' }, { status: 'final', amountMinor: '5', currency: 'USD' }, 5,
@@ -118,7 +121,12 @@ test('金額は整数の最小単位と通貨に分かれ、未確定と確定�
   // 課金なしと申告しながら、0 でない金額を確定・見積もりとして出すのは矛盾
   reject(withCost({ status: 'final', amountMinor: 1, currency: 'USD' }, false), 'bad_cost');
   assert.equal(normalizeDeclaration(withCost({ status: 'final', amountMinor: 0, currency: 'USD' }, false)).ok, true);
-  assert.deepEqual([...CURRENCIES], ['USD', 'JPY']);
+  // charged:null（不明）と final の組み合わせは拒否。estimated は可
+  reject(withCost({ status: 'final', amountMinor: 1, currency: 'USD' }, null), 'bad_cost');
+  assert.equal(normalizeDeclaration(withCost({ status: 'estimated', amountMinor: 1, currency: 'USD' }, null)).ok, true);
+  // charged:true で final の 0 は受け入れる（無料枠など）
+  assert.equal(normalizeDeclaration(withCost({ status: 'final', amountMinor: 0, currency: 'USD' }, true)).ok, true);
+  assert.deepEqual([...CURRENCIES], ['USD']);
 });
 
 test('契約の版: 未知の新しい版・不正な版は fail closed', () => {
@@ -144,6 +152,9 @@ test('申告と実測の食い違いを検出し、実測が事実として返�
   assert.equal(compareDeclaredToMeasured(unknown, { format: 'glb', bytes: 5, triangles: 1, vertices: 3 }).mismatches.includes('bytes'), false);
   // 申告そのものを書き換えた偽物・実測の形違いは拒否
   assert.equal(compareDeclaredToMeasured({ claimed: {} }, { format: 'glb', bytes: 1, triangles: 1, vertices: 3 }).code, 'bad_declaration');
+  // normalizeDeclaration を通っていない申告は、形が正しくても（複製・凍結しても）拒否
+  const forged = JSON.parse(JSON.stringify(d));
+  for (const fake of [forged, Object.freeze(forged), { ...d }, null, undefined]) assert.equal(compareDeclaredToMeasured(fake, { format: 'glb', bytes: 1000, triangles: 200, vertices: 102 }).code, 'bad_declaration');
   for (const m of [null, { format: 'glb', bytes: 1, triangles: 1 }, { format: 'x', bytes: 1, triangles: 1, vertices: 1 }, { format: 'glb', bytes: -1, triangles: 1, vertices: 1 }, { format: 'glb', bytes: 1, triangles: 1, vertices: 1, extra: 1 }]) {
     assert.equal(compareDeclaredToMeasured(d, m).ok, false);
   }
@@ -167,8 +178,15 @@ test('失敗の分類は閉じた語彙で、自動の生成・課金の再試�
     assert.equal(FAILURE_POLICY[kind].retryValidationOfReceivedBytes, kind === 'intake_unavailable');
     assert.equal(failure(kind, 'x').failure, kind);
   }
-  assert.throws(() => failure('other', 'x'), RangeError);
-  assert.equal(failure('provider_refused', 'a'.repeat(500)).code.length, 64);
+  // 不正な分類・コードは固定の値に置き換わり、入力は結果に出ない（例外にもしない）
+  assert.deepEqual({ ...failure('other', 'x') }, { ok: false, failure: 'contract_violation', code: 'invalid_failure_kind' });
+  assert.equal(failure(Symbol('k'), 'x').code, 'invalid_failure_kind');
+  for (const code of ['sk-SECRET', 'A', '', 'a b', 'a'.repeat(65), 5, null, undefined, Symbol('c'), {}]) {
+    const result = failure('provider_refused', code);
+    assert.deepEqual({ ...result }, { ok: false, failure: 'provider_refused', code: 'invalid_failure_code' });
+  }
+  assert.equal(failure('provider_refused', 'a'.repeat(64)).code.length, 64);
+  assert.equal(failure('provider_refused', 'rate_limit_2').code, 'rate_limit_2');
 });
 
 test('サーバー由来の来歴の検証（申告とは別。指示文や画像は持たない）', () => {
@@ -201,13 +219,57 @@ test('プロトタイプ汚染・巨大文字列・深い入れ子への耐性',
   reject({ ...valid(), model: { name: deep, version: null } }, 'bad_model');
 });
 
+test('読み取りは一度だけ: すり替える Proxy・投げる罠でも、検証した値と使う値が同じ', () => {
+  // 最上位: 2 回目の読み取りで値が変わる
+  const flipping = (target, key, second) => {
+    let reads = 0;
+    return new Proxy(target, {
+      getOwnPropertyDescriptor(t, k) {
+        const d = Reflect.getOwnPropertyDescriptor(t, k);
+        if (k === key && d && 'value' in d) { reads += 1; if (reads > 1) d.value = second; }
+        return d;
+      },
+      get(t, k, r) {
+        if (k === key) { reads += 1; return reads > 1 ? second : Reflect.get(t, k, r); }
+        return Reflect.get(t, k, r);
+      },
+    });
+  };
+  const top = normalizeDeclaration(flipping(valid(), 'licenseClaim', 'EVIL'));
+  assert.equal(top.ok ? top.declaration.licenseClaim : 'personal_use', 'personal_use');
+  // 入れ子: 名前が検査後に巨大な文字列へすり替わる
+  const input = valid();
+  input.model = flipping({ name: 'ok', version: null }, 'name', 'x'.repeat(1_000_000));
+  const nested = normalizeDeclaration(input);
+  assert.equal(nested.ok ? nested.declaration.model.name.length : 2, 2);
+  const flipSeed = valid(); flipSeed.claimed = flipping({ bytes: 1, triangles: 1, vertices: 1 }, 'bytes', LIMITS.maxBytes * 2);
+  const seedResult = normalizeDeclaration(flipSeed);
+  assert.equal(seedResult.ok ? seedResult.declaration.claimed.bytes : 1, 1);
+  // 投げる罠は、固定のコードの契約違反になる（例外を上げず、メッセージも載せない）
+  const secret = 'sk-SECRET-trap';
+  const throwing = (trap) => new Proxy(valid(), { [trap]() { throw new Error(secret); } });
+  for (const trap of ['ownKeys', 'getOwnPropertyDescriptor', 'get', 'getPrototypeOf']) {
+    const result = normalizeDeclaration(throwing(trap));
+    // get の罠は、一度だけの読み取りが記述子経由なので呼ばれない。呼ばれても例外は上がらない
+    if (trap === 'get') assert.equal(result.ok, true);
+    else assert.deepEqual({ ...result }, { ok: false, failure: 'contract_violation', code: 'unreadable_input' });
+    const nestedInput = valid(); nestedInput.billing = throwing(trap);
+    const nestedResult = normalizeDeclaration(nestedInput);
+    assert.equal(nestedResult.ok, false);
+    assert.equal(JSON.stringify(nestedResult).includes('SECRET'), false);
+  }
+  const d = normalizeDeclaration(valid()).declaration;
+  assert.equal(compareDeclaredToMeasured(d, new Proxy({}, { ownKeys() { throw new Error(secret); } })).code, 'unreadable_input');
+  assert.equal(validateProvenance(new Proxy({}, { ownKeys() { throw new Error(secret); } })).code, 'unreadable_input');
+});
+
 test('エラー結果に入力の値（秘密・未知のキー名）を含めない', () => {
   const secret = 'sk-SECRET-指示文-12345';
   const results = [
     normalizeDeclaration({ ...valid(), [secret]: secret }),
     normalizeDeclaration({ ...valid(), model: { name: secret + '\n', version: null } }),
-    normalizeDeclaration({ ...valid(), license: secret }),
-    normalizeDeclaration({ ...valid(), billing: { charged: true, cost: { status: secret, amountMinor: 1, currency: 'USD' }, idempotencyKey: null } }),
+    normalizeDeclaration({ ...valid(), licenseClaim: secret }),
+    normalizeDeclaration({ ...valid(), billing: { charged: true, cost: { status: secret, amountMinor: 1, currency: 'USD' } } }),
     validateProvenance({ method: secret, origin: 'mock', durationMs: null, inputDigest: null }),
   ];
   for (const result of results) {

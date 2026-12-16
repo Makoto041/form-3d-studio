@@ -300,6 +300,7 @@ function pmNext(a) {
     : a.kind === 'REVISE' ? { actor: 'REQUESTER', action: t + 'は REVISE。修正して再依頼する' }
     : a.kind === 'REJECT' ? { actor: 'REQUESTER', action: t + 'は REJECT。取り下げるか、方針を再検討する' }
     : a.kind === 'HOLD' ? { actor: 'PM', action: t + 'は HOLD。保留の解除を待つ' }
+    : a.reason === 'answer_to_superseded_request' ? { actor: 'PM', action: t + 'は置き換え済みの依頼。その後に付いた回答が新しい依頼への回答のつもりか確認する' }
     : { actor: 'PM', action: t + 'の判断が現在 head に有効か不明。現在 head で再確認する' };
 }
 // Required conditions that are not confirmed: unknown, pending, stale, or only claimed. A claimed independent

@@ -574,6 +574,10 @@ test('P2: the latest merge request stays in attention even if flagged superseded
     decision:{commentId:2,decision:'HOLD',head:sha,requestComment:1,mapping:'EXPLICIT'}}]},9);
   assert.equal(q.pm.attention[0].kind,'HOLD');
 });
+test('requests with no readable type never replace each other (both null)',()=>{
+  const p=pmPairing([rq(1,'FORM-9-M',null,9),dc(2,'FORM-9-M','HOLD',1),rq(3,'FORM-9-N',null,9,',"supersedes":"FORM-9-M"')]);
+  assert.deepEqual(p.requests.map(x=>x.supersededBy),[null,null]);
+});
 test('a request that names a NEWER request (same PR, same type) does not replace it',()=>{
   const r=pmPairing([rq(10,'FORM-9-A','merge',9,',"supersedes":"FORM-9-B"'),rq(11,'FORM-9-B','merge',9)]).requests;
   assert.deepEqual(r.map(x=>x.supersededBy),[null,null]);
@@ -590,6 +594,7 @@ test('P3: an answer written after the replacement, aimed at the replaced request
   const cs=[rq(1,'FORM-9-OLD','merge',9),rq(2,'FORM-9-NEW','merge',9,',"supersedes":"FORM-9-OLD"'),dc(3,'FORM-9-OLD','HOLD',1)];
   const a=qOf(pmPairing(cs),9).pm.attention.filter(x=>x.id==='FORM-9-OLD');
   assert.deepEqual(a.map(x=>[x.kind,x.reason]),[['RECHECK','answer_to_superseded_request']]);
+  assert.ok(JSON.stringify(qOf(pmPairing([rq(1,'FORM-9-OLD','merge',9),rq(2,'FORM-9-NEW','merge',9,',"supersedes":"FORM-9-OLD"'),dc(3,'FORM-9-OLD','HOLD',1),dc(4,'FORM-9-NEW','APPROVE',2)]),9)).includes('置き換え済みの依頼'));
   // an answer written BEFORE the replacement is history
   const h=[rq(1,'FORM-9-OLD','merge',9),dc(2,'FORM-9-OLD','HOLD',1),rq(3,'FORM-9-NEW','merge',9,',"supersedes":"FORM-9-OLD"')];
   assert.deepEqual(qOf(pmPairing(h),9).pm.attention.filter(x=>x.id==='FORM-9-OLD'),[]);

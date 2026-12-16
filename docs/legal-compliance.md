@@ -1,0 +1,144 @@
+# 法務・知財・外部サービス規約の初回監査（読み取りのみ）
+
+> **位置づけ**: これは適法・適合の認定ではありません。AI（開発エージェント）が公開情報を読んでまとめた調査記録で、法的な保証でも法的助言でもありません。判定欄の「適合に見える」は、記載した根拠の範囲でそう読める、という意味にとどまります。
+
+## 0. 対象・前提・確認日
+
+| 項目 | 内容 |
+|---|---|
+| 対象 | このリポジトリ（個人が 1 人で使う非公開の 3D 制作 Web アプリ）と、その開発・運用で使う外部サービス |
+| 利用者 | 本人 1 人。日本在住。販売・第三者提供・利用者の募集はしない（非商用） |
+| ソースの公開 | GitHub の公開リポジトリ。OSS ライセンスは付けていない（README の「ライセンスと利用条件」） |
+| アプリの状態 | モックで動作。実 API・実機・自宅サーバーは未接続（PROJECT_STATUS.md） |
+| 確認日 | 2026-12-16（規約ページ・上流ライセンスはすべてこの日に開き直した） |
+| 方法 | 公開ページの取得と、取得ツールでの抽出。条文は要旨を言い換え、引用は 1 文以内。アカウント画面・契約・設定の中身は見ていない |
+| 対応 Issue | 「法務・知財・外部サービス規約の独立監査と段階別受入」の成果物 1・4（初回） |
+
+### 再確認のきっかけ（どれか 1 つで、この文書の該当行を見直す）
+
+- 規約・ポリシーの更新通知、または下の表の「ページ記載の日付」が変わったとき
+- 使うプラン・アカウント種別を変えたとき（例: 個人プラン → 組織・チーム、Hobby → Pro）
+- 新しい外部サービス・連携アプリ・GitHub App を追加したとき、または権限を広げたとき
+- アプリから外部へデータを送り始めるとき（実 API・画像送信・モデル取得）
+- 第三者のコード・モデル・素材・フォント・画像をリポジトリに入れる、または同梱物の版を上げるとき
+- 公開範囲・利用者・商用性が変わるとき（第三者に使わせる、販売する、公開デプロイする）
+- ROADMAP の段階の境目（8 章）
+
+## 1. 表 A 外部サービス
+
+判定の語: **適合に見える**（根拠つき）／**要確認**（本人・PM の確認か、追加の調査が要る）／**不明**（公開情報では決まらない）／**対象外**（今回は調べない）。
+
+### A-1 利用中
+
+| サービス | 状態 | 実際の利用方法 | 適用規約（文書名・URL・ページ記載の版や日付） | 該当条項の要旨 | 照合 | 判定 | 再確認のきっかけ |
+|---|---|---|---|---|---|---|---|
+| Anthropic（Claude Code） | 利用中 | 個人の Max プランで Claude Code（クラウドセッションを含む）を開発エージェントとして使う。サブスクの認証で動かし、自作アプリには組み込まない | Consumer Terms https://www.anthropic.com/legal/consumer-terms （Effective Oct 8, 2025）／Claude Code の Legal and compliance https://code.claude.com/docs/en/legal-and-compliance （ページに日付なし）／Usage Policy https://www.anthropic.com/legal/aup （Effective Dec 8, 2026）／Data usage https://code.claude.com/docs/en/data-usage （ページに日付なし） | Consumer Terms §3(7): API キー経由か明示の許可がある場合を除き、ボットやスクリプトなど自動の手段での利用を禁じる。Legal and compliance: Free・Pro・Max・Ultra は Consumer Terms の対象。OAuth（サブスクの認証）は Claude Code と純正アプリの通常の利用のためのもの。自作の製品・サービスは API キーを使う。Pro・Max の利用枠は通常の個人利用を前提とする。Usage Policy: 武器・爆発物などの開発・設計を禁止する。日用品の 3D 設計への直接の言及はない。§4: 出力の権利は利用者へ譲渡。学習への利用は設定で opt-out 可。§13: 準拠法はカリフォルニア州法、裁判所はサンフランシスコ。Data usage: 個人プランは学習設定がオンなら保持 5 年、オフなら 30 日。クラウドセッションはリポジトリを隔離 VM に複製し、会話記録を保存する | 本人が自分のサブスクで、Anthropic 自身の製品（Claude Code）を使っている。アプリ側は API キーをサーバー側だけで使う設計（未接続）で、サブスクの認証を流用しない | **適合に見える**（根拠: Legal and compliance が Claude Code 自体のサブスク利用を想定し、自作アプリには API キーを求めている。設計がこれに沿う）。§3(7) の「自動の手段」と、スケジュール実行・サブエージェントの多用の関係は解釈の余地があり **要確認**。学習設定は **不明**（アカウント画面） | 規約の改定、プラン変更、スケジュール実行・並行セッションを増やすとき |
+| Anthropic（API） | 鍵作成済み・未使用 | Console の組織で API キーを作成済み。アプリにもリポジトリにも設定していない。実 API は呼んでいない | Commercial Terms https://www.anthropic.com/legal/commercial-terms （Effective Jun 17, 2025）／Usage Policy（同上） | API キーなどの利用はこの規約が対象で、消費者向けではない。§B: 入力の権利は顧客に残り、出力は顧客のもの。顧客のコンテンツで学習しない。§D.2: Usage Policy などに従う。§D.4: 競合製品の構築・再販などを禁止 | 未使用のため照合する実利用がない。個人が「組織」として同意している点は、個人利用での位置づけが条文からは読み切れない | **要確認**（実 API 試験の前に、適用製品・認証・付帯クレジットの適用範囲・自動チャージ OFF を本人がアカウント画面で確認。CLAUDE.md の条件） | Phase 7A の実 API 試験の前 |
+| OpenAI（ChatGPT） | 利用中 | 有料プランの ChatGPT を PM 役に使う（Issue の文面を作る。GitHub の書き込みは本人または連携の範囲） | Terms of Use（日本などの地域向け）https://openai.com/policies/row-terms-of-use/ （Effective / Published: January 1, 2026）／Service Terms https://openai.com/policies/service-terms/ （Last updated: December 14, 2026） | ToU: 入力の権利は利用者に残り、出力の権利は譲渡される。内容はサービス改善に使われうるが学習は opt-out 可。出力を自動で抜き出すこと、競合モデルの開発に使うことなどを禁止。出力は利用者が確かめる。準拠法はカリフォルニア州法、紛争は仲裁（30 日以内に opt-out 可）。Service Terms §7: 連携アプリ経由の操作の責任は利用者。§14: エージェント機能に与えるアクセスと指示は利用者が決め、利用者が監督し、その操作の責任を負う | PM 役の指示は承認にならない、という運用（docs/pm-bridge.md）があり、結果の責任が本人にあることと整合する | **適合に見える**（根拠: 個人の有料プランを本人が使い、出力は人が確かめてから使う運用）。学習設定・連携アプリの権限は **不明**（アカウント画面） | 規約の改定、連携アプリの追加、仲裁条項の改定通知（opt-out の期限が改定から 30 日） |
+| OpenAI（Codex の PR レビュー） | 利用中 | GitHub の PR を Codex が自動レビューする（コメントのみ） | Service Terms §4「Codex and Code Generation」（同上）／ヘルプ「Using Codex with your ChatGPT plan」https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan （「Updated: 6 hours ago」の相対表示のみ）／GitHub 連携の手引き https://learn.chatgpt.com/docs/third-party/github （旧 URL から転送。日付なし） | §4: 生成されたコードには第三者（OSS を含む）のライセンスがかかりうる。ヘルプ: クラウド版は Plus 以上などの対象プラン。Plus・Pro の内容は ChatGPT のデータ設定に従い学習に使われうる（オフにできる）。手引き: リポジトリを接続し、自動レビューを有効にするか `@codex review` で依頼する。レビュー規則は AGENTS.md の「Code Review Rules」 | レビューのため、リポジトリのコードが OpenAI 側で処理される。公開リポジトリなので秘密性は低いが、学習設定は ChatGPT 側の設定に従う | **適合に見える**（根拠: 対象プランの機能を本人のリポジトリに使っている）。データの扱いは **要確認**（ChatGPT のデータ設定。アカウント画面）。レビュー時のデータ保持期間は **不明**（読んだページに記載なし） | プラン変更、Codex の規約・手引きの改定、非公開の情報をリポジトリに置くことになったとき |
+| GitHub（リポジトリ・Apps） | 利用中 | 公開リポジトリ。Issue・PR。連携アプリ（Claude、Codex、CodeRabbit、Vercel）。AI が本人のアカウントの権限で書き込む運用がある | Terms of Service https://docs.github.com/en/site-policy/github-terms/github-terms-of-service （Effective date: April 27, 2026）／Acceptable Use Policies https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies （ページに日付の表示なし） | B.3: アカウントは人が作る。機械アカウントは人が設定し、人が責任を持つ（「the owner of the Account is ultimately responsible for the machine's actions.」）。B.4: アカウントの安全と、そのアカウントでの投稿・活動の責任は持ち主。D.4: GitHub がコンテンツを保存・処理する許諾。サービスの提供・改善の範囲に AI 機能の学習が含まれる。D.5: 公開リポジトリは、他の利用者に GitHub の機能の範囲での利用・表示・フォークによる複製を許す。D.6: ライセンス表示のあるリポジトリへの投稿はそのライセンスに従う。AUP §4: 自動の過剰な一括操作や不正な自動の交流を禁止 | AI の書き込みは本人の権限で行われ、規約上は本人の活動として扱われる。公開リポジトリなので D.5 の範囲の利用は避けられない（3 章） | **適合に見える**（根拠: 人が作った本人のアカウントで、自分のリポジトリに書き込んでいる。B.3・B.4 の責任は本人に帰属）。D.4 の AI 学習への利用は **要確認**（本人が承知しているか。opt-out の可否は読んだ範囲では未確認）。運用上の責任の所在は 6 章 | 規約の改定（特に D.4・J 章）、AI の書き込み権限の範囲を変えるとき、非公開化・公開範囲の変更 |
+| GitHub Actions | 利用中 | CI のみ（`npm test`・`npm run build`・静的版のビルド・e2e）。手動起動の読み取り専用ワークフローが 1 つ。デプロイ・定期実行なし | GitHub Terms for Additional Products and Features https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features （Version Effective Date: August 27, 2026） | Actions: アプリケーションの開発・テストのためにだけ使う。GitHub が用意するランナーでは、そのソフトウェアの製作・テスト・デプロイ・公開に関係しない活動を禁止。暗号資産の採掘、CDN やサーバーレス用途、商用サービスとしての提供、リモートデスクトップなども禁止 | 使い方はすべてこのリポジトリのテストとビルド | **適合に見える**（根拠: CI の用途に限られ、実行時間の上限も設定済み） | 定期実行・デプロイ・外部送信を追加するとき、規約の改定 |
+| Vercel | 利用中（デプロイは止めている） | Hobby プラン。モックの静的プレビュー用。`vercel.json` で main などの自動デプロイを無効にし、ignore 設定でもビルドを抑止 | Terms of Service https://vercel.com/legal/terms （Last updated: 2026-10-19）／Fair Use Guidelines https://vercel.com/docs/limits/fair-use-guidelines （last_updated: 2026-11-12）／Hobby https://vercel.com/docs/plans/hobby （last_updated: 2026-11-12） | §4: Hobby は個人的または非商用の利用に限る（「You shall only use the Services under a Hobby plan for your personal or non-commercial use.」）。§3: コンテンツの責任は利用者。Vercel にサービス提供・改善などのための許諾を与える。Hobby（と Pro の試用）では、コンテンツが AI・機械学習の学習に使われ第三者と共有されうることに同意する。チームの設定で opt-out 可。Fair Use: Hobby の目安（転送量 100 GB など）。超過時は一時停止がありうる。Hobby でも Vercel Authentication でプレビューを保護できる | 個人・非商用で規約の範囲内。ただし Hobby の既定では、配置した内容（公開ソースのビルド物）が学習に使われうる | **適合に見える**（根拠: 個人の非商用利用、Hobby の条件に合う）。学習の opt-out の状態は **不明**（チームの設定画面）。Fair Use の「公正な利用の例」の欄は取得した本文が空で **未確認** | 商用化・第三者への提供、プラン変更、デプロイを再開するとき |
+| CodeRabbit | 利用中（実質未使用） | 公開リポジトリの無料枠でインストール済み。レビューの実績はほぼない | Terms of Service https://www.coderabbit.ai/terms-of-service （Updated: December 7, 2026）／料金ページ https://www.coderabbit.ai/pricing （無料枠の記載に日付なし） | §3.3: CodeRabbit と委託先の AI 事業者は顧客のコードで学習しない。委託先とはデータを保持しない取り決め。§6.2: 顧客データの所有は顧客。出力は顧客に譲渡。§9.2: 出力の正確さは保証しない。§12: OSS プロジェクトのレビューを宣伝に使うことがある。§13: 準拠法はカリフォルニア州法、仲裁。料金ページ: 公開リポジトリは無料でレビュー。「オープンソース」の定義（OSI 承認ライセンスの要否）は書かれていない | 公開リポジトリではあるが OSS ライセンスはない。無料枠の条件は「公開リポジトリ」と読める | **要確認**（OSS ライセンスのない公開リポジトリを無料枠の対象とするかは、読んだページでは「公開リポジトリ」とだけあり、明示の確認はない。§12 の宣伝利用の範囲も不明） | 本格的に使い始めるとき、規約・料金ページの改定 |
+
+### A-2 候補（今回は規約の中身を調べない）
+
+| サービス | 状態 | 判定 | 再確認のきっかけ |
+|---|---|---|---|
+| Tailscale | 候補（Phase 8） | 対象外（該当フェーズの前に調査） | Phase 8 の実環境の構築前 |
+| Bambu Studio 関連（スライサー・連携） | 候補（Phase 8） | 対象外（該当フェーズの前に調査） | Phase 8 の実機確認の前 |
+| Hunyuan3D | 候補（Phase 7B） | 対象外（該当フェーズの前に調査。docs/generation-research.md に既存の調査あり） | モデル取得の前 |
+| Meshy | 候補（Phase 7D） | 対象外（該当フェーズの前に調査） | アカウント作成・画像送信の前 |
+| Tripo | 候補（Phase 7D） | 対象外（該当フェーズの前に調査） | 同上 |
+| Rodin | 候補（Phase 7D） | 対象外（該当フェーズの前に調査） | 同上 |
+
+## 2. 表 B リポジトリ内の第三者素材・依存
+
+確認方法: 版とライセンスは npm のレジストリ（registry.npmjs.org の版ごとの情報）と上流の公式リポジトリの LICENSE で照合した。npmjs.com のパッケージページは取得が拒否されたため（HTTP 403）、レジストリの情報で代えた。
+
+| 項目 | 出所・版 | ライセンス | 同梱の表示の有無 | 義務 | 判定 |
+|---|---|---|---|---|---|
+| Manifold（`shared/vendor/manifold/` の `manifold.js`・`manifold.wasm`） | npm `manifold-3d` 3.5.5（レジストリ記載のリポジトリは github.com/elalish/manifold）。同梱 README に出所・版・SHA-256。SHA-256 は手元の実ファイルと一致（2026-12-16 に `sha256sum` で確認） | Apache-2.0（レジストリの記載と上流の LICENSE。上流のタグ v3.5.5 のルートに NOTICE は無い〔取得して 404〕） | あり（`LICENSE` を同梱。README からも参照） | 再配布時にライセンスの写しを付ける（済）。変更したファイルには変更の旨を示す（無変更なので該当なし）。NOTICE の転記（上流に NOTICE が無いので該当なし） | **適合に見える**（根拠: 上流と同じ Apache-2.0 の本文を同梱し、無変更で、上流に NOTICE が無い） |
+| └ Manifold 内の派生コード（quickhull、linalg） | 上流のタグ v3.5.5 の `src/quickhull.cpp`（Antti Kuukka 氏の public domain の作品から派生と明記）、`include/manifold/linalg.h`（public domain の linalg.h 2.2 が元と明記）。WASM の文字列に linalg の型名あり | どちらもファイル冒頭で Manifold Authors の Apache-2.0 として配布 | Manifold の LICENSE でまかなわれる | 追加の義務は見当たらない（元が public domain） | **適合に見える**（根拠: 上流のファイル冒頭の表示） |
+| └ Clipper2（WASM に含まれる） | WASM の文字列に `Clipper2Lib` の型名と Clipper2 のエラー文がある。上流 README は 2D 機能（CrossSection）の任意の依存として挙げ、言語バインディングにはこれが要るとする。組み込まれた Clipper2 の版は **不明** | Boost Software License 1.0（上流 github.com/AngusJohnson/Clipper2 の LICENSE、main で確認） | なし | BSL-1.0 は、コンパイラが生成した機械実行用のオブジェクトコードだけの形の写しには著作権表示と本文の添付を求めない（LICENSE の本文による）。WASM はこれに当たると読める | **適合に見える**（根拠: BSL-1.0 のオブジェクトコードの例外）。ただし版の特定は **不明** |
+| └ Emscripten のランタイム（`manifold.js` の JS グルーと WASM 内のシステムライブラリ） | `manifold.js` は Emscripten が生成したローダー。WASM に `/emsdk/emscripten/system/lib/libcxxabi/...` のパスと libc++abi の型名がある。使われた Emscripten の版は **不明** | Emscripten 本体: MIT と University of Illinois/NCSA の二重ライセンス。libc++・libc++abi: Apache-2.0 with LLVM Exceptions。musl libc: MIT（いずれも上流の main の LICENSE で確認。ビルドに使った版の LICENSE ではない） | なし（同梱の LICENSE は Manifold のものだけ） | libc++ 系: LLVM 例外により、コンパイル結果に埋め込まれた部分は Apache-2.0 §4(a)(b)(d) の条件なしで再配布できる。musl: MIT で、ソフトウェアの「全部または相当部分」の写しに表示を求める。WASM に musl のどの部分が入っているかは未確認。JS グルー: 生成物がランタイムの「相当部分」の写しに当たり MIT の表示が要るかは、Emscripten の LICENSE に生成物の扱いの記載がなく **不明** | **要確認**（実害の可能性は低いと見られるが、MIT 表示の要否が決まらない。保守的には Emscripten と musl の MIT 表示を同梱フォルダに足せば解消する。足すかは別 PR で判断） |
+| └ TBB（並列化） | 上流 README は任意の依存として挙げる。WASM の文字列に TBB の名前は見当たらない | — | — | 含まれていなければ義務なし | **不明**（文字列の検索だけで、含まれていないとは確定できない） |
+| `@anthropic-ai/sdk`（直接依存） | npm 1.17.0（package-lock）。レジストリ記載のリポジトリは github.com/anthropics/anthropic-sdk-typescript | Apache-2.0（レジストリ・上流の LICENSE。上流 main に NOTICE なし〔404〕） | リポジトリには同梱しない（`node_modules/` は Git の対象外）。Docker イメージには npm から入る | リポジトリでは再配布していないので義務は生じない。Docker イメージを第三者に配るならパッケージ内の LICENSE がそのまま入る | **適合に見える**（根拠: リポジトリで再配布していない） |
+| `playwright`（開発依存）と `playwright-core` | npm 1.63.0。github.com/microsoft/playwright | Apache-2.0（レジストリ・上流の LICENSE）。上流に NOTICE あり（Puppeteer からの派生の表示）。パッケージに NOTICE・ThirdPartyNotices.txt を含む | 同梱しない（開発時に npm から入るだけ。Docker イメージには入らない） | 再配布しないので義務は生じない | **適合に見える**（根拠: 開発時だけの利用で再配布しない） |
+| 推移依存 `fast-sha256` | npm 1.3.0。github.com/dchest/fast-sha256-js | Unlicense（レジストリ・上流の LICENSE。パブリックドメインへの献呈） | 同梱しない | なし | **適合に見える**（根拠: Unlicense） |
+| 推移依存（ほか 6 件: MIT 5、Apache-2.0 1） | package-lock の記載（`@babel/runtime`、`@stablelib/base64`、`json-schema-to-ts`、`standardwebhooks`、`ts-algebra` が MIT、`@opentelemetry/api` が Apache-2.0） | package-lock の記載のみ。上流のページでは照合していない | 同梱しない | 再配布しないので義務は生じない | **適合に見える**（根拠: package-lock の記載と非同梱。上流との照合は未実施） |
+| アプリのアイコン（`web/icons/`） | SVG は単純な図形（角丸の四角、楕円、線）の手書きの記述。PNG はその書き出しと見られる。出所の記録はない | 記載なし | — | — | **要確認**（形からは自作に見える〔推定〕。出所を README などに一行記録すると明確になる） |
+| `docs/design-reference.html` | 画面デザインの試作のスクリーンショットを埋め込んだ参考資料。試作の作り手・ツールの記録はない | 記載なし | — | — | **要確認**（試作の出所〔どのツール・素材で作ったか〕を本人に確認） |
+| フォント・第三者の JS・画像素材 | 同梱・外部読み込みなし（初回の棚卸しによる。全ファイルの目視は未実施） | — | — | — | **適合に見える**（根拠: 棚卸し。ただし全数の確認ではない） |
+
+## 3. リポジトリ自身の許諾
+
+- ルートに LICENSE ファイルはない。README の「ライセンスと利用条件」に、著作権の表示、OSS ライセンスを付けていないこと、閲覧と GitHub の規約が認める範囲のフォーク以外の利用（複製・改変・再配布・商用利用）を許諾しないこと、同梱の Manifold は別のライセンスに従うこと、外部からの PR を受け付けないこと、無保証であることが書かれている。
+- 公開リポジトリである以上、GitHub の規約 D.5 により、他の利用者には GitHub の機能の範囲で利用・表示・フォークによる複製をする許諾が生じる。README の記載はこれと矛盾しない書き方になっている。
+- GitHub の規約 D.4 により、GitHub は内容を保存・処理でき、その範囲には AI 機能の学習が含まれる（公開・非公開を問わず。非公開リポジトリの扱いは E.3 に別の定めがある）。公開した時点で、第三者のクローラーなどによる収集も現実には防げない。
+- D.6: ライセンスを表示したリポジトリへの投稿はそのライセンスに従う、という定め。外部の PR を受け付けない運用なので、いまは関係が薄い。
+- 判定: **適合に見える**（根拠: README の記載が規約の許諾範囲を除外していない）。公開を続けるか・ライセンスを付けるかは本人の判断で、この文書は変更を提案しない。
+
+## 4. 商標
+
+- 第三者の名称（Anthropic、Claude、Claude Code、OpenAI、ChatGPT、Codex、GitHub、Vercel、CodeRabbit、Bambu Lab、Bambu Studio、X2D、Manifold など）は、使っている製品・対象の機器を説明するための言及に限られる。ロゴ・ブランド素材は使っていない（初回の棚卸し）。
+- Claude Code の Legal and compliance は、Claude Code や Anthropic の名称・ロゴを自分の製品名・ロゴに使うこと、提携を示唆する使い方を禁じている。現状の言及はこれに当たらないと読める。
+- 判定: **適合に見える**（根拠: 説明的な言及のみ）。
+- 自分のアプリ名（FORM / 3D Studio）について、商標の先行調査は **未実施**。今回も調査していない。非公開の個人利用なら問題になりにくいと見られるが、公開・提供を考える段階で調べる。
+
+## 5. データの流れ
+
+| データ | 現状の行き先 | 備考 |
+|---|---|---|
+| 指示文（アプリでの入力） | 外部へ送らない（モックで解釈）。サーバー版は自分の環境の SQLite に保存 | 実 API 接続後は Anthropic（API）へ送る設計。サーバー側だけ |
+| 参考画像 | 外部へ送らない（アプリに画像送信の実装はまだない） | Phase 7A・7D で外部送信の候補。送る前に個別承認 |
+| メッシュ・設計データ・書き出し（STL/GLB/3MF） | 端末とサーバー内だけ。外部送信なし | 静的プレビューは端末内だけで動く |
+| アプリのログ | サーバー内のみ | 秘密をログに出さない方針（SECURITY.md） |
+| 開発のコード・Issue・PR の本文 | Anthropic（Claude Code の会話とクラウドセッションの VM）、OpenAI（ChatGPT の PM 役、Codex のレビュー）、GitHub（公開）、連携アプリ（CodeRabbit、Vercel） | どれも公開リポジトリの内容が中心。各社の学習設定は 6 章 |
+| 開発エージェントのテレメトリー | Anthropic と、その委託先の記録基盤（Data usage の記載。コードや指示文は含まないとされる） | 設定で止められる |
+| 静的プレビューの配信物 | Vercel（デプロイを止めている間は新たに送られない） | Hobby の既定では学習に使われうる（表 A） |
+
+## 6. 本人・PM の確認が要る点
+
+アカウント画面や本人の判断でしか確かめられない点。この文書は設定・権限の変更を提案しない。
+
+1. 学習・データ保持の設定: Anthropic（claude.ai の個人設定）、OpenAI（ChatGPT のデータ設定。Codex にも及ぶ）、Vercel（Hobby のチーム設定の学習 opt-out）、GitHub（D.4 の AI 学習。opt-out の有無は今回の範囲では未確認）。
+2. Anthropic Console: 付帯クレジットの適用製品、認証、自動チャージ OFF、予算の上限（実 API 試験の前。CLAUDE.md の条件）。
+3. 連携アプリ（GitHub App）に与えている権限の範囲と対象リポジトリ。
+4. AI が本人の GitHub アカウントの権限で書き込み・マージ操作を行う運用について: GitHub の規約（B.3・B.4）と OpenAI の Service Terms（§7・§14）のどちらでも、その結果の責任は本人に帰属する。現行の権限分担は本人が決めた運用であり、この文書は変更を提案しない。責任の所在を承知のうえで続けるかの確認事項として記す。
+5. CodeRabbit の無料枠が、OSS ライセンスのない公開リポジトリにも適用されるとの理解でよいか（必要なら本人が問い合わせる）。
+6. `docs/design-reference.html` の試作の出所、アプリのアイコンが自作であること。
+7. OpenAI の仲裁条項の opt-out をするかどうか（期限は規約の定めによる）。
+
+## 7. 専門家に相談が望ましい点
+
+- AI エージェントが本人名義で行った操作（書き込み・マージ・外部サービスへの送信）について、日本法のもとでの責任と、海外の規約（準拠法がカリフォルニア州法、仲裁条項）との関係。
+- AI が生成したコードに第三者の OSS のコードが混入した場合の扱い（OpenAI の Service Terms §4 も可能性を明記している）と、その検出の要否。
+- ライセンスを付けない公開ソースの扱い（GitHub の規約が与える許諾の範囲、第三者による学習・複製への対応）。
+- 将来、公開・第三者提供・販売をするときの商標（アプリ名の先行調査）と、生成物（3D データ・印刷物）の権利。
+- Emscripten 生成物の MIT 表示の要否のような、表示義務の細部（実務上は表示を足すのが簡単）。
+
+## 8. 段階別の再確認
+
+| 段階（ROADMAP） | 再確認すること |
+|---|---|
+| Phase 6 最終受入 | この文書の表 A・B を更新（規約の日付の変化、同梱物の版）。表 B の要確認（Emscripten の表示、アイコン・参考資料の出所）の扱いを決める。6 章の未回答の項目を残すなら残すと記録 |
+| Phase 6.5 実取込の前 | 利用者ファイル（STL/OBJ/GLB）の出所と権利の扱い、公開リポジトリに私的なファイルや画像を置かないこと、取込ファイルのライセンス表示の保持 |
+| Phase 7A 実 API の前 | Anthropic の Commercial Terms・Usage Policy・料金・モデル名の最新、Console の設定（6 章 2）、送るデータ（指示文・参考画像）の範囲と保持、学習に使われないことの確認 |
+| Phase 7B モデル取得の前 | モデル・依存ライブラリ・生成物のライセンス（Hunyuan3D の地域・規模条項など、docs/generation-research.md の調査を最新化）、GPL ツールの分離 |
+| Phase 7D 外部送信の前 | Meshy・Tripo・Rodin などの規約（出力の所有、無料枠の出力の扱い、学習への利用、準拠法）、無料 Web 枠と API 枠の区別、画像の権利と個人情報 |
+| Phase 8 実環境の前 | Tailscale・Bambu Studio 関連の規約、Docker イメージに含まれる依存の表示、公開しない構成の確認 |
+
+## 9. 未確認・限界
+
+- 法的な判断はしていない。条文の読みは AI の解釈で、誤りがありうる。
+- ページの取得は取得ツールの抽出を通している。原文の全文を一字ずつ照合してはいない。抽出が空だった箇所（Vercel の Fair Use の「公正な利用の例」の欄）は未確認。
+- ページに日付の表示がないもの: Claude Code の Legal and compliance と Data usage、GitHub の Acceptable Use Policies、Codex の GitHub 連携の手引き。Codex のヘルプ記事は相対表示（「6 hours ago」）のみ。
+- 開けなかったページ: npmjs.com の `manifold-3d` のページ（HTTP 403。レジストリの情報で代えた）。
+- 今回開き直していないもの: Max プラン付帯の API クレジットの適用範囲を述べたヘルプ記事、Anthropic の Privacy Policy、OpenAI の Privacy Policy、GitHub の Privacy Statement、GitHub の規約 J 章（AI 機能）の全文と opt-out の手順、CodeRabbit の Plans のドキュメント（docs 側のページ）。
+- 上流ライセンスの照合で、Emscripten・Clipper2・musl は main ブランチの LICENSE を見た。`manifold-3d` 3.5.5 のビルドに使われた版の LICENSE ではない。WASM の中身は文字列の検索だけで、含まれるライブラリを網羅的には特定していない。
+- 推移依存 6 件（MIT 5、Apache-2.0 1）は package-lock の記載だけで、上流と照合していない。
+- 日本在住者に対する各社の規約の特則（消費者保護、準拠法の扱い）は調べていない。
+- アカウント画面・契約・連携アプリの権限・学習設定は見ていない（6 章）。
+- 候補サービス（A-2）の規約の中身は調べていない。
+- アプリ名の商標の先行調査は未実施。

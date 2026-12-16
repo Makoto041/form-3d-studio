@@ -10,6 +10,7 @@
 import { ApiError } from './api-error.js';
 import { classifyIntent } from '../../shared/gen/intent.js';
 import { TIERS } from '../../shared/gen/providers.js';
+import { NO_STORE_TEXT, clearPending, loadPending, pendingStorage, savePending } from './gen-approval-store.js';
 
 export const GEN_STATIC_NOTE = '生成方式の提案と自由造形の模擬は、サーバー版だけの機能です。';
 const NOT_FOUND_TEXT = 'このサーバーでは生成方式の提案を使えません。';
@@ -275,6 +276,7 @@ export const REQUOTE_LABEL = '見積もり直す';
 export const RECEIVE_LABEL = '結果を受け取り直す';
 export const NOT_RUN_TEXT = '実行されていません。同じ承認でもう一度実行できます。';
 export const RERUN_LABEL = 'もう一度実行する';
+export const RERUN_COST_TEXT = (limitUsd) => `押すと、${usdUp(limitUsd)} までの費用が模擬で記録されます。`;
 // サーバーが「実行していない」と確定させて返す code（busy: ジョブを書く前の 429 / busy_db: 予約ごと巻き戻る 503）。届いたか分からない offline・timeout・running とは分ける。
 const NOT_STARTED = new Set(['busy', 'busy_db']);
 
@@ -336,7 +338,7 @@ export function unreceivedView() {
  * stopLine: 停止（上限・回数）のとき、入口の行に出す短い文。
  * 知らない code は、同じキーでの再試行にしない（HTTP 由来は再試行なし、失敗した job 由来は見積もり直す）。
  */
-export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job' } = {}) {
+export function paidFailureView(code, message = '', { fromJob = false, cost = null, step = 'job', limitUsd = null } = {}) {
   const kind = retryKind(code, { fromJob, paid: true });
   // サーバーの文は 1 行にして（改行・制御文字は空白）200 字で切る（切ったら「…」）。
   const oneLine = String(message ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u061c\u180e]+/g, ' ').replace(/ {2,}/g, ' ').trim();
@@ -349,11 +351,13 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
       const text = code === 'offline' ? 'サーバーに接続できないため、費用を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届かず、費用を確かめられませんでした。' : code === 'busy_db' ? 'サーバーが混み合っているため、費用を確かめられませんでした。' : 'いまは費用を確かめられません。';
       return { ...failed(text, { kind: 'quote', label: REQUOTE_LABEL }), state: 'failed-retry' };
     }
-    if (NOT_STARTED.has(code)) return { ...failed(NOT_RUN_TEXT, { kind: 'approve', label: RERUN_LABEL }), state: 'failed-retry', badge: '未実行', solid: false }; // 同じ承認・同じ冪等キーのまま。自動では送らない
+    if (NOT_STARTED.has(code)) return { ...failed(typeof limitUsd === 'number' && money(limitUsd) ? `${NOT_RUN_TEXT}\n${RERUN_COST_TEXT(limitUsd)}` : NOT_RUN_TEXT, { kind: 'approve', label: RERUN_LABEL }), state: 'failed-retry', badge: '未実行', solid: false }; // 同じ承認・同じ冪等キーのまま。自動では送らない
     const text = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : 'まだ処理中です。';
     return { ...failed(`${text}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, { kind: 'approve', label: RECEIVE_LABEL }), state: 'failed-retry', badge: '未受信', solid: false }; // 結果が分からないだけ（開き直したときと同じ札）。サーバーが失敗と答えたときだけ「失敗」
   }
-  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
+  // 見積もり・承認の確認で止まった（サーバーは費用の予約・ジョブの記録より前に判定する）ので、この要求では記録されていない（server/gen/jobs.js の #checkQuote → 予約）。
+  // quote_used だけは、その見積もりを使った別の実行が記録されているので、この一文は足さない。
+  if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}${step === 'job' && code !== 'quote_used' ? '\n費用は記録されていません。' : ''}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
   if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || STOP_TEXT}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${STOP_TEXT}${detail}` };
   if (kind === 'wait') return failed('使っていない見積もりが多すぎます。しばらく時間を置いてから、見積もり直してください。');
   if (kind === 'precision') return failed('寸法や機能で決まる依頼なので、有料の方式は使いません。精密設計で作れます。入力欄で寸法を指定してください。');
@@ -533,8 +537,9 @@ const CANCEL_NOTE = 'サーバー側の処理は止まりません。もう一�
  * @param {() => boolean} deps.isBusy AI の返答を待っているか（待っている間は生成を始めない）
  * @param {(shown: object) => void} deps.showResult 結果の表示へ入る（設計には触れず、ステージとドックだけを切り替える）
  * @param {() => void} deps.back 設計に戻る
+ * @param {{getItem: Function, setItem: Function, removeItem: Function}} [deps.storage] 承認済みで未受信の実行を 1 件だけ覚える場所（既定は sessionStorage。使えない環境でも例外にしない）
  */
-export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, showResult = () => {}, back = () => {} }) {
+export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, showResult = () => {}, back = () => {}, storage = pendingStorage() }) {
   const root = $('gen');
   const requests = latestOnly(); // 閉じた後・指示が変わった後に届いた古い応答を捨てる
   let abort = null;
@@ -559,6 +564,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   // key: 承認のボタンを押した時点で作る冪等キー。同じ承認の再送（通信断など）の間だけ引き継ぎ、新しい見積もりを取るときは捨てる。
   let held = null; // 「提案に戻る」で画面から外した、受け取り直せる承認済みの実行（flow と同じ形）。同じ指示で開き直したときだけ flow に戻す。別の見積もり・指示では捨てる
   let flow = null; // { prompt, providerId, label, quote, key, phase, failure, source, approved }（approved: 承認のボタンを押した。以後は承認時の残額・期限を見せない）
+  let pendingSaved = true; // 承認のボタンを押した時点で、未受信の承認を sessionStorage に書けたか（書けなければ、実行中のカードに注意を 1 行出す）
   let stopped = null; // { plan, line }: 上限・回数で停止した。同じ plan のあいだは入口を出さない（plan を取り直せばサーバーの判定に従う）
   let cardTimer = 0; // 承認のカードの期限の表示を描き直すタイマー（表示だけ。通信はしない）
   let expiryKey = ''; // いまカードに出している期限の表示（変わったときだけ描き直す）
@@ -606,8 +612,10 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     $('gen-offer-list').replaceChildren(...(shownView?.offers ?? []).map((offer, index) => {
       const ask = asks.find((a) => a.index === index);
       const stoppedRow = halted && shownView.asks.some((a) => a.index === index);
+      // 模擬の方式の札は、予算で使えなくなった行（提案の時点で利用不可・停止のあと）にも残す（入口の行と見分けがつかなくならないように）
+      const mockRow = plan.providers.find((p) => p.id === plan.route.offers[index]?.providerId)?.mock === true;
       return el('li', {},
-        el('p', {}, el('b', {}, offer.label), el('span', { class: 'badge' }, '有料'), ask || stoppedRow ? el('span', { class: 'badge mock' }, '模擬') : '', offer.sendsDataOut ? el('span', {}, '外部へ送信') : '', el('span', {}, offer.estimate)),
+        el('p', {}, el('b', {}, offer.label), el('span', { class: 'badge' }, '有料'), ask || stoppedRow || mockRow ? el('span', { class: 'badge mock' }, '模擬') : '', offer.sendsDataOut ? el('span', {}, '外部へ送信') : '', el('span', {}, offer.estimate)),
         el('p', { class: 'fine' }, ask ? '模擬の実行です。見積もりを取るだけでは、何も実行・記録されません。' : stoppedRow ? stopped.line : offer.note),
         ask ? el('button', { class: 'gen-ask', type: 'button', 'data-provider': ask.providerId }, '費用を確かめる') : null);
     }));
@@ -688,7 +696,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     const card = flow.quote ? quoteView(flow.quote, Date.now(), { approved: flow.approved === true }) : null;
     expiredShown = false;
     if (flow.phase === 'quoting') { paint({ state: 'quoting', notice: { badge: null, text: '費用を確かめています…（見積もりを取るだけで、実行・記録はしません）' }, action: null }); focusStatus(); return; }
-    if (flow.phase === 'running') { paint({ state: 'paid-running', card, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
+    if (flow.phase === 'running') { paint({ state: 'paid-running', card, notice: pendingSaved ? null : { badge: null, text: NO_STORE_TEXT }, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
     if (lastBusy && flow.quote && (flow.phase === 'card' || flow.failure?.run?.kind === 'approve')) { // AI の返答を待っている間は、承認を押させない（押せない灰色のボタンは置かず、理由を言う）
       paint({ state: 'busy-ai', card, notice: { badge: null, text: BUSY_AI_TEXT }, action: { kind: 'flow-back', label: 'やめる' } });
       return;
@@ -741,7 +749,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (flow?.phase === 'quoting' || flow?.phase === 'running' || phase === 'running' || !plan || !view || !target || typeof api.genQuote !== 'function' || isBusy()) return;
     if (!view.asks.some((a) => a.providerId === providerId) || (stopped !== null && stopped.plan === plan)) return;
     const { prompt, source } = target;
-    held = null; // 新しい見積もりを取るなら、前の承認は手放す
+    held = null; // 新しい見積もりを取るなら、前の承認は手放す（覚えていた未受信の承認も）
+    clearPending(storage);
     flow = { prompt, providerId, label: label ?? providerId, quote: null, key: null, phase: 'quoting', failure: null, source, approved: false };
     const id = requests.begin();
     abort?.abort();
@@ -773,6 +782,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     current.phase = 'running'; // await の前に切り替える（押し直しは、ここで止まる）
     current.approved = true; // 以後、カードに承認時の残額・回数・期限は出さない（古い値を今の値のように見せない）
     if (!current.key) current.key = newKey();
+    pendingSaved = savePending(storage, current); // 送る直前に覚える。応答を受け取る前に再読み込みされても、同じ指示で開けば同じ承認・同じキーで受け取り直せる
     const id = requests.begin();
     abort?.abort();
     abort = new AbortController();
@@ -793,6 +803,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
       shown = { prompt: current.prompt, providerId: current.providerId, source: current.source, method: current.label, note: job.note, preview: checked.preview, job: { ...job, cost }, opener: openedBy };
       flow = null; // 承認は 1 回だけ有効。使い終わった見積もり・キーは持たない
+      clearPending(storage);
       root.close();
       showResult(shown);
       return;
@@ -800,9 +811,9 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
       const code = error instanceof ApiError ? error.code : 'unknown';
-      const failure = paidFailureView(code, error instanceof ApiError ? error.message : '', { fromJob, cost, step: 'job' });
+      const failure = paidFailureView(code, error instanceof ApiError ? error.message : '', { fromJob, cost, step: 'job', limitUsd: current.quote?.maxUsd ?? null });
       // 同じ承認でやり直せる失敗だけ、見積もりと冪等キーを引き継ぐ。それ以外は捨てる（次は新しい見積もり・新しいキー）。
-      if (failure.run?.kind !== 'approve') { current.key = null; current.quote = null; }
+      if (failure.run?.kind !== 'approve') { current.key = null; current.quote = null; clearPending(storage); } // 決着した（同じ承認では受け取れない）: 覚えていた承認も消す
       noteStop(failure);
       flow = { ...current, phase: 'failed', failure };
       paintFlow();
@@ -894,6 +905,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (checked.preview.id !== job.assetId || checked.preview.mock !== true) throw new ApiError('invalid_preview', '形のデータが想定と違うため、表示しません。（模擬の形ではありません）');
       stopTimer();
       phase = 'idle';
+      clearPending(storage);
       held = null; // 無料の生成に成功したら、退避していた古い承認は残さない（同じ指示で開き直しても「結果を受け取り直す」を出さない）
       // 表示するメッシュの版が、生成の応答の版と同じと確かめられなければ、表示は「古い」扱い（書き出しは止まる。パネルの「もう一度確かめる」で読み直す）
       const verified = checked.preview.token !== null && checked.preview.token === job.token;
@@ -985,7 +997,14 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     // 承認済みで結果を受け取れていない実行（同じ承認・同じ冪等キーで受け取り直せる）だけ、同じ指示で開き直したときに残す。それ以外は捨てる。
     if (!flow) flow = held;
     held = null;
+    if (flow && target && flow.failure?.run?.kind === 'approve' && target.prompt !== flow.prompt) clearPending(storage); // 別の指示で開いた: 承認は流用せず、覚えも消す
     if (flow && !(flow.phase === 'failed' && flow.failure?.run?.kind === 'approve' && flow.quote && target?.prompt === flow.prompt)) flow = null;
+    // 再読み込み・戻る→進むのあと: 覚えていた未受信の承認が、同じ指示のものなら「結果を受け取り直す」の状態に戻す。別の指示では使わず、消す（元の指示のカードを別の指示の画面に出さない。メモリ上の承認と同じ扱い）。
+    if (!flow && target) {
+      const saved = loadPending(storage);
+      if (saved && saved.prompt === target.prompt) flow = { prompt: saved.prompt, providerId: saved.providerId, label: saved.quote.label, quote: saved.quote, key: saved.key, phase: 'failed', failure: unreceivedView(), source: target.source, approved: true };
+      else if (saved) clearPending(storage);
+    }
     plan = null;
     view = null;
     stopped = null;

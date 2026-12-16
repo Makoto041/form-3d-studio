@@ -2040,6 +2040,9 @@ function paintGenText() {
   $('gen-note-cost').hidden = !costLine;
   $('gen-note-text').hidden = Boolean(costLine); // 記録額があるときは 1 文に（この注記の欄は 2 行まで。方式の説明は副題にもある）
   $('gen-note-cost').textContent = costLine ?? '';
+  // 記録額の文は「模擬の費用…」で始まるので、札の「模擬」は読み上げから外す（「模擬 模擬の費用」と 2 度読まない。見た目は変えない）
+  const noteBadge = $('gen-note').querySelector('.badge');
+  if (costLine) noteBadge?.setAttribute('aria-hidden', 'true'); else noteBadge?.removeAttribute('aria-hidden');
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
   const parts = dockParts(sizing, { stale, save }) ?? dockStatusParts(shown.preview);
   // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「作品に保存・STL / GLB の書き出しができます」）は、文の切れ目（。と、）では折り返してよい

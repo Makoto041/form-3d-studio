@@ -133,24 +133,24 @@ test('承認の本体: 4 項目だけ。承認は quoteId・providerId・maxUsd 
 test('サーバーの文は 1 行にして 200 字で切る（改行・制御文字は空白、切ったら「…」）', () => {
   const long = 'あ'.repeat(500);
   const v = paidFailureView('quote_invalid', long);
-  assert.equal(v.text, `承認が使えなくなりました。${'あ'.repeat(200)}…`);
+  assert.equal(v.text, `承認が使えなくなりました。${'あ'.repeat(200)}…\n費用は記録されていません。`); // 文言を変えた: 記録されていない旨を足した
   const multi = paidFailureView('quote_invalid', '一行目\n二行目\r\n\t三行目\u0007四');
-  assert.equal(multi.text, '承認が使えなくなりました。一行目 二行目 三行目 四');
-  assert.doesNotMatch(multi.text, /[\u0000-\u001f]/);
+  assert.equal(multi.text, '承認が使えなくなりました。一行目 二行目 三行目 四\n費用は記録されていません。');
+  assert.doesNotMatch(multi.text.split('\n')[0], /[\u0000-\u001f]/); // サーバーの文の行（2 行目は画面側の固定の一文）
   const stop = paidFailureView('over_budget', `${'x'.repeat(300)}\n次`);
   assert.equal(stop.text.split('\n')[0], `${'x'.repeat(200)}…`);
   assert.equal(stop.stopLine, `${STOP_TEXT}${'x'.repeat(200)}…`);
-  assert.equal(paidFailureView('quote_invalid', 'あ'.repeat(200)).text, `承認が使えなくなりました。${'あ'.repeat(200)}`, '200 字ちょうどは切らない');
+  assert.equal(paidFailureView('quote_invalid', 'あ'.repeat(200)).text, `承認が使えなくなりました。${'あ'.repeat(200)}\n費用は記録されていません。`, '200 字ちょうどは切らない');
 });
 
 test('サーバーの文: 双方向の制御文字・ゼロ幅の文字も空白にして 1 行にする', () => {
   const view = paidFailureView('quote_invalid', 'a\u200bb\u200Fc\u202Ad\u202Ee\u2066f\u2069g\u2028h');
-  assert.equal(view.text, '承認が使えなくなりました。a b c d e f g h');
+  assert.equal(view.text, '承認が使えなくなりました。a b c d e f g h\n費用は記録されていません。');
 });
 
 test('サーバーの文: U+2060〜2064・U+FEFF・U+061C・U+180E も空白にする', () => {
   const view = paidFailureView('quote_invalid', 'a\u2060b\u2064c\ufeffd\u061ce\u180ef');
-  assert.equal(view.text, '承認が使えなくなりました。a b c d e f');
+  assert.equal(view.text, '承認が使えなくなりました。a b c d e f\n費用は記録されていません。');
 });
 
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
@@ -158,7 +158,8 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
     assert.equal(retryKind(code), 'requote', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), null, `${code}: キーを引き継がない`);
     const view = paidFailureView(code, 'サーバーの文');
-    assert.match(view.text, /^承認が使えなくなりました。サーバーの文$/);
+    // 費用は記録されていない旨は、この要求では何も記録されない code だけ。quote_used は、その見積もりを使った別の実行が記録済みなので足さない
+    assert.match(view.text, code === 'quote_used' ? /^承認が使えなくなりました。サーバーの文$/ : /^承認が使えなくなりました。サーバーの文\n費用は記録されていません。$/, code);
     assert.deepEqual(view.run, { kind: 'quote', label: '見積もり直す' }, code);
   }
   for (const code of ['over_budget', 'over_provider_cap', 'cost_unknown', 'daily_limit', 'budget_exceeded', 'provider_cap_exceeded']) {

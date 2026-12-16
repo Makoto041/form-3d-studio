@@ -1168,6 +1168,46 @@ test('8q. パネルから保存に成功し、作品の行から開いて戻っ�
   } finally { await context.close(); }
 });
 
+test('8p. 保存済みの資産を生成一覧から開き、パネルの読み込みに失敗したまま（保存先を一度も確かめずに）戻る: 言い切らない', async () => {
+  const assetId = await makeAsset();
+  assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null })).status, 201);
+  const { context, page } = await openApp();
+  try {
+    let n = 0;
+    // 1 回目（一覧から開く）は通し、2 回目以降（パネルの読み込み）は切る: 保存先の確認まで進まない
+    await page.route((url) => url.pathname === `/api/gen/assets/${assetId}`, (route) => { n += 1; return n === 1 ? route.continue() : route.abort('connectionreset'); });
+    await page.locator('#open-collection').tap();
+    await page.locator('#open-assets').tap();
+    await page.waitForSelector(`#assets .asset-row[data-id="${assetId}"] button.open`);
+    await page.locator(`#assets .asset-row[data-id="${assetId}"] button.open`).tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.waitForFunction(() => /確かめられませんでした/.test(document.querySelector('#mesh-ops')?.innerText ?? ''));
+    assert.ok(n >= 2, 'パネルの読み込みが切れている');
+    await page.locator('#close-ops').tap();
+    const toast = await leaveAndToast(page);
+    assert.match(toast, LEFT_UNREAD_TOAST);
+    assert.doesNotMatch(toast, /保存していません/);
+  } finally { await context.close(); }
+});
+
+test('8o. 別の画面で保存されていた資産を、このページでは作品の行から開いて知り、同じ指示をもう一度実行してパネルを開かずに戻る: 言い切らない', async () => {
+  const { context, page } = await openApp();
+  try {
+    const assetId = await generateFromPrompt(page, 'RO の置物を作って');
+    await putOps(assetId, SCALE);
+    assert.equal((await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null })).status, 201);
+    await leaveAndToast(page); // 新しく作っただけ・パネルも開いていない（このページはまだ作品を知らない）
+    const workId = (await meshWorks(assetId))[0].id;
+    await openWorkRow(page, workId);
+    await page.locator('#close-ops').tap();
+    assert.doesNotMatch(await leaveAndToast(page), /確かめていません|保存していません|注意/);
+    await rerunSame(page, assetId);
+    const again = await leaveAndToast(page);
+    assert.match(again, LEFT_UNREAD_TOAST);
+    assert.doesNotMatch(again, /保存していません/);
+  } finally { await context.close(); }
+});
+
 test('8s. 保存先を読んでいる途中でパネルを閉じず、直接戻る（force で閉じる）: 見せ直してパネルを開かずに戻っても、2 回とも「確かめていません」', async () => {
   const { context, page } = await openApp();
   let release;

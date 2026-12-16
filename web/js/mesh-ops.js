@@ -1820,6 +1820,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const shown = shownOf();
       const id = assetIdOf(shown);
       if (id && shown?.work != null) { noteWork(id, shown.work); return false; } // 保存先が分かっている（作品の行から開いたときなど、解決を経ずに分かる場合。{ id: null } は「作品なし」と読めたとき）: 読めた扱い
+      if (id && shown.job == null) return true; // このページで作った形ではない（生成一覧から開いた）のに、保存先をまだ確かめていない: 前のページや別の端末で保存されているかもしれないので言い切らない
       return id ? unread.has(id) || known.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
     },
     close: closePanel,

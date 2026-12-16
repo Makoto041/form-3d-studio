@@ -55,10 +55,12 @@ test('RSS 設定: プールの options の検証', () => {
 });
 
 test('ポーリング: RSS が上限を超えたら子を kill して task_out_of_memory（内部の理由は rss_poll）。その子は再利用せず、次の件は新しい子で動く', async () => {
-  const read = fake((pid, nth) => (nth >= 3 ? mem(150) : mem(20)));
+  let over = false; // 1 件目が終わったあとに切り替える（読み取りの回数では決めない。負荷でポーリングの回数が増えても結果が変わらない）
+  const read = fake(() => (over ? mem(150) : mem(20)));
   const { pool, events } = make(read);
   try {
     const first = await pool.run('pid', null); // 上限内の件は通る
+    over = true;
     assert.equal(typeof first, 'number');
     const error = await rejection(pool.run('spin', null, { timeoutMs: 3000 })); // kill しなければ時間切れ（task_timeout）で落ちる
     assert.equal(error.code, 'task_out_of_memory');
@@ -70,6 +72,7 @@ test('ポーリング: RSS が上限を超えたら子を kill して task_out_o
     assert.ok(Number.isInteger(spinPid) && spinPid > 0);
     await waitUntil(() => !alive(spinPid));
     assert.equal(alive(spinPid), false, '超過した子は回収されている（ゾンビを残さない）');
+    over = false; // 新しい子は上限内
     const next = await pool.run('pid', null);
     assert.notEqual(next, spinPid);
     assert.ok(events.some((e) => e.event === 'task_memory' && e.reason === 'rss_poll' && e.rssMb === 150 && e.limitMb === 100), JSON.stringify(events));
@@ -172,12 +175,13 @@ test('ポーリングで読めない状態が続く（子は生きている）�
   } finally { await pool.close(); }
 });
 
+// 注意: この試験の主題は読み取りの回数。件（1500ms）は 10ms 間隔のポーリング 9 回より十分に長く、負荷で回数が増えても列の末尾（読める）に収まる。
 test('読めたら猶予の回数を戻す: 連続 3 回の null → 読める → 連続 3 回の null でも拒否されない（通算なら拒否される）', async () => {
   // 読み取りの列: 1=ready（読める）, 2-4=null, 5=読める, 6-8=null, 9 以降=読める（result の確認を含む）
   const read = fake((pid, nth) => ((nth >= 2 && nth <= 4) || (nth >= 6 && nth <= 8) ? null : mem(20)));
   const { pool, events } = make(read, { rssPollMs: 10, rssUnmeasured: 'reject' });
   try {
-    assert.deepEqual(await pool.run('slow', { ms: 400, tag: 'a' }), await pool.run('slow', { ms: 0, tag: 'a' }));
+    assert.deepEqual(await pool.run('slow', { ms: 1500, tag: 'a' }), await pool.run('slow', { ms: 0, tag: 'a' }));
     assert.ok(!events.some((e) => e.reason === 'rss_unmeasured'), '拒否の記録が無い');
   } finally { await pool.close(); }
 });
@@ -293,14 +297,31 @@ test('猶予を使い切ったとき: dead は拒否せず終了の処理に任�
   } finally { await pool.close(); }
 });
 
-test('猶予を使い切ったとき: alive は 3 回（猶予）で拒否のまま延ばさない', async () => {
-  const read = nullAfterReady();
+test('猶予を使い切ったとき: alive は猶予 3 回のまま延ばさず拒否（読み取りは ready 1 + 猶予 3 + 拒否 1 = 5 回まで）', async () => {
+  const calls = [];
+  const read = fake((pid, nth) => { calls.push(nth); return nth === 1 ? mem(20) : null; });
   const { pool } = make(read, { rssPollMs: POLL, rssUnmeasured: 'reject', liveness: () => 'alive' });
   try {
     const error = await rejection(pool.run('spin', null, { timeoutMs: 3000 }));
     assert.equal(error.code, 'task_unlimited');
     assert.equal(error.extra.reason, 'rss_unmeasured');
+    assert.equal(Math.max(...calls), 1 + 3 + 1);
   } finally { await pool.close(); }
+});
+
+test('ready の段階: 最初の読み取りが null なら、liveness が何であっても task_unlimited。件は子へ送られない', async () => {
+  for (const state of ['dead', 'dying', 'alive']) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'form-rss-'));
+    const mark = path.join(dir, 'touched');
+    const { pool } = make(fake(() => null), { rssUnmeasured: 'reject', liveness: () => state });
+    try {
+      const error = await rejection(pool.run('touch', { path: mark }));
+      assert.equal(error.code, 'task_unlimited', state);
+      assert.equal(error.extra.reason, 'rss_unmeasured', state);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(existsSync(mark), false, `${state}: 件は子に届いていない`);
+    } finally { await pool.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('猶予を使い切ったとき: dying が続くと 3 + 20 回を超えた次の読み取りで拒否（それまでは拒否しない）', async () => {
@@ -332,13 +353,13 @@ test('結果の段階（result）では、liveness が何であっても読め�
   }
 });
 
-test('製品の createTaskPool に liveness / isDead を渡しても効かない（試験用の差し替えへの経路が無い）', async () => {
-  for (const key of ['liveness', 'isDead', 'readMemory']) {
-    const pool = createTaskPool({ [key]: () => 'dead', maxRssMb: 64 });
-    try {
-      assert.deepEqual(pool.stats().workers, 0);
-    } finally { await pool.close(); }
-  }
+test('製品の createTaskPool に readMemory / liveness を渡しても効かない: 実際に 1 件流すと、実際の /proc の読み取りで成功する', { skip: NO_PROC }, async () => {
+  const huge = () => ({ rssBytes: 1e15, hwmBytes: 1e15 }); // 効いていれば ready の時点で task_out_of_memory
+  const pool = createTaskPool({ size: 1, readMemory: huge, liveness: () => 'dead', isDead: () => true, rssUnmeasured: undefined });
+  try {
+    const result = await pool.run('asset.ingest', { bytes: new Uint8Array([1, 2, 3]) });
+    assert.equal(result.ok, false); // 取り込めない入力への通常の結果（拒否ではなく成功の応答）
+  } finally { await pool.close(); }
   const src = readFileSync(new URL('../server/tasks/pool.js', import.meta.url), 'utf8');
   const body = /export function createTaskPool\(options = \{\}\) \{[\s\S]*?\n\}/.exec(src)[0];
   assert.ok(!/liveness|readMemory/.test(body.replace(/\/\/.*$/gm, '').replace(/const \{ size[^}]*\} = options;/, '')), 'createTaskPool は liveness を makePool へ渡さない');

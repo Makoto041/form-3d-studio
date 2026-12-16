@@ -6,7 +6,7 @@
 // 入力は試験の中で文字列として組み立てる（試験用のファイルは置かない）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MeshInputError, parseMesh } from '../shared/mesh/formats.js';
+import { MESH_LIMITS, MeshInputError, parseMesh } from '../shared/mesh/formats.js';
 import { checkMesh } from '../shared/mesh/check.js';
 import { toStl } from '../shared/geometry/export.js';
 import { buildMesh, defaultSpec } from '../shared/spec.js';
@@ -286,4 +286,61 @@ test('OBJ: これまで拒否していた切れ方は同じ code のまま、読
     assert.equal(error, null, `${label}: ${error?.message}`);
     assert.equal(parseMesh(encode(text)).mesh.f.length, count, label);
   }
+});
+
+// ---------------------------------------------------------------- OBJ の継続行（行末の \）の計算量と上限
+
+// 3 頂点の後に、行末の \ で m 行続く 1 つの面「f 1 2 … 3」。つないだ文の長さは m + 8 文字（"f 1 2 " + 空白 m+1 個 + "3"）。
+const TRI = 'v 0 0 0\nv 1 0 0\nv 0 1 0\n';
+const continuedFace = (m) => `${TRI}f 1 2 \\\n${'\\\n'.repeat(m)}3\n`;
+const timed = (fn) => {
+  const t = performance.now();
+  const value = fn();
+  return [value, performance.now() - t];
+};
+
+test('OBJ の継続行: 2〜3 行に分かれた v・f と 64 頂点の面は、1 行で書いたものと同じ形に読む', () => {
+  const plain = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n';
+  const split = 'v 0 0 0\nv 1 \\\n 0 \\\n0\nv 0 1 0\nv 0 0 1\nf 1 \\\n3 \\\n2\nf 1 2 \\\r\n4\nf 1 4 3\nf 2\t\\\n3 4\n';
+  assert.deepEqual(parseMesh(encode(split)), parseMesh(encode(plain)));
+  // 正当な文で最も長い、64 頂点の面（角ごとに 1 行。v/vt/vn の指定と前後の空白つき）は上限に届かない
+  const ring = Array.from({ length: 64 }, (_, k) => `v ${Math.cos(k * Math.PI / 32)} ${Math.sin(k * Math.PI / 32)} 0\n`).join('');
+  const corners = Array.from({ length: 64 }, (_, k) => `${k + 1}/1/1`);
+  const one = parseMesh(encode(`${ring}vt 0 0\nvn 0 0 1\nf ${corners.join(' ')}\n`));
+  const many = parseMesh(encode(`${ring}vt 0 0\nvn 0 0 1\nf ${corners.map((c) => `   ${c}   \\\n`).join('')}\n`));
+  assert.equal(one.mesh.f.length, 62);
+  assert.deepEqual(many, one);
+});
+
+test('OBJ の継続行: 継続行が大量に続く入力（約 1MB）でも、短い時間で結論が出る（修正前は数十秒以上）', () => {
+  const text = continuedFace(512 * 1024); // 約 1MB の「\」だけの行
+  // 既定の上限では、上限を超えた時点で拒否する
+  const [error, rejectMs] = timed(() => failure(encode(text)));
+  assert.equal(error?.code, 'malformed');
+  assert.match(error.message, /4 行目から続く行.*長すぎます/);
+  assert.ok(rejectMs < 2000, `拒否に ${rejectMs.toFixed(0)}ms`);
+  // 上限を外しても、つなぐ処理そのものが入力の長さに比例する（受理して 1 つの三角形になる）
+  const [mesh, acceptMs] = timed(() => parseMesh(encode(text), { limits: { maxObjStatement: Infinity } }).mesh);
+  assert.equal(mesh.f.length, 1);
+  assert.ok(acceptMs < 2000, `受理に ${acceptMs.toFixed(0)}ms`);
+});
+
+test('OBJ の継続行: つないだ文の長さが上限ちょうどは読み、1 文字超えるとファイル全体を拒否する', () => {
+  const max = MESH_LIMITS.maxObjStatement;
+  assert.equal(max, 64 * 1024);
+  // 長さの数え方（行を空白 1 つでつないだ文字数）を、実際に組み立てた文で確かめる
+  assert.equal(['f 1 2 ', ...Array(max - 8).fill(''), '3'].join(' ').length, max);
+  assert.equal(parseMesh(encode(continuedFace(max - 8))).mesh.f.length, 1);
+  const over = failure(encode(continuedFace(max - 7)));
+  assert.equal(over?.code, 'malformed');
+  assert.match(over.message, /OBJ の 4 行目から続く行（行末の \\）が長すぎます（上限 65,536 文字）/);
+  // 文の終わりの行（行末が \ でない行）で超える場合も拒否する
+  const tail = failure(encode(`${TRI}f 1 2 \\\n3${'0'.repeat(max)}\n`));
+  assert.equal(tail?.code, 'malformed');
+  assert.match(tail.message, /4 行目から続く行.*長すぎます/);
+  // 上限は継続した文にだけ効く（1 行の文は、これまでどおり長さで拒否しない）
+  assert.equal(parseMesh(encode(`${TRI}f 1 2${' '.repeat(max * 2)}3\n`)).mesh.f.length, 1);
+  // 上限は呼び出し側から小さくできる（境界は同じ数え方）
+  assert.equal(parseMesh(encode(continuedFace(2)), { limits: { maxObjStatement: 10 } }).mesh.f.length, 1);
+  assert.throws(() => parseMesh(encode(continuedFace(3)), { limits: { maxObjStatement: 10 } }), (error) => error instanceof MeshInputError && error.code === 'malformed' && /上限 10 文字/.test(error.message));
 });

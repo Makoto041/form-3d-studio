@@ -29,6 +29,9 @@ export const MESH_LIMITS = Object.freeze({
   maxAbs: 1e6, // 座標の絶対値の上限（単位は不明だが、これを超える値は壊れたデータとみなす）
   // OBJ の面 1 つの頂点数の上限。多角形の分割（耳切り法）は頂点数の 2〜3 乗に比例するので、ここで計算量を抑える。
   maxFaceVertices: 64,
+  // OBJ の行末の \ でつないだ 1 つの文の長さ（文字数。行を空白 1 つでつないだ長さ）の上限。超えたらファイル全体を拒否する。
+  // 根拠: 最も長い正当な文は 64 頂点の面で、「8 桁/8 桁/8 桁」の指定でも約 1.7KB。余白を見込んでも 64KiB で足りる。
+  maxObjStatement: 64 * 1024,
 });
 
 /**
@@ -246,15 +249,24 @@ function parseObj(text, limits) {
     const head = row.charCodeAt(0);
     // 継続行は v / f で始まる行（読む行）だけに効かせる。コメントなどの行末の \（Windows のパスなど）が、次の行を飲み込まない。
     if (head !== 118 && head !== 102) continue;
-    let continued = false;
-    while (row.endsWith('\\')) {
-      continued = true;
-      row = row.slice(0, -1);
-      // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
-      if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
-      row = `${row} ${nextRow()}`;
+    const continued = row.endsWith('\\');
+    if (continued) {
+      // 継続した行は配列に集め、最後に 1 回だけ空白 1 つでつなぐ。行ごとに連結と slice を繰り返すと、
+      // 継続行の多い入力で時間が長さの 2 乗になる（不信な入力で読み取りが終わらない）。
+      const pieces = [];
+      let length = 0; // ここまでの断片をつなぎ、次の断片との間の空白 1 つを足した長さ
+      while (row.endsWith('\\')) {
+        pieces.push(row.slice(0, -1));
+        length += row.length; // 行末の \ の 1 文字の代わりに、間の空白 1 つ
+        // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
+        if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
+        row = nextRow();
+        // つないだ後の長さは length + row.length 以上（row がさらに続いても減らない）。超えた時点で読むのをやめる。
+        if (length + row.length > limits.maxObjStatement) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が長すぎます（上限 ${limits.maxObjStatement.toLocaleString('en-US')} 文字）。`);
+      }
+      pieces.push(row);
+      row = pieces.join(' ').trim();
     }
-    if (continued) row = row.trim();
     if (row.length === 1) bad('malformed', `OBJ の ${line} 行目に値がありません。`);
     // v / f の後に空白（タブなど）が続く行だけを読む。vn・vt・vp・fo などは 2 文字目が空白でないので読まない。
     const second = row.charCodeAt(1);

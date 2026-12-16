@@ -1220,6 +1220,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       resolve = null;
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
       settleUnsure(assetId, found);
+      // 読み直しても成否が決まらなかった印は、「もう一度開くと分かります」と言い続けない（開き直しても分からなかった）
+      for (const e of unsure.get(assetId) ?? []) e.why = 'unsure';
       onShown(captured); // 副題（作品名と版）を描き直す
       render();
       return true;
@@ -1799,6 +1801,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
+    /** 保存先の読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。 */
+    saveTargetUnread: () => resolve === 'failed',
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

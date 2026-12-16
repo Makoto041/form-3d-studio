@@ -468,7 +468,7 @@ test('7c. 保存中に閉じてそのまま設計に戻る: 「保存してい�
 });
 
 const toastText = (page) => page.locator('#toast, .toast').allInnerTexts().then((a) => a.join('\n'));
-const UNSURE_TOAST = /保存できたかは分かりません。作品一覧で確かめてください。/;
+const UNSURE_TOAST = /^注意\s*設計に戻りました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/;
 
 test('R1. 保存の要求は届いたが応答が切れ、読み直しも切れた: ドック・ステージは「作品に保存」と言わず、設計に戻る通知も「保存していません」と言い切らない', async () => {
   const assetId = await makeAsset();
@@ -568,7 +568,7 @@ test('L1c. 確かめられなかったあと、同じ結果のまま開き直し
   } finally { await context.close(); }
 });
 
-test('L1b. 保存の途中で閉じ、通信断のまま開き直して読めずに戻る: 「保存の途中で閉じました」のまま。一覧から開き直して読めて作品が見当たらなくても、要求の成否は分からないまま（「保存していません」と言わない）', async () => {
+test('L1b. 保存の途中で閉じ、通信断のまま開き直して読めずに戻る: 「保存の途中で閉じました」のまま。一覧から開き直して読めて作品が見当たらなければ、「分かりません」の案内に替わる（「保存していません」と言わない）', async () => {
   const assetId = await makeAsset();
   const { context, page, problems } = await openApp();
   try {
@@ -593,7 +593,7 @@ test('L1b. 保存の途中で閉じ、通信断のまま開き直して読めず
     assert.equal(await saveButton(page).isVisible(), true, '作品は無い（保存の応答は止めている）と読めた');
     await page.locator('#close-ops').tap();
     await backToDesign(page);
-    assert.match(await toastText(page), /設計に戻りました。保存の途中で閉じました。/);
+    assert.match(await toastText(page), UNSURE_TOAST); // 開き直して読めたが成否は決まらなかった: 「もう一度開くと分かります」とは言い続けない
     assert.doesNotMatch(await toastText(page), /保存していません/);
     release();
     assert.deepEqual(problems, []);
@@ -825,7 +825,7 @@ test('T4. 既知の「書かない」エラー（422 not_confirmed）は従来�
   } finally { await context.close(); }
 });
 
-test('T2b. 保存の途中で閉じ、同じ画面のまま開き直して「作品なし」を読んだ: 設計に戻るときも「保存していません」と言い切らず、保存の途中で閉じた旨のまま', async () => {
+test('T2b. 保存の途中で閉じ、同じ画面のまま開き直して「作品なし」を読んだ: 設計に戻るときも「保存していません」と言い切らず、「分かりません」の案内に替わる', async () => {
   const assetId = await makeAsset();
   const { context, page, problems } = await openApp();
   try {
@@ -841,7 +841,7 @@ test('T2b. 保存の途中で閉じ、同じ画面のまま開き直して「作
     assert.equal(await saveButton(page).isVisible(), true, '作品なしと読めた（保存の要求はまだ処理中かもしれない）');
     await page.locator('#close-ops').tap();
     await backToDesign(page);
-    assert.match(await toastText(page), /設計に戻りました。保存の途中で閉じました。/);
+    assert.match(await toastText(page), UNSURE_TOAST); // 開き直して読めたが成否は決まらなかった: 「もう一度開くと分かります」とは言い続けない
     assert.doesNotMatch(await toastText(page), /作品に保存していません/);
     release();
     assert.deepEqual(problems, []);
@@ -863,6 +863,26 @@ test('R3. 409 conflict のあと資産の読み直しが通信断: 「最新の�
     assert.equal(await page.locator('#ops-work-recheck').isVisible(), true);
     assert.equal((await meshWorks(assetId)).length, 0);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('8z. 保存先を読めないまま設計に戻る: 「保存していません」と言い切らず、「確かめていません」と注意で言う（保存済みの作品があっても）', async () => {
+  const assetId = await makeAsset();
+  const first = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId: null });
+  assert.equal(first.status, 201);
+  const { context, page, saves } = await openApp();
+  try {
+    await page.route('**/api/gen/mesh-works?*', (route) => route.fulfill(json(500, { error: { code: 'internal', message: 'x' } })));
+    await openAsset(page, assetId);
+    await settled(page);
+    assert.equal(await text(page), '保存先を確かめられませんでした。');
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-back').tap();
+    await page.waitForFunction(() => /設計に戻りました。/.test(document.body.innerText));
+    const toast = await toastText(page);
+    assert.match(toast, /^注意\s*設計に戻りました。作品に保存されているかは確かめていません。/);
+    assert.doesNotMatch(toast, /保存していません/);
+    assert.equal(saves.length, 0);
   } finally { await context.close(); }
 });
 

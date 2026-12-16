@@ -162,6 +162,7 @@ async function runTask(task, operations = task.operations) {
   const files = refusal ? null : {
     stl: new Uint8Array(encodeAssetMesh(asset, built.mesh, 'stl')),
     glb: new Uint8Array(encodeAssetMesh(asset, built.mesh, 'glb')),
+    // メッシュ資産の 3MF は製品の書き出し経路に無い（サーバーは STL / GLB だけ）。ここは符号化の関数を直接呼ぶ確認で、3MF 書き出しの対応を意味しない。
     '3mf': new Uint8Array(await to3mf([{ name: task.id, mesh: built.mesh }], { title: task.id })),
   };
   return { bytes, ingested, originalCopy, operations: operationsList, asset, built, self, report, refusal, files };
@@ -353,6 +354,12 @@ test('7C 固定課題 失敗系 utility-open: 閉じていない形への平坦�
   // 塞いだ面は抜いた面と同じ頂点を使う（縁の帯の 3 つの四角）。四角の対角の選び方が違い得るので、体積・外寸は近いことだけを見る
   usedBounds(repaired.built.mesh).size.forEach((x, k) => near(x, usedBounds(intact.built.mesh).size[k], POS, `外寸[${k}]`));
   near(repaired.report.check.volume, intact.report.check.volume, 1e-3 * intact.report.check.volume, '体積');
+  // 修復は既存の頂点を動かさない・増やさない: 頂点の集合が、抜く前の課題の結果と両向きに一致する。
+  assert.equal(repaired.built.mesh.v.length, intact.built.mesh.v.length, '頂点の数');
+  const inIntact = pointIndex(intact.built.mesh.v);
+  const inRepaired = pointIndex(repaired.built.mesh.v);
+  assert.deepEqual(repaired.built.mesh.v.filter((q) => !inIntact(q, POS)), [], '修復後にだけある頂点が無い');
+  assert.deepEqual(intact.built.mesh.v.filter((q) => !inRepaired(q, POS)), [], '修復後に失われた頂点が無い');
 });
 
 // ---------------------------------------------------------------- サーバーの経路（偽の生成方式 → 加工 → 確定 → 保存 → 書き出し）

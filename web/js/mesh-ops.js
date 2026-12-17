@@ -696,7 +696,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const rest = (unsure.get(assetId) ?? []).filter((e) => !test(e));
     if (rest.length) unsure.set(assetId, rest); else unsure.delete(assetId);
   }
-  /** 読み直した作品（この資産の作品）で成立が確かめられた（saved / 再保存は established）・成立しないと分かった（other / foreign）要求の印だけを外す。読み直せただけでは外さない。 */
+  /** 読み直した作品（この資産の作品）で成立が確かめられた（saved）・成立しないと分かった（other / 再保存は foreign）要求の印だけを外す。再保存は読み直しでは成立にしない。読み直せただけでは外さない。 */
   function settleUnsure(assetId, work) {
     dropUnsure(assetId, (e) => (e.restate ? works.restateMarkOutcome(e.restate, work) !== 'unknown' : ['saved', 'other'].includes(works.outcome(e.send, work).kind)));
   }
@@ -1510,7 +1510,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         const timedOut = failed.kind === 'unknown' && failed.text !== T.unknownOutcome;
         const factLead = failed.kind !== 'unknown' ? failed.text : timedOut ? T.timeoutLead : T.cutLead; // 「分かりません」と言った直後に言い切らない
         const fact0 = reread.work && !reread.broken ? works.restateReread({ offer, work: reread.work, token: send.token, cut: failed.cut === true }) : null;
-        const decided = reread.broken || (fact0 && (fact0.kind === 'added' || fact0.kind === 'foreign' || (failed.cut !== true && (fact0.kind === 'unchanged' || fact0.kind === 'other'))));
+        const decided = reread.broken || (fact0 && (fact0.kind === 'foreign' || (failed.cut !== true && (fact0.kind === 'unchanged' || fact0.kind === 'other'))));
         if (reread.work && !reread.broken) settleUnsure(assetId, reread.work); // 同じ資産のほかの要求のうち、読み直した作品で成否が確かめられたものの印を外す
         if (decided) dropUnsure(assetId, (e) => sameEntry(e, send, restateMark)); else markUnsure(assetId, send, 'unsure', restateMark);
         if (failed.kind === 'unknown' && !timedOut && !decided) justCut = restateMark.key; // 通信断の直後の欄に「通信が途切れました。」を 1 回だけ足す // 再保存は token・seq で成否を照合しない（印は読み直しの成功だけでは外れない。開き直したとき restateMarkOutcome で照合する）
@@ -1529,7 +1529,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           onShown(captured);
           const fact = fact0;
           // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
-          const lead = failed.kind === 'server' ? (fact.kind === 'added' ? T.serverButSaved : `${T.serverReplied}読み直したところ、`) : `${factLead}読み直したところ、`; // 5xx のあと v(N+2) 以上が見えるときも「保存できませんでした」と断定しない
+          const lead = failed.kind === 'server' ? `${T.serverReplied}読み直したところ、` : `${factLead}読み直したところ、`; // 5xx のあと v(N+2) 以上が見えるときも「保存できませんでした」と断定しない
           if (fact.kind === 'foreign') {
             // 別の保存が先に入っている（token が違う）: この再保存は成立しない。通常の保存の 409 と同じく、最新の資産を取り込み、保存先を読み直す
             restate = null;
@@ -1543,7 +1543,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             return;
           }
           if (fact.kind === 'unverified') verifyReveal = 'focus'; // 下の「確かめる」の欄とボタンを見える範囲へ送る
-          say(`${lead}${fact.text}${fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : ''}`, fact.kind === 'added' ? 'info' : 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : fact.kind === 'unverified' ? { dup: true } : {}); // unverified: 同じ文は「確かめる」の欄が言う（複写を重ねない）
+          say(`${lead}${fact.text}${fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : ''}`, 'warn', fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : fact.kind === 'unverified' ? { dup: true } : {}); // unverified: 同じ文は「確かめる」の欄が言う（複写を重ねない）
           if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
         }
       } else if (failed.kind === 'unknown' || failed.kind === 'server') {
@@ -1747,7 +1747,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     };
     /**
      * 再送が分からなかった（通信断・時間切れ・5xx・不正な応答など）。最初の再保存の通信断と同じ作法で、作品を読み直し（restateReread・settleUnsure・markUnsure）、読めた事実だけを言う。
-     * 成立（要約で証明できる v(N+1)）→ 印を外す / v(N+1) があるが証明できない → 印を残し、欄とボタンは「確かめる」に切り替わる / v(N) のまま → 「いまのところ v(N) のまま」・再送ボタンを残す /
+     * 別の token の v(N+1) → 自分の版ではないと確定して印を外す / v(N+1) があるが証明できない（同じ token・要約が同じでも） → 印を残し、欄とボタンは「確かめる」に切り替わる / v(N) のまま → 「いまのところ v(N) のまま」・再送ボタンを残す /
      * 読めない → 作品の読み込みを失敗にして（保存先を確かめ直すまで再送を出さない）、断定しない文にする（戻る通知は leftUnread）。
      */
     const settleResendUnsure = async (error, result) => {
@@ -1768,20 +1768,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       noteWork(assetId, fresh);
       resolve = null;
       unread.delete(assetId);
-      const outcome = works.restateMarkOutcome(mark, fresh); // 印を外す前に控える（established = 自分の版 / foreign = 自分の版ではないと確定）
+      const outcome = works.restateMarkOutcome(mark, fresh); // 印を外す前に控える（foreign = 自分の版ではないと確定。読み直しでは established にならない）
       settleUnsure(assetId, fresh); // 読み直した作品で成否が確かめられた印（この再送の印を含む）だけ外れる
       onShown(captured);
       const timedOut = failed?.kind === 'unknown' && failed.text !== T.unknownOutcome;
       const lead = !failed ? '読み直したところ、' : failed.kind === 'server' ? `${T.serverReplied}読み直したところ、` : failed.kind === 'unknown' ? `${timedOut ? T.timeoutLead : T.cutLead}読み直したところ、` : '読み直したところ、';
       const offer = { workId: mark.workId, seq: mark.seq, versionId: mark.versionId, saved: mark.prev, current: mark.content };
       const fact = works.restateReread({ offer, work: fresh, token: mark.token, cut: true });
-      if (fact.kind === 'added' || fact.kind === 'foreign') {
+      if (fact.kind === 'foreign') {
         dropUnsure(assetId, (e) => sameEntry(e, send, mark));
-        say(`${failed?.kind === 'server' && fact.kind === 'added' ? T.serverButSaved : lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn');
+        say(`${lead}${fact.text}`, 'warn');
         return;
       }
-      if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { // settleUnsure が印を外した: 自分の版（established）か、自分の版ではないと確定（foreign）
-        if (outcome === 'established') { say(`${lead}作品には v${mark.seq + 1} があります（v${mark.seq} は残っています）。`, 'info'); return; }
+      if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { // settleUnsure が印を外した: 自分の版ではないと確定（foreign）
         if (outcome === 'foreign') { say(`${lead}${works.RESTATE_TEXT.otherSaveAt(mark.seq + 1)}`, 'warn'); return; }
         // どちらでもないのに印が無い（起きないはず）: 断定せず、下の読み直した事実の文に任せる
       }

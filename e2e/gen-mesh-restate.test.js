@@ -2890,8 +2890,8 @@ test('FS13. 「同じか確かめる」が 200（同じ）で成立した直後�
     await page.locator('#close-ops').tap();
     await reopen(page);
     await settled(page);
-    assert.ok(reads.length >= 1, '開き直すと作品を読み直す（作品の GET が実際に出る）');
     await page.locator('#ops-history-box').waitFor({ state: 'visible' });
+    assert.ok(reads.length >= 1, '開き直すと作品を読み直す（作品の GET が実際に出る）'); // 履歴が出た = 読み直しが済んだあとで数える
     assert.equal(await page.locator('#ops-history-list > li').count(), 3, '履歴 3 件');
     assert.match(await saveLine(page), /v3/);
     assert.equal(normalPosts(saves).length, posts + 1, '開き直しても送らない');
@@ -2930,7 +2930,7 @@ test('FS15. 確かめている途中で、利用者が別の押せる要素へ�
     await sameButton(page).tap();
     await reached;
     const other = await page.evaluate(() => {
-      const c = [...document.querySelectorAll('#mesh-ops button, #mesh-ops [tabindex]')].find((n) => n.id && n.id !== 'close-ops' && n.id !== 'ops-same-go' && n.offsetParent !== null);
+      const c = [...document.querySelectorAll('#mesh-ops button')].find((n) => n.id && n.id !== 'close-ops' && n.id !== 'ops-same-go' && n.offsetParent !== null);
       c?.focus();
       return c?.id ?? null;
     });

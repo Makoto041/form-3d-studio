@@ -288,6 +288,13 @@
             <button class="link minor" id="ops-restate-cancel" type="button">やめる</button>
           </div>
         </div>
+        <!-- 再保存の版かどうか確かめていない（通信断のあと、読み直した作品に v(N+1) があるのに、要約では成立を証明できない）。押したときだけ、失われた要求と同じ要求を 1 回送る（自動では送らない） -->
+        <div class="ops-restate ops-verify" id="ops-verify" role="group" aria-label="再保存の版の確認" aria-describedby="ops-verify-text" hidden>
+          <p class="ops-restate-notice" id="ops-verify-text"></p>
+          <div class="ops-actions">
+            <button class="link" id="ops-verify-go" type="button">この再保存の版か確かめる</button>
+          </div>
+        </div>
         <div class="ops-actions" id="ops-work-actions" hidden>
           <button class="link" id="ops-work-save" type="button" hidden>作品に保存</button>
           <button class="link" id="ops-work-recheck" type="button" hidden>もう一度確かめる</button>

@@ -137,7 +137,7 @@ export const ensureDesign = async () => { if (!designed) { designed = true; cons
 
 export const toastText = (page) => page.locator('#toast, .toast').allInnerTexts().then((a) => a.join('\n'));
 
-export const RESTATE_UNSURE_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。この形を開き直すと、作品の最新の版を読み直します。/; // 再保存の印のときは、どの保存の話かを言う
+export const RESTATE_UNSURE_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。この形を開くと、確かめる操作ができます。/; // 再保存の印のときは、どの保存の話かを言う
 
 export const UNSURE_TOAST = /^注意\s*設計に戻りました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/;
 

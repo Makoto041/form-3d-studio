@@ -1,7 +1,7 @@
 // 作品に保存（C-3a）の純粋関数: saveView の表・saveFailure・readSaved・workContext、そして api.genSave の送る本文。画面の配線は C-3b。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, saveOutcome, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
+import { saveView, saveStanding, saveFailure, readSaved, savedText, verifiedText, workContext, headState, mismatchNote, workFromRaw, BROKEN_HEAD_TEXT, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, restateVerifiable, restateVerifyResult, restateVerifySend, contentMatches, saveOutcome, RESTATE_TEXT, staleNotice, historyView, workNote, SAVE_TEXT_SET as T } from '../web/js/mesh-works.js';
 import { ApiError } from '../web/js/api-error.js';
 import { CONFLICT_TEXT, TASK_TEXT } from '../web/js/mesh-ops.js';
 
@@ -436,7 +436,7 @@ test('restateReread: 通信断のあとは、token ではなく最新の版の s
   for (const versions of [[{ ...v3, content: other }], [{ ...v3, content: null }], [{ seq: 3, broken: true }], [], null]) {
     const r = restateReread({ offer, work: w({ seq: 3, headId: NEW, versions }), token: NOW });
     assert.equal(r.kind, 'unverified', JSON.stringify(versions));
-    assert.equal(r.text, '作品の最新は v3 ですが、この再保存による版かどうかは確かめられていません。v2 は残っています。');
+    assert.equal(r.text, '作品の最新は v3 です。ただし、この再保存による版かどうかは確かめられていません。v2 は残っています。');
     assert.doesNotMatch(r.text, /保存されていました|保存しました|作品には v3 があります/);
   }
   // 違いが形のデータ（shape）だけで、要約が保存したときと同じなら、要約では他の保存と区別できない
@@ -610,4 +610,102 @@ test('restateMarkOutcome: v(N+1) が読めない・履歴から切れている�
   assert.equal(saveOutcome(send, cutMid).kind, 'saved');
   // v3 が読めて同じ token なら established（上の 2 件が unknown なのは v3 が確かめられないためで、一律 unknown ではない）
   assert.equal(restateMarkOutcome(mark, { ...base, versions: [ver(4, NOW), ver(3, NOW), ver(2, NOW)] }), 'established');
+});
+
+// ---- 再保存の版かどうか確かめられないとき: 「確かめる」操作（同じ要求の冪等の応答で決める）----
+
+const VNEW = '44444444-4444-4444-8444-444444444444';
+const markOf = (over = {}) => ({ workId: WORK, seq: 2, versionId: VID, token: NOW, content: summary(), prev: summary({ printer: { name: '古い設定', build: [200, 200, 200] } }), key: KEY, ...over });
+const verWork = (mark, over = {}) => ({ id: WORK, seq: 3, token: NOW, headId: VNEW, ids: { 2: VID, 3: VNEW }, versions: [{ seq: 3, token: NOW, broken: false, content: summary({ printer: { name: '別の端末の設定', build: [150, 150, 150] } }) }, { seq: 2, token: NOW, broken: false, content: mark.prev }], ...over });
+
+test('sameContent（成立の照合）: 1 項目だけ違う版は、どれも成立としない（level・dimensions・warnings・unverified・printer.name・printer.build・selfIntersection）。全項目が同じなら成立', () => {
+  const mark = markOf();
+  const offer = readRestateOffer(details());
+  const one = [
+    ['level', { level: 'warn' }],
+    ['dimensions', { dimensions: [100, 80, 61] }],
+    ['warnings', { warnings: ['thin_wall'] }],
+    ['unverified', { unverified: ['自己交差', '肉厚'] }],
+    ['printer.name', { printer: { name: '別の名前', build: [256, 256, 260] } }],
+    ['printer.build', { printer: { name: 'Bambu Lab X2D', build: [256, 256, 261] } }],
+    ['selfIntersection', { selfIntersection: 'clear' }],
+  ];
+  const w = (content) => verWork(mark, { versions: [{ seq: 3, token: NOW, broken: false, content }, { seq: 2, token: NOW, broken: false, content: mark.prev }] });
+  assert.equal(restateMarkOutcome(mark, w(mark.content)), 'established', '全項目が同じなら成立');
+  assert.equal(contentMatches(offer, { seq: 3, broken: false, content: summary() }), true);
+  for (const [name, diff] of one) {
+    assert.equal(restateMarkOutcome(mark, w(summary(diff))), 'unknown', `${name} だけ違う版は成立としない`);
+    assert.equal(contentMatches(offer, { seq: 3, broken: false, content: summary(diff) }), false, `${name}: contentMatches`);
+    // saved（v(N)）側が 1 項目だけ current と違う印でも、v(N+1) が current と同じなら成立（逆: v(N) と同じ要約の v(N+1) は成立としない）
+    assert.equal(restateMarkOutcome({ ...mark, prev: summary(diff), content: summary() }, w(summary(diff))), 'unknown', `${name}: v(N) と同じ要約の v(N+1) は区別できない`);
+  }
+});
+
+test('restateMarkOutcome / contentMatches: 印の prev・content、案内の saved・current が無い（オブジェクトでない）ときは成立としない', () => {
+  const mark = markOf();
+  const w = verWork(mark, { versions: [{ seq: 3, token: NOW, broken: false, content: mark.content }, { seq: 2, token: NOW, broken: false, content: mark.prev }] });
+  assert.equal(restateMarkOutcome(mark, w), 'established');
+  for (const over of [{ prev: undefined }, { prev: null }, { prev: 'x' }, { content: undefined }, { content: null }, { content: [] }]) assert.equal(restateMarkOutcome({ ...mark, ...over }, w), 'unknown', JSON.stringify(over));
+  // v(N) と v(N+1) の両方が内容を持たない（undefined 同士）でも、成立としない
+  const bare = { workId: WORK, seq: 2, versionId: VID, token: NOW };
+  assert.equal(restateMarkOutcome(bare, w), 'unknown');
+  const offer = readRestateOffer(details());
+  const v = { seq: 3, broken: false, content: summary() };
+  assert.equal(contentMatches(offer, v), true);
+  for (const over of [{ saved: undefined }, { saved: null }, { current: undefined }, { current: null }]) assert.equal(contentMatches({ ...offer, ...over }, v), false, JSON.stringify(over));
+});
+
+test('restateVerifiable: 最新が v(N+1)・同じ token・基にした版が同じで、要約で成立を証明できないときだけ「確かめる」の対象。成立済み・foreign・v(N+2) 以降・キーが無い印は対象にしない', () => {
+  const mark = markOf();
+  assert.equal(restateVerifiable(mark, verWork(mark)), true, '要約が違う v3（別の端末の版かもしれない）');
+  const same = verWork(mark, { versions: [{ seq: 3, token: NOW, broken: false, content: mark.content }, { seq: 2, token: NOW, broken: false, content: mark.prev }] });
+  assert.equal(restateVerifiable(mark, same), false, '要約で成立を証明できれば、確かめる必要は無い（established）');
+  assert.equal(restateVerifiable({ ...mark, prev: mark.content }, same), true, '要約で区別できない（形のデータだけの違い）');
+  const OTHER = 'f'.repeat(64);
+  assert.equal(restateVerifiable(mark, verWork(mark, { token: OTHER, versions: [{ seq: 3, token: OTHER, broken: false, content: mark.content }, { seq: 2, token: NOW, broken: false, content: mark.prev }] })), false, '別の token（foreign）');
+  assert.equal(restateVerifiable(mark, verWork(mark, { seq: 4, headId: '55555555-5555-4555-8555-555555555555', ids: { 2: VID, 3: VNEW, 4: '55555555-5555-4555-8555-555555555555' } })), false, '最新が v(N+2) 以降は、冪等の応答で確かめられない');
+  assert.equal(restateVerifiable(mark, verWork(mark, { seq: 2, headId: VID, ids: { 2: VID }, versions: [{ seq: 2, token: NOW, broken: false, content: mark.prev }] })), false, 'v2 のまま');
+  for (const key of [undefined, null, 'x', 'A'.repeat(64)]) assert.equal(restateVerifiable({ ...mark, key }, verWork(mark)), false, `key: ${key}`);
+  assert.equal(restateVerifiable(null, verWork(mark)), false);
+  assert.equal(restateVerifiable(mark, null), false);
+});
+
+test('restateVerifySend: 失われた要求と同じ要求（同じ restate キー・baseSeq・workId・token）', () => {
+  assert.deepEqual(restateVerifySend(markOf()), { token: NOW, workId: WORK, baseSeq: 2, restate: KEY });
+});
+
+test('restateVerifyResult: 200 created:false で作品・資産・token・seq が合えば成立。409 は別の版。通信断・時間切れ・5xx・不正な応答・合わない 2xx は印を残す', () => {
+  const mark = markOf();
+  const raw = (over = {}, created = false) => ({ work: { id: WORK, name: '猫の置物', versionCount: 3 }, version: { seq: 3, token: NOW, assetId: ASSET, ...over }, created });
+  const r = restateVerifyResult(mark, { raw: raw(), assetId: ASSET });
+  assert.deepEqual(r, { kind: 'established', text: 'すでに v3 として保存されています。' });
+  // 201（サーバーの性質上は起きない）: 新しい版が書かれた事実を言う。「すでに」とは言わない
+  assert.deepEqual(restateVerifyResult(mark, { raw: raw({}, true), assetId: ASSET }), { kind: 'created', text: 'v3 として保存しました（v2 は残っています）。' });
+  // 409
+  const foreign = { kind: 'foreign', text: '作品の最新は v3 ですが、この再保存の版ではありません（別の保存が先に入っています）。v2 は残っています。' };
+  for (const code of ['conflict', 'restate_stale', 'version_mismatch']) assert.deepEqual(restateVerifyResult(mark, { error: new ApiError(code, 'x', 409) }), foreign, code);
+  assert.doesNotMatch(foreign.text, /保存しました|保存されていません/);
+  // 印を残す
+  const unsure = { kind: 'unsure', text: 'この再保存の版か確かめられませんでした。もう一度押せます。' };
+  const errors = [new ApiError('offline', 'x'), new ApiError('timeout', 'x'), new ApiError('internal', 'x', 500), new ApiError('bad_gateway', 'x', 502), new ApiError('invalid_response', 'x'), new ApiError('not_found', 'x', 404), new ApiError('asset_broken', 'x', 500), new ApiError('not_confirmed', 'x', 422), new ApiError('conflict', 'x', 500), new Error('boom')];
+  for (const error of errors) assert.deepEqual(restateVerifyResult(mark, { error }), unsure, `${error.code}/${error.status}`);
+  // 2xx でも、作品・seq・token・資産が合わない・形が違う応答は成立としない
+  const bad = [raw({ seq: 2 }), raw({ seq: 4 }), raw({ token: 'f'.repeat(64) }), raw({ assetId: '99999999-9999-4999-8999-999999999999' }), { ...raw(), work: { id: '99999999-9999-4999-8999-999999999999', name: 'x', versionCount: 3 } }, { ...raw(), extra: 1 }, null, {}, 'ok'];
+  for (const b of bad) { assert.deepEqual(restateVerifyResult(mark, { raw: b, assetId: ASSET }), unsure, JSON.stringify(b)); assert.deepEqual(restateVerifyResult(mark, { raw: b && typeof b === 'object' ? { ...b, created: true } : b, assetId: ASSET }).kind === 'unsure', true); }
+});
+
+test('saveStanding: 再保存の版かどうか確かめていない間は、最新の版と同じ形でも「保存済み」と言わない（unverified。版つき）', () => {
+  const base = { sizing: { ...sizing(), confirmed: true }, work: workOf({ token: NOW }), token: NOW };
+  assert.deepEqual(saveStanding(base), { kind: 'saved', seq: 3 });
+  assert.deepEqual(saveStanding({ ...base, unverified: true }), { kind: 'unverified', seq: 3 });
+  assert.deepEqual(saveStanding({ ...base, work: workOf(), unverified: true }), { kind: 'offer' }, '最新の版と違う形では、印があっても保存のボタンが出ている');
+});
+
+test('文言: 確かめていない間の文は、保存したとも保存されていないとも言い切らない。設計に戻る通知は「開き直すと読み直します」と約束しない', () => {
+  assert.equal(RESTATE_TEXT.verify, 'この再保存の版か確かめる');
+  assert.equal(RESTATE_TEXT.unverifiedNote(3), '作品の最新は v3 です。ただし、この再保存による版かどうかは確かめられていません。v2 は残っています。');
+  assert.equal(T.leftUnsureRestate, '再保存は、保存できたか分かりません。この形を開くと、確かめる操作ができます。');
+  for (const text of [RESTATE_TEXT.unverifiedNote(3), RESTATE_TEXT.foreignNote(3), RESTATE_TEXT.verifyUnsure, RESTATE_TEXT.verifyClosed, T.leftUnsureRestate]) {
+    assert.doesNotMatch(text, /保存しました|保存されていません|保存されていました|保存済み|読み直します/, text);
+  }
 });

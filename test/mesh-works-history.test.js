@@ -134,14 +134,29 @@ test('戻す途中の失敗のあと、読み直して分かった結果の文: 
 
 test('readMeshVersions: 版の確認結果とプリンターの要約（content）を読む。読めなければ null で、版そのものは壊れ扱いにしない', () => {
   const ok = version(1, T1);
-  ok.check = { level: 'ok', warnings: [], unverified: ['肉厚'], dimensions: [100, 80, 60] };
+  ok.check = { level: 'ok', warnings: [], unverified: ['肉厚'], dimensions: [100, 80, 60], selfIntersection: null };
   ok.printer = { name: 'Bambu Lab X2D', build: [256, 256, 260] };
   const noPrinter = version(2, T2);
   noPrinter.check = { ...ok.check };
   delete noPrinter.printer;
   const v = readMeshVersions(work([ok, noPrinter]), ID);
-  assert.deepEqual(v.find((x) => x.seq === 1).content, { level: 'ok', dimensions: [100, 80, 60], warnings: [], unverified: ['肉厚'], printer: { name: 'Bambu Lab X2D', build: [256, 256, 260] } });
+  assert.deepEqual(v.find((x) => x.seq === 1).content, { level: 'ok', dimensions: [100, 80, 60], warnings: [], unverified: ['肉厚'], selfIntersection: null, printer: { name: 'Bambu Lab X2D', build: [256, 256, 260] } });
   const second = v.find((x) => x.seq === 2);
   assert.equal(second.content, null);
   assert.equal(second.broken, false);
+});
+
+test('readMeshVersions: content の selfIntersection は check.selfIntersection.status（サーバーの 409 の案内と同じ項目）。null は null。無い・形が違う・知らない status は読めない（null）', () => {
+  const base = { level: 'ok', warnings: [], unverified: [], dimensions: [100, 80, 60] };
+  const content = (selfIntersection, withKey = true) => {
+    const v = version(1, T1);
+    v.check = withKey ? { ...base, selfIntersection } : { ...base };
+    return readMeshVersions(work([v]), ID)[0].content;
+  };
+  assert.equal(content({ status: 'clear', tested: 10, degenerate: 0 }).selfIntersection, 'clear');
+  assert.equal(content({ status: 'limited', tested: 10, degenerate: 0 }).selfIntersection, 'limited');
+  assert.equal(content(null).selfIntersection, null);
+  assert.equal(content(undefined, false), null, '項目が無い版は照合に使えない');
+  assert.equal(content({ status: 'weird' }), null);
+  assert.equal(content('clear'), null);
 });

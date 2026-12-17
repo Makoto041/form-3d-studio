@@ -545,23 +545,24 @@ export const RESTATE_TEXT = Object.freeze({
   keepNow: (label) => `いまの確認結果で残すには、「${label}」を押してください。`, // 同上。label は実際のボタンの文言（saveView の button.label）
   leftNotIn: (seq) => `再保存は、いまのところ作品に入っていません（v${seq} のまま）。この形を開くと、もう一度再保存できます。`,
   leftUnread: '再保存は、保存できたか分かりません。この形を開くと、確かめ直せます。',
-  leftNone: '再保存は、保存できたか分かりません。この形を開き、「版の履歴」で確かめてください。', // 開いても操作を出せない状態（最新が v(N+2) 以降など）では、操作を約束しない
+  leftNone: '再保存は、保存できたか分かりません。', // 開いても確かめる・再送の操作を出せない状態（表示の形が再保存したときと違う・古い・壊れた版など）。確かめられない手段（履歴など）は案内しない
+  lost: (seq) => `前回の再保存（v${seq}）が作品に入ったかは、確かめられませんでした。`, // 作品の最新が v(N+2) 以降に進み、確かめる・再送の手段がなくなった。印を外して 1 回だけ言う（「保存済み」とは言わない）
   pendingParts: (seq, cut = false) => [...(cut ? [CUT_LEAD] : []), `前回の再保存（v${seq} として保存）は、`, 'いまのところ', '作品に入っていません。', `v${seq - 1} は残っています。`], // cut: 通信断の直後の 1 回だけ
   resendUnread: (seq) => `前回の再保存（v${seq}）が作品に入ったかは、まだ分かりません。v${seq - 1} は残っています。`, // 再送の通信断のあと、作品を読み直せなかった
   verifyLabel: '再保存の版の確認',
   resendLabel: '前回の再保存の送り直し',
   verifyClosed: '確かめている途中で閉じました。結果は分かりません。この形を開くと、もう一度確かめられます。',
   resendClosed: '保存している途中で閉じました。保存できたかは分かりません。この形を開くと、確かめ直せます。', // 再送（保存）の送信中に閉じた
-  otherSaveAt: (seq) => `作品の v${seq} は、この再保存の版ではありません（別の保存が先に入っています）。v${seq - 1} は残っています。`, // 読み直した作品の v(N+1) の token が違う（最新は N+2 以降のこともある）
+  otherSaveAt: (seq) => `作品の v${seq} は、この再保存の版ではありません（別の保存が入っています）。v${seq - 1} は残っています。`, // 読み直した作品の v(N+1) の token が違う（最新は N+2 以降のこともある）
   // 句ごとに分けて持つ（画面は句の途中で折り返さない。320 幅で「…いませ／ん。」と割れない）。つなぐと 1 つの文
   unverifiedParts: (seq, cut = false) => [...(cut ? [CUT_LEAD] : []), `作品の最新は v${seq} です。`, 'ただし、', 'この再保存による', '版かどうかは', '確かめられていません。', `v${seq - 1} は残っています。`],
   unverifiedNote: (seq) => RESTATE_TEXT.unverifiedParts(seq).join(''),
   foreignNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版かは確かめられませんでした。v${seq} と同じ加工で、このまま書き出せます。v${seq - 1} は残っています。`,
-  otherSaveNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版ではありません（別の保存が先に入っています）。v${seq - 1} は残っています。`, // 読み直した作品の版の token が違う（別の形の保存が入っている）決定的な証拠があるときだけ
-  movedNote: (seq) => `確かめる前に、作品または形が別の画面で変わりました。v${seq} がこの再保存の版かは確かめられません。v${seq - 1} は残っています。`,
-  movedResendAdvanced: (seq, latest) => `送る前に、作品または形が別の画面で変わりました。作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送の 409 で、読み直した作品が v(N) のままではない（進んでいる）。409 は「送る前に変わった」の証拠
+  otherSaveNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版ではありません（別の保存が入っています）。v${seq - 1} は残っています。`, // 読み直した作品の版の token が違う（別の形の保存が入っている）決定的な証拠があるときだけ
+  movedNote: (seq) => `作品または形が、別の画面で変わりました。v${seq} がこの再保存の版かは確かめられません。v${seq - 1} は残っています。`,
+  movedResendAdvanced: (seq, latest) => `作品または形が、別の画面で変わりました。作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送の 409 で、読み直した作品が v(N) のままではない（進んでいる）。409 は処理中の競合も同じなので、時期は言わない
   resendAdvanced: (seq, latest) => `作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送が通信断・5xx で終わり、読み直した作品が進んでいた。いつ変わったかの証拠はないので、理由は言わない
-  movedResend: (seq) => `送る前に、作品または形が別の画面で変わったため、この再保存は行われませんでした。v${seq} は残っています。`,
+  movedResend: (seq) => `作品または形が、別の画面で変わったため、この再保存は行われませんでした。v${seq} は残っています。`,
 });
 
 /** 案内が置き換わったとき（restate_stale）に、何が変わったかを言う。変わった項目は、前の案内と新しい案内の、保存したとき・いまの要約の行で比べる。 */
@@ -627,22 +628,11 @@ export function restateSavedText(offer, saved) {
   return saved.created ? `v${saved.seq} として保存しました（v${offer.seq} は残っています）。` : alreadyAs(saved.seq);
 }
 
-const sameContent = (a, b) => isObject(a) && isObject(b) && a.level === b.level && sameList(a.dimensions, b.dimensions) && sameList(a.warnings, b.warnings) && sameList(a.unverified, b.unverified) && a.selfIntersection === b.selfIntersection
-  && isObject(a.printer) && isObject(b.printer) && a.printer.name === b.printer.name && sameList(a.printer.build, b.printer.build);
-
-/**
- * 読み直した v(N+1) の中身（確認結果とプリンターの要約）が、この再保存で積むはずの内容（current）と一致し、v(N) の内容（saved）と違うときだけ true。
- * 違いが形のデータ（shape）だけのときは、要約では他の保存と区別できないので false（この場合は、利用者の明示の操作で、同じ要求の冪等の応答を取りに行く）。
- * 比べる項目: level・dimensions・warnings・unverified・selfIntersection（status）・printer（name・build）。saved / current が無いときは成立としない。
- */
-export function contentMatches(offer, version) {
-  if (!isObject(offer) || !isObject(offer.saved) || !isObject(offer.current) || !isObject(version) || version.broken || !isObject(version.content)) return false;
-  return sameContent(version.content, offer.current) && !sameContent(offer.current, offer.saved);
-}
-
 /**
  * 再保存の通信断・時間切れ・5xx のあと、作品を読み直した結果の事実の文。再保存では版 N と N+1 が同じ token を持つので、token の一致では言わない。
  * 最新の版の seq と id（案内の版の id と同じか）だけで言う。token は「成立した」の証明には使わず、「別の保存が先に入った」の証拠（不一致）にだけ使う。
+ * 読み直しだけでは「この再保存の版」（added）にしない: 画面が読める版の要約（確認結果・プリンター）は、サーバーが版の同一性に使う項目（形の指紋・資産・原本の sha256 など）の一部で、画面は送った要求の全項目も持たない。
+ * 同じ token・同じ要約でも別の要求による版かもしれないので、成立と言えるのは保存の応答か、明示の「確かめる」「再送」の応答（同じ要求の冪等の 200）を受け取ったときだけ。
  *  - work: 読み直した作品（workFromRaw の形）/ broken: 最新の版を読めない / cut: 要求がサーバーに届いて処理が続いている場合がある
  */
 export function restateReread({ offer, work, token = null, broken = false, cut = false }) {
@@ -653,8 +643,7 @@ export function restateReread({ offer, work, token = null, broken = false, cut =
   if (work.seq === n + 1 && work.headId !== offer.versionId) {
     if (typeof token !== 'string') return { kind: 'other', text: `作品の最新は v${work.seq} です。` };
     if (work.token === token) {
-      // 同じ token の版は、別の端末が積んだ別の内容の v(N+1) かもしれない。版の確認結果・プリンターが、この再保存で積むはずの内容（offer.current）と一致し、v(N)（offer.saved）とは違う（照合に足る）ときだけ「added」
-      if (contentMatches(offer, Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === n + 1) : null)) return { kind: 'added', text: `作品には v${n + 1} があります（v${n} は残っています）。` };
+      // 同じ token の版は、別の端末が積んだ別の要求の v(N+1) かもしれない（要約が一致しても同じ）。成立とは言わず、明示の「確かめる」に任せる
       return { kind: 'unverified', text: RESTATE_TEXT.unverifiedNote(n + 1) };
     }
     return { kind: 'foreign', text: RESTATE_TEXT.otherSaveNote(n + 1) }; // token の不一致は「自分の版ではない」の決定的な証拠
@@ -663,25 +652,23 @@ export function restateReread({ offer, work, token = null, broken = false, cut =
 }
 
 /**
- * 再保存の通信断のあとの未確定の印（{ workId, seq, versionId, token, content, prev, key }）を、読み直した作品で照合する。外してよいのは、確かめられたときだけ。
- *  - established: v(seq+1) があり、基にした版（seq）の id が同じで、v(seq+1) の token が送った token と同じ / foreign: 同じ位置に別の token の版がある（別の保存が先に入った。成立しない）/ unknown: それ以外（印を残す）
- * mark.content / mark.prev が無い（オブジェクトでない）印は、token が同じでも established にしない（unknown）。
- * token が同じでも、v(seq+1) の中身が mark.content（この再保存で積むはずの確認結果・プリンター）と一致し、mark.prev（v(seq) の中身）と違うのでなければ established にしない（別の端末が同じ token で積んだ版と区別できない）→ unknown（印を残す）。
- * v(seq) だけが同じ token でも、成立の証明にはしない（再保存では版 N と N+1 が同じ token を持つ）。
+ * 再保存の通信断のあとの未確定の印（{ workId, seq, versionId, token, content, prev, key }）を、読み直した作品で照合する。外してよいのは、決定的な証拠があるときだけ。
+ *  - foreign: 基にした版（seq）の id が同じで、同じ位置 v(seq+1) に別の token の版がある（別の保存が入った。この再保存は成立しない）/ lost: 作品の最新が v(seq+2) 以降で、確かめる・再送の手段がもう無い（印を外して 1 回だけ事実を言う。成立ではない）/ unknown: それ以外（印を残す）
+ * 成立（established）は返さない。同じ token・同じ要約の v(seq+1) でも、形の指紋などを含む完全な要求の同一性は読み直しでは分からない（別の要求の版かもしれない）。
+ * 成立と言えるのは、保存の応答か、明示の「確かめる」「再送」の 200 / 201（restateVerifyResult）だけ。印の content / prev は、成立の判定には使わない。
  */
 export function restateMarkOutcome(mark, work) {
-  if (!isObject(mark) || typeof mark.token !== 'string' || !isObject(work) || work.id !== mark.workId || !isSeq(work.seq) || work.seq < mark.seq + 1) return 'unknown';
-  if (!isObject(work.ids) || work.ids[mark.seq] !== mark.versionId || work.headId === mark.versionId) return 'unknown';
-  // 自分の再保存が書いた版は seq = N+1。あとに別の版（N+2 …）が足されていても、N+1 の版で照合する（履歴に無ければ unknown）
+  if (!isObject(mark) || typeof mark.token !== 'string' || !isSeq(mark.seq) || !isObject(work) || work.id !== mark.workId || !isSeq(work.seq) || work.seq < mark.seq + 1) return 'unknown';
+  // 自分の再保存が書いた版は seq = N+1。あとに別の版（N+2 …）が足されていても、N+1 の版で照合する（履歴に無ければ決めない）
   const mine = Array.isArray(work.versions) ? work.versions.find((v) => v && v.seq === mark.seq + 1) : null;
-  if (!mine || mine.broken || typeof mine.token !== 'string') return 'unknown';
-  if (mine.token !== mark.token) return 'foreign';
-  if (!isObject(mark.content) || !isObject(mark.prev)) return 'unknown'; // 照合の材料が無い印は成立としない
-  return isObject(mine.content) && sameContent(mine.content, mark.content) && !sameContent(mark.content, mark.prev) ? 'established' : 'unknown';
+  const based = isObject(work.ids) && work.ids[mark.seq] === mark.versionId && work.headId !== mark.versionId;
+  if (based && mine && !mine.broken && typeof mine.token === 'string' && mine.token !== mark.token) return 'foreign';
+  // 作品の最新が v(N+2) 以降: サーバーの冪等の 200 は最新が v(N+1) のときだけ、再送は最新が v(N) のときだけ。確かめる手段がもう無い（成立とは言わない）
+  return work.seq >= mark.seq + 2 ? 'lost' : 'unknown';
 }
 
 /**
- * 印を「この再保存の版か確かめる」操作の対象にできるか。作品の最新が v(seq+1)（読み直した作品）で、同じ token・基にした版が同じなのに、中身の要約では成立を証明できない（restateMarkOutcome が unknown）、
+ * 印を「この再保存の版か確かめる」操作の対象にできるか。作品の最新が v(seq+1)（読み直した作品）で、同じ token・基にした版が同じで、読み直しでは成立を証明できない（restateMarkOutcome が unknown。要約の一致も証明にしない）、
  * かつ印が同じ要求を再現するキー（key。64 桁の 16 進）を持つときだけ true。
  * 最新が v(seq+2) 以降のときは false（サーバーの冪等の応答は「最新が v(seq+1)」のときだけ 200 を返す。それ以外の 409 は「この再保存の版ではない」の証拠にならない）。
  * 対象になるときは、サーバーに v(seq+1) を書く経路が無い（最新が baseSeq と同じときだけ書く。最新が seq+1 以降なら 200 か 409 だけ）。
@@ -715,7 +702,7 @@ export const restateVerifySend = (mark) => ({ token: mark.token, workId: mark.wo
  *  - stale: 再送で 409 restate_stale / version_mismatch（確認結果がその後変わって、キーが古い）。確かめる操作ではこれらは届かないはず（前提が崩れた印）なので unsure
  *  - unsure: 通信断・時間切れ・5xx・不正な応答・作品や seq が合わない 2xx・そのほかの失敗（印を残す）
  */
-export function restateVerifyResult(mark, { raw = null, error = null, assetId = null, again = false, resend = false, reread } = {}) {
+export function restateVerifyResult(mark, { raw = null, error = null, assetId = null, again = false, resend = false, reread, seenId = null } = {}) {
   const unsure = { kind: 'unsure', text: resend ? RESTATE_TEXT.resendUnsure(isSeq(mark?.seq) ? mark.seq + 1 : 0) : again ? RESTATE_TEXT.verifyUnsureAgain : RESTATE_TEXT.verifyUnsure };
   if (!isObject(mark) || !isSeq(mark.seq)) return unsure;
   if (error) {
@@ -739,6 +726,8 @@ export function restateVerifyResult(mark, { raw = null, error = null, assetId = 
   }
   const saved = readSaved(raw);
   if (!saved || saved.token !== mark.token || saved.workId !== mark.workId || saved.seq !== mark.seq + 1 || (assetId !== null && saved.assetId !== assetId)) return unsure;
+  // 二重の守り: 「確かめる」で、ボタンを出したときに読んだ v(N+1) の id と、応答の版の id が違えば成立にしない（id が読めたときだけ比べる）
+  if (!resend && typeof seenId === 'string' && isUuid(raw?.version?.id) && raw.version.id !== seenId) return unsure;
   const text = restateSavedText({ workId: mark.workId, seq: mark.seq }, saved);
   if (text === null) return unsure;
   return { kind: saved.created ? 'created' : 'established', text };

@@ -764,8 +764,8 @@ test('文言（再保存の「確かめる」「再送」）: 事実だけを言
   assert.equal(RESTATE_TEXT.keepNow('v4 として保存'), 'いまの確認結果で残すには、「v4 として保存」を押してください。');
   assert.equal(RESTATE_TEXT.resendStaleSave('v4 として保存'), '「v4 として保存」からやり直せます。');
   assert.equal(RESTATE_TEXT.leftNone, '再保存は、保存できたか分かりません。');
-  assert.equal(RESTATE_TEXT.lost(3, 5), '前回の再保存（v3）が作品に入ったかは、確かめられませんでした。作品の最新は v5 です。');
-  assert.doesNotMatch(RESTATE_TEXT.lost(3, 5), /保存済み|保存されていました|履歴|確かめてください/);
+  assert.equal(RESTATE_TEXT.lost(3), '前回の再保存（v3）が作品に入ったかは、確かめられませんでした。');
+  assert.doesNotMatch(RESTATE_TEXT.lost(3), /保存済み|保存されていました|履歴|確かめてください|最新/, '古い最新の版番号を持ち回らない');
   assert.equal(RESTATE_TEXT.verifyHint, '下の「この再保存の版か確かめる」で確かめられます。');
   assert.equal(RESTATE_TEXT.resendStale, '確認結果が変わったため、同じ内容では保存できません。');
   for (const text of [RESTATE_TEXT.leftUnread, RESTATE_TEXT.leftNone, RESTATE_TEXT.leftNotIn(2), RESTATE_TEXT.verifyUnsureAgain, RESTATE_TEXT.movedNote(3), RESTATE_TEXT.movedResend(2), RESTATE_TEXT.resendUnsure(3)]) {

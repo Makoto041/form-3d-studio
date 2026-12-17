@@ -662,7 +662,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   //   content / prev は成立の判定には使わない（要約の一致は完全な要求の同一性の証明ではない）。読み直しで同じ token の v(N+1) があっても成立にせず（unverified）、利用者が「確かめる」を押したとき、同じ要求の冪等の応答（200 created:false）か 409 で決める（自動では送らない）。印はページの再読み込みで失われる。
   const unsure = new Map(); // assetId -> [{ why: 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）, send, restate: null | { workId, seq, versionId, token, content, prev, key } }]
   const foreignKnown = new Map(); // assetId -> { workId, seq, versionId, token }: 「確かめる」で、作品の最新の版がこの再保存の版かは確かめられなかった事実（パネルを閉じても、ページ内だけ覚える。unsure と同じ作法）。作品の最新がその版でなくなったら捨てる
-  const lostPending = new Map(); // assetId -> { seq: 再保存の版の番号（N+1）, latest: 読み直した作品の最新の seq }: 確かめる手段がなくなって印を外した事実で、まだ言っていないもの（1 回だけ言って捨てる）
+  const lostPending = new Map(); // assetId -> [{ workId, seq: 再保存の版の番号（N+1） }]: 確かめる手段がなくなって印を外した事実で、まだ利用者に見える文として言っていないもの。最新の版番号は持たない（言う時点の値は、見出し・保存の文が言う）。見える文に出したときだけ捨てる（ページ内だけ・資産ごと）
   const verifyFailed = new Set(); // 「確かめる」が確かめられなかった印のキー（2 回目以降の文を変える）
   let verifyReveal = false; // 描いたあとに、注意の欄とボタンを見える範囲へ送る（通信断の直後・開き直し。次に描くとき 1 回だけ）
   let justCut = null; // 通信断の直後の 1 回だけ、欄の先頭に「通信が途切れました。」を足す（その再保存の印のキー）。次の操作・開き直し・閉じるで捨てる
@@ -698,20 +698,23 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (rest.length) unsure.set(assetId, rest); else unsure.delete(assetId);
   }
   /** 読み直した作品（この資産の作品）で成立が確かめられた（saved）・成立しないと分かった（other / 再保存は foreign）要求の印だけを外す。再保存は読み直しでは成立にしない。読み直せただけでは外さない。 */
-  function settleUnsure(assetId, work, { told = false } = {}) {
+  function settleUnsure(assetId, work, { told = null } = {}) {
     dropUnsure(assetId, (e) => {
       if (!e.restate) return ['saved', 'other'].includes(works.outcome(e.send, work).kind);
       const outcome = works.restateMarkOutcome(e.restate, work);
       // lost: 作品の最新が v(N+2) 以降になり、確かめる・再送の手段がもう無い。印を外し、事実（読み直した最新の seq）を 1 回だけ言う（成立とは言わない）。told: 呼び出し側の文がすでにそれを言っている
-      if (outcome === 'lost' && !told) lostPending.set(assetId, { seq: e.restate.seq + 1, latest: work.seq });
+      if (outcome === 'lost' && !(told && sameMark(e.restate, told))) {
+        const l = (lostPending.get(assetId) ?? []).filter((x) => !(x.workId === e.restate.workId && x.seq === e.restate.seq + 1));
+        lostPending.set(assetId, [...l, { workId: e.restate.workId, seq: e.restate.seq + 1 }]);
+      }
       return outcome !== 'unknown';
     });
   }
   /** 「確かめられなくなった」事実の文を 1 回だけ取り出す（無ければ ''）。パネルの文、または設計に戻るときの通知が使う。 */
   function takeLost(assetId) {
-    const l = lostPending.get(assetId);
+    const l = lostPending.get(assetId) ?? [];
     lostPending.delete(assetId);
-    return l ? works.RESTATE_TEXT.lost(l.seq, l.latest) : '';
+    return l.map((x) => works.RESTATE_TEXT.lost(x.seq)).join('');
   }
   const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
   const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null || restoring || saving !== null;
@@ -1396,7 +1399,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (note?.resendUnread) note = null; // 「まだ分かりません」は読めなかったときの文。読み直せたので、古い結果を残さない
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
       settleUnsure(assetId, found);
-      const lostText = takeLost(assetId); // 確かめる手段がなくなった印があれば、パネルの文として 1 回だけ言う
+      // 確かめる手段がなくなった印の事実は、force（呼び出し側がこのあと say する）では取り出さない。say が添える（上書きされて消えない）。force でないとき（開いたとき）は、パネルの文として言う
+      const lostText = force ? '' : takeLost(assetId);
       if (lostText !== '') note = { text: lostText, kind: 'warn', scope: 'save' };
       resendUnknown.delete(assetId);
       // 読み直しても成否が決まらなかった印は、「もう一度開くと分かります」と言い続けない（開き直しても分からなかった）
@@ -1448,7 +1452,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     note = null;
     render();
     const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
-    const say = (text, kind, extra = {}) => { note = { text, kind, scope: 'save', ...extra }; };
+    // 確かめる手段がなくなった印の事実（lostPending）は、ここで見える文に添えて取り出す（この操作の中で後から say し直しても、言い済みの文を引き継ぐ）
+    let lostSaid = '';
+    const say = (text, kind, extra = {}) => { lostSaid = takeLost(assetId) || lostSaid; note = { text: `${text}${lostSaid}`, kind, scope: 'save', ...extra }; };
     let reveal = null; // 描き直したあとに見せる場所: 'stale'（置き換わった案内の先頭）| 'offer'（初めて出た案内の先頭）| 'result'（案内の下の結果の文）
     const aborted = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
     /** 資産の最新の状態を読んで取り込む（取り込めたか・見えた資産を返す。通信の失敗は null） */
@@ -1507,10 +1513,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       // 応答を受けたこの要求と同じ要求の印は外す。ほかの要求の印は、読み直した作品で成立が確かめられたものだけ外す
       dropUnsure(assetId, (e) => sameEntry(e, send, restateMark));
       if (fresh) settleUnsure(assetId, fresh);
-      const lostText = takeLost(assetId); // 古い再保存の印が、この保存で確かめられなくなった: 事実を 1 回だけ添える
       onShown(captured);
       restate = null;
-      say(`${restated ?? works.savedText(saved)}${lostText}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
+      say(`${restated ?? works.savedText(saved)}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
     } catch (error) {
       if (aborted(error)) return;
       if (!(error instanceof ApiError)) console.error(error);
@@ -1642,7 +1647,6 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             resolve = null;
             unread.delete(assetId); // 作品を読めた
             settleUnsure(assetId, reread.work); // 確かめる手段がなくなった印は外す。事実は下の文に添えて 1 回だけ言う
-            const lostText = takeLost(assetId);
             onShown(captured);
             // 案内: 409 の error.details を厳格に読み、読み直した作品・資産と照合が通ったときだけ（通らなければ出さない）
             const next = works.readRestateOffer(error.details);
@@ -1668,7 +1672,6 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
               say(`${noted.text}${offered}${next1}`, 'warn', restate !== null ? { dup: true, droppedSeq: reread.work.seq } : {});
               if (restate !== null) reveal = 'offer';
             }
-            if (lostText !== '' && note?.scope === 'save') note = { ...note, text: `${note.text}${lostText}` };
           } else {
             captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
             resolve = 'failed';
@@ -1757,7 +1760,9 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     note = null;
     render();
     const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
-    const say = (text, kind, extra = {}) => { note = { text, kind, scope: 'save', ...extra }; };
+    // 確かめる手段がなくなった印の事実（lostPending）は、ここで見える文に添えて取り出す（この操作の中で後から say し直しても、言い済みの文を引き継ぐ）
+    let lostSaid = '';
+    const say = (text, kind, extra = {}) => { lostSaid = takeLost(assetId) || lostSaid; note = { text: `${text}${lostSaid}`, kind, scope: 'save', ...extra }; };
     let offerShownNow = false;
     const cancelled = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
     /** 資産の最新を取り込む（通信の失敗は無視。取り込めたら true） */
@@ -1788,7 +1793,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       resolve = null;
       unread.delete(assetId);
       const outcome = works.restateMarkOutcome(mark, fresh); // 印を外す前に控える（foreign = 自分の版ではないと確定。読み直しでは established にならない）
-      settleUnsure(assetId, fresh, { told: true }); // 読み直した作品で成否が確かめられた印（この再送の印を含む）だけ外れる。lost はこの再送の文がすでに言う
+      settleUnsure(assetId, fresh, { told: mark }); // 読み直した作品で成否が確かめられた印（この再送の印を含む）だけ外れる。lost はこの再送の文がすでに言う
       onShown(captured);
       const timedOut = failed?.kind === 'unknown' && failed.text !== T.unknownOutcome;
       const lead = !failed ? '読み直したところ、' : failed.kind === 'server' ? `${T.serverReplied}読み直したところ、` : failed.kind === 'unknown' ? `${timedOut ? T.timeoutLead : T.cutLead}読み直したところ、` : '読み直したところ、';
@@ -1863,7 +1868,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       }
       try { fresh = fresh ?? await works.loadById(api, mark.workId, assetId, signal); } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); }
       if (!live()) return;
-      if (fresh) { captured.work = fresh; noteWork(assetId, fresh); resolve = null; unread.delete(assetId); settleUnsure(assetId, fresh, { told: true }); }
+      if (fresh) { captured.work = fresh; noteWork(assetId, fresh); resolve = null; unread.delete(assetId); settleUnsure(assetId, fresh, { told: mark }); }
       if (result.kind === 'foreign') {
         // 最新の版は同じ加工だが、この再保存の版かは確かめられなかった。パネルを閉じても覚える（作品の最新がその版でなくなったら捨てる）
         foreignKnown.set(assetId, { workId: mark.workId, seq: mark.seq + 1, versionId: result.versionId, token: mark.token });
@@ -2352,7 +2357,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     saveUnsure: () => (saving !== null && !verifying() ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
     /** 再保存の通信断のあとの未確定の印が、表示中の資産の最後の印なら、その状態（'verify' | 'pending' | 'unread' | 'none'）。無ければ null。設計に戻る通知で、どの保存の話か・開くと出る操作を言うために使う（出せない操作は約束しない）。 */
-    takeLost: () => takeLost(assetIdOf(shownOf())), // 確かめる手段がなくなって印を外した事実の文を、設計に戻る通知で 1 回だけ取り出す（無ければ ''）
+    takeLost: () => takeLost(assetIdOf(shownOf())), // quiet でない設計に戻る通知だけが呼ぶ。 確かめる手段がなくなって印を外した事実の文を、設計に戻る通知で 1 回だけ取り出す（無ければ ''）
     saveUnsureRestate: () => {
       if (!(saving === null || verifying())) return null;
       const shown = shownOf();

@@ -2080,7 +2080,7 @@ function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
   const restateUnsure = meshOps?.saveUnsureRestate?.() ?? null; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
   const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
-  const lost = meshOps?.takeLost?.() ?? ''; // 確かめる手段がなくなった再保存の印の事実（1 回だけ言う。言ったら捨てる）
+  const lost = quiet ? '' : meshOps?.takeLost?.() ?? ''; // quiet（通知を出さない）では取り出さない（次に見える機会まで残す）
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
@@ -2101,7 +2101,7 @@ function leaveGenResult({ quiet = false } = {}) {
     const changed = shown?.work && workNote(shown.work, shown?.token ?? null)?.kind === 'changed' ? `v${shown.work.seq} のあとの変更は作品に入っていません。` : '';
     let text = unsure ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null);
     if (lost) text = `${head}${lost}${text.slice(head.length)}`;
-    toast(text, unsure || unread ? 'caution' : 'info');
+    toast(text, unsure || unread || lost ? 'caution' : 'info');
   };
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });

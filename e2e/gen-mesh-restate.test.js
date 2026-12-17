@@ -2040,6 +2040,9 @@ const SAME_MOVED = '作品または形が、別の画面で変わりました。
  */
 async function foreignScene(page, { same = false } = {}) {
   const a = await mismatchScene(page, withPrinter);
+  return foreignAfter(page, a, same);
+}
+async function foreignAfter(page, a, same) {
   await pressSave(page);
   await offerShown(page);
   let original = null;
@@ -2281,6 +2284,66 @@ test('FS10. 確かめる間に作品が進み、同じ token・同じ内容の v
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4], '版は増えない');
     assert.equal(await page.locator('#ops-same').isVisible(), false, '作品の最新が v3 でなくなったので、foreign の印は外れる（既存の規則）');
     assert.doesNotMatch(await page.locator('#ops-work-text').innerText(), /確認結果・プリンターが、いまと同じかは確かめられていません/);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+/** 指示から模擬の形を作って結果の画面まで進む（保存パネルは開かない）。資産の ID を返す（gen-mesh-save.test.js の同名の補助と同じ）。 */
+async function generateFromPrompt(page, prompt) {
+  const count = await page.locator('.msg.assistant').count();
+  await page.fill('#prompt', prompt);
+  await page.click('#send');
+  await page.waitForFunction((n) => document.querySelectorAll('.msg.assistant').length > n && !window.__form.state().busy, count);
+  const jobResp = page.waitForResponse((r) => r.url().includes('/api/gen/jobs') && r.request().method() === 'POST');
+  await page.locator('#note-action').tap();
+  await page.waitForSelector('#gen[data-state=mock]');
+  await page.locator('#gen-run').tap();
+  const assetId = (await (await jobResp).json()).job.assetId;
+  await page.waitForSelector('#app[data-gen=result]');
+  return assetId;
+}
+const SAME_LEFT = /設計に戻りました。「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。/;
+const leaveToast = async (page) => {
+  await page.evaluate(() => document.getElementById('toast')?.replaceChildren());
+  await page.locator('#gen-back').tap();
+  await page.waitForFunction(() => /設計に戻りました。/.test(document.getElementById('toast')?.innerText ?? ''));
+  return toastText(page);
+};
+
+test('FS12. 確かめている途中で閉じて戻った通知は 1 回だけ: 同じ結果をパネルを開かずに見せ直して戻っても、同じ通知を繰り返さない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const assetId = await generateFromPrompt(page, 'FS の置物を作って');
+    await putOps(assetId, SCALE);
+    const t1 = await tokenOf(assetId);
+    const first = await post(`/api/gen/assets/${assetId}/save`, { token: t1, workId: null });
+    assert.equal(first.status, 201);
+    const workId = first.data.work.id;
+    await page.locator('#gen-ops').tap();
+    await ready(page);
+    await settled(page);
+    await addOrient(page, '+x');
+    const second = await post(`/api/gen/assets/${assetId}/save`, { token: await tokenOf(assetId), workId, baseSeq: 1 });
+    assert.equal(second.status, 201);
+    rewrite(workId, 2, withPrinter);
+    const a = { assetId, workId };
+    await foreignAfter(page, a, true);
+    const held = await holdSaveResponse(page);
+    await sameButton(page).tap();
+    await held.reached;
+    await page.locator('#close-ops').tap();
+    assert.match(await leaveToast(page), SAME_LEFT, '1 回目: 伝える');
+    held.release();
+    await page.waitForTimeout(300);
+    await page.unroute('**/save');
+    // 同じ結果を、パネルを開かずに見せ直す（作り直さない）
+    await page.locator('#note-action').tap();
+    await page.waitForSelector('#gen[data-state=mock]');
+    await page.locator('#gen-run').tap();
+    await page.waitForSelector('#app[data-gen=result]');
+    await page.waitForTimeout(400);
+    assert.doesNotMatch(await leaveToast(page), /確認は途中でした/, '2 回目: 繰り返さない');
+    assert.deepEqual(await versionsOf(workId), [1, 2, 3]);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

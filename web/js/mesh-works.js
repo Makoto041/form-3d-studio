@@ -722,6 +722,18 @@ export function restatePending(mark, work) {
 export const foreignCheckSend = (f, token) => ({ token, workId: f.workId, baseSeq: f.seq });
 
 /**
+ * 設計に戻る通知で、どの話を先に言うか（純粋）。「保存できたか分からない」（unsure）→「保存先を読めていない」（unread）→「同じか確かめている途中だった」（same）→ 通常（plain）。
+ * 確かめる操作は版を作らないので、保存の不確かさ（より重い）を隠さない。
+ */
+export const leaveNoticeKind = ({ unsure = null, unread = false, checkingSame = false } = {}) => (unsure ? 'unsure' : unread ? 'unread' : checkingSame ? 'same' : 'plain');
+
+/**
+ * 「いまの確認結果と同じか確かめる」の対象にしてよいか（純粋）。foreign の印（f）があり、作品の最新の版の token が、いまの形の token と同じときだけ f を返す（無ければ null）。
+ * token が違うと、サーバーは通常の保存として版を足しうるので、この要求は出さない（通常の保存のボタンの側に任せる）。
+ */
+export const foreignCheckTarget = (f, work, token) => (isObject(f) && f.foreign === true && isObject(work) && typeof token === 'string' && work.token === token ? f : null);
+
+/**
  * foreignCheckSend の 2xx 応答の読み方。「v(N+1) に記録された内容がいまと同じ」と言える（same）のは、200 で created:false、かつ応答の作品・資産・token・版の番号・版の id が、
  * foreign と分かった v(N+1)（f: { workId, seq, versionId, token }）と一致するときだけ。それ以外の 2xx（別の版についての 200・201・形の違い）は証拠にならない（unsure）。
  * 「この再保存の版だった」とは言わない（同じ内容だと分かっただけ）。

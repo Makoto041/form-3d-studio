@@ -857,7 +857,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const assetId = assetIdOf(shown);
     if (!view || !assetId || view.id !== assetId || view.version.state !== 'confirmed' || !isObject(shown?.work) || shown.work.id === null || shown.previewStale === true || shown.preview?.token !== view.version.token) return null;
     const f = differsEntry(view);
-    return f?.foreign === true && shown.work.token === view.version.token ? f : null; // 作品の最新の版の token もいまの形と同じとき（異なれば、サーバーは通常の保存として版を足しうる）
+    return works.foreignCheckTarget(f, shown.work, view.version.token); // 作品の最新の版の token もいまの形と同じとき（異なれば、サーバーは通常の保存として版を足しうる）
   }
 
   /**
@@ -1780,7 +1780,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         if (restate !== null) restate.sending = false;
         savingSend = null;
         if (open) render();
-        if (same && sameHadFocus && open && live() && !$('ops-same').hidden && document.activeElement !== $('ops-same-go')) $('ops-same-go').focus({ preventScroll: true }); // 結果のあともボタンが残るなら、フォーカスはボタンに留める（読み直しの間に外れて見出しへ移っていた）
+        if (same && sameHadFocus && open && live() && !$('ops-same').hidden && (document.activeElement === document.body || document.activeElement === $('ops-work-title'))) $('ops-same-go').focus({ preventScroll: true }); // 結果のあともボタンが残るなら、フォーカスはボタンに留める（読み直しの間に外れて見出しへ移っていた）
         if (open && live()) {
           if (reveal === 'stale' && restate !== null && !$('ops-restate').hidden && !$('ops-restate-recheck').hidden) {
             // 置き換わった案内の先頭（知らせ）へ戻し、押せるボタン（もう一度確かめる）にフォーカスを置く。無効のボタンには置かない
@@ -2426,6 +2426,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
     /** 「いまの確認結果と同じか確かめる」の送信中か（設計に戻る通知で、結果が分からないことを言う）。 */
     sameChecking: () => checkingSame() || sameLost.has(assetIdOf(shownOf())),
+    /** 設計に戻る通知で伝えたら、その資産の「確かめている途中で閉じた」の覚えを捨てる。 */
+    sameForget: () => { const sid = assetIdOf(shownOf()); if (sid) sameLost.delete(sid); },
     saveUnsure: () => (saving !== null && !verifying() && !checkingSame() ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
     /** 再保存の通信断のあとの未確定の印が、表示中の資産の最後の印なら、その状態（'verify' | 'pending' | 'unread' | 'none'）。無ければ null。設計に戻る通知で、どの保存の話か・開くと出る操作を言うために使う（出せない操作は約束しない）。 */
     saveUnsureRestate: () => {

@@ -2,7 +2,7 @@
 // サーバーの挙動（200 created:false / 409 version_mismatch / 作品が進んだとき）は test/gen-save-foreign-check.test.js。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { foreignCheckSend, foreignCheckResult, RESTATE_TEXT } from '../web/js/mesh-works.js';
+import { leaveNoticeKind, foreignCheckTarget, foreignCheckSend, foreignCheckResult, RESTATE_TEXT } from '../web/js/mesh-works.js';
 
 const WORK = '11111111-1111-4111-8111-111111111111';
 const V3 = '33333333-3333-4333-8333-333333333333';
@@ -14,6 +14,25 @@ const raw = (over = {}) => ({
   work: { id: WORK, name: '猫の置物', versionCount: 3 },
   version: { id: V3, seq: 3, assetId: ASSET, token: TOKEN },
   created: false, ...over,
+});
+
+test('foreignCheckTarget: foreign の印があり、作品の最新の token がいまの形と同じときだけ対象。token が違う・印が foreign でない・作品が読めないなら null', () => {
+  const f = { ...F, foreign: true };
+  assert.equal(foreignCheckTarget(f, { token: TOKEN }, TOKEN), f);
+  assert.equal(foreignCheckTarget(f, { token: 'b'.repeat(64) }, TOKEN), null, '作品の最新の token ≠ いまの形の token');
+  assert.equal(foreignCheckTarget({ ...F }, { token: TOKEN }, TOKEN), null, 'foreign の印でない');
+  assert.equal(foreignCheckTarget(null, { token: TOKEN }, TOKEN), null);
+  assert.equal(foreignCheckTarget(f, null, TOKEN), null);
+  assert.equal(foreignCheckTarget(f, { token: TOKEN }, null), null);
+});
+
+test('leaveNoticeKind: 設計に戻る通知は、保存の不確かさ → 保存先を読めていない → 確かめている途中 → 通常、の順に先に言う', () => {
+  assert.equal(leaveNoticeKind({ unsure: 'unsure', unread: true, checkingSame: true }), 'unsure');
+  assert.equal(leaveNoticeKind({ unsure: 'closed', checkingSame: true }), 'unsure');
+  assert.equal(leaveNoticeKind({ unread: true, checkingSame: true }), 'unread');
+  assert.equal(leaveNoticeKind({ checkingSame: true }), 'same');
+  assert.equal(leaveNoticeKind({}), 'plain');
+  assert.equal(leaveNoticeKind(), 'plain');
 });
 
 test('foreignCheckSend: 再保存ではない通常の保存（restate なし）。token はいまの形、baseSeq は foreign の版の番号', () => {

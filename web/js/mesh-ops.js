@@ -667,6 +667,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let justCut = null; // 通信断の直後の 1 回だけ、欄の先頭に「通信が途切れました。」を足す（その再保存の印のキー）。次の操作・開き直し・閉じるで捨てる
   const resendUnknown = new Set(); // assetId: 再送の送信中に閉じた（届いたか分からない）。押す前に読んだ作品を根拠にしない。その資産の作品を読み直せたら外す
   let verifyingResend = false; // 「確かめる」の要求が再送（作品が v(N) のまま）か。送信中に閉じたとき、押す前に読んだ作品を根拠にしないため
+  const sameLost = new Set(); // assetId: 「同じか確かめる」の送信中に閉じた（結果は分からない）。開き直すまで、設計に戻る通知で結果が分からないことを言う
   let sameId = null; // foreign のあとの「いまの確認結果と同じか確かめる」の要求の番号（saving と同じ番号のとき確認中。二重に押せない）
   let verifyingId = null; // 「この再保存の版か確かめる」の要求の番号（saving と同じ番号のとき確認中。二重に押せない）
   let savingSend = null; // 保存中の要求 { assetId, send, restate }（保存の途中で閉じたとき、unsure に移す）
@@ -856,7 +857,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const assetId = assetIdOf(shown);
     if (!view || !assetId || view.id !== assetId || view.version.state !== 'confirmed' || !isObject(shown?.work) || shown.work.id === null || shown.previewStale === true || shown.preview?.token !== view.version.token) return null;
     const f = differsEntry(view);
-    return f?.foreign === true ? f : null;
+    return f?.foreign === true && shown.work.token === view.version.token ? f : null; // 作品の最新の版の token もいまの形と同じとき（異なれば、サーバーは通常の保存として版を足しうる）
   }
 
   /**
@@ -1403,7 +1404,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       noteWork(assetId, found);
       resolve = null;
       unread.delete(assetId); // 読めた（作品が無いと確かめられた場合も含む）
-      if (note?.resendUnread) note = null; // 「まだ分かりません」は読めなかったときの文。読み直せたので、古い結果を残さない
+      if (note?.resendUnread || note?.sameUnread) note = null; // 「まだ分かりません」は読めなかったときの文。読み直せたので、古い結果を残さない
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
       settleUnsure(assetId, found);
       resendUnknown.delete(assetId);
@@ -1454,6 +1455,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const signal = abort.signal;
     saving = id; // 二重に押せない（押している間は busy）
     sameId = same ? id : null;
+    const sameHadFocus = Boolean(same) && document.activeElement === $('ops-same-go');
     if (offer) restate.sending = true;
     const restateMark = offer ? { workId: offer.workId, seq: offer.seq, versionId: offer.versionId, token: send.token, content: offer.current, prev: offer.saved, key: offer.key } : null; // 再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）には使わない。印は restateMarkOutcome だけで外す
     savingSend = same ? null : { assetId, send: { ...send }, restate: restateMark }; // 確かめる操作は版を作らないので、閉じても「保存できたか不確か」の印は立てない
@@ -1508,7 +1510,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
      */
     const settleSameCheck = async (error, failed) => {
       const R = works.RESTATE_TEXT;
-      if (!['unknown', 'server'].includes(failed.kind)) {
+      if (failed.kind === 'conflict') {
         const gone = await refreshAsset();
         if (gone.gone) return;
         await resolveWork({ force: true });
@@ -1517,7 +1519,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         say(`${R.sameMoved(same.seq)}${keep ? R.keepNow(saveNow().button.label) : ''}`, 'warn');
         return;
       }
-      const lead = failed.kind === 'server' ? works.SAVE_TEXT_SET.serverReplied : error?.code === 'invalid_response' ? R.sameOdd : failed.text !== works.SAVE_TEXT_SET.unknownOutcome ? R.sameTimeout : R.sameCut;
+      const lead = failed.kind === 'server' ? works.SAVE_TEXT_SET.serverReplied : error?.code === 'invalid_response' ? R.sameOdd : failed.kind !== 'unknown' ? '' : failed.text !== works.SAVE_TEXT_SET.unknownOutcome ? R.sameTimeout : R.sameCut; // work_exists / asset_mismatch は理由を言わず、読み直した事実だけ言う
       const reread = await rereadWork(same.workId);
       if (reread.gone || !live()) return;
       if (reread.broken) { closeBroken(); return; }
@@ -1526,7 +1528,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         resolve = 'failed';
         unread.add(assetId);
         onShown(captured);
-        say(`${lead}${R.sameUnsure}${R.sameUnread}`, 'warn');
+        say(`${lead}${R.sameUnsure}${R.sameUnread}`, 'warn', { sameUnread: true }); // 読み直しが成功したら消す（resolveWork）
         return;
       }
       captured.work = reread.work;
@@ -1778,6 +1780,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         if (restate !== null) restate.sending = false;
         savingSend = null;
         if (open) render();
+        if (same && sameHadFocus && open && live() && !$('ops-same').hidden && document.activeElement !== $('ops-same-go')) $('ops-same-go').focus({ preventScroll: true }); // 結果のあともボタンが残るなら、フォーカスはボタンに留める（読み直しの間に外れて見出しへ移っていた）
         if (open && live()) {
           if (reveal === 'stale' && restate !== null && !$('ops-restate').hidden && !$('ops-restate-recheck').hidden) {
             // 置き換わった案内の先頭（知らせ）へ戻し、押せるボタン（もう一度確かめる）にフォーカスを置く。無効のボタンには置かない
@@ -2291,6 +2294,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const shown = shownOf();
     if (open || !shown) return;
     open = true;
+    sameLost.delete(assetIdOf(shown)); // 開き直したので、状態は画面が見せる
     opener = document.activeElement;
     confirmed = null;
     state = 'loading';
@@ -2319,6 +2323,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
+    if (open && saving !== null && checkingSame()) { const sid = assetIdOf(shownOf()); if (sid) sameLost.add(sid); }
     if (open && saving !== null && verifying() && verifyingResend) { const rid = assetIdOf(shownOf()); if (rid) resendUnknown.add(rid); }
     if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed', savingSend.restate); if (verifying()) notify((verifyingResend ? works?.RESTATE_TEXT.resendClosed : works?.RESTATE_TEXT.verifyClosed) ?? '', 'caution'); else if (checkingSame()) notify(works?.RESTATE_TEXT.sameClosed ?? '', 'caution'); else notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは分からない（開き直して保存を押しても版は重複しない）
     if (resolve === 'resolving') { const id = assetIdOf(shownOf()); if (id) unread.add(id); } // 読み込み中に閉じた: 読めていないまま。資産に結び付けて覚える（resolve は次の形へ漏らさないため null に戻す）
@@ -2419,6 +2424,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     /** 保存先と書き出しの文に使う、保存の欄の状態（ドック・ステージの文用）。 */
     saveStanding: () => standing(),
     /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
+    /** 「いまの確認結果と同じか確かめる」の送信中か（設計に戻る通知で、結果が分からないことを言う）。 */
+    sameChecking: () => checkingSame() || sameLost.has(assetIdOf(shownOf())),
     saveUnsure: () => (saving !== null && !verifying() && !checkingSame() ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
     /** 再保存の通信断のあとの未確定の印が、表示中の資産の最後の印なら、その状態（'verify' | 'pending' | 'unread' | 'none'）。無ければ null。設計に戻る通知で、どの保存の話か・開くと出る操作を言うために使う（出せない操作は約束しない）。 */
     saveUnsureRestate: () => {

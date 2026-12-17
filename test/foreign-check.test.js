@@ -46,8 +46,8 @@ test('foreignCheckResult: 証拠にならない応答は unsure（別の版に�
 
 test('文言: 「この再保存の版だった」「保存しました」と言わない。押すと何が起きるかを言い、証拠のない断定をしない', () => {
   assert.equal(RESTATE_TEXT.sameCheck, 'いまの確認結果と同じか確かめる');
-  assert.equal(RESTATE_TEXT.sameCheckHint(3), '押すと、v3 の記録といまの確認結果を照らし合わせます。同じなら何も増えません。違えば違いを見せます。残せる場合は、そこで選べます。');
-  const all = [RESTATE_TEXT.sameFound(3), RESTATE_TEXT.sameMoved(3), RESTATE_TEXT.sameUnsure, RESTATE_TEXT.sameLatest(3, true), RESTATE_TEXT.sameLatest(4, false), RESTATE_TEXT.sameUnread, RESTATE_TEXT.sameClosed];
+  assert.equal(RESTATE_TEXT.sameCheckHint(3), 'v3 の記録と、いまの確認結果を照らし合わせます。押しただけでは版は増えません。');
+  const all = [RESTATE_TEXT.sameFound(3), RESTATE_TEXT.sameMoved(3), RESTATE_TEXT.sameUnsure, RESTATE_TEXT.sameLatest(3, true), RESTATE_TEXT.sameLatest(4, false), RESTATE_TEXT.sameUnread, RESTATE_TEXT.sameClosed, RESTATE_TEXT.sameLeft];
   for (const text of all) assert.doesNotMatch(text, /保存しました|保存されていません|別の保存が先|この再保存の版(でした|です)/, text);
   assert.doesNotMatch(RESTATE_TEXT.sameMoved(3), /同じでした|違います/);
   assert.doesNotMatch(RESTATE_TEXT.sameUnsure, /違い/);

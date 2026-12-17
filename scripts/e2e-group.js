@@ -5,7 +5,7 @@
 //   gen-ops 345 / gen-mesh-save 317 / flow 296 / gen-ops-conflict 217 / gen-mesh-works 197 / gen 146 / model 80 / save-race-server 76 /
 //   gen-restore-conflict 75 / save-race 66 / gen-assets-list 57 / compare 54 / open-race 37 / static 36 / discard-race 28
 // gen-mesh-restate（再保存。77 件）は CI での実測がまだなく、手元の所要の比から約 380 秒と見積もった（推定）。
-// 「昇順に 3 本ずつ」で積むと、下の分け方の見込みは a 約 400 秒 / b 約 415 秒。全ファイルの合計は約 2400 秒で、2 組・同時 3 本では
+// 「昇順に 3 本ずつ」で積むと、費用承認を足す前の分け方（main の d918922 まで）の見込みは a 約 400 秒 / b 約 415 秒だった。全ファイルの合計は約 2400 秒で、2 組・同時 3 本では
 // 1 組あたり約 400 秒が下限（これより良い分け方はない）。再保存を足す前は約 340〜360 秒だった。
 // 2026-12-17 に、このブランチ（費用承認 gen-approval を含む）で各ファイルを 1 本ずつ単独で走らせた秒（手元 1 回）:
 //   gen-mesh-restate 326 / gen-mesh-save 303 / gen-approval 179 / gen-ops 179 / gen-mesh-works 161 / flow 140 / gen-ops-conflict 109 / gen 87 /

@@ -460,3 +460,14 @@ test('22 unverified（未検証の事項）だけが違う: differs は check・
     assert.equal((await again(s, { restate: d.key })).status, 201);
   } finally { await s.app.close(); }
 });
+
+test('26 token が古くても、workId が null の restate は 400（形式の検査で断る。409 conflict にしない）・何も書かない', async () => {
+  // 守るもの: restate は既存の作品（workId）が必須。token の照合より前に、API の形式の検査で断る
+  const s = await saved(26);
+  try {
+    await put(s.app, s.id, scale(70)); // s.token は古くなる
+    const before = dump(s.app);
+    err(await save(s.app, s.id, { token: s.token, workId: null, restate: KEY_A }), 400, 'invalid_request');
+    assert.equal(dump(s.app), before);
+  } finally { await s.app.close(); }
+});

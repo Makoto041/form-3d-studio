@@ -798,6 +798,7 @@ dialog.sheet {
 .ops-restate-rows .rr span { overflow-wrap: anywhere; }
 .ops-restate-rows .rr i { font-style: normal; font-size: 12px; color: var(--muted); }
 .ops-restate .fine { margin-bottom: 4px; }
+.ops-verify .seg { display: inline-block; }
 .ops-restate .ops-actions + .ops-actions { margin-top: 0; }
 #ops-restate-hint { color: var(--ink); }
 #ops-retry { margin: 4px 0 0; padding: 0; }

@@ -754,7 +754,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
-    else if (saving !== null) { line.push(el('span', {}, verifying() && !verifyingResend ? works.RESTATE_TEXT.verifying : '保存しています…')); if (restate?.sending) result.push(el('span', {}, works.RESTATE_TEXT.sending)); } // 再保存の送信中は、読み上げ（#ops-result）にも言う
+    else if (saving !== null) { line.push(el('span', {}, verifying() && !verifyingResend ? works.RESTATE_TEXT.verifying : checkingSame() ? works.RESTATE_TEXT.sameChecking : '保存しています…')); if (restate?.sending) result.push(el('span', {}, works.RESTATE_TEXT.sending)); } // 再保存の送信中は、読み上げ（#ops-result）にも言う
     else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : failure?.declined ? 'いまの一覧は確かめられませんでした。' : `実際の状態を確かめられませんでした。${expectedAfter?.restore ? restoreUnsureText(expectedAfter.restore.seq) : ''}`}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));

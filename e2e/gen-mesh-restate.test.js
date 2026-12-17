@@ -2857,3 +2857,133 @@ test('RR4. 通常の保存の 409 に、前回の再保存の事実（lost）が
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+// ---- 「同じか確かめる」の仕上げ（独立レビューの指摘）----
+
+/** foreign の場面（v3 は同じ内容）で、別の画面が v4 を足し、資産はこの画面の形（v3 と同じ token）に戻す。この画面は v3 までしか知らない。 */
+async function movedAheadScene(page) {
+  const a = await foreignScene(page, { same: true });
+  const other = await putOps(a.assetId, [...SCALE, { op: 'orient', up: '+x' }, { op: 'orient', up: '+y' }]);
+  assert.equal((await post(`/api/gen/assets/${a.assetId}/save`, { token: other, workId: a.workId, baseSeq: 3 })).status, 201, '別の画面の v4');
+  await putOps(a.assetId, [...SCALE, { op: 'orient', up: '+x' }]);
+  return a;
+}
+
+test('FS13. 「同じか確かめる」が 200（同じ）で成立した直後に作品の取得だけ失敗: 成立の文に履歴を読めなかった旨が添い（注意の札）、ボタンが消え、保存の欄は v3。開き直すと作品を読み直して履歴が出る。送信は 1 回だけ', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    await readFailsAfterSave(page);
+    const res = verifyStatus(page);
+    await sameButton(page).tap();
+    await waitResult(page, /同じでした/);
+    await page.unroute('**/save');
+    assert.equal(res.status, 200);
+    assert.equal(await resultText(page), '注意v3 に記録された内容は、いまの確認結果と同じでした。新しい版は作っていません。作品の履歴を読み込めませんでした。');
+    assert.equal(await page.locator('#ops-same').isVisible(), false, 'ボタンが消える');
+    assert.match(await saveLine(page), /v3/);
+    assert.equal(normalPosts(saves).length, posts + 1, '保存の送信は 1 回だけ');
+    await page.unroute('**/api/gen/mesh-works/*');
+    const reads = [];
+    page.on('request', (r) => { if (/\/api\/gen\/mesh-works\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    assert.ok(reads.length >= 1, '開き直すと作品を読み直す（作品の GET が実際に出る）');
+    await page.locator('#ops-history-box').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ops-history-list > li').count(), 3, '履歴 3 件');
+    assert.match(await saveLine(page), /v3/);
+    assert.equal(normalPosts(saves).length, posts + 1, '開き直しても送らない');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+test('FS14. 409 conflict（別の画面が v4 を足した・資産はこの画面の形のまま）: 次の操作の案内が文末に来る。完全一致で固定する', async () => {
+  // 注: lost の事実（前回の再保存が作品に入ったかは確かめられませんでした）との重なりは、この通しでは作れなかった。foreign の場面では、再保存の印は「確かめる」の 409（foreign）の時点で外れており、
+  // 同じ資産に、v3 の次に lost へ進める別の未確定の印を立てる UI の手順が無い（印は token・版が同じなら同じ要求として 1 つにまとまり、別の token の印は読み直しの時点で foreign として外れる）。
+  // そのため lost の有無による文の順（本文 → lost → 案内）は、ここでは「lost が無いとき、本文のすぐあとに案内が来て文が案内で終わる」ことだけを固定する。
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await movedAheadScene(page);
+    await sameButton(page).tap();
+    await waitResult(page, /作品または形が、別の画面で変わりました/);
+    assert.equal(await resultText(page), `注意${SAME_MOVED}いまの確認結果で残すには、「v5 として保存」を押してください。`);
+    assert.doesNotMatch(await resultText(page), /前回の再保存/, 'lost は言わない（言う印が無い）');
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.doesNotMatch(await toastText(page), /前回の再保存/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4]);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+test('FS15. 確かめている途中で、利用者が別の押せる要素へフォーカスを移した: 結果が出たあと（ボタンが残る結果）も、そこにフォーカスが留まる（ボタンへ引き戻さない）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    // 応答を保留し、解放したら通信断にする（結果のあともボタンが残る場面。200 だとボタンは消えるので守りが働かない）
+    let release; const gate = new Promise((r) => { release = r; });
+    let arrived; const reached = new Promise((r) => { arrived = r; });
+    await page.route('**/save', async (route) => { arrived(); await gate; await route.abort('connectionreset'); });
+    await sameButton(page).tap();
+    await reached;
+    const other = await page.evaluate(() => {
+      const c = [...document.querySelectorAll('#mesh-ops button, #mesh-ops [tabindex]')].find((n) => n.id && n.id !== 'close-ops' && n.id !== 'ops-same-go' && n.offsetParent !== null);
+      c?.focus();
+      return c?.id ?? null;
+    });
+    assert.ok(other, '別の押せる要素がある');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), other);
+    release();
+    await waitResult(page, /同じかは確かめられていません/);
+    await page.unroute('**/save');
+    assert.equal(await sameButton(page).isVisible(), true, 'ボタンは残る');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), other, '結果が出たあともフォーカスは利用者が移した先');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+test('FS16. 通信断・5xx で、読み直した作品が v4 に進んでいた: 同じとも違うとも言わず、最新の番号だけを言う。lost は言わない（言う印が無い）。戻る通知・開き直しでも言わない', async () => {
+  // 注: settleSameCheck の settleUnsure（読み直した作品で別の印が lost になる場面）は、この通しでは作れなかった（FS14 の注記と同じ理由）。ここは、その行が何も言わない場面での文を固定する。
+  for (const [mode, lead] of [['cut', '通信が途切れました。'], [500, 'サーバーがエラーを返しました。']]) {
+    const { context, page, problems } = await openApp();
+    try {
+      const a = await movedAheadScene(page);
+      await loseResponseAfter(page, async () => {}, mode, false);
+      await sameButton(page).tap();
+      await waitResult(page, /同じかは確かめられていません/);
+      await page.unroute('**/save');
+      assert.equal(await resultText(page), `注意${lead}同じかは確かめられていません。作品の最新は v4 です。`, `${mode}`);
+      await page.locator('#close-ops').tap();
+      await backToDesign(page);
+      assert.doesNotMatch(await toastText(page), /前回の再保存/, `${mode}: 戻る通知`);
+      await openAsset(page, a.assetId);
+      await settled(page);
+      assert.doesNotMatch(await mesh(page), /前回の再保存/, `${mode}: 開き直し`);
+      assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4]);
+      assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+    } finally { await context.close(); }
+  }
+});
+
+test('FS17. 確かめている途中: パネルの状態の行は「確かめています…」（「保存しています…」と言わない）。版を作らない操作なので保存と言わず、終わると消える', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const held = await holdSaveResponse(page);
+    await sameButton(page).tap();
+    await held.reached;
+    assert.equal(await page.locator('#ops-line').innerText(), '確かめています…');
+    assert.doesNotMatch(await mesh(page), /保存しています/, '欄・ボタンのどこも「保存しています…」と言わない');
+    assert.doesNotMatch(await page.locator('#gen-dock-status').innerText(), /保存しています/);
+    held.release();
+    await waitResult(page, /同じでした/);
+    await page.unroute('**/save');
+    assert.doesNotMatch(await page.locator('#ops-line').innerText(), /確かめています|保存しています/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});

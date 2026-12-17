@@ -72,4 +72,7 @@ test('文言: 「この再保存の版だった」「保存しました」と言
   assert.doesNotMatch(RESTATE_TEXT.sameUnsure, /違い/);
   assert.equal(RESTATE_TEXT.sameLatest(3, true), '作品の最新は v3 のままです。');
   assert.equal(RESTATE_TEXT.sameLatest(4, false), '作品の最新は v4 です。');
+  assert.equal(RESTATE_TEXT.sameLeft, '「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。この形を開くと、作品の状態を確かめられます。');
+  assert.match(RESTATE_TEXT.sameLeft, /この形を開くと、作品の状態を確かめられます。$/);
+  assert.doesNotMatch(RESTATE_TEXT.sameLeft, /ボタン|押/, '出る操作は約束しない');
 });

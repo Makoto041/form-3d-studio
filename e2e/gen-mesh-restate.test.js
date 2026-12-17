@@ -2446,7 +2446,7 @@ test('FS3. 内容が違う: 409 version_mismatch → 既存の再保存の案内
   } finally { await context.close(); }
 });
 
-test('FS4. 通信断・5xx・409 conflict: 断定しない文（同じとも違うとも言わない）。作品を読み直した事実だけ。ボタンは残り、もう一度押せる。版は増えない', async () => {
+test('FS4. 通信断・5xx・409 conflict（何も変わっていない）: 断定しない文（同じとも違うとも言わない）。作品を読み直した事実だけ。ボタンは残り、もう一度押せる。版は増えない', async () => {
   const { context, page, problems } = await openApp();
   try {
     const a = await foreignScene(page, { same: true });
@@ -2468,8 +2468,9 @@ test('FS4. 通信断・5xx・409 conflict: 断定しない文（同じとも違�
     // 409 conflict（原因は区別できない）
     await page.route('**/save', (route) => route.fulfill(json(409, { error: { code: 'conflict', message: 'サーバーの文' } })));
     await sameButton(page).tap();
-    await waitResult(page, /作品または形が、別の画面で変わりました/);
-    assert.equal(await resultText(page), `注意${SAME_MOVED}`);
+    await waitResult(page, /同じかは確かめられていません/);
+    assert.equal(await resultText(page), '注意同じかは確かめられていません。作品の最新は v3 のままです。', '何も変わっていない（最新は v3 のまま・資産の token も同じ）: 「変わりました」と言い切らず、読めた事実だけ言う');
+    assert.doesNotMatch(await resultText(page), /変わりました/);
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'ops-same-go', '409 conflict のあと、ボタンが残るならフォーカスはボタンに留まる');
     assert.doesNotMatch(await mesh(page), /別の保存が先|同じでした|違います/);
     await page.unroute('**/save');
@@ -2593,7 +2594,7 @@ async function generateFromPrompt(page, prompt) {
   await page.waitForSelector('#app[data-gen=result]');
   return assetId;
 }
-const SAME_LEFT = /設計に戻りました。「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。/;
+const SAME_LEFT = /設計に戻りました。「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。この形を開くと、作品の状態を確かめられます。/;
 const leaveToast = async (page) => {
   await page.evaluate(() => document.getElementById('toast')?.replaceChildren());
   await page.locator('#gen-back').tap();
@@ -2790,7 +2791,7 @@ test('FS11. 確かめている途中で「設計に戻る」: 通知が結果は
     assert.match(await toastText(page), /確かめている途中で閉じました。結果は分かりません。この形を開いて、作品の状態を確かめてください。/);
     await backToDesign(page);
     const toast = await toastText(page);
-    assert.match(toast, /設計に戻りました。「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。/);
+    assert.match(toast, /設計に戻りました。「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。この形を開くと、作品の状態を確かめられます。/);
     assert.doesNotMatch(toast, /保存していません|保存できたか/, '保存の話にしない');
     assert.match(await page.locator('#toast').getAttribute('class'), /caution/);
     held.release();
@@ -2909,7 +2910,7 @@ test('FS14. 409 conflict（別の画面が v4 を足した・資産はこの画�
     const a = await movedAheadScene(page);
     await sameButton(page).tap();
     await waitResult(page, /作品または形が、別の画面で変わりました/);
-    assert.equal(await resultText(page), `注意${SAME_MOVED}いまの確認結果で残すには、「v5 として保存」を押してください。`);
+    assert.equal(await resultText(page), `注意${SAME_MOVED}いまの確認結果で残すには、「v5 として保存」を押してください。`, '最新が進んでいたときは従来どおり「変わりました」と言う');
     assert.doesNotMatch(await resultText(page), /前回の再保存/, 'lost は言わない（言う印が無い）');
     await page.locator('#close-ops').tap();
     await backToDesign(page);

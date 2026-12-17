@@ -1540,7 +1540,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         await resolveWork({ force: true });
         if (!live()) return;
         const keep = saveNow().button?.action === 'save'; // 通常の保存のボタンが実際に出ているときだけ案内する
-        say(R.sameMoved(same.seq), 'warn', { tail: keep ? R.keepNow(saveNow().button.label) : '' }); // 次の操作の案内は tail（lost の事実のあとに置く）
+        // 読み直した作品の最新が確かめる前と同じ版で、資産の token も変わっていない: 「変わった」と言い切る証拠がない（読めた事実だけ言う）
+        const unchanged = gone.latest?.version?.token === same.token && captured.work?.seq === same.seq && captured.work?.headId === same.versionId;
+        const text = unchanged ? `${R.sameUnsure}${R.sameLatest(same.seq, true)}` : R.sameMoved(same.seq);
+        say(text, 'warn', { tail: keep ? R.keepNow(saveNow().button.label) : '' }); // 次の操作の案内は tail（lost の事実のあとに置く）
         return;
       }
       const lead = failed.kind === 'server' ? works.SAVE_TEXT_SET.serverReplied : error?.code === 'invalid_response' ? R.sameOdd : failed.kind !== 'unknown' ? '' : failed.text !== works.SAVE_TEXT_SET.unknownOutcome ? R.sameTimeout : R.sameCut; // work_exists / asset_mismatch は理由を言わず、読み直した事実だけ言う

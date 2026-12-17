@@ -2336,7 +2336,7 @@ test('RR1. 再送が 201 で成立 → 直後の作品の取得だけ失敗: 画
     await verifyButton(page).tap();
     await waitResult(page, /v3 として保存しました（v2 は残っています）。/);
     await page.unroute('**/save');
-    assert.equal(await resultText(page), 'v3 として保存しました（v2 は残っています）。');
+    assert.equal(await resultText(page), '注意v3 として保存しました（v2 は残っています）。作品の履歴を読み込めませんでした。');
     assert.equal(restatePosts(saves).length, 2);
     assert.equal(await page.locator('#ops-verify').isVisible(), false, '印は外れている。再送・確かめるは出さない');
     assert.equal(await goButton(page).isVisible(), false);
@@ -2348,11 +2348,13 @@ test('RR1. 再送が 201 で成立 → 直後の作品の取得だけ失敗: 画
     // 開き直すと読み直され、履歴が出る
     await page.unroute('**/api/gen/mesh-works/*');
     const reads = [];
-    page.on('request', (r) => { if (/\/api\/gen\/(mesh-works|assets)\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
+    page.on('request', (r) => { if (/\/api\/gen\/mesh-works\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
     await page.locator('#close-ops').tap();
     await reopen(page);
     await settled(page);
-    assert.ok(reads.length >= 1, '開き直すと作品を読み直す');
+    assert.ok(reads.length >= 1, '開き直すと作品を読み直す（作品の GET が実際に出る）');
+    await page.locator('#ops-history-box').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ops-history-list > li').count(), 3, '履歴 3 件');
     assert.match(await saveLine(page), /v3/);
     assert.equal(await page.locator('#ops-verify').isVisible(), false);
     assert.equal(restatePosts(saves).length, 2, '自動では送らない');
@@ -2371,19 +2373,56 @@ test('RR2. 「確かめる」の 200（created:false）で成立 → 直後の�
     await waitResult(page, /すでに v3 として保存されています/);
     await page.unroute('**/save');
     assert.equal(res.status, 200);
-    assert.equal(await resultText(page), 'すでに v3 として保存されています。');
+    assert.equal(await resultText(page), '注意すでに v3 として保存されています。作品の履歴を読み込めませんでした。');
     assert.equal(await page.locator('#ops-verify').isVisible(), false);
     assert.equal(await goButton(page).isVisible(), false);
     staleVersionFree(await saveLine(page));
     staleVersionFree(await page.locator('#gen-dock-status').innerText());
     await page.unroute('**/api/gen/mesh-works/*');
     const reads = [];
-    page.on('request', (r) => { if (/\/api\/gen\/(mesh-works|assets)\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
+    page.on('request', (r) => { if (/\/api\/gen\/mesh-works\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
     await page.locator('#close-ops').tap();
     await reopen(page);
     await settled(page);
-    assert.ok(reads.length >= 1, '開き直すと作品を読み直す');
+    assert.ok(reads.length >= 1, '開き直すと作品を読み直す（作品の GET が実際に出る）');
+    await page.locator('#ops-history-box').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ops-history-list > li').count(), 3, '履歴 3 件');
     assert.match(await saveLine(page), /v3/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+test('RR2b. 成立の直後の読み直しも、開き直しの読み直しも失敗: v3 の表示と保存のボタンは保たれ（古い v2 に戻らない）、履歴は出さず、次に開くとまた読み直す', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await pendingScene(page);
+    await readFailsAfterSave(page);
+    await verifyButton(page).tap();
+    await waitResult(page, /v3 として保存しました/);
+    await page.unroute('**/save');
+    const reads = [];
+    page.on('request', (r) => { if (/\/api\/gen\/mesh-works\//.test(r.url()) && r.method() === 'GET') reads.push(r.url()); });
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    assert.ok(reads.length >= 1, '開き直しで読み直しを試みる（失敗する）');
+    const before = reads.length;
+    assert.match(await saveLine(page), /v3/);
+    staleVersionFree(await saveLine(page));
+    assert.equal(await saveLine(page), '作品の v3 として保存済み・STL / GLB を書き出せます', '保存先（v3）は保たれる。保存のボタンは、同じ形では元々出ない');
+    assert.equal(await page.locator('#ops-history-box').isVisible(), false, '履歴は出さない');
+    await page.waitForFunction(() => /作品の履歴を読み込めませんでした。/.test(document.getElementById('mesh-ops').innerText)); // 読み直しの失敗は settled のあとに届く
+    assert.equal(await page.locator('#ops-history-box').isVisible(), false);
+    assert.equal(restatePosts(saves).length, 2, '自動では送らない');
+    // 次に開くとまた読み直す。通信が戻れば履歴が出る
+    await page.unroute('**/api/gen/mesh-works/*');
+    await page.locator('#close-ops').tap();
+    await reopen(page);
+    await settled(page);
+    assert.ok(reads.length > before, '次に開くとまた読み直す');
+    await page.locator('#ops-history-box').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ops-history-list > li').count(), 3);
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
     assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
   } finally { await context.close(); }

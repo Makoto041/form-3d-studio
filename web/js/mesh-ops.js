@@ -631,6 +631,9 @@ const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作
  * @param {() => void} [deps.onOpen]
  * @param {() => void} [deps.onClose]
  */
+/** 作品の読み直しに失敗したときに、成立の文へ添える文（通常の保存・確かめる・再送で同じ文） */
+const HISTORY_UNREAD_TEXT = '作品の履歴を読み込めませんでした。';
+
 export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null, history = () => null, works = null }) {
   const root = $('mesh-ops');
   const requests = latestOnly(); // 古い応答（閉じた後・別の要求の後に届いたもの）を捨てる
@@ -1515,7 +1518,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (fresh) settleUnsure(assetId, fresh);
       onShown(captured);
       restate = null;
-      say(`${restated ?? works.savedText(saved)}${fresh ? '' : '作品の履歴を読み込めませんでした。'}`, fresh ? 'info' : 'warn');
+      say(`${restated ?? works.savedText(saved)}${fresh ? '' : HISTORY_UNREAD_TEXT}`, fresh ? 'info' : 'warn');
     } catch (error) {
       if (aborted(error)) return;
       if (!(error instanceof ApiError)) console.error(error);
@@ -1867,15 +1870,18 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         offerShownNow = restate !== null;
         return;
       }
+      let historyUnread = false; // 成立の応答から保存先を組み立てた（履歴は読めていない）
       try { fresh = fresh ?? await works.loadById(api, mark.workId, assetId, signal); } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); }
       if (!live()) return;
       if (fresh) { captured.work = fresh; noteWork(assetId, fresh); resolve = null; unread.delete(assetId); settleUnsure(assetId, fresh, { told: mark }); } else {
-        // 読み直せなかった（印はもう外れている）。古い vN を残さない。応答（照合を通った 201/200）が事実なら、そこから保存先を組み立てる（履歴は読み直せる状態）。応答に値が無い結果は、読み直すまで保存先を持たない
+        // 読み直せなかった（印はもう外れている）。古い vN を残さない。応答（照合を通った 201/200）が事実なら、そこから保存先を組み立てる（versions: null = 履歴を持たない保存先。次にパネルを開くとき rehydrateWork が読み直す）。
+        // 応答に値が無い結果は、保存先を持たない（開き直すと resolveWork が読み直す）。成立の文には、履歴を読めなかった旨を添える
         const saved = result.kind === 'established' || result.kind === 'created' ? works.readSaved(raw) : null;
         if (saved) {
           captured.work = { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
           resolve = null;
           unread.delete(assetId);
+          historyUnread = true;
         } else {
           captured.work = undefined; // 開き直すと読み直す
           resolve = 'failed';
@@ -1890,7 +1896,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (result.kind === 'created' && !resend) {
         console.error('restate verify: 確かめる操作で新しい版が書かれました（サーバーの性質上は起きない）');
         say(`${result.text}確かめる操作のつもりでしたが、新しい版が書かれています。作品の履歴で確かめてください。`, 'warn');
-      } else say(result.text, result.kind === 'established' || result.kind === 'created' ? 'info' : 'warn');
+      } else if (historyUnread) say(`${result.text}${HISTORY_UNREAD_TEXT}`, 'warn');
+      else say(result.text, result.kind === 'established' || result.kind === 'created' ? 'info' : 'warn');
     } finally {
       if (saving === id) {
         saving = null;
@@ -2264,7 +2271,32 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     onOpen();
     render();
     $('ops-title').focus({ preventScroll: true });
-    load({ recheck: true }); // パネルを開く（開き直す）のは利用者の明示的な操作
+    load({ recheck: true }).finally(rehydrateWork); // パネルを開く（開き直す）のは利用者の明示的な操作。履歴の読み直しは、形の取得の結果（note を書き換える）が済んでから
+  }
+
+  /**
+   * 履歴を持たない保存先（保存・確かめる・再送の応答から組み立てたもの。id があり、壊れた印でなく、versions が配列でない）を、パネルを開くたびに 1 回だけ読み直す。
+   * 失敗しても、組み立てた保存先（版番号・token）は捨てない（保存のボタンも版番号も保ち、次に開くとまた試す）。保存・書き出しなどの操作中は読まない。
+   */
+  async function rehydrateWork() {
+    const captured = shownOf();
+    const assetId = assetIdOf(captured);
+    const built = captured?.work;
+    if (!assetId || !open || saving !== null || !isObject(built) || typeof built.id !== 'string' || built.broken || Array.isArray(built.versions)) return;
+    const id = workRequests.begin();
+    workAbort?.abort();
+    workAbort = new AbortController();
+    const signal = workAbort.signal;
+    const live = () => workRequests.isLatest(id) && open && shownOf() === captured && captured.work === built && saving === null;
+    let fresh = null;
+    try { fresh = await works.loadById(api, built.id, assetId, signal); } catch (e) { if (!(e instanceof ApiError)) console.error(e); }
+    if (!live()) return;
+    if (fresh) {
+      captured.work = fresh;
+      noteWork(assetId, fresh);
+      onShown(captured);
+    } else if (note === null) note = { text: HISTORY_UNREAD_TEXT, kind: 'warn', scope: 'save' };
+    render();
   }
 
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */

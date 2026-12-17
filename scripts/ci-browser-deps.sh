@@ -43,7 +43,17 @@ SRC_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
 
 # URL の形の文字列を標準入力から読み、認証情報（://user:pass@。パスワードに @ が入っても最後の @ まで）と、
 # クエリ・フラグメント（?token=… ・ #…）以降を伏せて出す。外部由来の URL をログに出すときは必ずこれを通す。
-mask_url() { sed -E -e "s|://[^/' ]*@|://***@|g" -e "s|[?#][^' ]*|?***|g"; }
+# 順序: ① 権限部（最初の / まで）の最後の @ まで ② クエリ・フラグメント以降 ③ そのほかの「…@」（:// のない scheme:user:pass@host や //user:pass@host）。
+# 限界: URL のパスの中に入った秘密（https://host/<token>/…）は伏せない。解釈できない行は、これを通さず固定文と件数だけにする。
+mask_url() { sed -E -e 's|://[^/]*@|://***@|g' -e "s|[?#][^' ]*|?***|g" -e 's|[^/ ]*@|***@|g'; }
+# 拒否文に出す取得先の説明: スキームと、素直なホスト（英数字・. ・-・数字のポート）だけ。認証情報や区切りの崩れた文字列（行の切れ目で
+# 認証情報が途中で切れた形を含む）は、素直なホストの形でなければ出さない。URL の全体は出さない（一覧の出力には mask_url を通して出る）。
+describe_uri() {
+  local u="$1" scheme host
+  scheme="$(safe_name "${u%%:*}")"
+  host="${u#*://}"; host="${host%%/*}"
+  if [[ "$u" == *://* && "$host" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then echo "スキーム: $scheme、ホスト: $host"; else echo "スキーム: $scheme、ホストは表示しない"; fi
+}
 # ファイル名などを、英数字と . _ - 以外を ? に置き換えて出す（外部由来の名前用）
 safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '?'; }
 
@@ -79,18 +89,22 @@ CONF
 # 拒否: 上に当てはまらない http(s) の取得先、中身が Ubuntu だけでない・読めない・空・見つからないミラー一覧、
 #       スキームが読める別の書き方（mirror+http(s):// ・ tor+… ・ mirror:// ・ ftp:// など。取りに行く先を確かめられない）。
 # スキームが読めない行だけは拒否せず「確認できなかった」と出す。ただし、確認できて Ubuntu と分かった取得先が 1 つもなければ失敗にする。
+# 伏せる範囲: 認証情報・クエリ・フラグメント・apt の標準エラー（全行を mask_url に通して最大 20 行）・解釈できない行（固定文と件数だけ）。
+#   限界: URL のパスの中の秘密は伏せない。ミラー一覧のパスは取得先の一覧に出る。
 # 保証の範囲: 確かめるのは設定された取得先の URI。HTTP のリダイレクト先までは見ない（完全性は署名の検証が守る）。
-ubuntu_url_ok() { [[ "$1" =~ ^https?://([A-Za-z0-9-]+\.)*ubuntu\.com(:[0-9]+)?(/|$) ]]; }
+# ホストの後ろに必ず / を要求する（$ で終わりにしない）。確認側が ' ・空白・# で区切った所と、apt が URI を読む区切り（://
+# の後の最初の / までが権限部）とが食い違うと、確認側だけ Ubuntu と読む文字列が通り得るため。
+ubuntu_url_ok() { [[ "$1" =~ ^https?://([A-Za-z0-9-]+\.)*ubuntu\.com(:[0-9]+)?/ ]]; }
 
 check_mirror_list() { # $1: ミラー一覧のパス
   local list="$1" line url n=0
-  [ -r "$list" ] || { echo "ミラー一覧を読めない（パスは出さない）" >&2; return 1; }
+  [ -r "$list" ] || { echo "ミラー一覧を読めない（パスは取得先の一覧にある）" >&2; return 1; }
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"; read -r url _ <<< "$line" || true
     [ -n "${url:-}" ] || continue
     if ! ubuntu_url_ok "$url"; then
       if [[ "$url" =~ ^[A-Za-z0-9+.-]+:// ]]; then
-        echo "ミラー一覧に Ubuntu 以外の取得先がある: $(mask_url <<< "$url")（一覧のパスは出さない）" >&2
+        echo "ミラー一覧に Ubuntu 以外の取得先がある: $(describe_uri "$url")（一覧のパスは取得先の一覧にある）" >&2
       else
         echo "ミラー一覧に Ubuntu 以外の、解釈できない行がある（内容は出さない）" >&2
       fi
@@ -98,16 +112,17 @@ check_mirror_list() { # $1: ミラー一覧のパス
     fi
     n=$((n + 1))
   done < "$list"
-  [ "$n" -gt 0 ] || { echo "ミラー一覧が空（パスは出さない）" >&2; return 1; }
+  [ "$n" -gt 0 ] || { echo "ミラー一覧が空（パスは取得先の一覧にある）" >&2; return 1; }
 }
 
-# apt の標準エラーは直接流さず、いったん受けて、URL の入った行だけを伏せて出す（エラー文に認証情報つきの URL が入り得るため）
+# apt の標準エラーは直接流さず、いったん受けて、すべての行を mask_url に通して最大 20 行まで出す（設定の誤りの診断のため。
+# エラー文に認証情報つきの URL が入り得るので、伏せる処理を通さない生の出力は作らない）
 show_apt_err() {
   [ -s "$work/apt.err" ] || return 0
-  grep -F '://' "$work/apt.err" | head -n 20 | mask_url >&2 || true
-  local other
-  other="$(grep -vFc '://' "$work/apt.err" || true)"
-  [ "${other:-0}" -eq 0 ] || echo "apt の出力に URL を含まない行が $other 件ある（内容は出さない）" >&2
+  head -n 20 "$work/apt.err" | mask_url >&2 || true
+  local total
+  total="$(grep -c '' "$work/apt.err" || true)"
+  [ "${total:-0}" -le 20 ] || echo "apt の出力はほかに $((total - 20)) 行ある（内容は出さない）" >&2
 }
 uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-get update --print-uris 2> "$work/apt.err")" || {
   show_apt_err
@@ -116,9 +131,9 @@ uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-ge
 }
 show_apt_err
 # ログには、URI に認証情報（user:pass@）やクエリが入っていても出さない（公開リポジトリの CI ログに残るため）。
-# 取得先の行（' で始まる行）だけを伏せて出し、それ以外の行は件数だけにする
-sed -n "/^'/p" <<< "$uris" | mask_url
-other_n="$(sed -n "/^'/!p" <<< "$uris" | grep -c . || true)"
+# http(s)・mirror+file・file の取得先の行だけを伏せて出し、それ以外の行（スキームなし・ほかの形式・取得先でない行）は件数だけにする
+sed -nE "/^'(https?:\/\/|mirror\+file:|file:)/p" <<< "$uris" | mask_url
+other_n="$(sed -nE "/^'(https?:\/\/|mirror\+file:|file:)/!p" <<< "$uris" | grep -c . || true)"
 [ "${other_n:-0}" -eq 0 ] || echo "取得先の出力に解釈できない行が $other_n 件ある（内容は出さない）"
 
 verified=0
@@ -132,7 +147,7 @@ while IFS= read -r line; do
       if ubuntu_url_ok "$uri"; then
         verified=$((verified + 1))
       else
-        echo "意図しない取得先（Ubuntu 公式ではない）: $(mask_url <<< "$uri")" >&2
+        echo "意図しない取得先（Ubuntu 公式ではない）: $(describe_uri "$uri")" >&2
         bad=$((bad + 1))
       fi ;;
     mirror+file:* | file:*)
@@ -141,14 +156,14 @@ while IFS= read -r line; do
       if [ -f "$path" ]; then
         if check_mirror_list "$path"; then verified=$((verified + 1)); else bad=$((bad + 1)); fi
       else
-        echo "意図しない取得先（ミラー一覧の実体が見つからない。パスは出さない）" >&2
+        echo "意図しない取得先（ミラー一覧の実体が見つからない）" >&2
         bad=$((bad + 1))
       fi ;;
     *)
       # スキームが読める別の書き方（mirror+http(s):// ・ tor+http:// ・ mirror:// ・ ftp:// ・大文字の HTTP:// など）は、
       # 取りに行く先を確かめられないので拒否する。スキームが読めない行だけ「確認できなかった」とする
       if [[ "$uri" =~ ^[A-Za-z0-9+.-]+: ]]; then
-        echo "意図しない取得先（許可していない形式）: $(mask_url <<< "$uri")" >&2
+        echo "意図しない取得先（許可していない形式。$(describe_uri "$uri")）" >&2
         bad=$((bad + 1))
       else
         echo "確認できなかった（形式が読めない行。内容は出さない）" >&2

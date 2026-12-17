@@ -230,10 +230,10 @@ test('ci-browser-deps: ログに秘密を出さない (b) 取得先そのもの�
 });
 
 test('ci-browser-deps: ログに秘密を出さない (c) 解釈できない行（取得先の出力・ミラー一覧）の中身は出ない', () => {
-  const a = run(setup({ uris: `${UBUNTU_URIS}'???SECRETTOKEN' y 0\nSECRETTOKEN-stray-line\n` }));
+  const a = run(setup({ uris: `${UBUNTU_URIS}'???SECRETTOKEN' y 0\nSECRETTOKEN-stray-line\n'//u:SECRETTOKEN@x.example/a' y 0\n` }));
   assert.equal(a.status, 0, a.stderr); // 判定は変えない: 確認できなかった扱いで通る
   assert.match(a.stderr, /確認できなかった/);
-  assert.match(a.stdout, /解釈できない行が 1 件/);
+  assert.match(a.stdout, /解釈できない行が 3 件/);
   noLeak(a, 'SECRETTOKEN');
   const b = run(setup({ uris: MIRROR_URI, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\nSECRETTOKEN-bare-line\n' }));
   assert.notEqual(b.status, 0);
@@ -258,10 +258,11 @@ test('ci-browser-deps: ログに秘密を出さない (d) クエリ・フラグ�
 test('ci-browser-deps: ログに秘密を出さない (e) apt の標準エラー・xtrace・ファイル名・ミラー一覧のパスからも出ない', () => {
   // apt-get が失敗し、標準エラーに認証情報つき URL と URL でない行を出す
   const failing = setup();
-  fs.writeFileSync(path.join(failing.bin, 'apt-get'), '#!/bin/bash\necho "E: Failed https://u:ESECRET@host.example/x?k=ESECRET2" >&2\necho "ESECRET3 plain" >&2\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(failing.bin, 'apt-get'), '#!/bin/bash\necho "E: Failed https://u:ESECRET@host.example/x?k=ESECRET2" >&2\necho "E: Malformed entry 1 in list file" >&2\necho "E: x scheme:eu:ESECRET3@h" >&2\nexit 1\n', { mode: 0o755 });
   const f = run(failing);
   assert.notEqual(f.status, 0);
   noLeak(f, 'ESECRET');
+  assert.match(f.stderr, /Malformed entry/); // 設定の誤りは読める
   // bash -x でも、実行内容（取得先の変数）を出さない
   const x = setup({ uris: `${UBUNTU_URIS}'https://user:XSECRET@evil.example/ubuntu' y 0\n` });
   const t = spawnSync('bash', ['-x', script], {
@@ -283,4 +284,36 @@ test('ci-browser-deps: ログに秘密を出さない (e) apt の標準エラー
   const r = run(m);
   assert.notEqual(r.status, 0);
   assert.ok(!r.stderr.includes(mp) && !r.stderr.includes(path.basename(m.dir)), r.stderr); // 取得先の一覧（伏せ済み）には出てよい。エラー文には出さない
+});
+
+// --- 確認側と apt の区切りの違い: ホストの直後で切れても Ubuntu と読まない（ホストの後ろに / を要求） ---
+const SEP_CASES = {
+  '取得先の行（引用符の直後）': { uris: `${UBUNTU_URIS}'https://archive.ubuntu.com' @evil.example/x' y 0\n` },
+  'ミラー一覧（空白の直後）': { uris: MIRROR_URI, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\nhttps://archive.ubuntu.com @u:SEPSECRET@evil.example/x\n' },
+  'ミラー一覧（# の直後）': { uris: MIRROR_URI, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\nhttps://archive.ubuntu.com#@u:SEPSECRET@evil.example/x\n' },
+};
+for (const [name, c] of Object.entries(SEP_CASES)) {
+  test(`ci-browser-deps: Ubuntu のホストの直後が区切り文字で、その後ろに別のホストが続く形は拒否する: ${name}`, () => {
+    const r = run(setup(c));
+    assert.equal(r.status, 1);
+    assert.equal(r.calls.filter((c2) => c2.startsWith('npx')).length, 0);
+    noLeak(r, 'SEPSECRET');
+  });
+}
+
+test('ci-browser-deps: / で終わらない Ubuntu のホストだけの URL は拒否する（ホストの後ろに / を要求するため）', () => {
+  const r = run(setup({ uris: `${UBUNTU_URIS}'http://archive.ubuntu.com' y 0\n` }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /意図しない取得先/);
+  assert.equal(r.calls.filter((c) => c.startsWith('npx')).length, 0);
+});
+
+test('ci-browser-deps: 伏せる処理の抜け（パスワードの \' ・/、:// のない scheme:user:pass@、スキームのない行）', () => {
+  for (const u of ["https://u:PWSECRET'x@evil.example/a", 'https://u:PW/SECRET@evil.example/a', 'scheme:u:PWSECRET@evil.example', '//u:PWSECRET@evil.example/a']) {
+    const r = run(setup({ uris: `${UBUNTU_URIS}'${u}' y 0\n`.replace(/^/, '') }));
+    noLeak(r, 'PWSECRET', 'SECRET@');
+  }
+  const m = run(setup({ uris: MIRROR_URI, mirrors: "scheme:u:PWSECRET@evil.example\n" }));
+  assert.notEqual(m.status, 0);
+  noLeak(m, 'PWSECRET');
 });

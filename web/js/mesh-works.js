@@ -219,7 +219,7 @@ const alreadyAs = (seq) => `すでに v${seq} として保存されています�
 
 /**
  * 保存の欄の状態を、書き出しの文（ドック・ステージ・パネルの 1 行）に使う 5 つに分ける。
- *  - offer: 保存のボタンが出ている（作品に保存・書き出しができる） / saved: 最新の版と同じ形（seq つき） / unverified: 最新の版と同じ形だが、再保存による版かどうか確かめていない（seq つき。「保存済み」と言わない） / foreign: 最新の版と同じ形だが、この再保存の版だとは確かめられなかった（seq つき。「保存済み」と言わない） / other: それ以外（確認中・確認失敗・過去の版と同じ形・確かめていない形など）
+ *  - offer: 保存のボタンが出ている（作品に保存・書き出しができる） / saved: 最新の版と同じ形（seq つき） / unverified: 最新の版と同じ形だが、再保存による版かどうか確かめていない（seq つき。「保存済み」と言わない） / foreign: 最新の版と同じ加工だが、この再保存の版だとは確かめられなかった（seq つき。「保存済み」と言わない） / other: それ以外（確認中・確認失敗・過去の版と同じ形・確かめていない形など）
  * token は画面が確かめた版の識別子（文字列でなければ other）。resolve: 'resolving' | 'failed' | null
  */
 export function saveStanding({ sizing, stale = false, work, resolve = null, token, differs = false, unverified = false, foreign = false }) {
@@ -230,7 +230,7 @@ export function saveStanding({ sizing, stale = false, work, resolve = null, toke
   const sv = saveView({ view, sizing, stale, work: ctx, differs });
   if (sv.hidden) return other;
   if (sv.button?.action === 'save') return { kind: 'offer' };
-  if (ctx.status === 'work' && sv.button === null && token === ctx.token && foreign) return { kind: 'foreign', seq: ctx.seq }; // 「確かめる」で、この再保存の版だとは確かめられなかった版（同じ形。「保存済み」とは言わない）
+  if (ctx.status === 'work' && sv.button === null && token === ctx.token && foreign) return { kind: 'foreign', seq: ctx.seq }; // 「確かめる」で、この再保存の版だとは確かめられなかった版（同じ加工。「保存済み」とは言わない）
   if (ctx.status === 'work' && sv.button === null && token === ctx.token && !differs) return unverified ? { kind: 'unverified', seq: ctx.seq } : { kind: 'saved', seq: ctx.seq }; // unverified: 再保存の版かどうか確かめていない（「保存済み」と言わない）
   return other;
 }
@@ -253,7 +253,7 @@ export function workContext(work, resolve = null) {
 
 /** 409 のあと、最新の版と token は同じだが中身が違うときの欄の本文。differs は違いの種類の一覧（check / printer / shape）か true（種類が分からない） */
 function differsSavedText(name, seq, differs) {
-  if (differs === 'foreign') return `作品の v${seq} と同じ形です（v${seq} に記録された確認結果・プリンターが、いまと同じかは確かめられていません）。`; // 「確かめる」で、この再保存の版だとは確かめられなかった版（作品名は出さない。違うとも言わない）
+  if (differs === 'foreign') return `作品の v${seq} と同じ加工です（v${seq} に記録された確認結果・プリンターが、いまと同じかは確かめられていません）。`; // 「確かめる」で、この再保存の版だとは確かめられなかった版（作品名は出さない。違うとも言わない）
   const kinds = Array.isArray(differs) ? DIFF_ORDER.filter((k) => differs.includes(k)).map((k) => KIND_LABEL[k]).join('・') : '';
   if (!kinds) return `作品「${short(name)}」の v${seq} と同じ加工です（中身は保存したときと違います）。`; // 違いの種類が分からないとき
   const form = differs.includes('shape') ? '同じ加工' : '同じ形';
@@ -551,13 +551,15 @@ export const RESTATE_TEXT = Object.freeze({
   verifyLabel: '再保存の版の確認',
   resendLabel: '前回の再保存の送り直し',
   verifyClosed: '確かめている途中で閉じました。結果は分かりません。この形を開くと、もう一度確かめられます。',
+  resendClosed: '保存している途中で閉じました。保存できたかは分かりません。この形を開くと、確かめ直せます。', // 再送（保存）の送信中に閉じた
+  otherSaveAt: (seq) => `作品の v${seq} は、この再保存の版ではありません（別の保存が先に入っています）。v${seq - 1} は残っています。`, // 読み直した作品の v(N+1) の token が違う（最新は N+2 以降のこともある）
   // 句ごとに分けて持つ（画面は句の途中で折り返さない。320 幅で「…いませ／ん。」と割れない）。つなぐと 1 つの文
   unverifiedParts: (seq, cut = false) => [...(cut ? [CUT_LEAD] : []), `作品の最新は v${seq} です。`, 'ただし、', 'この再保存による', '版かどうかは', '確かめられていません。', `v${seq - 1} は残っています。`],
   unverifiedNote: (seq) => RESTATE_TEXT.unverifiedParts(seq).join(''),
-  foreignNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版だとは確かめられませんでした（確認結果・プリンターの設定がその後変わった場合にも、こうなります）。形は同じで、このまま書き出せます。v${seq - 1} は残っています。`,
+  foreignNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版かは確かめられませんでした。v${seq} と同じ加工で、このまま書き出せます。v${seq - 1} は残っています。`,
   otherSaveNote: (seq) => `作品の最新は v${seq} ですが、この再保存の版ではありません（別の保存が先に入っています）。v${seq - 1} は残っています。`, // 読み直した作品の版の token が違う（別の形の保存が入っている）決定的な証拠があるときだけ
   movedNote: (seq) => `確かめる前に、作品または形が別の画面で変わりました。v${seq} がこの再保存の版かは確かめられません。v${seq - 1} は残っています。`,
-  movedResendAdvanced: (seq, latest) => `作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送の 409 で、読み直した作品が v(N) のままではない（進んでいる）
+  movedResendAdvanced: (seq, latest) => `送る前に、作品または形が別の画面で変わりました。作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送の 409 で、読み直した作品が v(N) のままではない（進んでいる）
   movedResend: (seq) => `送る前に、作品または形が別の画面で変わったため、この再保存は行われませんでした。v${seq} は残っています。`,
 });
 

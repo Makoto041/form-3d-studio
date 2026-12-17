@@ -226,7 +226,7 @@ export const savedExportNote = (seq) => `作品の v${seq} として保存済み
 /** 最新の版と同じ形だが、再保存による版かどうか確かめていないときの文（「保存済み」と言わない）。 */
 export const unverifiedExportNote = (seq) => `作品の v${seq} と同じ形（再保存かは未確認）・STL / GLB を書き出せます`;
 /** 書き出せるときの文を、保存の欄の状態（save: saveStanding の結果）に合わせる。保存のボタンが出ているときだけ「作品に保存」と言う。 */
-export const foreignExportNote = (seq) => `作品の v${seq} と同じ形・STL / GLB を書き出せます`; // 「確かめる」で、この再保存の版だとは確かめられなかった版（「保存済み」と言わない。違うとも言わない）
+export const foreignExportNote = (seq) => `作品の v${seq} と同じ加工・STL / GLB を書き出せます`; // 「確かめる」で、この再保存の版だとは確かめられなかった版（「保存済み」と言わない。違うとも言わない）
 const exportNote = (save) => (save?.kind === 'offer' ? EXPORT_NOTE : save?.kind === 'saved' ? savedExportNote(save.seq) : save?.kind === 'unverified' ? unverifiedExportNote(save.seq) : save?.kind === 'foreign' ? foreignExportNote(save.seq) : EXPORT_ONLY_NOTE);
 export const EXPORT_TYPES = Object.freeze({ stl: 'model/stl', glb: 'model/gltf-binary' });
 export const BLOCKED_SEE_TEXT = '書き出せない理由は「問題・注意」にあります。';
@@ -661,7 +661,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   //   content: この再保存で積むはずの確認結果・プリンターの要約（offer.current）/ prev: v(seq) の要約（offer.saved）/ key: 失われた要求と同じ要求を再現する照合キー（「この再保存の版か確かめる」で、同じ要求を 1 回だけ送る）。
   //   読み直して要約で成立を証明できない（unverified）ときは、利用者が「確かめる」を押したとき、同じ要求の冪等の応答（200 created:false）か 409 で決める（自動では送らない）。印はページの再読み込みで失われる。
   const unsure = new Map(); // assetId -> [{ why: 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）, send, restate: null | { workId, seq, versionId, token, content, prev, key } }]
-  const foreignKnown = new Map(); // assetId -> { workId, seq, versionId, token }: 「確かめる」で、作品の最新の版がこの再保存と同じ内容の版ではないと分かった事実（パネルを閉じても、ページ内だけ覚える。unsure と同じ作法）。作品の最新がその版でなくなったら捨てる
+  const foreignKnown = new Map(); // assetId -> { workId, seq, versionId, token }: 「確かめる」で、作品の最新の版がこの再保存の版かは確かめられなかった事実（パネルを閉じても、ページ内だけ覚える。unsure と同じ作法）。作品の最新がその版でなくなったら捨てる
   const verifyFailed = new Set(); // 「確かめる」が確かめられなかった印のキー（2 回目以降の文を変える）
   let verifyReveal = false; // 描いたあとに、注意の欄とボタンを見える範囲へ送る（通信断の直後・開き直し。次に描くとき 1 回だけ）
   let justCut = null; // 通信断の直後の 1 回だけ、欄の先頭に「通信が途切れました。」を足す（その再保存の印のキー）。次の操作・開き直し・閉じるで捨てる
@@ -1380,6 +1380,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       noteWork(assetId, found);
       resolve = null;
       unread.delete(assetId); // 読めた（作品が無いと確かめられた場合も含む）
+      if (note?.resendUnread) note = null; // 「まだ分かりません」は読めなかったときの文。読み直せたので、古い結果を残さない
       // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
       settleUnsure(assetId, found);
       resendUnknown.delete(assetId);
@@ -1760,13 +1761,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         resolve = 'failed';
         unread.add(assetId);
         onShown(captured);
-        say(works.RESTATE_TEXT.resendUnread(mark.seq + 1), 'warn');
+        say(works.RESTATE_TEXT.resendUnread(mark.seq + 1), 'warn', { resendUnread: true }); // 読み直しが成功したら消す（resolveWork）
         return;
       }
       captured.work = fresh;
       noteWork(assetId, fresh);
       resolve = null;
       unread.delete(assetId);
+      const outcome = works.restateMarkOutcome(mark, fresh); // 印を外す前に控える（established = 自分の版 / foreign = 自分の版ではないと確定）
       settleUnsure(assetId, fresh); // 読み直した作品で成否が確かめられた印（この再送の印を含む）だけ外れる
       onShown(captured);
       const timedOut = failed?.kind === 'unknown' && failed.text !== T.unknownOutcome;
@@ -1778,7 +1780,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         say(`${failed?.kind === 'server' && fact.kind === 'added' ? T.serverButSaved : lead}${fact.text}`, fact.kind === 'added' ? 'info' : 'warn');
         return;
       }
-      if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { say(`${lead}作品には v${mark.seq + 1} があります（v${mark.seq} は残っています）。`, 'info'); return; } // 履歴に自分の版があると確かめられた（settleUnsure が印を外した）
+      if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { // settleUnsure が印を外した: 自分の版（established）か、自分の版ではないと確定（foreign）
+        if (outcome === 'established') say(`${lead}作品には v${mark.seq + 1} があります（v${mark.seq} は残っています）。`, 'info');
+        else say(`${lead}${works.RESTATE_TEXT.otherSaveAt(mark.seq + 1)}`, 'warn');
+        return;
+      }
       if (failed?.kind === 'unknown' && !timedOut) justCut = mark.key; // 通信断の直後の欄に「通信が途切れました。」を 1 回だけ足す
       if (fact.kind === 'unverified') verifyReveal = 'focus';
       const body = fact.kind === 'other' ? works.RESTATE_TEXT.movedResendAdvanced(mark.seq, fresh.seq) : `${fact.text}${fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : ''}`;
@@ -1841,7 +1847,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (!live()) return;
       if (fresh) { captured.work = fresh; noteWork(assetId, fresh); resolve = null; unread.delete(assetId); settleUnsure(assetId, fresh); }
       if (result.kind === 'foreign') {
-        // 最新の版は同じ加工だが、この再保存と同じ内容の版ではない。パネルを閉じても覚える（作品の最新がその版でなくなったら捨てる）
+        // 最新の版は同じ加工だが、この再保存の版かは確かめられなかった。パネルを閉じても覚える（作品の最新がその版でなくなったら捨てる）
         foreignKnown.set(assetId, { workId: mark.workId, seq: mark.seq + 1, versionId: result.versionId, token: mark.token });
       }
       onShown(captured);
@@ -2229,7 +2235,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
     if (open && saving !== null && verifying() && verifyingResend) { const rid = assetIdOf(shownOf()); if (rid) resendUnknown.add(rid); }
-    if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed', savingSend.restate); if (verifying()) notify(works?.RESTATE_TEXT.verifyClosed ?? '', 'caution'); else notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは分からない（開き直して保存を押しても版は重複しない）
+    if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed', savingSend.restate); if (verifying()) notify((verifyingResend ? works?.RESTATE_TEXT.resendClosed : works?.RESTATE_TEXT.verifyClosed) ?? '', 'caution'); else notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは分からない（開き直して保存を押しても版は重複しない）
     if (resolve === 'resolving') { const id = assetIdOf(shownOf()); if (id) unread.add(id); } // 読み込み中に閉じた: 読めていないまま。資産に結び付けて覚える（resolve は次の形へ漏らさないため null に戻す）
     if (force) { resolve = null; exporting = null; saving = null; restate = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;

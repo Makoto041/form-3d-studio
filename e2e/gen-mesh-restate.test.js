@@ -1290,9 +1290,9 @@ test('RS9. 再保存の応答を失い（読み直しでは v2 のまま）、�
 
 const verifyButton = (page) => page.locator('#ops-verify-go');
 const UNVERIFIED_NOTE = '作品の最新は v3 です。ただし、この再保存による版かどうかは確かめられていません。v2 は残っています。';
-const FOREIGN_NOTE = '作品の最新は v3 ですが、この再保存の版だとは確かめられませんでした（確認結果・プリンターの設定がその後変わった場合にも、こうなります）。形は同じで、このまま書き出せます。v2 は残っています。';
-const FOREIGN_ROW = '作品の v3 と同じ形です（v3 に記録された確認結果・プリンターが、いまと同じかは確かめられていません）。';
-const FOREIGN_LINE = '作品の v3 と同じ形・STL / GLB を書き出せます';
+const FOREIGN_NOTE = '作品の最新は v3 ですが、この再保存の版かは確かめられませんでした。v3 と同じ加工で、このまま書き出せます。v2 は残っています。';
+const FOREIGN_ROW = '作品の v3 と同じ加工です（v3 に記録された確認結果・プリンターが、いまと同じかは確かめられていません）。';
+const FOREIGN_LINE = '作品の v3 と同じ加工・STL / GLB を書き出せます';
 const MOVED_NOTE = '確かめる前に、作品または形が別の画面で変わりました。v3 がこの再保存の版かは確かめられません。v2 は残っています。';
 const CUT_LEAD = '通信が途切れましたが、';
 const PENDING_NOTE = '前回の再保存（v3 として保存）は、いまのところ作品に入っていません。v2 は残っています。';
@@ -1352,7 +1352,7 @@ test('RS10. shape だけが違う再保存で応答だけ失う: 注意と「確
   } finally { await context.close(); }
 });
 
-test('RS11. 同じ token の別内容の v3（RS8 の状況）で「確かめる」: 409 のあと読み直して 3 条件が揃うので「この再保存の版だとは確かめられませんでした」。印が外れ、版は増えない。「保存済み」とは言わない', async () => {
+test('RS11. 同じ token の別内容の v3（RS8 の状況）で「確かめる」: 409 のあと読み直して 3 条件が揃うので「この再保存の版かは確かめられませんでした」。印が外れ、版は増えない。「保存済み」とは言わない', async () => {
   const { context, page, problems, saves } = await openApp();
   try {
     const a = await mismatchScene(page, withPrinter);
@@ -1367,7 +1367,7 @@ test('RS11. 同じ token の別内容の v3（RS8 の状況）で「確かめる
     let status = null;
     page.on('response', (res) => { if (/\/save$/.test(res.url()) && res.request().method() === 'POST') status = res.status(); });
     await verifyButton(page).tap();
-    await waitResult(page, /この再保存の版だとは確かめられませんでした/);
+    await waitResult(page, /この再保存の版かは確かめられませんでした/);
     assert.equal(await resultText(page), `注意${FOREIGN_NOTE}`);
     assert.equal(status, 409);
     assert.equal(restatePosts(saves).length, 2);
@@ -1488,7 +1488,7 @@ test('R1. 「確かめる」を押す前に、別の画面が v4 を足した: 4
     await waitResult(page, /確かめる前に、作品または形が別の画面で変わりました/);
     assert.equal(res.status, 409);
     assert.equal(await resultText(page), `注意${MOVED_NOTE}`);
-    assert.doesNotMatch(await mesh(page), /この再保存の版だとは確かめられませんでした|別の保存が先|保存しました|保存されていません/);
+    assert.doesNotMatch(await mesh(page), /この再保存の版かは確かめられませんでした|別の保存が先|保存しました|保存されていません/);
     assert.equal(await page.locator('#ops-verify').isVisible(), false, '印が外れる');
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4], '版は増えない');
     assert.doesNotMatch(await mesh(page), /v3 に記録された確認結果・プリンターが/, 'v3 を foreign と覚えない');
@@ -1511,7 +1511,7 @@ test('R2. 「確かめる」を押す前に、別の端末が資産の加工を�
     assert.equal(res.status, 409);
     const result = await resultText(page);
     assert.equal(result, `注意${MOVED_NOTE}いまの確認結果で残すには、「v4 として保存」を押してください。`);
-    assert.doesNotMatch(result, /この再保存の版だとは確かめられませんでした|別の保存が先/);
+    assert.doesNotMatch(result, /この再保存の版かは確かめられませんでした|別の保存が先/);
     assert.match(await page.locator('#ops-list').innerText(), /-x を上にする/, '資産を取り込み直し、古い形の表示を残さない');
     assert.equal(await page.locator('#ops-verify').isVisible(), false);
     assert.equal(await saveButton(page).isVisible(), true, '通常の保存のボタンが実際に出ている');
@@ -1535,7 +1535,7 @@ test('R3. 「確かめる」で foreign（3 条件が揃う）: 閉じて開き�
     await waitResult(page, /この再保存による版かどうかは確かめられていません/);
     await page.unroute('**/save');
     await verifyButton(page).tap();
-    await waitResult(page, /この再保存の版だとは確かめられませんでした/);
+    await waitResult(page, /この再保存の版かは確かめられませんでした/);
     assert.equal(await resultText(page), `注意${FOREIGN_NOTE}`);
     assert.equal(await page.locator('#ops-work-text').innerText(), FOREIGN_ROW);
     // D: foreign のあとに「作品に保存」は出ない（最新の版と同じ token のため。サーバーも同じ token の保存は version_mismatch か冪等）。結果の文は「作品に保存」を案内しない
@@ -1829,7 +1829,7 @@ test('R8. レビューの再現: 再送が届かず通信断（v2 のまま）�
     await waitResult(page, /この再保存の版かは確かめられません/);
     assert.equal(res.status, 409);
     const result = await resultText(page);
-    assert.match(result, /^注意作品の最新は v3 です。この再保存の版かは確かめられません。v2 は残っています。/);
+    assert.match(result, /^注意送る前に、作品または形が別の画面で変わりました。作品の最新は v3 です。この再保存の版かは確かめられません。v2 は残っています。/);
     assert.doesNotMatch(result, /行われませんでした|入っていません|保存されていません/);
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
     assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /行われませんでした|いまのところ作品に入っていません/);
@@ -1965,6 +1965,8 @@ test('K5. 再送の送信中に閉じて設計に戻る: 押す前に読んだ�
     await verifyButton(page).tap();
     await held.reached;
     await page.locator('#close-ops').tap();
+    assert.match(await toastText(page), /保存している途中で閉じました。保存できたかは分かりません。この形を開くと、確かめ直せます。/, '再送の送信中に閉じた通知は、保存の話をする（「確かめている途中」ではない）');
+    assert.doesNotMatch(await toastText(page), /確かめている途中/);
     await backToDesign(page);
     const toast = await toastText(page);
     assert.match(toast, RESTATE_UNREAD_TOAST);
@@ -1972,6 +1974,53 @@ test('K5. 再送の送信中に閉じて設計に戻る: 押す前に読んだ�
     held.release();
     await page.unroute('**/save');
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '要求は届いて v3 ができている（送信中の通知は、それを言い切らない）');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+// ---- 3 回目のレビュー指摘の回帰 ----
+
+test('ZZ6. 再送の応答を失い、その間に別の端末が別の形の v3 と、元の形の v4 を足した: v3 は自分の版ではないと確定している。「作品には v3 があります」（自分の版）と言わず、この再保存の版ではないと言う', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await pendingScene(page);
+    await page.route('**/save', async (route) => {
+      const ops0 = [...SCALE, { op: 'orient', up: '+x' }];
+      const tB = await putOps(a.assetId, [...ops0, { op: 'orient', up: '-x' }]);
+      assert.equal((await post(`/api/gen/assets/${a.assetId}/save`, { token: tB, workId: a.workId, baseSeq: 2 })).status, 201);
+      const tA = await putOps(a.assetId, ops0);
+      assert.equal(tA, a.t2, '元の形に戻した');
+      assert.equal((await post(`/api/gen/assets/${a.assetId}/save`, { token: tA, workId: a.workId, baseSeq: 3 })).status, 201);
+      await route.abort('connectionreset');
+    });
+    await verifyButton(page).tap();
+    await waitResult(page, /この再保存の版ではありません/);
+    await page.unroute('**/save');
+    const result = await resultText(page);
+    assert.equal(result, `注意${CUT_LEAD}読み直したところ、作品の v3 は、この再保存の版ではありません（別の保存が先に入っています）。v2 は残っています。`);
+    assert.doesNotMatch(result, /作品には v3 があります|残っています）。$/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('K6. 再送の通信断で読み直しも失敗（「まだ分かりません」）→ 読み直せるようにして「もう一度確かめる」: 読み直せたので、古い「まだ分かりません」は残らない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await pendingScene(page);
+    await loseResponseAfter(page, async () => {});
+    await readFails(page);
+    await verifyButton(page).tap();
+    await waitResult(page, /まだ分かりません/);
+    await page.unroute('**/save');
+    await page.unroute('**/api/gen/mesh-works/*');
+    await page.locator('#ops-work-recheck').tap();
+    await page.waitForFunction(() => !/まだ分かりません/.test(document.getElementById('mesh-ops').innerText));
+    await settled(page);
+    assert.doesNotMatch(await resultText(page), /まだ分かりません/);
+    assert.doesNotMatch(await page.locator('#mesh-ops').innerText(), /まだ分かりません/);
+    assert.equal(await saveLine(page), '作品の v3 として保存済み・STL / GLB を書き出せます', '読み直して、v3 が自分の版と確かめられた');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

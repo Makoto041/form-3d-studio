@@ -1781,13 +1781,13 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         return;
       }
       if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { // settleUnsure が印を外した: 自分の版（established）か、自分の版ではないと確定（foreign）
-        if (outcome === 'established') say(`${lead}作品には v${mark.seq + 1} があります（v${mark.seq} は残っています）。`, 'info');
-        else say(`${lead}${works.RESTATE_TEXT.otherSaveAt(mark.seq + 1)}`, 'warn');
-        return;
+        if (outcome === 'established') { say(`${lead}作品には v${mark.seq + 1} があります（v${mark.seq} は残っています）。`, 'info'); return; }
+        if (outcome === 'foreign') { say(`${lead}${works.RESTATE_TEXT.otherSaveAt(mark.seq + 1)}`, 'warn'); return; }
+        // どちらでもないのに印が無い（起きないはず）: 断定せず、下の読み直した事実の文に任せる
       }
       if (failed?.kind === 'unknown' && !timedOut) justCut = mark.key; // 通信断の直後の欄に「通信が途切れました。」を 1 回だけ足す
       if (fact.kind === 'unverified') verifyReveal = 'focus';
-      const body = fact.kind === 'other' ? works.RESTATE_TEXT.movedResendAdvanced(mark.seq, fresh.seq) : `${fact.text}${fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : ''}`;
+      const body = fact.kind === 'other' ? works.RESTATE_TEXT.resendAdvanced(mark.seq, fresh.seq) : `${fact.text}${fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : ''}`;
       say(`${lead}${body}`, 'warn', fact.kind === 'unverified' ? { dup: true } : {}); // unverified: 同じ文は「確かめる」の欄が言う（複写を重ねない）
     };
     try {

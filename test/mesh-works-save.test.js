@@ -783,7 +783,9 @@ test('文言（再保存の「確かめる」「再送」）: 事実だけを言
   }
   assert.equal(RESTATE_TEXT.resendClosed, '保存している途中で閉じました。保存できたかは分かりません。この形を開くと、確かめ直せます。');
   assert.equal(RESTATE_TEXT.otherSaveAt(3), '作品の v3 は、この再保存の版ではありません（別の保存が先に入っています）。v2 は残っています。');
-  assert.doesNotMatch(RESTATE_TEXT.leftNone, /できます|押せます|られます/, '開いても操作を出せない状態では、操作を約束しない');
+  assert.doesNotMatch(RESTATE_TEXT.leftNone, /開くと|できます|せます|られます/, '開いても操作を出せない状態では、操作を約束しない');
+  assert.match(RESTATE_TEXT.movedResendAdvanced(2, 4), /^送る前に、/); // 409 の経路だけ、理由を言う
+  assert.equal(RESTATE_TEXT.resendAdvanced(2, 4), '作品の最新は v4 です。この再保存の版かは確かめられません。v2 は残っています。'); // 通信断の経路は、いつ変わったかを言わない
   // 「確かめる」で foreign と分かった版の欄の文（作品名は出さない）
   const ctx = { status: 'work', id: WORK, name: '猫の置物', seq: 3, token: NOW, versions: [] };
   const sv = saveView({ view: { version: { state: 'confirmed', token: NOW } }, sizing: sizing(), work: ctx, differs: 'foreign' });

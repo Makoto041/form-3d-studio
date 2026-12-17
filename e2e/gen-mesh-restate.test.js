@@ -2024,3 +2024,270 @@ test('K6. 再送の通信断で読み直しも失敗（「まだ分かりませ�
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+// ---- foreign のあとの行き止まり: 「いまの確認結果と同じか確かめる」（押したときだけ、通常の保存を 1 回送る）----
+// 200 created:false（応答の版が v(N+1) の id・番号と合う）→ 内容が同じと分かる（「この再保存の版だった」とは言わない）／409 version_mismatch → 既存の違いの案内／それ以外 → 読み直した事実だけ
+
+const sameButton = (page) => page.locator('#ops-same-go');
+const normalPosts = (saves) => saves.filter((body) => !Object.hasOwn(body, 'restate'));
+const SAME_HINT = '押すと、v3 の記録といまの確認結果を照らし合わせます。同じなら何も増えません。違えば違いを見せます。残せる場合は、そこで選べます。';
+const SAME_FOUND = 'v3 に記録された内容は、いまの確認結果と同じでした。新しい版は作っていません。';
+const SAME_MOVED = '確かめる前に、作品または形が別の画面で変わりました。v3 がいまの確認結果と同じかは確かめられていません。';
+
+/**
+ * foreign の場面。再保存の応答を失い（v3 が書かれる）、その版を別の確認結果に書き換えて「確かめる」→ foreign（R3 と同じ）。
+ * same: true なら、そのあと v3 を書かれたときの内容に戻す（いまの確認結果と同じ内容の v3）。false なら v3 はプリンター C の記録のまま（いまと違う）。
+ */
+async function foreignScene(page, { same = false } = {}) {
+  const a = await mismatchScene(page, withPrinter);
+  await pressSave(page);
+  await offerShown(page);
+  let original = null;
+  await loseResponseAfter(page, async () => {
+    original = rdb.prepare('SELECT snapshot_json, shape FROM mesh_versions WHERE work_id = ? AND seq = 3').get(a.workId);
+    rewrite(a.workId, 3, withPrinterC);
+  });
+  await goButton(page).tap();
+  await waitResult(page, /この再保存による版かどうかは確かめられていません/);
+  await page.unroute('**/save');
+  await verifyButton(page).tap();
+  await waitResult(page, /この再保存の版かは確かめられませんでした/);
+  if (same) rdb.prepare('UPDATE mesh_versions SET snapshot_json = ?, shape = ? WHERE work_id = ? AND seq = 3').run(original.snapshot_json, original.shape, a.workId);
+  return a;
+}
+
+test('FS1. foreign のあと、「いまの確認結果と同じか確かめる」が出る。補足は何が起きるかを言い、押すまで送らない（待機・開き直し）', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page);
+    assert.equal(await page.locator('#ops-same').isVisible(), true);
+    assert.equal(await sameButton(page).innerText(), 'いまの確認結果と同じか確かめる');
+    assert.equal(await page.locator('#ops-same-text').innerText(), SAME_HINT);
+    assert.equal(await page.locator('#ops-same').getAttribute('aria-label'), '記録された内容の確認');
+    assert.equal(await sameButton(page).getAttribute('aria-describedby'), 'ops-same-text');
+    assert.ok((await sameButton(page).boundingBox()).height >= 44, 'ボタンは 44px 以上');
+    assert.equal(await page.locator('#ops-work-text').innerText(), FOREIGN_ROW, '欄の文は今のまま');
+    assert.equal(await saveLine(page), FOREIGN_LINE, '先頭の行も今のまま');
+    const before = saves.length;
+    await page.waitForTimeout(800);
+    for (let i = 0; i < 2; i += 1) {
+      await page.locator('#close-ops').tap();
+      await backToDesign(page);
+      assert.doesNotMatch(await toastText(page), /分かりません/, '設計に戻る通知も今のまま');
+      await openAsset(page, a.assetId);
+      await settled(page);
+      await page.waitForTimeout(300);
+      assert.equal(await sameButton(page).isVisible(), true, `開き直し（${i + 1} 回目）: ボタンは残る`);
+    }
+    assert.equal(saves.length, before, '待機・開き直しでは送らない');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS2. 内容が同じ: 通常の保存が 1 回送られ 200（created:false）。「同じでした」と言い、保存済みの表示になる。版は増えない。「この再保存の版だった」とは言わない。開き直しても同じ', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    const res = verifyStatus(page);
+    await sameButton(page).tap();
+    await waitResult(page, /同じでした/);
+    assert.equal(res.status, 200);
+    assert.equal(await resultText(page), SAME_FOUND);
+    assert.equal(normalPosts(saves).length, posts + 1, '通常の保存を 1 回だけ送る');
+    const sent = saves.at(-1);
+    assert.deepEqual(sent, { token: sent.token, workId: a.workId, baseSeq: 3 }, 'restate なし・baseSeq は v3');
+    assert.equal(await page.locator('#ops-same').isVisible(), false, '確かめた印は外れ、ボタンは消える');
+    assert.equal(await saveLine(page), '作品の v3 として保存済み・STL / GLB を書き出せます');
+    assert.match(await text(page), /の v3 と同じ形です。$/);
+    assert.doesNotMatch(await mesh(page), /この再保存の版でした|この再保存の版です|確かめられていません/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    assert.doesNotMatch(await toastText(page), /分かりません|保存していません/);
+    await openAsset(page, a.assetId);
+    await settled(page);
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('#ops-same').isVisible(), false, '開き直しても foreign に戻らない');
+    assert.match(await text(page), /の v3 と同じ形です。$/);
+    assert.equal(normalPosts(saves).length, posts + 1);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS3. 内容が違う: 409 version_mismatch → 既存の再保存の案内（違いの表・v4 として保存・やめる）。保存すると v4。やめると版は増えない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page);
+    const res = verifyStatus(page);
+    await sameButton(page).tap();
+    await offerShown(page);
+    assert.equal(res.status, 409);
+    assert.equal(await page.locator('#ops-same').isVisible(), false, '案内の間は確かめるボタンを出さない');
+    assert.equal(await page.locator('#ops-restate-text').innerText(), 'v3 と同じ形ですが、保存したときのプリンターの設定がいまと違います。v3 は残ります。');
+    assert.match(await page.locator('#ops-restate-rows').innerText(), /プリンター[\s\S]*保存したとき\s*別のプリンター C（180 × 180 × 180 mm）[\s\S]*いま\s*Bambu Lab X2D/);
+    assert.equal(await goButton(page).innerText(), 'いまの確認結果で v4 として保存');
+    assert.equal(await cancelButton(page).innerText(), 'やめる');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    const posts = saves.length;
+    await page.waitForTimeout(500);
+    assert.equal(saves.length, posts, '案内を出しただけでは送らない');
+    // やめる: 版は増えない。閉じて開き直すと、また確かめられる（行き止まりにならない）
+    await cancelButton(page).tap();
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    await page.locator('#close-ops').tap();
+    await backToDesign(page);
+    await openAsset(page, a.assetId);
+    await settled(page);
+    await page.waitForTimeout(300);
+    await sameButton(page).tap();
+    await offerShown(page);
+    await goButton(page).tap();
+    await waitResult(page, /v4 として保存しました（v3 は残っています）。/);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3, 4]);
+    assert.equal(await page.locator('#ops-same').isVisible(), false);
+    assert.equal(await saveLine(page), '作品の v4 として保存済み・STL / GLB を書き出せます');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS4. 通信断・5xx・409 conflict: 断定しない文（同じとも違うとも言わない）。作品を読み直した事実だけ。ボタンは残り、もう一度押せる。版は増えない', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    // 通信断（要求は届かない）
+    await loseResponseAfter(page, async () => {}, 'cut', false);
+    await sameButton(page).tap();
+    await waitResult(page, /同じかは確かめられていません/);
+    assert.equal(await resultText(page), '注意通信が途切れました。同じかは確かめられていません。作品の最新は v3 のままです。');
+    assert.doesNotMatch(await mesh(page), /同じでした|違います|保存しました|保存されていません/);
+    assert.equal(await sameButton(page).isVisible(), true, 'ボタンが残る');
+    assert.equal(await page.locator('#ops-work-text').innerText(), FOREIGN_ROW, 'foreign のまま');
+    await page.unroute('**/save');
+    // 5xx
+    await loseResponseAfter(page, async () => {}, 500, false);
+    await sameButton(page).tap();
+    await waitResult(page, /サーバーがエラーを返しました/);
+    assert.equal(await resultText(page), '注意サーバーがエラーを返しました。同じかは確かめられていません。作品の最新は v3 のままです。');
+    await page.unroute('**/save');
+    // 409 conflict（原因は区別できない）
+    await page.route('**/save', (route) => route.fulfill(json(409, { error: { code: 'conflict', message: 'サーバーの文' } })));
+    await sameButton(page).tap();
+    await waitResult(page, /確かめる前に、作品または形が別の画面で変わりました/);
+    assert.equal(await resultText(page), `注意${SAME_MOVED}`);
+    assert.doesNotMatch(await mesh(page), /別の保存が先|同じでした|違います/);
+    await page.unroute('**/save');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
+    // 戻ったら、押して届く
+    await sameButton(page).tap();
+    await waitResult(page, /同じでした/);
+    assert.equal(await resultText(page), SAME_FOUND);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS5. 応答を読み直せない通信断: 作品を読み直せなかったと言い、同じかは確かめられていないと言う（もう一度確かめる）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    await foreignScene(page, { same: true });
+    await loseResponseAfter(page, async () => {}, 'cut', false);
+    await readFails(page);
+    await sameButton(page).tap();
+    await waitResult(page, /作品を読み直せませんでした/);
+    assert.equal(await resultText(page), '注意通信が途切れました。同じかは確かめられていません。作品を読み直せませんでした。');
+    assert.doesNotMatch(await mesh(page), /同じでした|保存しました/);
+    await page.unroute('**/save');
+    await page.unroute('**/api/gen/mesh-works/*');
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS6. 連打・Enter の押しっぱなし: 通常の保存は 1 回だけ。送信中は押せない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    const held = await holdSaveResponse(page);
+    await sameButton(page).focus();
+    await page.keyboard.down('Enter');
+    for (let i = 0; i < 5; i += 1) await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    for (let i = 0; i < 3; i += 1) await sameButton(page).dispatchEvent('click');
+    await held.reached;
+    assert.equal(await sameButton(page).getAttribute('aria-disabled'), 'true');
+    assert.equal(await sameButton(page).innerText(), '確かめています…');
+    await page.waitForTimeout(300);
+    assert.equal(normalPosts(saves).length, posts + 1);
+    held.release();
+    await waitResult(page, /同じでした/);
+    assert.equal(normalPosts(saves).length, posts + 1);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('FS7. 確かめている途中で閉じる: 結果は分からないと言い、版は増えない。開き直すとまた確かめられる', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const held = await holdSaveResponse(page);
+    await sameButton(page).tap();
+    await held.reached;
+    await page.locator('#close-ops').tap();
+    const toast = page.locator('#toast');
+    await toast.waitFor({ state: 'visible' });
+    assert.match(await toast.innerText(), /確かめている途中で閉じました。結果は分かりません。/);
+    assert.match(await toast.getAttribute('class'), /caution/);
+    held.release();
+    await page.waitForTimeout(300);
+    await backToDesign(page);
+    await openAsset(page, a.assetId);
+    await settled(page);
+    await page.waitForTimeout(300);
+    assert.equal(await sameButton(page).isVisible(), true);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.equal(normalPosts(saves).length >= 1, true);
+    assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+for (const vp of [{ width: 320, height: 568 }, { width: 390, height: 664 }]) {
+  test(`FS8. ${vp.width}×${vp.height}: 押す前のボタンと補足、通信断の結果と押し直せるボタン、200 の結果が、本文の見える範囲に入る`, async () => {
+    const { context, page, problems } = await openApp(vp);
+    try {
+      const a = await foreignScene(page, { same: true });
+      await page.locator('#ops-same').scrollIntoViewIfNeeded();
+      assert.equal(await inBody(page, '#ops-same-go'), true, '押す前: ボタンが見える');
+      // 通信断
+      await loseResponseAfter(page, async () => {}, 'cut', false);
+      await sameButton(page).tap();
+      await waitResult(page, /同じかは確かめられていません/);
+      await page.waitForTimeout(200);
+      assert.equal(await inBody(page, '#ops-work-result'), true, '通信断: 結果の文が見える');
+      assert.equal(await inBody(page, '#ops-same-go'), true, '通信断: もう一度押せるボタンも見える');
+      await page.unroute('**/save');
+      // 200
+      await sameButton(page).tap();
+      await waitResult(page, /同じでした/);
+      await page.waitForTimeout(200);
+      assert.equal(await inBody(page, '#ops-work-result'), true, '200: 結果の文が見える');
+      assert.deepEqual(problems, []);
+      assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    } finally { await context.close(); }
+  });
+
+  test(`FS9. ${vp.width}×${vp.height}: 409 の案内の先頭と主のボタン・「やめる」が見える範囲に入る`, async () => {
+    const { context, page, problems } = await openApp(vp);
+    try {
+      await foreignScene(page);
+      await sameButton(page).tap();
+      await offerShown(page);
+      await page.waitForTimeout(300);
+      assert.equal(await inBody(page, '#ops-restate-text'), true, '案内の先頭が見える');
+      assert.equal(await inBody(page, '#ops-restate-go'), true, '主のボタンが見える');
+      assert.equal(await inBody(page, '#ops-restate-cancel'), true, '「やめる」が見える');
+      assert.deepEqual(problems, []);
+    } finally { await context.close(); }
+  });
+}

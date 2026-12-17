@@ -717,7 +717,7 @@ test('restateVerifyResult: 409 conflict は、読み直した 3 つ（作品の�
   const conflict = new ApiError('conflict', 'x', 409);
   const w = (over = {}) => verWork(mark, over);
   const run = (reread) => restateVerifyResult(mark, { error: conflict, assetId: ASSET, reread });
-  const foreign = { kind: 'foreign', text: '作品の最新は v3 ですが、この再保存と同じ内容の版ではありません。v2 は残っています。', versionId: VNEW };
+  const foreign = { kind: 'foreign', text: '作品の最新は v3 ですが、この再保存の版だとは確かめられませんでした（確認結果・プリンターの設定がその後変わった場合にも、こうなります）。形は同じで、このまま書き出せます。v2 は残っています。', versionId: VNEW };
   assert.deepEqual(run({ work: w(), token: NOW, headId: VNEW }), foreign);
   const moved = { kind: 'moved', text: '確かめる前に、作品または形が別の画面で変わりました。v3 がこの再保存の版かは確かめられません。v2 は残っています。' };
   const V4 = '55555555-5555-4555-8555-555555555555';
@@ -773,16 +773,72 @@ test('文言（再保存の「確かめる」「再送」）: 事実だけを言
   assert.equal(RESTATE_TEXT.pendingParts(3).join(''), '前回の再保存（v3 として保存）は、いまのところ作品に入っていません。v2 は残っています。');
   assert.equal(RESTATE_TEXT.leftNotIn(2), '再保存は、いまのところ作品に入っていません（v2 のまま）。この形を開くと、もう一度再保存できます。');
   assert.equal(RESTATE_TEXT.leftUnread, '再保存は、保存できたか分かりません。この形を開くと、確かめ直せます。');
-  assert.equal(RESTATE_TEXT.keepNow, 'いまの確認結果で残すには、「作品に保存」を押してください。');
+  assert.equal(RESTATE_TEXT.keepNow('v4 として保存'), 'いまの確認結果で残すには、「v4 として保存」を押してください。');
+  assert.equal(RESTATE_TEXT.resendStaleSave('v4 として保存'), '「v4 として保存」からやり直せます。');
+  assert.equal(RESTATE_TEXT.leftNone, '再保存は、保存できたか分かりません。この形を開き、「版の履歴」で確かめてください。');
   assert.equal(RESTATE_TEXT.verifyHint, '下の「この再保存の版か確かめる」で確かめられます。');
   assert.equal(RESTATE_TEXT.resendStale, '確認結果が変わったため、同じ内容では保存できません。');
   for (const text of [RESTATE_TEXT.leftUnread, RESTATE_TEXT.leftNone, RESTATE_TEXT.leftNotIn(2), RESTATE_TEXT.verifyUnsureAgain, RESTATE_TEXT.movedNote(3), RESTATE_TEXT.movedResend(2), RESTATE_TEXT.resendUnsure(3)]) {
     assert.doesNotMatch(text, /保存しました|保存されていません|保存されていました|保存済み/, text);
   }
-  assert.doesNotMatch(RESTATE_TEXT.leftNone, /開く/, '開いても操作を出せない状態では、操作を約束しない');
+  assert.doesNotMatch(RESTATE_TEXT.leftNone, /開くと/, '開いても操作を出せない状態では、操作を約束しない');
   // 「確かめる」で foreign と分かった版の欄の文（作品名は出さない）
   const ctx = { status: 'work', id: WORK, name: '猫の置物', seq: 3, token: NOW, versions: [] };
   const sv = saveView({ view: { version: { state: 'confirmed', token: NOW } }, sizing: sizing(), work: ctx, differs: 'foreign' });
-  assert.equal(sv.text, '作品の v3 と同じ形です（v3 の確認結果・プリンターは、いまと違います）。');
+  assert.equal(sv.text, '作品の v3 と同じ形です（v3 に記録された確認結果・プリンターが、いまと同じかは確かめられていません）。');
   assert.equal(sv.button, null);
+});
+
+// ---- 再送の 409 と foreign の文（レビュー指摘の回帰）----
+
+test('R4. 再送の 409 conflict: 読み直した作品が v(N) のまま（同じ版 id）のときだけ「行われませんでした」。進んでいれば断定せず、最新の番号と「確かめられません」だけを言う。読み直しに失敗したら unsure', () => {
+  const mark = markOf();
+  const conflict = new ApiError('conflict', 'x', 409);
+  const run = (work) => restateVerifyResult(mark, { error: conflict, assetId: ASSET, resend: true, reread: work === undefined ? undefined : work === null ? null : { work, token: NOW, headId: null } });
+  const still = { id: WORK, seq: 2, token: NOW, headId: VID, ids: { 2: VID }, versions: [] };
+  assert.deepEqual(run(still), { kind: 'moved', text: '送る前に、作品または形が別の画面で変わったため、この再保存は行われませんでした。v2 は残っています。' }, 'v(N) のまま');
+  // レビューの再現: 再送が届いて v3 が書かれ、応答が失われた。そのあと別の端末が加工を変えて、もう一度押した（作品は v3 に進んでいる）
+  const advanced = run(verWork(mark));
+  assert.deepEqual(advanced, { kind: 'moved', text: '作品の最新は v3 です。この再保存の版かは確かめられません。v2 は残っています。', keepMark: true });
+  assert.doesNotMatch(advanced.text, /行われませんでした|入っていません|保存されていません/);
+  const V4 = '55555555-5555-4555-8555-555555555555';
+  assert.equal(run(verWork(mark, { seq: 4, headId: V4, ids: { 2: VID, 3: VNEW, 4: V4 } })).text, '作品の最新は v4 です。この再保存の版かは確かめられません。v2 は残っています。');
+  assert.match(run({ ...still, headId: VNEW }).text, /確かめられません/, '番号は v2 でも版の id が違う: 「行われませんでした」と言わない');
+  assert.doesNotMatch(run({ ...still, headId: VNEW }).text, /行われませんでした/);
+  assert.match(run({ ...still, id: '99999999-9999-4999-8999-999999999999' }).text, /確かめられません/, '別の作品');
+  assert.equal(run({ ...still, id: '99999999-9999-4999-8999-999999999999' }).keepMark, true);
+  for (const bad of [null, {}]) assert.equal(restateVerifyResult(mark, { error: conflict, assetId: ASSET, resend: true, reread: bad }).kind, 'unsure', JSON.stringify(bad));
+});
+
+test('R5. foreign の文: 「違います」「同じ内容の版ではありません」「行われませんでした」を、証拠なく言わない。レビューの再現（プリンターが後から変わった v(N+1)）でも事実と逆を言わない', () => {
+  const mark = markOf();
+  const conflict = new ApiError('conflict', 'x', 409);
+  const r = restateVerifyResult(mark, { error: conflict, assetId: ASSET, reread: { work: verWork(mark), token: NOW, headId: VNEW } });
+  assert.equal(r.kind, 'foreign');
+  const ctx = { status: 'work', id: WORK, name: '猫の置物', seq: 3, token: NOW, versions: [] };
+  const sv = saveView({ view: { version: { state: 'confirmed', token: NOW } }, sizing: sizing(), work: ctx, differs: 'foreign' });
+  for (const text of [r.text, sv.text]) {
+    assert.doesNotMatch(text, /違います|同じ内容の版ではありません|行われませんでした|保存済み|保存しました/, text);
+    assert.match(text, /確かめ/, text);
+  }
+  assert.match(r.text, /この再保存の版だとは確かめられませんでした/);
+  assert.match(r.text, /確認結果・プリンターの設定がその後変わった場合にも、こうなります/);
+  assert.match(r.text, /v2 は残っています/);
+  // 先頭行・ドックの系統: 「保存済み」と言わず、同じ形・書き出せる、と言う
+  const base = { sizing: { ...sizing(), confirmed: true }, work: ctx, token: NOW };
+  assert.deepEqual(saveStanding({ ...base, differs: true, foreign: true }), { kind: 'foreign', seq: 3 });
+  assert.deepEqual(saveStanding({ ...base, differs: true }), { kind: 'other' }, '409 で中身が違うと分かった（foreign ではない）ときは従来どおり');
+  assert.deepEqual(saveStanding({ ...base }), { kind: 'saved', seq: 3 });
+});
+
+test('R6. 再送の通信断のあとの文: 読み直せなかったときは「入っていません」「v(N) のまま」と言わない。通信断の直後の 1 回だけ「通信が途切れました。」を足す', () => {
+  const unread = RESTATE_TEXT.resendUnread(3);
+  assert.equal(unread, '前回の再保存（v3）が作品に入ったかは、まだ分かりません。v2 は残っています。');
+  assert.doesNotMatch(unread, /入っていません|のまま|保存されていません|行われませんでした/);
+  assert.equal(RESTATE_TEXT.pendingParts(3).join(''), '前回の再保存（v3 として保存）は、いまのところ作品に入っていません。v2 は残っています。');
+  assert.equal(RESTATE_TEXT.pendingParts(3, true).join(''), '通信が途切れました。前回の再保存（v3 として保存）は、いまのところ作品に入っていません。v2 は残っています。');
+  assert.equal(RESTATE_TEXT.unverifiedParts(3, true)[0], '通信が途切れました。');
+  assert.equal(RESTATE_TEXT.unverifiedParts(3).join(''), RESTATE_TEXT.unverifiedNote(3));
+  assert.equal(RESTATE_TEXT.verifyLabel, '再保存の版の確認');
+  assert.equal(RESTATE_TEXT.resendLabel, '前回の再保存の送り直し');
 });

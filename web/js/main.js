@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, historyView, leaveText, loadWorkById, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -2069,9 +2069,18 @@ function repaintGenResult() {
   paintGenMesh();
 }
 
+/** 再保存の印があるまま設計に戻るときの文。開くと実際に出る操作だけを言う（verify: 確かめる / pending: 作品が v(N) のまま・もう一度再保存 / unread: 読み直す / none: 約束しない）。 */
+function leftRestateText(kind, work) {
+  if (kind === 'verify') return SAVE_TEXT_SET.leftUnsureRestate;
+  if (kind === 'pending') return RESTATE_TEXT.leftNotIn(work.seq);
+  return kind === 'unread' ? RESTATE_TEXT.leftUnread : RESTATE_TEXT.leftNone;
+}
+
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
+  const restateUnsure = meshOps?.saveUnsureRestate?.() ?? null; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
   const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
+  const lost = quiet ? '' : meshOps?.takeLost?.() ?? ''; // quiet（通知を出さない）では取り出さない（次に見える機会まで残す）
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
@@ -2086,7 +2095,14 @@ function leaveGenResult({ quiet = false } = {}) {
   renderHeader();
   if (view) viewer?.setView?.(view);
   // 結果が分からない・保存先を読めていないときは、保存していないと言い切らない（注意の札つきで、長めに出す）
-  if (!quiet) toast(unsure ? `設計に戻りました。${unsure === 'unsure' ? SAVE_TEXT_SET.leftUnsure : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `設計に戻りました。${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null), unsure || unread ? 'caution' : 'info');
+  if (!quiet) {
+    const head = '設計に戻りました。';
+    // 再保存の印の注意があっても、未保存の変更の通知（最新の版のあとの変更）を隠さない
+    const changed = shown?.work && workNote(shown.work, shown?.token ?? null)?.kind === 'changed' ? `v${shown.work.seq} のあとの変更は作品に入っていません。` : '';
+    let text = unsure ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null);
+    if (lost) text = `${head}${lost}${text.slice(head.length)}`;
+    toast(text, unsure || unread || lost ? 'caution' : 'info');
+  };
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }
@@ -2353,8 +2369,8 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
-    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET },
-    notify: (text) => toast(text),
+    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, RESTATE_TEXT, staleNotice },
+    notify: (text, kind) => toast(text, kind),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),
     onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },

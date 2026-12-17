@@ -31,12 +31,21 @@
 #   APT_SOURCES_DIR（既定 /etc/apt/sources.list.d）、
 #   CI_DEPS_DRY_RUN=1（Chromium も依存も入れず、取得先の一覧と確認の結果だけを出して終わる）。
 set -euo pipefail
+# ログに出す外部由来の文字列（取得先・ミラー一覧の行や場所・解釈できない行）は、下の mask_url か固定文だけを通す。
+# 公開リポジトリの CI ログに秘密を残さないため。xtrace（set -x・SHELLOPTS・bash -x）が有効でも、実行内容を出さない。
+set +x
 
 ATTEMPT_TIMEOUT="${ATTEMPT_TIMEOUT:-75}"
 CLEANUP_TIMEOUT="${CLEANUP_TIMEOUT:-30}"
 CHROMIUM_TIMEOUT="${CHROMIUM_TIMEOUT:-180}"
 URI_CHECK_TIMEOUT="${URI_CHECK_TIMEOUT:-30}"
 SRC_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+
+# URL の形の文字列を標準入力から読み、認証情報（://user:pass@。パスワードに @ が入っても最後の @ まで）と、
+# クエリ・フラグメント（?token=… ・ #…）以降を伏せて出す。外部由来の URL をログに出すときは必ずこれを通す。
+mask_url() { sed -E -e "s|://[^/' ]*@|://***@|g" -e "s|[?#][^' ]*|?***|g"; }
+# ファイル名などを、英数字と . _ - 以外を ? に置き換えて出す（外部由来の名前用）
+safe_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '?'; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -50,7 +59,7 @@ for f in "$SRC_DIR"/*.sources "$SRC_DIR"/*.list; do
     cp "$f" "$work/sources.list.d/"
     kept=$((kept + 1))
   else
-    echo "apt の配布元から外す（試験に不要）: $(basename "$f")"
+    echo "apt の配布元から外す（試験に不要）: $(safe_name "$(basename "$f")")"
   fi
 done
 shopt -u nullglob
@@ -75,25 +84,42 @@ ubuntu_url_ok() { [[ "$1" =~ ^https?://([A-Za-z0-9-]+\.)*ubuntu\.com(:[0-9]+)?(/
 
 check_mirror_list() { # $1: ミラー一覧のパス
   local list="$1" line url n=0
-  [ -r "$list" ] || { echo "ミラー一覧を読めない: $list" >&2; return 1; }
+  [ -r "$list" ] || { echo "ミラー一覧を読めない（パスは出さない）" >&2; return 1; }
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"; read -r url _ <<< "$line" || true
     [ -n "${url:-}" ] || continue
     if ! ubuntu_url_ok "$url"; then
-      echo "ミラー一覧に Ubuntu 以外の取得先がある: $url ($list)" >&2
+      if [[ "$url" =~ ^[A-Za-z0-9+.-]+:// ]]; then
+        echo "ミラー一覧に Ubuntu 以外の取得先がある: $(mask_url <<< "$url")（一覧のパスは出さない）" >&2
+      else
+        echo "ミラー一覧に Ubuntu 以外の、解釈できない行がある（内容は出さない）" >&2
+      fi
       return 1
     fi
     n=$((n + 1))
   done < "$list"
-  [ "$n" -gt 0 ] || { echo "ミラー一覧が空: $list" >&2; return 1; }
+  [ "$n" -gt 0 ] || { echo "ミラー一覧が空（パスは出さない）" >&2; return 1; }
 }
 
-uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-get update --print-uris)" || {
+# apt の標準エラーは直接流さず、いったん受けて、URL の入った行だけを伏せて出す（エラー文に認証情報つきの URL が入り得るため）
+show_apt_err() {
+  [ -s "$work/apt.err" ] || return 0
+  grep -F '://' "$work/apt.err" | head -n 20 | mask_url >&2 || true
+  local other
+  other="$(grep -vFc '://' "$work/apt.err" || true)"
+  [ "${other:-0}" -eq 0 ] || echo "apt の出力に URL を含まない行が $other 件ある（内容は出さない）" >&2
+}
+uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-get update --print-uris 2> "$work/apt.err")" || {
+  show_apt_err
   echo "取得先の確認（apt-get update --print-uris）に失敗した。何も入れずに止める。" >&2
   exit 1
 }
-# ログには、URI に認証情報（user:pass@）が入っていても出さない（公開リポジトリの CI ログに残るため）
-sed -E 's#://[^/@ ]*@#://***@#g' <<< "$uris"
+show_apt_err
+# ログには、URI に認証情報（user:pass@）やクエリが入っていても出さない（公開リポジトリの CI ログに残るため）。
+# 取得先の行（' で始まる行）だけを伏せて出し、それ以外の行は件数だけにする
+sed -n "/^'/p" <<< "$uris" | mask_url
+other_n="$(sed -n "/^'/!p" <<< "$uris" | grep -c . || true)"
+[ "${other_n:-0}" -eq 0 ] || echo "取得先の出力に解釈できない行が $other_n 件ある（内容は出さない）"
 
 verified=0
 unverified=0
@@ -106,7 +132,7 @@ while IFS= read -r line; do
       if ubuntu_url_ok "$uri"; then
         verified=$((verified + 1))
       else
-        echo "意図しない取得先（Ubuntu 公式ではない）: $(sed -E 's#://[^/@ ]*@#://***@#' <<< "$uri")" >&2
+        echo "意図しない取得先（Ubuntu 公式ではない）: $(mask_url <<< "$uri")" >&2
         bad=$((bad + 1))
       fi ;;
     mirror+file:* | file:*)
@@ -115,17 +141,17 @@ while IFS= read -r line; do
       if [ -f "$path" ]; then
         if check_mirror_list "$path"; then verified=$((verified + 1)); else bad=$((bad + 1)); fi
       else
-        echo "意図しない取得先（ミラー一覧の実体が見つからない）: ${uri%%\?*}" >&2
+        echo "意図しない取得先（ミラー一覧の実体が見つからない。パスは出さない）" >&2
         bad=$((bad + 1))
       fi ;;
     *)
       # スキームが読める別の書き方（mirror+http(s):// ・ tor+http:// ・ mirror:// ・ ftp:// ・大文字の HTTP:// など）は、
       # 取りに行く先を確かめられないので拒否する。スキームが読めない行だけ「確認できなかった」とする
       if [[ "$uri" =~ ^[A-Za-z0-9+.-]+: ]]; then
-        echo "意図しない取得先（許可していない形式）: $(sed -E 's#://[^/@ ]*@#://***@#' <<< "$uri")" >&2
+        echo "意図しない取得先（許可していない形式）: $(mask_url <<< "$uri")" >&2
         bad=$((bad + 1))
       else
-        echo "確認できなかった（形式が読めない）: $uri" >&2
+        echo "確認できなかった（形式が読めない行。内容は出さない）" >&2
         unverified=$((unverified + 1))
       fi ;;
   esac

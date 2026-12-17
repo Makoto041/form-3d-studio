@@ -202,3 +202,85 @@ test('ci-browser-deps: root で動かす段の時間上限は sudo の内側に�
   assert.equal(sudoLines.length, 2);
   for (const l of sudoLines) assert.match(l, /\bsudo timeout -k \d+ "\$[A-Z_]+_TIMEOUT" /);
 });
+
+// --- ログに秘密を出さない（公開リポジトリの CI ログに残るため）。生の値は stdout・stderr のどちらにも出ないこと ---
+const noLeak = (r, ...secrets) => {
+  const out = `${r.stdout}\n${r.stderr}`;
+  for (const s of secrets) assert.ok(!out.includes(s), `ログに ${s} が出ている:\n${out}`);
+};
+const MIRROR_URI = "'mirror+file:@MIRRORS@/dists/resolute/InRelease' x 0\n";
+
+test('ci-browser-deps: ログに秘密を出さない (a) ミラー一覧の中の認証情報つき非 Ubuntu 行 → 拒否、どこにも出ない', () => {
+  for (const line of ['https://user:secret@evil.example/ubuntu', 'https://user:p@ssSECRET@evil.example/ubuntu\tpriority:1']) {
+    const r = run(setup({ uris: MIRROR_URI, mirrors: `http://azure.archive.ubuntu.com/ubuntu/\n${line}\n` }));
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Ubuntu 以外の取得先/);
+    assert.equal(r.calls.filter((c) => c.startsWith('npx')).length, 0);
+    noLeak(r, 'secret', 'SECRET', 'user:');
+  }
+});
+
+test('ci-browser-deps: ログに秘密を出さない (b) 取得先そのものが認証情報つきの非 Ubuntu → 拒否、どこにも出ない', () => {
+  for (const u of ['https://user:secret@evil.example/ubuntu/dists/x/InRelease', 'mirror+https://user:secret@evil.example/m.txt/dists/x/InRelease', 'mirror+file://user:secret@nonexistent-ci-deps-test/list.txt/dists/x/InRelease']) {
+    const r = run(setup({ uris: `${UBUNTU_URIS}'${u}' y 0\n` }));
+    assert.notEqual(r.status, 0, u);
+    assert.match(r.stderr, /意図しない取得先/);
+    noLeak(r, 'secret');
+  }
+});
+
+test('ci-browser-deps: ログに秘密を出さない (c) 解釈できない行（取得先の出力・ミラー一覧）の中身は出ない', () => {
+  const a = run(setup({ uris: `${UBUNTU_URIS}'???SECRETTOKEN' y 0\nSECRETTOKEN-stray-line\n` }));
+  assert.equal(a.status, 0, a.stderr); // 判定は変えない: 確認できなかった扱いで通る
+  assert.match(a.stderr, /確認できなかった/);
+  assert.match(a.stdout, /解釈できない行が 1 件/);
+  noLeak(a, 'SECRETTOKEN');
+  const b = run(setup({ uris: MIRROR_URI, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\nSECRETTOKEN-bare-line\n' }));
+  assert.notEqual(b.status, 0);
+  assert.match(b.stderr, /解釈できない行/);
+  noLeak(b, 'SECRETTOKEN');
+});
+
+test('ci-browser-deps: ログに秘密を出さない (d) クエリ・フラグメントに入った秘密は出ない（Ubuntu の URL でも、拒否される URL でも）', () => {
+  const ok = run(setup({ uris: `${UBUNTU_URIS}'http://archive.ubuntu.com/ubuntu/dists/x/InRelease?token=QSECRET#FSECRET' y 0\n` }));
+  assert.equal(ok.status, 0, ok.stderr);
+  noLeak(ok, 'QSECRET', 'FSECRET');
+  for (const u of ['https://evil.example/ubuntu?token=QSECRET', 'ftp://odd.example/x?key=QSECRET', 'mirror+file:/nonexistent-ci-deps-test/l.txt?token=QSECRET/dists/x/InRelease']) {
+    const r = run(setup({ uris: `${UBUNTU_URIS}'${u}' y 0\n` }));
+    assert.notEqual(r.status, 0, u);
+    noLeak(r, 'QSECRET');
+  }
+  const m = run(setup({ uris: MIRROR_URI, mirrors: 'https://evil.example/ubuntu?token=QSECRET\n' }));
+  assert.notEqual(m.status, 0);
+  noLeak(m, 'QSECRET');
+});
+
+test('ci-browser-deps: ログに秘密を出さない (e) apt の標準エラー・xtrace・ファイル名・ミラー一覧のパスからも出ない', () => {
+  // apt-get が失敗し、標準エラーに認証情報つき URL と URL でない行を出す
+  const failing = setup();
+  fs.writeFileSync(path.join(failing.bin, 'apt-get'), '#!/bin/bash\necho "E: Failed https://u:ESECRET@host.example/x?k=ESECRET2" >&2\necho "ESECRET3 plain" >&2\nexit 1\n', { mode: 0o755 });
+  const f = run(failing);
+  assert.notEqual(f.status, 0);
+  noLeak(f, 'ESECRET');
+  // bash -x でも、実行内容（取得先の変数）を出さない
+  const x = setup({ uris: `${UBUNTU_URIS}'https://user:XSECRET@evil.example/ubuntu' y 0\n` });
+  const t = spawnSync('bash', ['-x', script], {
+    encoding: 'utf8', timeout: 60000,
+    env: { ...process.env, PATH: `${x.bin}:${process.env.PATH}`, STUB_LOG: path.join(x.dir, 'calls.log'), STUB_URIS_FILE: path.join(x.dir, 'uris.txt'), APT_SOURCES_DIR: x.src, SHELLOPTS: 'xtrace' },
+  });
+  fs.rmSync(x.dir, { recursive: true, force: true });
+  assert.notEqual(t.status, 0);
+  noLeak(t, 'XSECRET');
+  // 外す配布元のファイル名に特殊文字があっても、安全な文字だけにして出す
+  const names = setup();
+  fs.writeFileSync(path.join(names.src, 'evil$(x)TOKEN;name.list'), 'deb http://example.org/ x y\n');
+  const n = run(names);
+  assert.equal(n.status, 0, n.stderr);
+  assert.doesNotMatch(n.stdout, /[$();]/);
+  // ミラー一覧のパスは出さない
+  const m = setup({ uris: MIRROR_URI, mirrors: '# 空\n' });
+  const mp = path.join(m.dir, 'apt-mirrors.txt');
+  const r = run(m);
+  assert.notEqual(r.status, 0);
+  assert.ok(!r.stderr.includes(mp) && !r.stderr.includes(path.basename(m.dir)), r.stderr); // 取得先の一覧（伏せ済み）には出てよい。エラー文には出さない
+});

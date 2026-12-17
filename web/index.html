@@ -267,6 +267,40 @@
       <section class="ops-box" id="ops-unverified-box" hidden>
         <p class="fine ops-unverified" id="ops-unverified"></p>
       </section>
+      <!-- 作品に保存（C-3）。大きさ（mm）が決まった形だけ。保存先（どの作品の何版か）を押す前に示す。塗りのボタンにしない（link の様式）。結果の複写は見るためのもの（読み上げは #ops-result だけ） -->
+      <section class="ops-box" id="ops-work-box" aria-labelledby="ops-work-title" hidden>
+        <h3 id="ops-work-title" tabindex="-1">作品に保存 <span class="badge mock">模擬</span></h3>
+        <p class="fine" id="ops-work-text"></p>
+        <!-- 明示の再保存の案内（409 のあと、照合が通ったときだけ）。控えめなボタン（link の様式）。自動では送らない -->
+        <div class="ops-restate" id="ops-restate" role="group" aria-label="再保存の確認" aria-describedby="ops-restate-text" hidden>
+          <p class="ops-restate-notice" id="ops-restate-notice" hidden></p>
+          <p class="ops-restate-text" id="ops-restate-text"></p>
+          <div class="ops-restate-rows" id="ops-restate-rows"></div>
+          <p class="fine" id="ops-restate-same" hidden></p>
+          <p class="fine" id="ops-restate-explain" hidden></p>
+          <p class="fine" id="ops-restate-more" hidden></p>
+          <p class="fine" id="ops-restate-hint" hidden></p>
+          <div class="ops-actions">
+            <button class="link" id="ops-restate-recheck" type="button" hidden>もう一度確かめる</button>
+          </div>
+          <div class="ops-actions">
+            <button class="link" id="ops-restate-go" type="button" aria-describedby="ops-restate-hint"></button>
+            <button class="link minor" id="ops-restate-cancel" type="button">やめる</button>
+          </div>
+        </div>
+        <!-- 再保存の版かどうか確かめていない（通信断のあと、読み直した作品に v(N+1) があるのに、要約では成立を証明できない）。押したときだけ、失われた要求と同じ要求を 1 回送る（自動では送らない） -->
+        <div class="ops-restate ops-verify" id="ops-verify" role="group" aria-label="再保存の版の確認" aria-describedby="ops-verify-text" hidden>
+          <p class="ops-restate-notice" id="ops-verify-text"></p>
+          <div class="ops-actions">
+            <button class="link" id="ops-verify-go" type="button" aria-describedby="ops-verify-text">この再保存の版か確かめる</button>
+          </div>
+        </div>
+        <div class="ops-actions" id="ops-work-actions" hidden>
+          <button class="link" id="ops-work-save" type="button" hidden>作品に保存</button>
+          <button class="link" id="ops-work-recheck" type="button" hidden>もう一度確かめる</button>
+        </div>
+        <p class="fine ops-export-result" id="ops-work-result" aria-hidden="true" hidden></p>
+      </section>
       <!-- 書き出し（21-C）。大きさ（mm）が決まった形だけ。模擬の札と「保証しない」旨は、操作と同じ欄に置く。塗りのボタンにしない（link の様式） -->
       <section class="ops-box" id="ops-export-box" aria-labelledby="ops-export-title" hidden>
         <h3 id="ops-export-title">書き出し <span class="badge mock">模擬</span></h3>
@@ -284,11 +318,11 @@
       <!-- 版の履歴（作品から開いたときだけ）。既定は畳む。「この版に戻す」は既存の PUT で版の操作を入れ直す -->
       <details class="ops-box ops-history" id="ops-history-box" hidden>
         <summary id="ops-history-title">版の履歴</summary>
-        <p class="fine" id="ops-history-explain" hidden>戻しても、保存した版は消えず、新しい版も増えません。いまの形だけが、その版の形に変わります。</p>
+        <p class="fine" id="ops-history-explain" hidden>戻すと、いまの形がその版と同じになります。この操作では版は増えず、保存した版も消えません。戻した形を作品に残すには、上の「作品に保存」で新しい版として保存します。</p>
         <p class="fine" id="ops-history-note" hidden></p>
         <ol class="ops-list ops-versions" id="ops-history-list"></ol>
       </details>
-      <p class="fine ops-foot" id="ops-foot">検査は印刷できることを保証しません。作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
+      <p class="fine ops-foot" id="ops-foot">検査は印刷できることを保証しません。再読み込みすると、この形と加工の内容は開けなくなります。</p>
     </div>
   </section>
 </div>

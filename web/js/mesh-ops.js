@@ -2,7 +2,7 @@
 //  - 既存の API を呼ぶだけ: GET /api/gen/assets/:id と PUT /api/gen/assets/:id/operations（操作の一覧を丸ごと置き換える）。
 //    表示専用の preview は、PUT が成功したときだけ取り直す。承認・画像は、この画面からは送らない。
 //  - 書き出し（21-C）: サーバーが「書き出せる」と言い（report.exportable）、大きさ（mm）が決まっているときだけ、STL / GLB の入口を出す。
-//    押した直後に GET して updatedAt と版の token を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。保存はしない。
+//    押した直後に GET して updatedAt と版の token を確かめ、違えば書き出さない。ファイルは既存の deliverFile で渡す。
 //    書き出し（GET）は確定版を書かない。前後の照合の GET は recheck なし。
 //  - GET に ?recheck=1（前に失敗した組み立て・自己交差の検査をサーバーがやり直す）を付けるのは、利用者の明示的な操作（パネルを開く・
 //    「もう一度確かめる」）だけ。再表示のときの同期・保存の失敗の後の自動の確認は、いまの状態を読むだけ（2026-12-12 の決定）。
@@ -10,7 +10,9 @@
 //  - PUT の応答の version.state が draft（関門を通らない形）なら、書き出せないこと（と、前に書き出せた形の記録が残ること）を結果の文で示す（「保存」「下書き」「確定」の語は出さない）。
 //  - 足せる操作は scale（大きさ）・orient（向き）・repair（修復）・flatten（底面の平坦化）・drill（穴あけ）。stretch は一覧に入っていれば表示するだけで足さない。
 //    足す操作は「種類を選ぶ → その入力だけが出る」。いまの一覧に足せない操作は、選べるが理由を出す（サーバーの規則と同じ。性質テストで一致を確かめる）。
-//  - 設計（state.spec）・下書き・履歴・版には触れない。結果は保存しない（再読み込みで、この画面からは開けなくなる）。
+//  - 作品に保存（C-3）: 大きさが決まり・書き出せ・確かめ済み（confirmed）の形だけ、「作品に保存」を押したときに POST /save を 1 回送る（token は画面が確かめた版。応答の版の token が一致するまで「保存しました」と言わない）。
+//    保存先（その資産の作品があるか）は GET /mesh-works?asset= で読み、読めなければ保存を出さない（fail closed）。通信断のあとは作品を読み直して事実を言う。自動の再送はしない。
+//  - 設計（state.spec）・下書き・設計の履歴・版には触れない。作品に保存していない形は、再読み込みで、この画面からは開けなくなる（一覧「生成したメッシュ」から開き直せる）。
 //  - 寸法はサーバーの report.metrics.dimensions から出す（座標から計算しない）。
 //  - 上半分は画面から切り離した純粋な関数（test/mesh-ops-view.test.js で確かめる）。下半分がパネルの描画。
 //    サーバー由来の文字列は、すべて textContent で入れる（innerHTML を使わない）。
@@ -156,6 +158,7 @@ export function readAssetView(raw, expectedId) {
     blocking: report.blocking.slice(),
     issues,
     unverified: report.unverified.slice(),
+    level: report.level,
     dimensions: report.metrics.dimensions.slice(),
     repair,
     version,
@@ -213,10 +216,18 @@ export function verdictDiffers(preview, view) {
   return shown.length !== view.blocking.length || shown.some((code, index) => code !== view.blocking[index]);
 }
 
-export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exportable, blocking: view.blocking.slice(), dimensions: view.dimensions.slice() });
+export const sizingOf = (view) => ({ sized: view.sized, exportable: view.exportable, confirmed: view.version.state === 'confirmed', blocking: view.blocking.slice(), dimensions: view.dimensions.slice() });
 
 export const SAVE_TEXT = 'この形は保存・書き出しできません';
-export const EXPORT_NOTE = '保存はできません。STL / GLB を書き出せます';
+export const EXPORT_NOTE = '作品に保存・STL / GLB の書き出しができます';
+export const EXPORT_ONLY_NOTE = 'STL / GLB を書き出せます'; // 書き出せるが、作品には（いまの形では）保存できない・保存先を確かめていない・確かめていない形
+/** 保存済み（作品の最新の版と同じ形）のときの、書き出しの文。ドック・ステージ・パネルで共通。 */
+export const savedExportNote = (seq) => `作品の v${seq} として保存済み・STL / GLB を書き出せます`;
+/** 最新の版と同じ形だが、再保存による版かどうか確かめていないときの文（「保存済み」と言わない）。 */
+export const unverifiedExportNote = (seq) => `v${seq} と同じ形・再保存は未確認・STL / GLB を書き出せます`; // 短くして、320 幅のドックでも句の途中で折り返さず、ボタンの下に潜らない
+/** 書き出せるときの文を、保存の欄の状態（save: saveStanding の結果）に合わせる。保存のボタンが出ているときだけ「作品に保存」と言う。 */
+export const foreignExportNote = (seq) => `v${seq} と同じ加工・STL / GLB を書き出せます`; // 「確かめる」で、この再保存の版だとは確かめられなかった版（「保存済み」と言わない。違うとも言わない）
+const exportNote = (save) => (save?.kind === 'offer' ? EXPORT_NOTE : save?.kind === 'saved' ? savedExportNote(save.seq) : save?.kind === 'unverified' ? unverifiedExportNote(save.seq) : save?.kind === 'foreign' ? foreignExportNote(save.seq) : EXPORT_ONLY_NOTE);
 export const EXPORT_TYPES = Object.freeze({ stl: 'model/stl', glb: 'model/gltf-binary' });
 export const BLOCKED_SEE_TEXT = '書き出せない理由は「問題・注意」にあります。';
 export const CONFIRMED_KEPT_TEXT = '前に書き出せた形の記録は残っています。';
@@ -240,29 +251,30 @@ export const STALE_DIMS_TEXT = '形の表示が古いままです';
 export const exportOffered = (sizing) => Boolean(sizing?.sized && sizing.exportable);
 
 /**
- * 保存・書き出しについての文（ドックの状態の行とパネルの状態で共通）。保存は常にできない。書き出せるのは exportOffered のときだけ。
+ * 保存・書き出しについての文（ドックの状態の行とパネルの状態で共通）。書き出せるのは exportOffered のときだけ。
+ * 作品への保存は、save（保存の欄の状態）が offer のときだけ言い、保存済み（saved）なら版を言う。それ以外（確認中・確認失敗・過去の版と同じ形など）は書き出しだけ。
  * 書き出せない理由（造形範囲の超過など）は、ここではなく「問題・注意」と書き出しの欄に出す。
  */
-export function blockedText(sizing, { stale = false } = {}) {
+export function blockedText(sizing, { stale = false, save = null } = {}) {
   if (!sizing) return null;
   if (stale) return SAVE_TEXT; // 形の表示を取り直せていないときは、書き出せるとは言わない（ドック・ステージ・詳細と同じ）
   if (!sizing.sized) return UNSIZED_TEXT;
-  return exportOffered(sizing) ? EXPORT_NOTE : SAVE_TEXT;
+  return exportOffered(sizing) ? exportNote(save) : SAVE_TEXT;
 }
 
 /** ステージの aria-label（書き出せるときは、書き出せることも言う）。 */
-export const stageLabel = (sizing, { stale = false } = {}) => (exportOffered(sizing) && !stale
-  ? '3D プレビュー（模擬の形。保存はできません。STL / GLB を書き出せます）'
+export const stageLabel = (sizing, { stale = false, save = null } = {}) => (exportOffered(sizing) && !stale
+  ? `3D プレビュー（模擬の形。${exportNote(save)}）`
   : '3D プレビュー（模擬の形。保存・書き出しはできません）');
 
 /**
  * ドックの状態の行の各部分（各部分は語の途中で折り返さない）。stale: サーバーの状態に合う形を取り直せていない。
  * 未指定のときは null（gen.js の dockStatusParts に任せる）。書き出しのボタンは、この画面には出さない。
  */
-export function dockParts(sizing, { stale = false } = {}) {
+export function dockParts(sizing, { stale = false, save = null } = {}) {
   if (stale) return [STALE_TEXT, SAVE_TEXT];
   if (!sizing?.sized) return null;
-  return [blockedText(sizing)];
+  return [blockedText(sizing, { save })];
 }
 
 /** 「問題・注意」の行。書き出せない理由（blocking）が、サーバーの問題の一覧に無ければ「問題」として補う。 */
@@ -328,9 +340,10 @@ export const exportBlockedText = (blocking) => `書き出せません（${blocki
 /** 書き出せない理由に応じた、実際にできる次の操作（造形範囲の数値は、サーバーの検査の値をこの画面が持たないので書かない）。 */
 export const exportBlockedNext = (blocking) => (blocking.includes('build') ? '大きさを小さく合わせ直すか、操作を取り消してください。' : '操作を取り消すと、書き出せる形に戻ることがあります。');
 /** 大きさを合わせた直後の結果の文に添える、書き出せるかどうか。 */
-export const exportAfterScale = (sizing) => (exportOffered(sizing) ? '下の「書き出し」から STL / GLB を書き出せます。' : sizing.sized ? exportBlockedText(sizing.blocking) : '');
+export const exportAfterScale = (sizing, save = null) => (exportOffered(sizing)
+  ? (save?.kind === 'offer' ? '下の「作品に保存」「書き出し」から、作品に保存・STL / GLB の書き出しができます。' : '下の「書き出し」から STL / GLB を書き出せます。') : sizing.sized ? exportBlockedText(sizing.blocking) : '');
 // 一覧の入口が使える版（サーバー版）では、再読み込みしても作品一覧の「生成したメッシュ」から開き直せる
-export const REOPEN_NOTE = '作品には入りません。作品一覧の「生成したメッシュ」から開き直せます。';
+export const REOPEN_NOTE = '作品に保存していない形も、作品一覧の「生成したメッシュ」から開き直せます。';
 export const RELOAD_NOTE = '再読み込みすると、この形と加工の内容は開けなくなります。';
 
 /** 書き出すファイル名: 「<名前>-mock.<拡張子>」（模擬と分かる名前）。使えない文字・長さは既存の safeFileName が整える。 */
@@ -505,7 +518,7 @@ export function readMmEntry(text, { name, min, max }) {
 // ---------------------------------------------------------------- 状態の文
 
 export const CONFLICT_TEXT = '別の画面で変更されています。最新の内容を表示しました。';
-export const KEEP_TEXT = '作品には保存されません。再読み込みすると、この形と加工の内容は開けなくなります。';
+export const KEEP_TEXT = '再読み込みすると、この形と加工の内容は開けなくなります。';
 export const UNDO_NOTE = '取り消すと、サーバーに残した操作の一覧も書き換わります。元のメッシュは変わりません。';
 export const GUARANTEE_TEXT = '検査は印刷できることを保証しません。';
 export const REJECTED_TEXT = 'この操作は適用できませんでした。一覧は変わっていません。';
@@ -618,7 +631,10 @@ const CONFLICT_NEXT = '最新の一覧を確かめてから、もう一度操作
  * @param {() => void} [deps.onOpen]
  * @param {() => void} [deps.onClose]
  */
-export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null, history = () => null }) {
+/** 作品の読み直しに失敗したときに、成立の文へ添える文（通常の保存・確かめる・再送で同じ文） */
+const HISTORY_UNREAD_TEXT = '作品の履歴を読み込めませんでした。';
+
+export function createMeshOps({ api, getShown, onShown, notify = () => {}, confirm = async () => true, deliver = deliverFile, onOpen = () => {}, onClose = () => {}, reopenable = () => false, workNote = () => null, history = () => null, works = null }) {
   const root = $('mesh-ops');
   const requests = latestOnly(); // 古い応答（閉じた後・別の要求の後に届いたもの）を捨てる
   const sent = new WeakMap(); // shown → 最後に送った一覧（JSON）。照合で自分の変更を「別の画面での変更」と取り違えないため
@@ -639,15 +655,75 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let restoring = false; // 「この版に戻す」の確認を出している間・戻す前に状態を読んでいる間（二重に押せない）
   let reveal = false; // 戻した結果を履歴の欄の中で見える位置に出す（次に結果を描くとき 1 回だけ）
   let historyFocus = null; // 履歴の行でフォーカスしていた版の番号（描き直しで失われたら同じ版へ戻す）
+  let saving = null; // 作品に保存中の要求の番号（二重に押せない・適用・書き出しと同時にできない）
+  let differsMark = null; // 409 で「最新の版は同じ加工だが中身が違う」と分かった作品・版・token（その間は「保存済み」「同じ形」と言わない）
+  // 保存できたか分からない要求の印（保存の途中で閉じた・応答のあと確かめられなかった）。資産 ID ごとに、要求（{ token, workId, baseSeq? }）の一覧を持つ。
+  // 表示中の結果の参照には結び付けない（作品一覧から同じ資産を開き直すと、結果は新しい参照になる）。同じページの間だけ保持する（再読み込みでは消える）。
+  // 印を外すのは、その資産の作品を読み直して、その要求の成立が確かめられた（saved。再保存は読み直しでは成立にしない）か、成立しないと分かった（other / 再保存は foreign）か、確かめる手段がなくなった（再保存の lost。事実を 1 回だけ言う）ときだけ。ほかの資産・ほかの要求の印には触れない。
+  // 再保存の要求の印は restate（{ workId, seq, versionId, token, content, prev, key }）を持つ。再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）では外さず、restateMarkOutcome だけで外す。
+  //   content: この再保存で積むはずの確認結果・プリンターの要約（offer.current）/ prev: v(seq) の要約（offer.saved）/ key: 失われた要求と同じ要求を再現する照合キー（「この再保存の版か確かめる」で、同じ要求を 1 回だけ送る）。
+  //   content / prev は成立の判定には使わない（要約の一致は完全な要求の同一性の証明ではない）。読み直しで同じ token の v(N+1) があっても成立にせず（unverified）、利用者が「確かめる」を押したとき、同じ要求の冪等の応答（200 created:false）か 409 で決める（自動では送らない）。印はページの再読み込みで失われる。
+  const unsure = new Map(); // assetId -> [{ why: 'closed'（途中で閉じた）| 'unsure'（確かめられなかった）, send, restate: null | { workId, seq, versionId, token, content, prev, key } }]
+  const foreignKnown = new Map(); // assetId -> { workId, seq, versionId, token }: 「確かめる」で、作品の最新の版がこの再保存の版かは確かめられなかった事実（パネルを閉じても、ページ内だけ覚える。unsure と同じ作法）。作品の最新がその版でなくなったら捨てる
+  const lostPending = new Map(); // assetId -> [{ workId, seq: 再保存の版の番号（N+1） }]: 確かめる手段がなくなって印を外した事実で、まだ利用者に見える文として言っていないもの。最新の版番号は持たない（言う時点の値は、見出し・保存の文が言う）。見える文に出したときだけ捨てる（ページ内だけ・資産ごと）
+  const verifyFailed = new Set(); // 「確かめる」が確かめられなかった印のキー（2 回目以降の文を変える）
+  let verifyReveal = false; // 描いたあとに、注意の欄とボタンを見える範囲へ送る（通信断の直後・開き直し。次に描くとき 1 回だけ）
+  let justCut = null; // 通信断の直後の 1 回だけ、欄の先頭に「通信が途切れました。」を足す（その再保存の印のキー）。次の操作・開き直し・閉じるで捨てる
+  const resendUnknown = new Set(); // assetId: 再送の送信中に閉じた（届いたか分からない）。押す前に読んだ作品を根拠にしない。その資産の作品を読み直せたら外す
+  let verifyingResend = false; // 「確かめる」の要求が再送（作品が v(N) のまま）か。送信中に閉じたとき、押す前に読んだ作品を根拠にしないため
+  let verifyingId = null; // 「この再保存の版か確かめる」の要求の番号（saving と同じ番号のとき確認中。二重に押せない）
+  let savingSend = null; // 保存中の要求 { assetId, send, restate }（保存の途中で閉じたとき、unsure に移す）
+  let resolve = null; // 保存先の解決: null | 'resolving' | 'failed'（失敗したら保存を出さない。workId: null に倒さない）
+  let restate = null; // 明示の再保存の案内: { offer, captured, assetId, token, verified, sending, requireRecheck, notice, armedAt }。409 のあと、照合が通ったときだけ置く。パネルを閉じる・資産・作品・版・token が変わったら捨てる
+  const workRequests = latestOnly(); // 保存先の解決の応答（古いものを捨てる）。ほかの要求（abort）とは独立
+  let workAbort = null;
   let delivering = false; // ファイルを渡している最中（共有シートなど）。このあとで閉じても「渡していません」とは言えない
 
+  const verifying = () => saving !== null && saving === verifyingId;
   const shownOf = () => getShown();
   const assetIdOf = (shown) => shown?.preview?.id ?? null;
+  // この資産の保存先（作品）を確かめられていない印（資産 ID に結び付ける。unsure と同じ作法）。ページ内だけ。パネルの resolve は閉じる・開くで null に戻るので、読めていないことはこちらで覚える
+  const unread = new Set(); // assetId
+  const known = new Set(); // このページの中で、作品があると分かった資産 ID（読めない・未確定のとき「保存されていません」と言い切らないため）。「作品なし」と読めたら外す
+  const noteWork = (assetId, work) => { if (work?.id != null) known.add(assetId); else if (work) known.delete(assetId); };
   const baselineOf = (shown) => shown.updatedAt ?? shown.job?.updatedAt ?? null;
+  const sameSend = (a, b) => a.token === b.token && a.workId === b.workId && (a.baseSeq ?? null) === (b.baseSeq ?? null);
+  const sameMark = (a, b) => a.workId === b.workId && a.seq === b.seq && a.versionId === b.versionId && a.token === b.token;
+  /** 印の要素が、この要求（通常の保存 / 再保存）のものか。通常の要求と再保存の要求は、token が同じでも別のものとして扱う。 */
+  const sameEntry = (e, send, restateMark) => (restateMark ? Boolean(e.restate) && sameMark(e.restate, restateMark) : !e.restate && sameSend(e.send, send));
+  /** 未確定の印を立てる（同じ要求の印は、理由だけ新しくする。古い要求の印は成否が確かめられるまで残す）。restateMark: 再保存の要求のとき。 */
+  function markUnsure(assetId, send, why, restateMark = null) {
+    const rest = (unsure.get(assetId) ?? []).filter((e) => !sameEntry(e, send, restateMark));
+    unsure.set(assetId, [...rest, { why, send: { ...send }, restate: restateMark ? { ...restateMark } : null }]);
+  }
+  function dropUnsure(assetId, test) {
+    const rest = (unsure.get(assetId) ?? []).filter((e) => !test(e));
+    if (rest.length) unsure.set(assetId, rest); else unsure.delete(assetId);
+  }
+  /** 読み直した作品（この資産の作品）で成立が確かめられた（saved）・成立しないと分かった（other / 再保存は foreign）要求の印だけを外す。再保存は読み直しでは成立にしない。読み直せただけでは外さない。 */
+  function settleUnsure(assetId, work, { told = null } = {}) {
+    dropUnsure(assetId, (e) => {
+      if (!e.restate) return ['saved', 'other'].includes(works.outcome(e.send, work).kind);
+      const outcome = works.restateMarkOutcome(e.restate, work);
+      // lost: 作品の最新が v(N+2) 以降になり、確かめる・再送の手段がもう無い。印を外し、事実（読み直した最新の seq）を 1 回だけ言う（成立とは言わない）。told: 呼び出し側の文がすでにそれを言っている
+      if (outcome === 'lost' && !(told && sameMark(e.restate, told))) {
+        const l = (lostPending.get(assetId) ?? []).filter((x) => !(x.workId === e.restate.workId && x.seq === e.restate.seq + 1));
+        lostPending.set(assetId, [...l, { workId: e.restate.workId, seq: e.restate.seq + 1 }]);
+      }
+      return outcome !== 'unknown';
+    });
+  }
+  /** 「確かめられなくなった」事実の文を 1 回だけ取り出す（無ければ ''）。パネルの文、または設計に戻るときの通知が使う。 */
+  function takeLost(assetId) {
+    const l = lostPending.get(assetId) ?? [];
+    lostPending.delete(assetId);
+    return l.map((x) => works.RESTATE_TEXT.lost(x.seq)).join('');
+  }
   const shownTokenOf = (shown) => shown.token ?? shown.job?.token ?? null; // 表示済みの版の識別子（無ければ null。その場合は updatedAt だけで比べる）
-  const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null || restoring;
+  const busy = () => state === 'applying' || state === 'loading' || state === 'checking' || exporting !== null || restoring || saving !== null;
 
   function begin() {
+    justCut = null;
     const id = requests.begin();
     abort?.abort();
     abort = new AbortController();
@@ -657,8 +733,15 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   const setBusy = (node, on) => { if (on) node.setAttribute('aria-disabled', 'true'); else node.removeAttribute('aria-disabled'); };
 
   function render() {
+    // 「下の案内」を指す文は、案内が消えたら（やめる・形が変わる・欄が隠れる・照合が外れる）、案内を指さない文に置き換える
+    if (note?.droppedSeq && state !== 'loading' && !(restate !== null && restateComputed().show)) {
+      restate = null;
+      note = { text: `${works.RESTATE_TEXT.dropped(note.droppedSeq)}${confirmed && exportOffered(sizingOf(confirmed)) ? works.RESTATE_TEXT.noOffer : ''}`, kind: 'info', scope: 'save' };
+    }
+    // 案内は、見える状態で形（token）が変わっていたら捨てる（注: これは冗長な守り。restateComputed の照合など、ほかの守りでも外れる。ここだけに頼らない）（元の token に戻っても、「確かめた」状態で再び出さない）
+    if (restate !== null && state !== 'loading' && confirmed && confirmed.version.token !== restate.token) restate = null;
     root.dataset.state = state;
-    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || reading) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
+    if (state === 'loading' || state === 'applying' || state === 'checking' || exporting !== null || saving !== null || reading) root.setAttribute('aria-busy', 'true'); else root.removeAttribute('aria-busy');
     const view = confirmed;
     const sizing = view ? sizingOf(view) : null;
     const hadFocus = root.contains(document.activeElement);
@@ -668,6 +751,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (state === 'loading') line.push(el('span', {}, '読み込んでいます…'));
     else if (state === 'applying') line.push(el('span', {}, '適用しています…'));
     else if (exporting !== null) line.push(el('span', {}, '書き出しています…'));
+    else if (saving !== null) { line.push(el('span', {}, verifying() && !verifyingResend ? works.RESTATE_TEXT.verifying : '保存しています…')); if (restate?.sending) result.push(el('span', {}, works.RESTATE_TEXT.sending)); } // 再保存の送信中は、読み上げ（#ops-result）にも言う
     else if (state === 'checking') result.push(el('span', { class: 'badge' }, '通信'), el('span', {}, `${failure?.text ?? ''}${pending ? '実際の状態を確かめています…' : failure?.declined ? 'いまの一覧は確かめられませんでした。' : `実際の状態を確かめられませんでした。${expectedAfter?.restore ? restoreUnsureText(expectedAfter.restore.seq) : ''}`}`.trim()));
     else if (state === 'unavailable') result.push(el('span', { class: 'badge solid' }, '開けません'), el('span', {}, failure?.text ?? ''));
     else if (view) line.push(el('b', { id: 'ops-size' }, sizeText(sizing)));
@@ -679,7 +763,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     // 足す欄が一覧の後ろにあるとき（大きさ指定済み）は、結果・理由の文を足す欄の上にも複写する（読み上げは上の 1 か所だけ）。連続して足す・断られた直しが、理由と同時に見える
     const near = Boolean(view?.sized) && state !== 'unavailable' && state !== 'loading';
     // 書き出しの結果は、書き出しの欄の中に複写する（renderExport）。足す欄の上には出さない
-    const nearResult = note?.scope === 'export' || note?.scope === 'restore' ? [] : result;
+    const nearResult = note?.scope === 'export' || note?.scope === 'restore' || note?.scope === 'save' ? [] : result;
     const nearNodes = nearResult.map((node) => node.cloneNode(true));
     if (note?.near && state === 'ready' && nearNodes.length) nearNodes.at(-1).textContent = note.near; // 理由・次の操作は上の結果の文に。ボタンのそばには 1 文目だけ
     $('ops-result-near').replaceChildren(...(near ? nearNodes : []));
@@ -690,13 +774,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-work').replaceChildren(...(wn === null ? [] : [el('b', {}, wn.title), ...(wn.warning ? [el('span', { class: 'warn' }, el('span', { class: 'badge' }, '注意'), wn.warning)] : [])]));
     const showSave = Boolean(view) && ['ready', 'applying', 'rejected'].includes(state);
     $('ops-save').hidden = !showSave;
-    $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true }) : '';
+    $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true, save: standing(view) }) : '';
     const keepForm = !$('ops-result-near').hidden;
     if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
     $('ops-retry').hidden = pending || !(((state === 'checking' || state === 'unavailable') && failure?.retry) || (state === 'ready' && shownOf()?.previewStale === true));
     setBusy($('close-ops'), state === 'applying'); // 本文を出さない状態（開けません）でも必ず戻す。残すと、タップでは閉じられなくなる
     const showBody = Boolean(view) && state !== 'unavailable' && state !== 'loading';
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
+    renderSave(showBody ? view : null);
     $('ops-export-box').hidden = !(showBody && view.sized); // 大きさ（mm）が決まるまでは出さない（理由は状態の行と「問題・注意」に出る）
     if (showBody) renderBody(view);
     renderHistory(showBody ? view : null, result);
@@ -722,6 +807,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     if (toTop && hadFocus && document.activeElement !== $('ops-retry') && !$('ops-retry').hasAttribute('aria-disabled')) $('ops-retry').focus({ preventScroll: true });
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
+    // 通信断の直後・開き直し: 注意の欄と押せるボタンを、本文の見える範囲へ送る（見えるようになった最初の 1 回だけ）
+    if (verifyReveal !== false && state === 'ready' && !$('ops-verify').hidden) {
+      const focus = verifyReveal === 'focus';
+      verifyReveal = false;
+      $('ops-verify').scrollIntoView({ block: 'start' });
+      if (focus && $('ops-verify-go').getAttribute('aria-disabled') !== 'true') $('ops-verify-go').focus({ preventScroll: true });
+      fitRestateAction($('ops-verify-go'));
+    }
   }
 
   function renderBody(view) {
@@ -754,6 +847,141 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-unverified-box').hidden = view.unverified.length === 0;
   }
 
+  /** 書き出しの文に使う、保存の欄の状態（保存先の解決の結果と、いまの形の関係）。保存の機能が無い版では other。 */
+  function standing(view = confirmed) {
+    if (!saveOffered() || !view) return { kind: 'other' };
+    const shown = shownOf();
+    if (view.id !== assetIdOf(shown)) return { kind: 'other' }; // 閉じたあとに残った確認結果と、別の資産の表示を組み合わせない
+    return works.standing({ sizing: sizingOf(view), stale: shown?.previewStale === true, work: shown?.work, resolve, token: view.version.token, differs: differsNow(view), unverified: unverifiedNow(view), foreign: differsEntry(view)?.foreign === true });
+  }
+
+  /** 表示中の資産の再保存の印のうち、読み直した作品（最新が v(seq+1)・同じ token）は成立にできず、「確かめる」操作の対象になるもの（無ければ null）。 */
+  function unverifiedMark(view = confirmed) {
+    const shown = shownOf();
+    const assetId = assetIdOf(shown);
+    if (!view || !assetId || view.id !== assetId || !isObject(shown?.work) || shown.work.id === null) return null;
+    return (unsure.get(assetId) ?? []).findLast((e) => e.restate && e.restate.token === view.version.token && works.restateVerifiable(e.restate, shown.work))?.restate ?? null;
+  }
+  const unverifiedNow = (view = confirmed) => unverifiedMark(view) !== null;
+
+  /**
+   * 表示中の資産の再保存の印のうち、利用者が押せる操作の対象になるもの（無ければ null）。
+   *  - verify: 作品の最新が v(N+1)・同じ token（要約が一致しても成立にしない。「この再保存の版か確かめる」）
+   *  - resend: 作品の最新がまだ v(N)（同じ版 id・同じ token）で、表示中の形の token も同じ（「いまの確認結果で v(N+1) として保存」。押したときだけ同じ要求を 1 回送る）
+   */
+  function verifyTarget(view = confirmed) {
+    const shown = shownOf();
+    const assetId = assetIdOf(shown);
+    if (!view || !assetId || view.id !== assetId || !isObject(shown?.work) || shown.work.id === null || shown.previewStale === true || shown.preview?.token !== view.version.token) return null;
+    const list = unsure.get(assetId) ?? [];
+    const verify = list.findLast((e) => e.restate && e.restate.token === view.version.token && works.restateVerifiable(e.restate, shown.work));
+    if (verify) return { mark: verify.restate, mode: 'verify' };
+    const pend = list.findLast((e) => e.restate && e.restate.token === view.version.token && works.restatePending(e.restate, shown.work));
+    return pend ? { mark: pend.restate, mode: 'resend' } : null;
+  }
+
+  /** 再保存の案内の見え方（restateView）。照合は純粋関数に任せる（作品・版の番号と id・token・確定・表示が古くないか）。この画面の資産・表示とも合わなければ出さない */
+  function restateComputed() {
+    const r = restate;
+    const shown = shownOf();
+    if (r === null || !open || !confirmed || shown !== r.captured || assetIdOf(shown) !== r.assetId) return { show: false };
+    // now: 画面が読んだ確認結果。案内の「いま」の要約（判定・寸法・未検証の事項）と違えば出さない
+    const now = { level: confirmed.level, dimensions: confirmed.dimensions, unverified: confirmed.unverified.slice(0, 16) };
+    return works.restateView({ offer: r.offer, work: shown.work, token: confirmed.version.token, now, confirmed: confirmed.version.state === 'confirmed', stale: shown.previewStale === true, exportable: sizingOf(confirmed).exportable === true, verified: r.verified, sending: r.sending, requireRecheck: r.requireRecheck, notice: r.prev === undefined ? null : works.staleNotice(r.prev, r.offer, r.verified) });
+  }
+  /** 描くときの見え方。読み込み中などで見えない間は残し、見える状態で照合が外れていたら捨てる（次の 409 で取り直す） */
+  function restateNow() {
+    if (restate === null) return { show: false };
+    if (state !== 'ready') return { show: false };
+    const view = restateComputed();
+    if (!view.show) restate = null;
+    return view;
+  }
+
+  /** 409 で中身が違うと分かった版（differsMark）・「確かめる」でこの再保存の版ではないと分かった版（foreignKnown）が、いま表示している作品の最新の版・いまの形と同じなら、その印（無ければ null） */
+  function differsEntry(view = confirmed) {
+    const w = shownOf()?.work;
+    const assetId = assetIdOf(shownOf());
+    const f = foreignKnown.get(assetId);
+    if (f && isObject(w) && w.id !== null && Number.isSafeInteger(w.seq) && (w.id !== f.workId || w.seq !== f.seq || (typeof w.headId === 'string' && w.headId !== f.versionId))) foreignKnown.delete(assetId); // 作品の最新がその版でなくなった（版の id は、作品を読んだときだけ分かる。一覧から開いたときは作品・番号で照合）: 捨てる
+    const fm = foreignKnown.get(assetId);
+    const matches = (m) => m && Boolean(view) && isObject(w) && w.id === m.workId && w.seq === m.seq && view.version.token === m.token;
+    if (matches(differsMark)) return differsMark;
+    return fm && matches(fm) ? { ...fm, kinds: null, foreign: true } : null;
+  }
+  const differsNow = (view = confirmed) => differsEntry(view) !== null;
+
+  const saveOffered = () => Boolean(works) && ['genSave', 'genMeshWorks', 'genMeshWork'].every((name) => typeof api[name] === 'function');
+  /** 「作品に保存」の欄の見え方（純粋関数 saveView の結果）。大きさが決まり、サーバーの版が分かっているときだけ。 */
+  function saveNow(view = confirmed) {
+    if (!saveOffered() || !view) return { hidden: true };
+    const shown = shownOf();
+    return works.view({ view, sizing: sizingOf(view), stale: shown?.previewStale === true, work: works.context(shown?.work, resolve), saving: saving !== null, differs: (() => { const m = differsEntry(view); return m === null ? false : m.foreign ? 'foreign' : (m.kinds ?? true); })() });
+  }
+
+  /** 作品に保存の欄。保存先（どの作品の何版か）を押す前に示す。結果の文は欄の中にも複写する（読み上げは #ops-result だけ）。 */
+  function renderSave(view) {
+    const box = $('ops-work-box');
+    const sv = view ? saveNow(view) : { hidden: true };
+    box.hidden = sv.hidden;
+    if (sv.hidden) {
+      if (state !== 'loading') restate = null; // 保存の欄を隠すとき（大きさを外した・読めない状態）は、案内を捨てる。確かめ直しの読み込み中だけ残す
+      $('ops-restate').hidden = true;
+      $('ops-verify').hidden = true;
+      return;
+    }
+    const lostFocus = box.contains(document.activeElement);
+    const mine = note?.scope === 'save' && state === 'ready' ? note : null;
+    const save = sv.button?.action === 'save' ? sv.button : null;
+    const rv = restateNow();
+    // 再保存の版かどうか確かめていない印（読み直した作品に同じ token の v(N+1) がある。要約の一致は成立の証拠にしない）: 注意の文と「確かめる」ボタン。案内があるときは出さない
+    const vt = !rv.show && state === 'ready' && confirmed?.version.state === 'confirmed' ? verifyTarget() : null;
+    const vm = vt?.mark ?? null;
+    $('ops-work-text').textContent = rv.show || vm ? '' : sv.text; // 案内があるときは、同じ意味の文を重ねない（案内の文が言う）。「同じ形です」も、確かめていない間は言わない
+    $('ops-work-text').hidden = rv.show || vm !== null;
+    $('ops-verify').hidden = vm === null;
+    if (vm) {
+      const cut = justCut !== null && justCut === vm.key;
+      const parts = vt.mode === 'resend' ? works.RESTATE_TEXT.pendingParts(vm.seq + 1, cut) : works.RESTATE_TEXT.unverifiedParts(vm.seq + 1, cut);
+      $('ops-verify').setAttribute('aria-label', vt.mode === 'resend' ? works.RESTATE_TEXT.resendLabel : works.RESTATE_TEXT.verifyLabel); // 読み上げの名前も、いまの操作に合わせる
+      $('ops-verify-text').replaceChildren(...parts.map((part) => el('span', { class: 'seg' }, part))); // 句の途中で折り返さない（つなぐと 1 つの文）
+      $('ops-verify-go').textContent = verifying() ? (vt.mode === 'resend' ? works.RESTATE_TEXT.sending : works.RESTATE_TEXT.verifying) : vt.mode === 'resend' ? works.RESTATE_TEXT.go(vm.seq + 1) : works.RESTATE_TEXT.verify;
+      setBusy($('ops-verify-go'), busy());
+    }
+    $('ops-restate').hidden = !rv.show;
+    if (rv.show) {
+      const fill = (id, value) => { $(id).textContent = value ?? ''; $(id).hidden = value === null || value === undefined || value === ''; };
+      fill('ops-restate-notice', rv.notice);
+      fill('ops-restate-text', rv.text);
+      $('ops-restate-rows').replaceChildren(...rv.rows.map((row) => el('div', { class: 'rr' }, el('b', {}, row.label), el('span', {}, el('i', {}, `${rv.titles.saved} `), row.saved), el('span', {}, el('i', {}, `${rv.titles.now} `), row.now))));
+      $('ops-restate-rows').hidden = rv.rows.length === 0;
+      fill('ops-restate-same', rv.sameText);
+      fill('ops-restate-explain', rv.explain);
+      fill('ops-restate-more', rv.others);
+      fill('ops-restate-hint', rv.hint);
+      $('ops-restate-recheck').hidden = !rv.recheck.show;
+      setBusy($('ops-restate-recheck'), busy());
+      $('ops-restate-go').textContent = rv.button.label;
+      setBusy($('ops-restate-go'), rv.button.disabled || busy());
+      $('ops-restate-cancel').textContent = rv.cancel.label;
+      setBusy($('ops-restate-cancel'), rv.cancel.disabled || busy());
+    }
+    const recheck = sv.button?.action === 'recheck' || mine?.recheck === true;
+    $('ops-work-save').hidden = save === null;
+    if (save) { $('ops-work-save').textContent = save.label; setBusy($('ops-work-save'), save.disabled || busy()); }
+    $('ops-work-recheck').hidden = !recheck;
+    setBusy($('ops-work-recheck'), busy());
+    $('ops-work-actions').hidden = save === null && !recheck;
+    // 案内・保存先の文が同じ意味を言っているときは、結果の複写を重ねない（読み上げは #ops-result で済む）
+    const dup = mine?.dup === true && (rv.show || vm !== null || sv.text === mine.text);
+    const lines = mine && !dup ? [...(mine.kind === 'error' ? [el('span', { class: 'badge solid' }, '失敗')] : mine.kind === 'warn' ? [el('span', { class: 'badge' }, '注意')] : []), el('span', {}, mine.text)] : [];
+    $('ops-work-result').replaceChildren(...lines);
+    $('ops-work-result').hidden = lines.length === 0;
+    if (lines.length) { box.scrollIntoView({ block: 'nearest' }); $('ops-work-result').scrollIntoView({ block: 'nearest' }); } // 欄の見出しから結果の文まで見せる（320 幅で見出しが画面の外へ出ない）。そのうえで、結果の文の最後の行（次にすること）を見える範囲に入れる
+    // 押したボタンが消えた（保存できて「同じ形です」になった・文が変わった）ときは、欄の見出しへフォーカスを戻す
+    if (lostFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-work-title').focus({ preventScroll: true });
+  }
+
   /** 版の履歴（作品から開いたときだけ）。壊れた版は選べない行。いまの形と同じ版には「この版に戻す」を出さない。戻した結果の文は欄の中にも複写する（読み上げは #ops-result だけ）。 */
   function renderHistory(view, result = []) {
     const h = view ? history(shownOf(), view.version.token, view.name) : null;
@@ -762,6 +990,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const list = $('ops-history-list');
     if (list.contains(document.activeElement)) { const own = document.activeElement.closest('li[data-seq]'); if (own) historyFocus = Number(own.dataset.seq); }
     $('ops-history-title').textContent = h.title;
+    if (works) $('ops-history-explain').textContent = `${works.SAVE_TEXT_SET.historyExplain}${saveOffered() ? works.SAVE_TEXT_SET.historyExplainSave : ''}`; // 保存の欄が出ない版（genSave なし）では、最後の一文を出さない
     $('ops-history-explain').hidden = !h.rows.some((row) => !row.broken && !row.current); // 戻せる版があるときだけ
     $('ops-history-note').hidden = !h.note;
     $('ops-history-note').textContent = h.note ?? '';
@@ -775,7 +1004,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const button = row.current ? null : el('button', { class: 'link', type: 'button', 'data-seq': String(row.seq), 'aria-label': working ? `v${row.seq} の形に戻しています` : checking ? `v${row.seq} の形を確かめています` : `この版に戻す（v${row.seq}）` }, working ? '戻しています…' : checking ? '確かめています…' : 'この版に戻す');
       if (button) setBusy(button, locked);
       return el('li', { class: 'ops-version', 'data-seq': String(row.seq), tabindex: '-1' },
-        el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : [])),
+        el('span', { class: 'ops-version-head' }, el('b', {}, `v${row.seq}`), ...(row.head ? [el('span', { class: 'badge' }, '最新')] : []), ...(row.current ? [el('span', { class: 'badge solid' }, 'いまの形')] : []), ...(row.rewritten ? [el('span', { class: 'badge' }, '確認結果を更新')] : [])),
         el('span', { class: 'fine' }, row.meta), el('span', { class: 'fine' }, row.summary), button);
     });
     // 戻した結果の文は、押した版の行のすぐ下に置く（見るための複写。読み上げは #ops-result だけ）。行と結果が同時に見える
@@ -807,7 +1036,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const stale = shownOf()?.previewStale === true;
     const offered = exportOffered(sizingOf(view)) && !stale;
     const mine = note?.scope === 'export' && state === 'ready' ? note : null;
-    $('ops-export-text').textContent = offered ? 'いま表示している形をファイルにします。作品には保存されません。'
+    $('ops-export-text').textContent = offered ? 'いま表示している形をファイルにします。'
       : stale ? `${EXPORT_STALE_TEXT}${EXPORT_STALE_NEXT}`
         : `${exportBlockedText(view.blocking)}${exportBlockedNext(view.blocking)}`;
     $('ops-export-text').hidden = Boolean(mine?.replaces) && !offered;
@@ -905,6 +1134,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (!assetId) return;
+    // 再保存の案内は、形の違いを含むときの「もう一度確かめる」だけ残す（今の形を表示し直したら有効にする）。ほかの読み直しでは捨てる
+    let reverified = false; // 確かめ直しで案内のボタンが有効になった（結果の文・スクロール・フォーカスを案内へ）
+    const keepRestate = recheck && !expectedAfter && restate !== null && restate.captured === captured && !restate.sending && (restate.requireRecheck || restate.offer.differs.includes('shape'));
+    if (!keepRestate) restate = null;
     const id = begin();
     const signal = abort.signal;
     const expected = expectedAfter;
@@ -936,6 +1169,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);
       const result = await adopt(view, { captured, force: applied, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return;
+      if (keepRestate && restate !== null) {
+        // 今の形を表示し直す: 形・作品・版・token が変わっていないときだけ、メッシュを取り直して「確かめた」とする。変わっていれば案内は捨てる（次の 409 で取り直す）
+        const before = restateComputed();
+        if (result.conflict || !before.show) restate = null;
+        else {
+          const preview = await fetchPreview(view.id, signal, view.version.token);
+          if (!requests.isLatest(id)) return;
+          captured.preview = preview;
+          captured.previewStale = false;
+          onShown(captured);
+          if (restateComputed().show) { restate.verified = true; restate.armedAt = Date.now() + 700; reverified = true; } else restate = null;
+        }
+      }
       state = 'ready';
       pending = false;
       failure = null;
@@ -956,10 +1202,19 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         declinedNote = null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
+      if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1, restate.offer.differs.includes('shape')), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };
+      ensureWork(captured);
       render();
+      if (reverified && restate !== null && !$('ops-restate').hidden) {
+        // 本文は読み込みの間に先頭へ戻っている。案内の位置へ戻し、有効になったボタンにフォーカスを置く（押したボタンは読み込みの間に隠れている）
+        $('ops-restate').scrollIntoView({ block: 'start' });
+        $('ops-restate-go').focus({ preventScroll: true });
+        fitRestateAction($('ops-restate-go'));
+      }
     } catch (error) {
       if (!requests.isLatest(id) || (error instanceof ApiError && error.code === 'cancelled')) return;
       if (!(error instanceof ApiError)) console.error(error);
+      restate = null;
       pending = false;
       const next = failureState(error);
       if (next.state === 'stale') { state = 'ready'; expectedAfter = null; note = { text: `${declinedNote?.head ?? ''}${PREVIEW_FAILED}画面の形は前のままです。${declinedNote ? STALE_NEXT : ''}`, kind: 'warn', ...declinedNote?.tag }; render(); return; }
@@ -1016,14 +1271,20 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       saved = true; // サーバーには保存された。以降の失敗は「形の表示を更新できなかった」だけ
       const result = await adopt(view, { captured, force: true, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return 'gone';
+      // 大きさを決めた直後は、保存先を先に確かめる（保存のボタンが出るかで、結果の文の案内が変わる）
+      if (adding === 'scale') { await ensureWork(captured, { whileApplying: true }); if (!requests.isLatest(id) || !open) return 'gone'; }
       state = 'ready';
       pending = false;
       failure = null;
       // 大きさを合わせた直後は、書き出せるようになったか（できないなら理由）も、同じ結果の文に添える。下書きなら、そのあとに下書きの注記が付く
-      const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed)) : '';
+      const after = adding === 'scale' && confirmed ? exportAfterScale(sizingOf(confirmed), standing(confirmed)) : '';
+      // 戻した直後は、保存のボタンが出ているときだけ、作品に残す方法を添える（出ていなければ言わない）
+      const keep = restore ? saveNow().button : null;
+      const keepText = keep?.action === 'save' ? `作品に残すには「${keep.label}」を押します。` : '';
       note = restore && confirmed?.version.token !== restore.token
         ? tag({ text: `${restoreFailedText(restore.seq)}いまの形は v${restore.seq} と同じになりませんでした。`, kind: 'error' })
-        : tag({ ...savedNote(view, `${done}${after}`, { explained: after !== '' }), near: done });
+        : tag({ ...savedNote(view, `${done}${after}${keepText}`, { explained: after !== '' }), near: done });
+      ensureWork(captured);
       render();
       return 'ok';
     } catch (error) {
@@ -1106,6 +1367,565 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       render();
       return 'unknown';
     }
+  }
+
+  /** 大きさが決まった形だけ、保存先（その形の作品があるか）を読む。作品から開いたとき・解決済みのときは読み直さない（大きさ未指定の形では通信を増やさない）。 */
+  function ensureWork(captured, { whileApplying = false } = {}) {
+    if (saveOffered() && confirmed?.sized && captured.work == null && resolve !== 'resolving' && (state === 'ready' || whileApplying)) return resolveWork();
+    return Promise.resolve(false);
+  }
+
+  /**
+   * 保存先を解決する: この資産の作品があるか（GET /mesh-works?asset=）→ あれば作品を読む。無ければ { id: null }（新しい作品になる）。
+   * 失敗したら 'failed'（保存を出さない。workId: null に倒さない）。force: 解決済みの文脈を捨てて読み直す。返すのは解決できたか。
+   */
+  async function resolveWork({ force = false, told = null } = {}) {
+    const captured = shownOf();
+    const assetId = assetIdOf(captured);
+    if (!assetId || !open || !saveOffered()) return false;
+    if (!force && captured.work != null) return true;
+    const id = workRequests.begin();
+    workAbort?.abort();
+    workAbort = new AbortController();
+    const signal = workAbort.signal;
+    captured.work = undefined;
+    resolve = 'resolving';
+    render();
+    const live = () => workRequests.isLatest(id) && open && shownOf() === captured;
+    try {
+      const found = await works.findFor(api, assetId, signal);
+      if (!live()) return false;
+      captured.work = found;
+      noteWork(assetId, found);
+      resolve = null;
+      unread.delete(assetId); // 読めた（作品が無いと確かめられた場合も含む）
+      if (note?.resendUnread) note = null; // 「まだ分かりません」は読めなかったときの文。読み直せたので、古い結果を残さない
+      // 未確定の印は、読み直せただけでは外さない（「作品なし」を読んだ後に遅れた保存が反映される場合がある）。外すのは、要求の成立が確かめられた（版の履歴に自分の版がある）か、別の版が先に入って成立しないと分かったとき
+      settleUnsure(assetId, found, { told }); // told: 呼び出し側の文がすでに言った印の lost は、あとで言い直さない
+      // 確かめる手段がなくなった印の事実は、force（呼び出し側がこのあと say する）では取り出さない。say が添える（上書きされて消えない）。force でないとき（開いたとき）は、パネルの文として言う
+      const lostText = force ? '' : takeLost(assetId);
+      if (lostText !== '') note = { text: lostText, kind: 'warn', scope: 'save' };
+      resendUnknown.delete(assetId);
+      // 読み直しても成否が決まらなかった印は、「もう一度開くと分かります」と言い続けない（開き直しても分からなかった）
+      for (const e of unsure.get(assetId) ?? []) e.why = 'unsure';
+      onShown(captured); // 副題（作品名と版）を描き直す
+      render();
+      return true;
+    } catch (error) {
+      if (!live() || (error instanceof ApiError && error.code === 'cancelled')) return false;
+      if (!(error instanceof ApiError)) console.error(error);
+      resolve = 'failed';
+      unread.add(assetId);
+      render();
+      return false;
+    }
+  }
+
+  /**
+   * 「作品に保存」: 画面が確かめた版の token で POST /save を 1 回送る（自動の再送はしない）。応答は readSaved で厳格に読み、
+   * 応答の版の token・資産・作品が送った内容と一致したときだけ「保存しました」と言う。失敗・通信断では成功と言わない。
+   * 通信断・時間切れ・応答の形の違いは、保存先の作品を読み直して、保存されていたかを事実で確かめる。
+   */
+  async function saveToWork({ again = false } = {}) {
+    const captured = shownOf();
+    const assetId = assetIdOf(captured);
+    if (!saveOffered() || busy() || !open || !assetId || !confirmed || captured.previewStale || !['ready', 'rejected'].includes(state)) return;
+    // again: 利用者が再保存の案内のボタンを押した。案内の照合（作品・版・token・確定・表示）が通り、ボタンが有効なときだけ、案内のキーで 1 回送る
+    let offer = null;
+    let send;
+    if (again) {
+      if (state !== 'ready' || restate === null || restate.sending) return;
+      const rv = restateComputed();
+      if (!rv.show || rv.button.disabled) return;
+      offer = restate.offer;
+      send = { token: confirmed.version.token, workId: offer.workId, baseSeq: offer.seq, restate: offer.key };
+    } else {
+      const sv = saveNow();
+      if (sv.hidden || sv.button?.action !== 'save' || sv.button.disabled || !sv.send) return;
+      send = sv.send;
+    }
+    if (captured.preview?.token !== send.token) return; // 表示中の形の版と、保存する版が同じときだけ送る（書き出しと同じ照合。食い違いは adopt が取り直すか previewStale を立てるので、ここは二重の守り）
+    const id = begin();
+    const signal = abort.signal;
+    saving = id; // 二重に押せない（押している間は busy）
+    if (offer) restate.sending = true;
+    const restateMark = offer ? { workId: offer.workId, seq: offer.seq, versionId: offer.versionId, token: send.token, content: offer.current, prev: offer.saved, key: offer.key } : null; // 再保存は同じ token の版を積むので、token・seq の照合（saveOutcome）には使わない。印は restateMarkOutcome だけで外す
+    savingSend = { assetId, send: { ...send }, restate: restateMark };
+    if (state === 'rejected') state = 'ready';
+    note = null;
+    render();
+    const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
+    // 確かめる手段がなくなった印の事実（lostPending）は、ここで見える文に添えて取り出す（この操作の中で後から say し直しても、言い済みの文を引き継ぐ）
+    let lostSaid = '';
+    const say = (text, kind, { tail = '', ...extra } = {}) => { lostSaid = takeLost(assetId) || lostSaid; note = { text: `${text}${lostSaid}${tail}`, kind, scope: 'save', ...extra }; }; // tail: 次の操作の案内。lost の事実の文のあとに置き、文が案内で終わるようにする
+    let reveal = null; // 描き直したあとに見せる場所: 'stale'（置き換わった案内の先頭）| 'offer'（初めて出た案内の先頭）| 'result'（案内の下の結果の文）
+    const aborted = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
+    /** 資産の最新の状態を読んで取り込む（取り込めたか・見えた資産を返す。通信の失敗は null） */
+    const refreshAsset = async () => {
+      try {
+        const latest = readAssetView(await api.genAsset(assetId, signal), assetId);
+        if (!live()) return { gone: true };
+        if (!latest) return { latest: null };
+        try { await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) }); } catch (e) { if (!(e instanceof ApiError)) console.error(e); }
+        return { latest };
+      } catch (e) {
+        if (aborted(e)) return { gone: true };
+        if (!(e instanceof ApiError)) console.error(e);
+        return { error: e };
+      }
+    };
+    /** 保存先の作品を読み直す（資産とは別。recheck なし）。{ work } | { broken: true }（最新の版を読めない） | { gone: true }（取り消し・古い） | { failed: true }（通信・形の失敗） */
+    const rereadWork = async (workId) => {
+      try {
+        const raw = await api.genMeshWork(workId, signal);
+        if (!live()) return { gone: true };
+        if (works.headState(raw, workId) === 'broken') return { broken: true };
+        return { work: works.workFromRaw(raw, workId, assetId) };
+      } catch (e) {
+        if (aborted(e)) return { gone: true };
+        if (!(e instanceof ApiError)) console.error(e);
+        return { failed: true };
+      }
+    };
+    /** 最新の版を読めない作品: 保存先を出さず（保存のボタンを出さない）、版を足せない旨だけを言う。保存できたかどうかは言わない */
+    const closeBroken = () => {
+      restate = null;
+      const prev = isObject(captured.work) ? captured.work : null;
+      captured.work = { broken: true, id: send.workId, name: typeof prev?.name === 'string' ? prev.name : null }; // 作品の行（名前）は残す。保存のボタンも「もう一度確かめる」も出さない
+      resolve = null;
+      onShown(captured);
+      say(works.BROKEN_HEAD_TEXT, 'warn', { dup: true });
+    };
+    try {
+      const raw = await api.genSave(assetId, send, signal);
+      if (!live()) return;
+      const saved = works.readSaved(raw);
+      // 応答の版が、送ったものと同じ（token・資産・作品）でなければ、保存したとは言わない（保存できたか分からない扱い）
+      if (!saved || saved.token !== send.token || saved.assetId !== assetId || (send.workId !== null && saved.workId !== send.workId)) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      // 再保存: 応答の版が案内の版の次（offer.seq + 1）でなければ、「保存した」とは言わない（読み直して事実を言う）
+      const restated = offer ? works.restateSavedText(offer, saved) : null;
+      if (offer && restated === null) throw new ApiError('invalid_response', '応答の形が想定と違います。');
+      let fresh = null;
+      try { fresh = await works.loadById(api, saved.workId, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+      if (!live()) return;
+      // 読み直せなかったときも、応答（サーバーが書いた版）は事実。履歴は出さずに、保存先だけ更新する
+      captured.work = fresh ?? { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
+      known.add(assetId);
+      resolve = null;
+      unread.delete(assetId); // 保存が成立し、版が確かめられた（応答はサーバーが書いた版）
+      // 応答を受けたこの要求と同じ要求の印は外す。ほかの要求の印は、読み直した作品で成立が確かめられたものだけ外す
+      dropUnsure(assetId, (e) => sameEntry(e, send, restateMark));
+      if (fresh) settleUnsure(assetId, fresh);
+      onShown(captured);
+      restate = null;
+      say(`${restated ?? works.savedText(saved)}${fresh ? '' : HISTORY_UNREAD_TEXT}`, fresh ? 'info' : 'warn');
+    } catch (error) {
+      if (aborted(error)) return;
+      if (!(error instanceof ApiError)) console.error(error);
+      const failed = works.failure(error);
+      if (offer && !['unknown', 'server', 'version_mismatch', 'restate_stale'].includes(failed.kind)) restate = null; // 案内は捨てる（既存の失敗の経路へ）
+      if (offer && (failed.kind === 'unknown' || failed.kind === 'server')) {
+        // 再保存では版 N と N+1 が同じ token を持つので、token の一致では「保存されていました」と言わない。最新の版の seq と id だけで事実を言う
+        const T = works.SAVE_TEXT_SET;
+        const reread = await rereadWork(offer.workId);
+        if (reread.gone || !live()) return;
+        // 確かめられなかった（読み直せない・壊れている・通信断のあと最新が変わっていない）間は、「保存できたか不確か」の印を立てる（設計に戻るときも言い切らない）。
+        // 事実が分かった（作品に v(N+1) がある・5xx を返されたあと変わっていない）ときは外す（サーバーの保存は 5xx を返した時点で処理を終えている）
+        const timedOut = failed.kind === 'unknown' && failed.text !== T.unknownOutcome;
+        const factLead = failed.kind !== 'unknown' ? failed.text : timedOut ? T.timeoutLead : T.cutLead; // 「分かりません」と言った直後に言い切らない
+        const fact0 = reread.work && !reread.broken ? works.restateReread({ offer, work: reread.work, token: send.token, cut: failed.cut === true }) : null;
+        const decided = reread.broken || (fact0 && (fact0.kind === 'foreign' || (failed.cut !== true && (fact0.kind === 'unchanged' || fact0.kind === 'other'))));
+        if (reread.work && !reread.broken) settleUnsure(assetId, reread.work); // 同じ資産のほかの要求のうち、読み直した作品で成否が確かめられたものの印を外す
+        if (decided) dropUnsure(assetId, (e) => sameEntry(e, send, restateMark)); else markUnsure(assetId, send, 'unsure', restateMark);
+        if (failed.kind === 'unknown' && !timedOut && !decided) justCut = restateMark.key; // 通信断の直後の欄に「通信が途切れました。」を 1 回だけ足す // 再保存は token・seq で成否を照合しない（印は読み直しの成功だけでは外れない。開き直したとき restateMarkOutcome で照合する）
+        if (reread.broken) { restate = null; closeBroken(); } else if (!reread.work) {
+          restate = null;
+          captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
+          resolve = 'failed';
+          unread.add(assetId);
+          onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
+          say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn'); // 読み直せないときは「保存できませんでした」と断定しない
+        } else {
+          captured.work = reread.work;
+          noteWork(assetId, reread.work);
+          resolve = null;
+          unread.delete(assetId); // 作品を読めた
+          onShown(captured);
+          const fact = fact0;
+          // 5xx のあと v(N+1) が書けていたときは、通常の保存と同じく「応答はエラーでしたが、読み直したところ、」で始める（「保存できませんでした」と言わない）
+          const lead = failed.kind === 'server' ? `${T.serverReplied}読み直したところ、` : `${factLead}読み直したところ、`; // 5xx のあと v(N+2) 以上が見えるときも「保存できませんでした」と断定しない
+          if (fact.kind === 'foreign') {
+            // 別の保存が先に入っている（token が違う）: この再保存は成立しない。通常の保存の 409 と同じく、最新の資産を取り込み、保存先を読み直す
+            restate = null;
+            const gone = await refreshAsset();
+            if (gone.gone) return;
+            await resolveWork({ force: true });
+            if (!live()) return;
+            // 表示を最新に置き換えたと言えるのは取り込めたときだけ。取り込めなかったときは言わず、確かめ直しの入口を出す（通常の保存の other と同じ言い分け）
+            if (gone.latest) say(`${lead}${fact.text}${T.latestShown}`, 'warn');
+            else say(`${lead}${fact.text}${T.latestUnchecked}`, 'warn', { recheck: true });
+            return;
+          }
+          if (fact.kind === 'unverified') verifyReveal = 'focus'; // 下の「確かめる」の欄とボタンを見える範囲へ送る
+          say(`${lead}${fact.text}`, 'warn', { tail: fact.kind === 'unverified' ? works.RESTATE_TEXT.verifyHint : '', ...(fact.kind === 'unchanged' && restate !== null ? { droppedSeq: offer.seq } : fact.kind === 'unverified' ? { dup: true } : {}) }); // unverified: 同じ文は「確かめる」の欄が言う（複写を重ねない）
+          if (fact.kind === 'unchanged' && restate !== null && failed.cut === true) reveal = 'result';
+        }
+      } else if (failed.kind === 'unknown' || failed.kind === 'server') {
+        // 届いたか分からない（5xx は、書いた後に失敗し得る）: 作品を読み直して、最新の版の token が送った token と同じかで確かめる
+        const T = works.SAVE_TEXT_SET;
+        const timedOut = failed.kind === 'unknown' && failed.text !== T.unknownOutcome; // 時間切れ（通信断・応答の形の違いは unknownOutcome の文）
+        const factLead = failed.kind !== 'unknown' ? failed.text : timedOut ? T.timeoutLead : T.cutLead; // 事実が分かったときの前置き（「分かりません」と言った直後に言い切らない）
+        let after = null;
+        let broke = false;
+        if (send.workId === null) {
+          try { after = await works.findFor(api, assetId, signal); } catch (e) { if (aborted(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+        } else {
+          const again = await rereadWork(send.workId);
+          if (again.gone) return;
+          broke = again.broken === true;
+          after = again.work ?? null;
+        }
+        if (!live()) return;
+        // この要求の成立を、版の履歴の seq（baseSeq + 1。新規は 1）と token で照合する。最新の版だけでは、別の画面が足した版に隠れて見誤る
+        const outcome = after === null ? null : works.outcome(send, after);
+        const verified = outcome?.kind === 'saved';
+        // 成立しないと分かった（別の版が先に入った）ときだけ確定。「見当たらない」（absent）では確定にしない: ここへ来るのは通信断・時間切れ・5xx・応答の形の違いで、サーバーが「書いていない」と答えたものではない
+        // （既知の無書込のエラー［409・422・404・500 asset_broken など］は、このあとの別の枝で確定の文になり、印は立たない）。サーバーで処理が続いて、遅れて反映される場合がある
+        const definite = outcome?.kind === 'other';
+        if (after !== null) settleUnsure(assetId, after); // この要求と、同じ資産のほかの要求のうち、読み直した作品で成否が確かめられたものの印を外す
+        // 壊れた版は「確かめられた事実」（版を足せない文を出す。保存先を読み直させない）なので、この要求の印は立てない
+        if (broke) dropUnsure(assetId, (e) => sameEntry(e, send, null));
+        else if (!verified && !definite) markUnsure(assetId, send, 'unsure');
+        if (broke) {
+          closeBroken();
+        } else if (after === null) {
+          captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
+          resolve = 'failed';
+          unread.add(assetId);
+          onShown(captured); // ドック・ステージの文も「作品に保存できます」をやめる
+          say(failed.kind !== 'unknown' ? `${failed.text}${T.verifyFailed}` : timedOut ? T.timeoutCheckFailed : T.cutCheckFailed, 'warn');
+        } else {
+          captured.work = after;
+          noteWork(assetId, after);
+          resolve = null;
+          unread.delete(assetId); // 作品を読めた
+          onShown(captured);
+          if (verified) {
+            say(failed.kind === 'server' ? `${T.serverButSaved}${works.verifiedText(outcome.seq)}` : `${factLead}読み直したところ、${works.verifiedText(outcome.seq)}`, 'warn'); // 形のデータ・確認結果・設定が同じかは確かめていない（不確かさを含むので注意の札）
+          } else if (outcome.kind === 'other') {
+            // 別の画面の保存が先に入っている: 409 conflict と同じ扱い（最新の資産を取り込み、保存先を読み直す）。押し直しが成立するのは、最新の資産が自分の形のままのときだけ
+            const lead = `${factLead}読み直したところ、`;
+            const gone = await refreshAsset();
+            if (gone.gone) return;
+            await resolveWork({ force: true });
+            if (!live()) return;
+            if (!gone.latest) say(`${lead}${T.notThereOtherUnchecked}`, 'warn', { recheck: true });
+            else if (gone.latest.version.token === send.token && saveNow().button?.action === 'save') say(`${lead}${T.notThereOther}`, 'warn');
+            else say(`${lead}${T.replacedByOther}`, 'warn');
+          } else if (outcome.kind === 'unknown') {
+            say(`${failed.text}${T.unclear}`, 'warn');
+          } else {
+            // 通信が途切れた・時間切れ・5xx・応答の形の違い: サーバーが処理を続けている場合がある。「保存されていません」と言い切らない
+            say(`${failed.text}読み直したところ、${T.notYet}`, 'warn');
+          }
+        }
+      } else if (failed.kind === 'version_mismatch' || failed.kind === 'restate_stale') {
+        // 保存済みの版（同じ形）と、いまの確認結果が違う（restate_stale: 案内のあとに状態が変わった）。資産（recheck なし）と保存先の作品を読み直して事実を言う。自動では送らない
+        const previous = restate?.offer ?? null; // restate_stale で何が変わったかを言うために、捨てる前の案内を覚えておく
+        restate = null; // 古い案内は捨てる。新しい案内は、読み直した結果が照合を通ったときだけ置く
+        const stalled = failed.kind === 'restate_stale';
+        const seen = await refreshAsset();
+        if (seen.gone) return;
+        if (send.workId === null) {
+          await resolveWork({ force: true });
+          if (!live()) return;
+          say(failed.text, 'error');
+        } else {
+          const reread = await rereadWork(send.workId);
+          if (reread.gone || !live()) return;
+          if (reread.broken) closeBroken();
+          else if (reread.work) {
+            captured.work = reread.work;
+            noteWork(assetId, reread.work);
+            resolve = null;
+            unread.delete(assetId); // 作品を読めた
+            settleUnsure(assetId, reread.work); // 確かめる手段がなくなった印は外す。事実は下の文に添えて 1 回だけ言う
+            onShown(captured);
+            // 案内: 409 の error.details を厳格に読み、読み直した作品・資産と照合が通ったときだけ（通らなければ出さない）
+            const next = works.readRestateOffer(error.details);
+            const noted = works.mismatchNote({ work: reread.work, token: seen.latest?.version.token ?? null, differs: next?.differs ?? null });
+            if (next && noted.kind !== 'other') {
+              // restate_stale から作った案内は、違いの種類に関係なく、利用者が「もう一度確かめる」を押すまで押せない（読んでいない内容を保存させない）
+              restate = { offer: next, captured, assetId, token: confirmed?.version.token ?? null, verified: false, sending: false, requireRecheck: stalled, prev: stalled ? previous : undefined, armedAt: 0 };
+              if (!restateComputed().show) restate = null;
+            }
+            const offered = restate === null ? '' : works.RESTATE_TEXT.offered(restate.offer.seq + 1, restate.requireRecheck || restate.offer.differs.includes('shape'));
+            const unknownNow = stalled && (error.details === null || error.details === undefined); // restate_stale が詳細なしで返った: 違いがあるとは言えない（前の 409 の印も外す）。詳細はあるが読めなかったときは、サーバーが違いを言っているので印を残す（安全側）
+            if (unknownNow) differsMark = null;
+            else if (noted.kind !== 'other') differsMark = { workId: reread.work.id, seq: reread.work.seq, token: seen.latest.version.token, kinds: next && next.workId === reread.work.id && next.seq === reread.work.seq ? next.differs : null }; // 最新の版は同じ加工だが中身が違う（その間は「保存済み」「同じ形」と言わない）
+            if (differsMark !== null || unknownNow) onShown(captured); // ドック・ステージの文も描き直す
+            if (stalled) {
+              say(restate !== null ? works.staleNotice(previous, next) : failed.text, 'warn', restate !== null ? { dup: true, droppedSeq: next.seq } : {});
+              if (restate !== null) reveal = 'stale';
+            }
+            else if (noted.kind === 'other') say(failed.text, 'error');
+            else {
+              // 案内を出さない（details が無い・照合が外れた）ときは、次にできること（書き出し）を添える
+              const next1 = restate === null && confirmed && exportOffered(sizingOf(confirmed)) ? works.RESTATE_TEXT.noOffer : '';
+              say(noted.text, 'warn', { tail: `${offered}${next1}`, ...(restate !== null ? { dup: true, droppedSeq: reread.work.seq } : {}) });
+              if (restate !== null) reveal = 'offer';
+            }
+          } else {
+            captured.work = undefined; // 保存先が分からない（確かめ直すまで保存を出さない）
+            resolve = 'failed';
+            unread.add(assetId);
+            onShown(captured);
+            say(`${failed.text}${works.SAVE_TEXT_SET.verifyFailed}`, 'warn');
+          }
+        }
+      } else if (failed.kind === 'conflict' || failed.kind === 'work_exists' || failed.kind === 'asset_mismatch') {
+        // 古い版・古い保存先: 最新の資産を取り込み、保存先を読み直す。自動では送り直さない（もう一度押すと保存できる）
+        const gone = await refreshAsset();
+        if (gone.gone) return;
+        await resolveWork({ force: true });
+        if (!live()) return;
+        if (failed.kind === 'conflict' && !gone.latest) { say(works.SAVE_TEXT_SET.conflictNotChecked, 'warn', { recheck: true }); return; } // 最新を取り込めていないのに「最新を表示しました」と言わない
+        const again = saveNow().button?.action === 'save';
+        const into = failed.kind === 'work_exists' && works.context(captured.work, resolve).status === 'work' ? 'この作品に版として保存できます。' : '';
+        say(failed.text, 'warn', { tail: again ? `${into}${works.SAVE_TEXT_SET.again}` : '' });
+      } else if (failed.kind === 'not_confirmed') {
+        await refreshAsset();
+        if (!live()) return;
+        say(failed.text, 'warn', { recheck: true });
+      } else if (failed.kind === 'not_exportable') {
+        const seen = await refreshAsset();
+        if (seen.gone) return;
+        const reason = seen.latest && !seen.latest.exportable ? seen.latest.blocking : null;
+        say(reason ? `${exportBlockedText(reason)}${failed.text}${exportBlockedNext(reason)}` : failed.text, 'error');
+      } else if (failed.kind === 'not_found') {
+        const seen = await refreshAsset();
+        if (seen.gone) return;
+        if (seen.error instanceof ApiError && seen.error.code === 'not_found') { state = 'unavailable'; failure = { text: 'この形はサーバーに見つかりません。', retry: false }; return; }
+        await resolveWork({ force: true });
+        if (!live()) return;
+        say(failed.text, 'error');
+      } else {
+        say(failed.text, 'error');
+      }
+    } finally {
+      if (saving === id) {
+        saving = null;
+        if (restate !== null) restate.sending = false;
+        savingSend = null;
+        if (open) render();
+        if (open && live()) {
+          if (reveal === 'stale' && restate !== null && !$('ops-restate').hidden && !$('ops-restate-recheck').hidden) {
+            // 置き換わった案内の先頭（知らせ）へ戻し、押せるボタン（もう一度確かめる）にフォーカスを置く。無効のボタンには置かない
+            $('ops-restate').scrollIntoView({ block: 'start' });
+            $('ops-restate-recheck').focus({ preventScroll: true });
+            fitRestateAction($('ops-restate-recheck'));
+          } else if (reveal === 'offer' && restate !== null && !$('ops-restate').hidden) {
+            // 初めて出た案内: 案内の先頭（今の行）へ揃え、「やめる」（主のボタンの下）まで入らなければ違いの行の表の上端へ。フォーカスは今の見出しのまま
+            const lead = $('ops-restate-notice').hidden ? $('ops-restate-text') : $('ops-restate-notice');
+            lead.scrollIntoView({ block: 'start' });
+            fitRestateAction($('ops-restate-cancel'));
+          } else if (reveal === 'result' && !$('ops-work-result').hidden) $('ops-work-result').scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
+  }
+
+  /**
+   * 再保存の印に対する、利用者が押したときだけの操作（自動では送らない。タイマー・再接続・開き直しでは送らない）。失われた要求と同じ要求（同じ restate キー・baseSeq・workId・token）を 1 回送る。
+   *  - verify（「この再保存の版か確かめる」）: 読み直した作品に同じ token の v(N+1) がある（要約の一致は証拠にしない）。サーバーは、最新が v(N+1) のとき、同じ要求なら 200 created:false、そうでなければ 409 を返して何も書かない（appendRestated）
+   *  - resend（「いまの確認結果で v(N+1) として保存」）: 作品がまだ v(N)。要求が届いていなければ 201 で v(N+1) が書かれる（正常）。遅れて届いていれば 200 created:false
+   * 409 conflict は原因を区別できない（資産の token が変わった・組み立て中に資産が変わった・最新が v(N+2) 以降・最新は v(N+1) だが内容かキーが合わない）。作品と資産の両方を読み直し、
+   * 3 つ（作品の最新が v(N+1) のまま・その版の id がボタンを出したときと同じ・資産の token が印のまま）がすべて成り立つときだけ foreign、それ以外は moved（事実だけ言う）。読み直しに失敗したら印を残す。
+   * 通信断・時間切れ・5xx・不正な応答・作品や seq の合わない 2xx: 印を残す（もう一度押せる）。
+   */
+  async function verifyRestate() {
+    const captured = shownOf();
+    const assetId = assetIdOf(captured);
+    if (!saveOffered() || busy() || !open || !assetId || !confirmed || confirmed.version.state !== 'confirmed' || captured.previewStale || state !== 'ready') return;
+    const target = verifyTarget();
+    if (target === null || captured.preview?.token !== target.mark.token) return; // 表示中の形が、印の形と同じときだけ
+    const { mark } = target;
+    const resend = target.mode === 'resend';
+    const seenId = resend ? null : captured.work.headId ?? null; // ボタンを出したときに読んだ v(N+1) の id
+    const send = works.restateVerifySend(mark);
+    const id = begin();
+    const signal = abort.signal;
+    saving = id; // 二重に押せない（押している間は busy）
+    verifyingId = id;
+    verifyingResend = resend;
+    savingSend = null; // 閉じても、印は残す（「保存の途中で閉じた」の印には置き換えない）
+    verifyReveal = false;
+    note = null;
+    render();
+    const live = () => requests.isLatest(id) && open && shownOf() === captured && assetIdOf(captured) === assetId;
+    // 確かめる手段がなくなった印の事実（lostPending）は、ここで見える文に添えて取り出す（この操作の中で後から say し直しても、言い済みの文を引き継ぐ）
+    let lostSaid = '';
+    const say = (text, kind, { tail = '', ...extra } = {}) => { lostSaid = takeLost(assetId) || lostSaid; note = { text: `${text}${lostSaid}${tail}`, kind, scope: 'save', ...extra }; }; // tail: 次の操作の案内。lost の事実の文のあとに置き、文が案内で終わるようにする
+    let offerShownNow = false;
+    const cancelled = (e) => !live() || (e instanceof ApiError && e.code === 'cancelled');
+    /** 資産の最新を取り込む（通信の失敗は無視。取り込めたら true） */
+    const refreshAsset = async (latest) => {
+      try { await adopt(latest, { captured, signal, isLatest: () => requests.isLatest(id) }); return live(); } catch (e) { if (!(e instanceof ApiError)) console.error(e); return false; }
+    };
+    /**
+     * 再送が分からなかった（通信断・時間切れ・5xx・不正な応答など）。最初の再保存の通信断と同じ作法で、作品を読み直し（restateReread・settleUnsure・markUnsure）、読めた事実だけを言う。
+     * 別の token の v(N+1) → 自分の版ではないと確定して印を外す / v(N+1) があるが証明できない（同じ token・要約が同じでも） → 印を残し、欄とボタンは「確かめる」に切り替わる / v(N) のまま → 「いまのところ v(N) のまま」・再送ボタンを残す /
+     * 読めない → 作品の読み込みを失敗にして（保存先を確かめ直すまで再送を出さない）、断定しない文にする（戻る通知は leftUnread）。
+     */
+    const settleResendUnsure = async (error, result) => {
+      const T = works.SAVE_TEXT_SET;
+      const failed = error ? works.failure(error) : null;
+      let fresh = null;
+      try { fresh = await works.loadById(api, mark.workId, assetId, signal); } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+      if (!live()) return;
+      if (!fresh) {
+        captured.work = undefined; // 作品を読めない（確かめ直すまで再送を出さない。開き直すと読み直す）
+        resolve = 'failed';
+        unread.add(assetId);
+        onShown(captured);
+        say(works.RESTATE_TEXT.resendUnread(mark.seq + 1), 'warn', { resendUnread: true }); // 読み直しが成功したら消す（resolveWork）
+        return;
+      }
+      captured.work = fresh;
+      noteWork(assetId, fresh);
+      resolve = null;
+      unread.delete(assetId);
+      const outcome = works.restateMarkOutcome(mark, fresh); // 印を外す前に控える（foreign = 自分の版ではないと確定。読み直しでは established にならない）
+      settleUnsure(assetId, fresh, { told: mark }); // 読み直した作品で成否が確かめられた印（この再送の印を含む）だけ外れる。lost はこの再送の文がすでに言う
+      onShown(captured);
+      const timedOut = failed?.kind === 'unknown' && failed.text !== T.unknownOutcome;
+      const lead = !failed ? '読み直したところ、' : failed.kind === 'server' ? `${T.serverReplied}読み直したところ、` : failed.kind === 'unknown' ? `${timedOut ? T.timeoutLead : T.cutLead}読み直したところ、` : '読み直したところ、';
+      const offer = { workId: mark.workId, seq: mark.seq, versionId: mark.versionId, saved: mark.prev, current: mark.content };
+      const fact = works.restateReread({ offer, work: fresh, token: mark.token, cut: true });
+      if (fact.kind === 'foreign') {
+        dropUnsure(assetId, (e) => sameEntry(e, send, mark));
+        say(`${lead}${fact.text}`, 'warn');
+        return;
+      }
+      if (!(unsure.get(assetId) ?? []).some((e) => sameEntry(e, send, mark))) { // settleUnsure が印を外した: 自分の版ではないと確定（foreign）
+        if (outcome === 'foreign') { say(`${lead}${works.RESTATE_TEXT.otherSaveAt(mark.seq + 1)}`, 'warn'); return; }
+        // どちらでもないのに印が無い（起きないはず）: 断定せず、下の読み直した事実の文に任せる
+      }
+      if (failed?.kind === 'unknown' && !timedOut) justCut = mark.key; // 通信断の直後の欄に「通信が途切れました。」を 1 回だけ足す
+      if (fact.kind === 'unverified') verifyReveal = 'focus';
+      const body = fact.kind === 'other' ? works.RESTATE_TEXT.resendAdvanced(mark.seq, fresh.seq) : fact.text;
+      say(`${lead}${body}`, 'warn', fact.kind === 'unverified' ? { tail: works.RESTATE_TEXT.verifyHint, dup: true } : {}); // unverified: 同じ文は「確かめる」の欄が言う（複写を重ねない）
+    };
+    try {
+      let raw = null;
+      let error = null;
+      try { raw = await api.genSave(assetId, send, signal); } catch (e) { error = e; }
+      if (!live()) return;
+      if (error instanceof ApiError && error.code === 'cancelled') return;
+      if (error && !(error instanceof ApiError)) console.error(error);
+      const ctx = { raw, error, assetId, again: verifyFailed.has(mark.key), resend, seenId };
+      let result = works.restateVerifyResult(mark, ctx);
+      let latest = null;
+      let fresh = null;
+      if (result.kind === 'conflict') {
+        // 原因を区別できない 409: 作品と資産の両方を読み直して決める（片方でも読めなければ unsure）
+        let reread = null;
+        try {
+          latest = readAssetView(await api.genAsset(assetId, signal), assetId);
+          fresh = await works.loadById(api, mark.workId, assetId, signal);
+          if (latest) reread = { work: fresh, token: latest.version.token, headId: seenId };
+        } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+        if (!live()) return;
+        result = works.restateVerifyResult(mark, { ...ctx, reread });
+      }
+      if (result.kind === 'unsure') {
+        verifyFailed.add(mark.key);
+        if (resend) { await settleResendUnsure(error, result); return; } // 再送が分からない: 押す前に読んだ作品を根拠にせず、読み直して表示を決める
+        say(result.text, 'warn');
+        return; // 印とボタンは残る
+      }
+      // 決まった: この要求の印を外す（再送の 409 で作品が進んでいて、自分の版か確かめられないときは外さない。読み直した作品で成否が確かめられた印だけが settleUnsure で外れる）
+      verifyFailed.delete(mark.key);
+      if (!result.keepMark) dropUnsure(assetId, (e) => sameEntry(e, send, mark));
+      if (result.kind === 'moved' || result.kind === 'stale') {
+        // 通常の保存の 409 と同じ方法で、資産と保存先を取り込み直す（古い形の表示を残さない）
+        if (result.kind === 'stale') { try { latest = readAssetView(await api.genAsset(assetId, signal), assetId); fresh = await works.loadById(api, mark.workId, assetId, signal); } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); latest = latest ?? null; } if (!live()) return; }
+        if (latest) await refreshAsset(latest);
+        if (!live()) return;
+        await resolveWork({ force: true, told: result.kind === 'moved' ? mark : null }); // moved の文（movedNote / movedResendAdvanced）がすでに「この再保存の版かは確かめられません」と言う
+        if (!live()) return;
+        const keep = saveNow().button?.action === 'save'; // 通常の保存のボタンが実際に出ているときだけ、「作品に保存」を案内する
+        let text = result.text;
+        let tail = '';
+        if (result.kind === 'stale') {
+          // 確認結果が変わってキーが古い。サーバーが新しい案内の元（details）を返していて、照合が通れば案内を出す。通らなければ、通常のボタンがあるときだけそれを案内する
+          const next = works.readRestateOffer(error.details);
+          if (next && latest && captured.work?.id === mark.workId) {
+            restate = { offer: next, captured, assetId, token: confirmed?.version.token ?? null, verified: false, sending: false, requireRecheck: true, prev: undefined, armedAt: 0 };
+            if (!restateComputed().show) restate = null;
+          }
+          tail = restate !== null ? works.RESTATE_TEXT.offered(restate.offer.seq + 1, true) : keep ? works.RESTATE_TEXT.resendStaleSave(saveNow().button.label) : '';
+        } else if (keep) tail = works.RESTATE_TEXT.keepNow(saveNow().button.label);
+        say(text, 'warn', { tail, ...(restate !== null ? { dup: true, droppedSeq: restate.offer.seq } : {}) });
+        offerShownNow = restate !== null;
+        return;
+      }
+      let historyUnread = false; // 成立の応答から保存先を組み立てた（履歴は読めていない）
+      try { fresh = fresh ?? await works.loadById(api, mark.workId, assetId, signal); } catch (e) { if (cancelled(e)) return; if (!(e instanceof ApiError)) console.error(e); }
+      if (!live()) return;
+      if (fresh) { captured.work = fresh; noteWork(assetId, fresh); resolve = null; unread.delete(assetId); settleUnsure(assetId, fresh, { told: mark }); } else {
+        // 読み直せなかった（印はもう外れている）。古い vN を残さない。応答（照合を通った 201/200）が事実なら、そこから保存先を組み立てる（versions: null = 履歴を持たない保存先。次にパネルを開くとき rehydrateWork が読み直す）。
+        // 応答に値が無い結果は、保存先を持たない（開き直すと resolveWork が読み直す）。成立の文には、履歴を読めなかった旨を添える
+        const saved = result.kind === 'established' || result.kind === 'created' ? works.readSaved(raw) : null;
+        if (saved) {
+          captured.work = { id: saved.workId, name: saved.name, seq: saved.seq, token: saved.token, versionCount: saved.versionCount, versions: null };
+          resolve = null;
+          unread.delete(assetId);
+          historyUnread = true;
+        } else {
+          captured.work = undefined; // 開き直すと読み直す
+          resolve = 'failed';
+          unread.add(assetId);
+        }
+      }
+      if (result.kind === 'foreign') {
+        // 最新の版は同じ加工だが、この再保存の版かは確かめられなかった。パネルを閉じても覚える（作品の最新がその版でなくなったら捨てる）
+        foreignKnown.set(assetId, { workId: mark.workId, seq: mark.seq + 1, versionId: result.versionId, token: mark.token });
+      }
+      onShown(captured);
+      if (result.kind === 'created' && !resend) {
+        console.error('restate verify: 確かめる操作で新しい版が書かれました（サーバーの性質上は起きない）');
+        say(`${result.text}確かめる操作のつもりでしたが、新しい版が書かれています。作品の履歴で確かめてください。`, 'warn');
+      } else if (historyUnread) say(`${result.text}${HISTORY_UNREAD_TEXT}`, 'warn');
+      else say(result.text, result.kind === 'established' || result.kind === 'created' ? 'info' : 'warn');
+    } finally {
+      if (saving === id) {
+        saving = null;
+        verifyingId = null;
+        verifyingResend = false;
+        if (open) render();
+        if (open && live() && offerShownNow && restate !== null && !$('ops-restate').hidden) { // 新しい案内: 先頭（知らせ）を見せ、押せるボタン（もう一度確かめる）にフォーカスを置く
+          $('ops-restate').scrollIntoView({ block: 'start' });
+          if (!$('ops-restate-recheck').hidden) { $('ops-restate-recheck').focus({ preventScroll: true }); fitRestateAction($('ops-restate-recheck')); }
+        }
+      }
+    }
+  }
+
+  /**
+   * 案内の先頭を見せたあと、押せるボタン（target）が本文の見える高さに入らない（320 幅）ときだけ、スクロールを直す。
+   * 違いの行の表の上端に揃える（文の切れ端が上端に残らない）。ただしボタンの下端が見える範囲に入らないなら、従来どおりボタンを優先する。
+   */
+  function fitRestateAction(target) {
+    const bodyEl = document.querySelector('#mesh-ops .ops-body');
+    const body = bodyEl.getBoundingClientRect();
+    if (target.getBoundingClientRect().bottom <= body.bottom) return;
+    const rows = $('ops-restate-rows');
+    if (!rows.hidden) {
+      const delta = rows.getBoundingClientRect().top - body.top;
+      if (delta > 0 && target.getBoundingClientRect().bottom - delta <= body.bottom) { bodyEl.scrollTop += delta; return; }
+    }
+    target.scrollIntoView({ block: 'end' });
   }
 
   /**
@@ -1438,23 +2258,66 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     declinedNote = null;
     scrollTarget = null;
     exporting = null;
-    clearErrors();
+    saving = null;
+    restate = null;
+    differsMark = null;
+    resolve = null;
+    justCut = null;
+    verifyReveal = true; // 印があって操作が出るなら、注意の欄まで送る（開き直しただけでは何も送らない）
+    // 「作品なし」は、開くたびに読み直す（別の画面で保存されているかもしれない）。保存の途中で閉じたときは、作品があっても読み直す（閉じている間に版が増えたかもしれない）
+    if ((shown.work && shown.work.id === null) || unsure.has(assetIdOf(shown))) shown.work = undefined;
+    clearErrors(); // 「不確か」の印は、ここでは外さない（保存先を読めて事実が分かったときだけ外す）
     root.hidden = false;
     onOpen();
     render();
     $('ops-title').focus({ preventScroll: true });
-    load({ recheck: true }); // パネルを開く（開き直す）のは利用者の明示的な操作
+    load({ recheck: true }).finally(rehydrateWork); // パネルを開く（開き直す）のは利用者の明示的な操作。履歴の読み直しは、形の取得の結果（note を書き換える）が済んでから
+  }
+
+  /**
+   * 履歴を持たない保存先（保存・確かめる・再送の応答から組み立てたもの。id があり、壊れた印でなく、versions が配列でない）を、パネルを開くたびに 1 回だけ読み直す。
+   * 失敗しても、組み立てた保存先（版番号・token）は捨てない（保存のボタンも版番号も保ち、次に開くとまた試す）。保存・書き出しなどの操作中は読まない。
+   */
+  async function rehydrateWork() {
+    const captured = shownOf();
+    const assetId = assetIdOf(captured);
+    const built = captured?.work;
+    if (!assetId || !open || saving !== null || !isObject(built) || typeof built.id !== 'string' || built.broken || Array.isArray(built.versions)) return;
+    const id = workRequests.begin();
+    workAbort?.abort();
+    workAbort = new AbortController();
+    const signal = workAbort.signal;
+    const live = () => workRequests.isLatest(id) && open && shownOf() === captured && captured.work === built && saving === null;
+    let fresh = null;
+    try { fresh = await works.loadById(api, built.id, assetId, signal); } catch (e) { if (!(e instanceof ApiError)) console.error(e); }
+    if (!live()) return;
+    if (fresh) {
+      captured.work = fresh;
+      noteWork(assetId, fresh);
+      onShown(captured);
+    } else if (note === null) note = { text: HISTORY_UNREAD_TEXT, kind: 'warn', scope: 'save' };
+    render();
   }
 
   /** 閉じる。force: 設計に戻るときなど、通信中でも閉じる。パネルが開いていなくても、進行中の要求（結果を見せ直したときの確認など）の応答は捨てる。 */
   function closePanel({ force = false } = {}) {
     if (open && exporting !== null && !delivering) notify(EXPORT_ABORTED); // 書き出し中に閉じた: 渡していないことを知らせる（あとから届く応答では渡さない）
-    if (force) { exporting = null; requests.invalidate(); abort?.abort(); }
+    if (open && saving !== null && verifying() && verifyingResend) { const rid = assetIdOf(shownOf()); if (rid) resendUnknown.add(rid); }
+    if (open && saving !== null) { if (savingSend) markUnsure(savingSend.assetId, savingSend.send, 'closed', savingSend.restate); if (verifying()) notify((verifyingResend ? works?.RESTATE_TEXT.resendClosed : works?.RESTATE_TEXT.verifyClosed) ?? '', 'caution'); else notify(works?.SAVE_TEXT_SET.closedWhileSaving ?? ''); } // 保存中に閉じた: 応答は捨てる。保存できたかは分からない（開き直して保存を押しても版は重複しない）
+    if (resolve === 'resolving') { const id = assetIdOf(shownOf()); if (id) unread.add(id); } // 読み込み中に閉じた: 読めていないまま。資産に結び付けて覚える（resolve は次の形へ漏らさないため null に戻す）
+    if (force) { resolve = null; exporting = null; saving = null; restate = null; requests.invalidate(); abort?.abort(); workRequests.invalidate(); workAbort?.abort(); }
     if (!open || (state === 'applying' && !force)) return false;
     open = false;
+    restate = null; // 案内は、パネルを閉じたら捨てる
+    differsMark = null;
+    justCut = null;
+    verifyReveal = false;
     exporting = null; // 書き出し中なら、あとから届く応答では渡さない（live が open を見る）
+    saving = null;
     requests.invalidate();
     abort?.abort();
+    workRequests.invalidate();
+    workAbort?.abort();
     root.hidden = true;
     onClose();
     const target = opener;
@@ -1502,6 +2365,23 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   $('ops-reset').addEventListener('click', () => { if ($('ops-reset').getAttribute('aria-disabled') !== 'true') resetAll(); });
   $('ops-export-stl').addEventListener('click', () => { if ($('ops-export-stl').getAttribute('aria-disabled') !== 'true') exportModel('stl'); });
   $('ops-export-glb').addEventListener('click', () => { if ($('ops-export-glb').getAttribute('aria-disabled') !== 'true') exportModel('glb'); });
+  $('ops-work-save').addEventListener('click', () => { if ($('ops-work-save').getAttribute('aria-disabled') !== 'true') saveToWork(); });
+  $('ops-restate-go').addEventListener('click', (event) => {
+    if ($('ops-restate-go').getAttribute('aria-disabled') === 'true') return;
+    // 確かめ直しの直後は、キーボードの押しっぱなし・連打が、フォーカスの移った先のボタンを押さないようにする（キーボード由来の click だけ。タップは通す）
+    if (event.detail === 0 && restate !== null && Date.now() < restate.armedAt) { note = { text: works.RESTATE_TEXT.pressAgain, kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq }; render(); return; } // 黙って無視しない: 読み上げ（#ops-result）で「もう一度押すと保存します」と言う
+    saveToWork({ again: true });
+  });
+  $('ops-restate-go').addEventListener('keydown', (event) => { if (event.repeat) event.preventDefault(); });
+  $('ops-verify-go').addEventListener('click', () => { if ($('ops-verify-go').getAttribute('aria-disabled') !== 'true') verifyRestate(); });
+  $('ops-verify-go').addEventListener('keydown', (event) => { if (event.repeat) event.preventDefault(); }); // 押しっぱなしで 2 回送らない
+  $('ops-restate-cancel').addEventListener('click', () => { if ($('ops-restate-cancel').getAttribute('aria-disabled') !== 'true') { restate = null; render(); } });
+  $('ops-restate-recheck').addEventListener('click', () => { if ($('ops-restate-recheck').getAttribute('aria-disabled') !== 'true') load({ recheck: true }); });
+  $('ops-work-recheck').addEventListener('click', () => {
+    if ($('ops-work-recheck').getAttribute('aria-disabled') === 'true') return;
+    if (resolve === 'failed' && !shownOf()?.previewStale && confirmed?.version.state === 'confirmed') resolveWork({ force: true }); // 保存先だけ読み直す
+    else load({ recheck: true });
+  });
   $('ops-history-list').addEventListener('click', (event) => {
     const button = event.target.closest?.('button[data-seq]');
     if (button && button.getAttribute('aria-disabled') !== 'true') restoreVersion(Number(button.dataset.seq));
@@ -1517,6 +2397,34 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
 
   return {
     isOpen: () => open,
+    /** 保存先と書き出しの文に使う、保存の欄の状態（ドック・ステージの文用）。 */
+    saveStanding: () => standing(),
+    /** 保存の途中（または途中で閉じたまま・応答のあと確かめられないまま）で、保存できたか分からない。'closed' | 'unsure' | null。設計に戻る通知で「保存していません」と言い切らないために使う。 */
+    saveUnsure: () => (saving !== null && !verifying() ? 'closed' : (unsure.get(assetIdOf(shownOf())) ?? []).at(-1)?.why ?? null),
+    /** 再保存の通信断のあとの未確定の印が、表示中の資産の最後の印なら、その状態（'verify' | 'pending' | 'unread' | 'none'）。無ければ null。設計に戻る通知で、どの保存の話か・開くと出る操作を言うために使う（出せない操作は約束しない）。 */
+    takeLost: () => takeLost(assetIdOf(shownOf())), // quiet でない設計に戻る通知だけが呼ぶ。 確かめる手段がなくなって印を外した事実の文を、設計に戻る通知で 1 回だけ取り出す（無ければ ''）
+    saveUnsureRestate: () => {
+      if (!(saving === null || verifying())) return null;
+      const shown = shownOf();
+      const last = (unsure.get(assetIdOf(shown)) ?? []).at(-1);
+      if (!(last?.why === 'unsure' && last.restate)) return null;
+      const w = shown?.work;
+      if (!isObject(w) || w.id === null) return 'unread'; // 作品を読めていない（開くと読み直す）
+      if ((verifying() && verifyingResend) || resendUnknown.has(assetIdOf(shown))) return 'unread'; // 再送の送信中（閉じたあとを含む）: 押す前に読んだ作品（v(N) のまま）は、届いたかどうかの根拠にならない（開くと読み直す）
+      if (w.broken === true || shown.previewStale === true || shown.preview?.token !== last.restate.token) return 'none';
+      if (works.restateVerifiable(last.restate, w)) return 'verify'; // 開くと「確かめる」が出る
+      if (works.restatePending(last.restate, w)) return 'pending'; // 開くと「いまの確認結果で保存」が出る
+      return 'none'; // 開いても確かめる・再送を出せない（最新が v(N+2) 以降は印を外して事実を 1 回言うので、ここには来ない）。操作も手段も約束しない
+    },
+    /** 保存先を読んでいる途中・読み込みに失敗したまま（作品に保存されているかを確かめられていない）。設計に戻る通知で「保存していません」と言い切らないために使う。資産 ID に結び付けて覚える（同じ形を見せ直しても残り、その資産の保存先を読めたときに消える。別の形には持ち越さない。ページ内だけ）。 */
+    saveTargetUnread: () => {
+      if (resolve !== null) return true;
+      const shown = shownOf();
+      const id = assetIdOf(shown);
+      if (id && shown?.work != null) { noteWork(id, shown.work); return false; } // 保存先が分かっている（作品の行から開いたときなど、解決を経ずに分かる場合。{ id: null } は「作品なし」と読めたとき）: 読めた扱い
+      if (id && shown.job == null) return true; // このページで作った形ではない（生成一覧から開いた）のに、保存先をまだ確かめていない: 前のページや別の端末で保存されているかもしれないので言い切らない
+      return id ? unread.has(id) || known.has(id) : shown != null; // 資産 ID を取れない形は、確かめられないので言い切らない
+    },
     close: closePanel,
     syncOnShow,
     /** テスト・診断用（保存はしない）。 */

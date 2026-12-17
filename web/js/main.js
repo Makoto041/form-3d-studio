@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, assetFailureText, badDataText, historyView, leaveText, openFailureText, readMeshVersions, readMeshWork, readMeshWorkList, renderMeshWorkRows, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -2034,11 +2034,12 @@ function paintGenText() {
   const { shown } = genShown;
   const sizing = shown.sizing ?? null;
   const stale = shown.previewStale === true; // サーバーの状態に合う形を取り直せていない: 古い mm の寸法は、確定した値のようには出さない
-  $('stage').setAttribute('aria-label', stageLabel(sizing, { stale }));
+  const save = meshOps?.saveStanding() ?? { kind: 'other' }; // 保存の欄の状態（保存できる・保存済み・それ以外）に合う文を出す
+  $('stage').setAttribute('aria-label', stageLabel(sizing, { stale, save }));
   $('gen-dims-text').textContent = stale ? STALE_DIMS_TEXT : sizing?.sized ? sizingText(sizing) : sizeLine(shown.preview);
-  const parts = dockParts(sizing, { stale }) ?? dockStatusParts(shown.preview);
-  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「保存はできません。STL / GLB を書き出せます」）は、文の切れ目（。と、）では折り返してよい
-  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
+  const parts = dockParts(sizing, { stale, save }) ?? dockStatusParts(shown.preview);
+  // 部分は語の途中で折り返さない。文が 2 つ以上ある部分（「作品に保存・STL / GLB の書き出しができます」）は、文の切れ目（。と、）では折り返してよい
+  $('gen-dock-status').replaceChildren(h('span', {}, ...parts.flatMap((text, i) => [i ? ' · ' : '', ...text.split(/(?<=[。、・])/).map((sentence) => h('span', { class: 'part' }, sentence))]).filter(Boolean)));
 }
 
 /** ステージの形。変わったときだけ描き直す（視点は保つ）。方眼は mm の目盛りなので、大きさ未指定の形とは並べない（state.technical は変えない）。 */
@@ -2055,8 +2056,10 @@ function paintGenMesh() {
 /** 副題。作品から開いた形は、作品名と版（資産のいまの版が作品の最新の版と同じときだけ版の番号。違えば変更があることを言う）。 */
 function paintGenSubtitle() {
   const { shown } = genShown;
-  const workText = workNote(shown.work, shown.token ?? null)?.subtitle ?? null;
-  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt, shown.preview?.name, workText)), h('span', { class: 'sub-short' }, shown.prompt ? STAGE_SUBTITLE_SHORT : stageSubtitle(shown.prompt, shown.preview?.name, workText)));
+  const note = workNote(shown.work, shown.token ?? null);
+  const workText = note?.subtitle ?? null;
+  const saved = ['same', 'past'].includes(note?.kind); // 保存済みの形は、指示から作った形でも作品と版を出す
+  $('gen-subtitle').replaceChildren(h('span', { class: 'sub-long' }, stageSubtitle(shown.prompt, shown.preview?.name, workText, saved)), h('span', { class: 'sub-short' }, shown.prompt && !saved ? STAGE_SUBTITLE_SHORT : stageSubtitle(shown.prompt, shown.preview?.name, workText, saved)));
 }
 
 function repaintGenResult() {
@@ -2066,8 +2069,19 @@ function repaintGenResult() {
   paintGenMesh();
 }
 
+/** 再保存の印があるまま設計に戻るときの文。開くと実際に出る操作だけを言う（verify: 確かめる / pending: 作品が v(N) のまま・もう一度再保存 / unread: 読み直す / none: 約束しない）。 */
+function leftRestateText(kind, work) {
+  if (kind === 'verify') return SAVE_TEXT_SET.leftUnsureRestate;
+  if (kind === 'pending') return RESTATE_TEXT.leftNotIn(work.seq);
+  return kind === 'unread' ? RESTATE_TEXT.leftUnread : RESTATE_TEXT.leftNone;
+}
+
 function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
+  const restateUnsure = meshOps?.saveUnsureRestate?.() ?? null; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
+  const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
+  const lost = quiet ? '' : meshOps?.takeLost?.() ?? ''; // quiet（通知を出さない）では取り出さない（次に見える機会まで残す）
+  const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   const { view, labels, opener, shown } = genShown;
   genShown = null;
@@ -2080,7 +2094,15 @@ function leaveGenResult({ quiet = false } = {}) {
   renderViewer({ clearMissing: true }); // 設計のメッシュを描き直す（設計の形が無ければ、模擬の形を消す）
   renderHeader();
   if (view) viewer?.setView?.(view);
-  if (!quiet) toast(leaveText(shown?.work, shown?.token ?? null));
+  // 結果が分からない・保存先を読めていないときは、保存していないと言い切らない（注意の札つきで、長めに出す）
+  if (!quiet) {
+    const head = '設計に戻りました。';
+    // 再保存の印の注意があっても、未保存の変更の通知（最新の版のあとの変更）を隠さない
+    const changed = shown?.work && workNote(shown.work, shown?.token ?? null)?.kind === 'changed' ? `v${shown.work.seq} のあとの変更は作品に入っていません。` : '';
+    let text = unsure ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null);
+    if (lost) text = `${head}${lost}${text.slice(head.length)}`;
+    toast(text, unsure || unread || lost ? 'caution' : 'info');
+  };
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }
@@ -2347,7 +2369,8 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
-    notify: (text) => toast(text),
+    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, RESTATE_TEXT, staleNotice },
+    notify: (text, kind) => toast(text, kind),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),
     onOpen: () => { $('gen-dock').hidden = true; $('app').dataset.ops = 'open'; },

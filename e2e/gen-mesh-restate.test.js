@@ -2988,3 +2988,61 @@ test('FS17. 確かめている途中: パネルの状態の行は「確かめて
     assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });
+
+test('FS18. 409 conflict の前に、資産の token だけが変わった（作品は v3 のまま）: 「のままです」と言わず、従来の「変わりました」の文。押せる操作は残り、自動では送り直さない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    const token0 = await tokenOf(a.assetId);
+    let changed = null;
+    // 409 を返す前に、別の画面が資産の加工だけを変える（作品に版は足さない）。読み直した資産の token が、確かめる前と違う
+    await page.route('**/save', async (route) => {
+      changed = await putOps(a.assetId, [...SCALE, { op: 'orient', up: '+x' }, { op: 'orient', up: '+y' }]);
+      await route.fulfill(json(409, { error: { code: 'conflict', message: 'サーバーの文' } }));
+    });
+    await sameButton(page).tap();
+    await waitResult(page, /別の画面で変わりました/);
+    await page.unroute('**/save');
+    await settled(page);
+    assert.notEqual(changed, token0, '資産の token が実際に変わっている');
+    assert.equal(await tokenOf(a.assetId), changed);
+    const text = await resultText(page);
+    assert.ok(text.startsWith(`注意${SAME_MOVED}`), `従来の文で始まる: ${text}`);
+    assert.doesNotMatch(text, /のままです|同じでした|違います/, '作品が v3 のままでも、token が変わっていれば「のままです」と言わない');
+    assert.equal(await saveButton(page).isVisible(), true, '押せる操作として保存のボタンが出ている');
+    assert.equal(text, `注意${SAME_MOVED}いまの確認結果で残すには、「${await saveButton(page).innerText()}」を押してください。`, '完全一致（次の操作の案内は文末）');
+    assert.equal(normalPosts(saves).length, posts + 1, '送ったのは確かめる 1 回だけ（自動の再送なし）');
+    await page.waitForTimeout(300);
+    assert.equal(normalPosts(saves).length, posts + 1, '待っても増えない');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+test('FS19. 409 conflict と同時に作品の読み直しが失敗した: 作品の最新が v3 のままと言い切らない（読めていない）。押せる操作は残り、自動では送り直さない', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    // 409 を返すのと同時に、そのあとの作品の取得（resolveWork の読み直し）だけ失敗させる。資産の token は変わらない
+    await page.route('**/save', async (route) => {
+      await readFails(page);
+      await route.fulfill(json(409, { error: { code: 'conflict', message: 'サーバーの文' } }));
+    });
+    await sameButton(page).tap();
+    await waitResult(page, /同じかは確かめられていません/);
+    await page.unroute('**/save');
+    await page.unroute('**/api/gen/mesh-works/*');
+    await settled(page);
+    const text = await resultText(page);
+    assert.doesNotMatch(text, /のままです/, '読み直せていないのに、作品の最新を言い切らない');
+    assert.equal(text, `注意${SAME_MOVED}`, '完全一致（作品を読めていないので保存先は出さず、次の操作の案内も付かない）');
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true, '押せる操作として「もう一度確かめる」（作品の読み直し）が出ている');
+    assert.equal(normalPosts(saves).length, posts + 1, '送ったのは確かめる 1 回だけ（自動の再送なし）');
+    await page.waitForTimeout(300);
+    assert.equal(normalPosts(saves).length, posts + 1, '待っても増えない');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
+    assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});

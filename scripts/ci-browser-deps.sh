@@ -1,19 +1,39 @@
 #!/usr/bin/env bash
 # CI 用: Playwright の Chromium と、その実行に要るシステム側の依存（フォント・共有ライブラリ）を入れる。
 # 以前は `npx playwright install --with-deps chromium` 1 行だった。入れるものは同じ（依存の一覧は Playwright の
-# install-deps が決めたまま。ここでは写さない）。変えたのは次の 2 点だけ。
+# install-deps が決めたまま。ここでは写さない）。変えたのは次の 3 点。
 #  1. apt-get update の配布元を Ubuntu のものだけにする（ランナーに登録済みの packages.microsoft.com が 403 を返して、
 #     試験に無関係なのに全体が止まった: Issue #13）。署名の検証は無効にしない。非公式のミラーも使わない。
+#     sources.list.d の定義を選んで一時の場所へ写し（Dir::Etc::sourceparts）、そのうえで **実際に apt が取りに行く先**を
+#     `apt-get update --print-uris`（取得はしない）で取り出して確かめる。Ubuntu 公式（*.ubuntu.com）以外が 1 つでもあれば
+#     何も入れずに失敗する。/etc/apt/sources.list 本体は差し替えず、そのまま読ませる（空に差し替えると、本体に Ubuntu の
+#     定義があるイメージで取得先が消えるため。代わりに本体が出す取得先も同じ確認に通す）。
 #  2. apt の部分に時間の上限を付け、超えたら 1 回だけやり直す（ミラーが 141 kB/s まで遅くなった回があり、
 #     36 MB に 4 分 18 秒かかってジョブの上限 10 分を食いつぶした）。やり直しても駄目なら失敗で終わる（成功には見せない）。
+#     やり直しの前の後始末（dpkg --configure -a）にも上限を付け、失敗・時間切れならやり直さずに失敗で終わる。
 #     限界: ミラーはランナーごとに決まるようなので、やり直しても同じ遅いミラーを引く見込み（推定）。その回は、
-#     試験を途中まで走らせて 10 分で取り消される代わりに、約 3 分で「準備の失敗」として終わる（原因が分かる形で早く止める）。
+#     試験を途中まで走らせて 10 分で取り消される代わりに、早く「準備の失敗」として終わる（原因が分かる形で早く止める）。
 #     遅いミラーそのものは、この手順では直らない。
-# 環境変数（試験・調整用）: ATTEMPT_TIMEOUT（秒、既定 75）、APT_SOURCES_DIR（既定 /etc/apt/sources.list.d）、
-#   CI_DEPS_DRY_RUN=1（Chromium も依存も入れず、apt が見る配布元の一覧だけを出して終わる）。
+#  3. Chromium の取得にも上限を付ける（通常は準備全体で約 21 秒。上限は 180 秒で、通常の約 8 倍以上の余裕）。
+#
+# 各段の上限（timeout -k のとおり: 本体の上限 + 打ち切れないときに KILL するまでの猶予）。
+#   取得先の確認  30 + 5   = 35 秒（apt-get update --print-uris。取得しないので通常は 1 秒未満）
+#   Chromium      180 + 10 = 190 秒（CHROMIUM_TIMEOUT）
+#   apt の 1 回   75 + 10  = 85 秒（ATTEMPT_TIMEOUT。最大 2 回）
+#   後始末        30 + 5   = 35 秒（CLEANUP_TIMEOUT。1 回目の失敗のあとに 1 回だけ）
+# 最悪時の合計（上限）= 35 + 190 + 85 + 35 + 85 = 430 秒（約 7 分 10 秒）。75 秒は apt の 1 回の上限であって、全体の上限ではない。
+# この合計にはジョブの前の手順（checkout・npm ci）は含まない。どの段にも掛からない所要（シェル自身）は無視できる程度。
+# 最後の砦はジョブの上限 10 分。
+#
+# 環境変数（試験・調整用）: ATTEMPT_TIMEOUT・CLEANUP_TIMEOUT・CHROMIUM_TIMEOUT・URI_CHECK_TIMEOUT（秒）、
+#   APT_SOURCES_DIR（既定 /etc/apt/sources.list.d）、
+#   CI_DEPS_DRY_RUN=1（Chromium も依存も入れず、取得先の一覧と確認の結果だけを出して終わる）。
 set -euo pipefail
 
 ATTEMPT_TIMEOUT="${ATTEMPT_TIMEOUT:-75}"
+CLEANUP_TIMEOUT="${CLEANUP_TIMEOUT:-30}"
+CHROMIUM_TIMEOUT="${CHROMIUM_TIMEOUT:-180}"
+URI_CHECK_TIMEOUT="${URI_CHECK_TIMEOUT:-30}"
 SRC_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
 
 work="$(mktemp -d)"
@@ -43,24 +63,94 @@ Acquire::http::Timeout "20";
 Acquire::Retries "2";
 CONF
 
+# --- 実行時に有効な取得先の確認（取得はしない） ---
+# 許可: http(s)://（*.)ubuntu.com/ だけ。ミラー一覧（mirror+file: / file:）は、一覧の中身を読んで、すべて同じ条件を満たすこと。
+# 拒否: 上に当てはまらない http(s) の取得先、中身が Ubuntu だけでないミラー一覧。
+# 形式が分からない行は拒否せず「確認できなかった」と出す（ミラー一覧の行が --print-uris でどう出るかは実物で未確認で、
+# 想定外の書式で通常の成功経路を壊さないため）。ただし、確認できて Ubuntu と分かった取得先が 1 つもなければ失敗にする。
+ubuntu_url_ok() { [[ "$1" =~ ^https?://([A-Za-z0-9-]+\.)*ubuntu\.com(:[0-9]+)?(/|$) ]]; }
+
+check_mirror_list() { # $1: ミラー一覧のパス
+  local list="$1" line url n=0
+  [ -r "$list" ] || { echo "ミラー一覧を読めない: $list" >&2; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; read -r url _ <<< "$line" || true
+    [ -n "${url:-}" ] || continue
+    if ! ubuntu_url_ok "$url"; then
+      echo "ミラー一覧に Ubuntu 以外の取得先がある: $url ($list)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+  done < "$list"
+  [ "$n" -gt 0 ] || { echo "ミラー一覧が空: $list" >&2; return 1; }
+}
+
+uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-get update --print-uris)" || {
+  echo "取得先の確認（apt-get update --print-uris）に失敗した。何も入れずに止める。" >&2
+  exit 1
+}
+echo "$uris"
+
+verified=0
+unverified=0
+bad=0
+while IFS= read -r line; do
+  [[ "$line" == \'* ]] || continue
+  uri="${line#\'}"; uri="${uri%%\'*}"
+  case "$uri" in
+    http://* | https://*)
+      if ubuntu_url_ok "$uri"; then
+        verified=$((verified + 1))
+      else
+        echo "意図しない取得先（Ubuntu 公式ではない）: $uri" >&2
+        bad=$((bad + 1))
+      fi ;;
+    mirror+file:* | file:*)
+      path="${uri#mirror+}"; path="${path#file:}"; path="${path%%/dists/*}"
+      path="${path#//}"
+      if [ -f "$path" ]; then
+        if check_mirror_list "$path"; then verified=$((verified + 1)); else bad=$((bad + 1)); fi
+      else
+        echo "確認できなかった（ミラー一覧の実体が見つからない）: $uri" >&2
+        unverified=$((unverified + 1))
+      fi ;;
+    *)
+      echo "確認できなかった（未知の形式）: $uri" >&2
+      unverified=$((unverified + 1)) ;;
+  esac
+done <<< "$uris"
+echo "取得先の確認: Ubuntu と確認できた $verified 件、確認できなかった $unverified 件、意図しない $bad 件"
+if [ "$bad" -gt 0 ]; then
+  echo "意図しない取得先があるため、何も入れずに失敗にする。" >&2
+  exit 1
+fi
+if [ "$verified" -eq 0 ]; then
+  echo "Ubuntu の取得先を 1 つも確認できなかったため、何も入れずに失敗にする。" >&2
+  exit 1
+fi
+
 if [ "${CI_DEPS_DRY_RUN:-}" = 1 ]; then
-  APT_CONFIG="$work/apt.conf" apt-get update --print-uris
   exit 0
 fi
 
-# ブラウザ本体の取得（apt は使わない）
-npx --no-install playwright install chromium
+# ブラウザ本体の取得（apt は使わない）。上限は通常の約 8 倍以上。超えたら失敗（やり直しはしない）
+timeout -k 10 "$CHROMIUM_TIMEOUT" npx --no-install playwright install chromium
 
 # システム側の依存（apt）。root で動かし、設定は環境変数で渡す（sudo は環境を引き継がないため明示する）
+# 時間の上限（timeout）は sudo の内側で動かす。外側に置くと、一般ユーザーの timeout は root で動く sudo とその子に
+# シグナルを送れず（権限がない）、上限が効かないおそれがあるため。
 for attempt in 1 2; do
-  if timeout -k 10 "$ATTEMPT_TIMEOUT" sudo env "PATH=$PATH" "APT_CONFIG=$work/apt.conf" npx --no-install playwright install-deps chromium; then
+  if sudo timeout -k 10 "$ATTEMPT_TIMEOUT" env "PATH=$PATH" "APT_CONFIG=$work/apt.conf" npx --no-install playwright install-deps chromium; then
     exit 0
   fi
   echo "依存の導入が成功しなかった（$attempt 回目、上限 ${ATTEMPT_TIMEOUT} 秒）。" >&2
   if [ "$attempt" -eq 1 ]; then
     echo "1 回だけやり直す。" >&2
-    # 上限で打ち切った場合に dpkg が途中で止まっていても、やり直せるようにする
-    sudo dpkg --configure -a || true
+    # 上限で打ち切った場合に dpkg が途中で止まっていても、やり直せるようにする。後始末が失敗・時間切れなら、やり直さずに失敗で終わる
+    if ! sudo timeout -k 5 "$CLEANUP_TIMEOUT" dpkg --configure -a; then
+      echo "後始末（dpkg --configure -a）が失敗または時間切れ（上限 ${CLEANUP_TIMEOUT} 秒）。やり直さずに失敗で終わる。" >&2
+      exit 1
+    fi
   fi
 done
 echo "依存の導入に 2 回失敗した。" >&2

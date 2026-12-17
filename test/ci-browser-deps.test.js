@@ -1,0 +1,182 @@
+// scripts/ci-browser-deps.sh の回帰試験。sudo・npx・apt-get・dpkg は一時ディレクトリのスタブに差し替え（PATH の先頭）、
+// 本物は呼ばない（システムを変えない）。実ランナーでの異常時の挙動は未実証で、ここで確かめるのはスタブ上の終了コードと回数まで。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const script = path.join(root, 'scripts', 'ci-browser-deps.sh');
+
+const STUBS = {
+  // 引数を記録して、そのまま実行する（env → npx / dpkg のスタブへ届く）
+  sudo: '#!/bin/bash\necho "sudo $*" >> "$STUB_LOG"\nexec "$@"\n',
+  npx: `#!/bin/bash
+echo "npx $*" >> "$STUB_LOG"
+case "$*" in
+  *install-deps*)
+    n=$(grep -c '^npx .*install-deps' "$STUB_LOG")
+    mode=$(echo "\${STUB_DEPS_SEQ:-ok}" | cut -d, -f"$n")
+    [ -n "$mode" ] || mode=ok ;;
+  *) mode=\${STUB_CHROMIUM:-ok} ;;
+esac
+case "$mode" in ok) exit 0 ;; fail) exit 1 ;; hang) exec sleep 30 ;; esac
+`,
+  dpkg: `#!/bin/bash
+echo "dpkg $*" >> "$STUB_LOG"
+case "\${STUB_DPKG:-ok}" in ok) exit 0 ;; fail) exit 1 ;; hang) exec sleep 30 ;; esac
+`,
+  'apt-get': '#!/bin/bash\necho "apt-get $*" >> "$STUB_LOG"\ncat "$STUB_URIS_FILE"\n',
+};
+
+const UBUNTU_URIS = "'http://azure.archive.ubuntu.com/ubuntu/dists/resolute/InRelease' x 0 \n";
+
+function setup({ uris = UBUNTU_URIS, sources = true, mirrors } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-deps-test-'));
+  const bin = path.join(dir, 'bin');
+  const src = path.join(dir, 'sources.list.d');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(src);
+  for (const [name, body] of Object.entries(STUBS)) fs.writeFileSync(path.join(bin, name), body, { mode: 0o755 });
+  if (sources) fs.writeFileSync(path.join(src, 'ubuntu.sources'), 'Types: deb\nURIs: http://azure.archive.ubuntu.com/ubuntu/\n');
+  let mirrorPath = path.join(dir, 'apt-mirrors.txt');
+  if (mirrors !== undefined) fs.writeFileSync(mirrorPath, mirrors);
+  fs.writeFileSync(path.join(dir, 'uris.txt'), uris.replaceAll('@MIRRORS@', mirrorPath));
+  fs.writeFileSync(path.join(dir, 'calls.log'), '');
+  return { dir, bin, src };
+}
+
+function run(ctx, env = {}) {
+  const t0 = Date.now();
+  const r = spawnSync('bash', [script], {
+    encoding: 'utf8',
+    timeout: 60000,
+    env: {
+      ...process.env,
+      PATH: `${ctx.bin}:${process.env.PATH}`,
+      STUB_LOG: path.join(ctx.dir, 'calls.log'),
+      STUB_URIS_FILE: path.join(ctx.dir, 'uris.txt'),
+      APT_SOURCES_DIR: ctx.src,
+      ATTEMPT_TIMEOUT: '0.5',
+      CLEANUP_TIMEOUT: '0.5',
+      CHROMIUM_TIMEOUT: '5',
+      ...env,
+    },
+  });
+  const calls = fs.readFileSync(path.join(ctx.dir, 'calls.log'), 'utf8').split('\n').filter(Boolean);
+  fs.rmSync(ctx.dir, { recursive: true, force: true });
+  const count = (re) => calls.filter((c) => re.test(c)).length;
+  return { ...r, calls, ms: Date.now() - t0, deps: count(/^npx .*install-deps/), dpkg: count(/^dpkg /) };
+}
+
+test('ci-browser-deps: (a) 1 回目で成功 → 終了 0、install-deps 1 回、後始末 0 回', () => {
+  const r = run(setup());
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.deps, 1);
+  assert.equal(r.dpkg, 0);
+  assert.ok(r.calls.some((c) => /^npx --no-install playwright install chromium$/.test(c)), 'Chromium の取得は 1 回呼ばれる');
+});
+
+test('ci-browser-deps: (b) 1 回目失敗 → 後始末成功 → 2 回目成功 → 終了 0、2 回', () => {
+  const r = run(setup(), { STUB_DEPS_SEQ: 'fail,ok' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.deps, 2);
+  assert.equal(r.dpkg, 1);
+  assert.ok(r.calls.some((c) => /^dpkg --configure -a$/.test(c)));
+});
+
+test('ci-browser-deps: (c) 1 回目が時間切れ → 後始末成功 → 2 回目成功 → 終了 0', () => {
+  const r = run(setup(), { STUB_DEPS_SEQ: 'hang,ok' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.deps, 2);
+  assert.equal(r.dpkg, 1);
+  assert.ok(r.ms < 15000, `所要 ${r.ms}ms`);
+});
+
+test('ci-browser-deps: (d) 2 回とも失敗 → 終了 非 0、ちょうど 2 回（3 回目はない）', () => {
+  for (const seq of ['fail,fail,ok', 'hang,hang,ok', 'fail,hang,ok']) {
+    const r = run(setup(), { STUB_DEPS_SEQ: seq });
+    assert.notEqual(r.status, 0, seq);
+    assert.equal(r.deps, 2, seq);
+    assert.equal(r.dpkg, 1, seq);
+  }
+});
+
+test('ci-browser-deps: (e) 後始末が失敗 → 終了 非 0、2 回目を試さない', () => {
+  const r = run(setup(), { STUB_DEPS_SEQ: 'fail,ok', STUB_DPKG: 'fail' });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.deps, 1);
+  assert.equal(r.dpkg, 1);
+  assert.match(r.stderr, /後始末/);
+});
+
+test('ci-browser-deps: (f) 後始末が時間切れ → 終了 非 0、2 回目を試さない（無制限に待たない）', () => {
+  const r = run(setup(), { STUB_DEPS_SEQ: 'fail,ok', STUB_DPKG: 'hang' });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.deps, 1);
+  assert.equal(r.dpkg, 1);
+  assert.match(r.stderr, /時間切れ/);
+  assert.ok(r.ms < 15000, `所要 ${r.ms}ms（スタブは 30 秒眠る）`);
+});
+
+test('ci-browser-deps: Chromium の取得が時間切れ・失敗 → 終了 非 0、依存は入れない', () => {
+  for (const mode of ['hang', 'fail']) {
+    const r = run(setup(), { STUB_CHROMIUM: mode, CHROMIUM_TIMEOUT: '0.5' });
+    assert.notEqual(r.status, 0, mode);
+    assert.equal(r.deps, 0, mode);
+    assert.ok(r.ms < 15000, `所要 ${r.ms}ms`);
+  }
+});
+
+test('ci-browser-deps: (g) 意図外の取得先がある → 終了 非 0、Chromium も install-deps も呼ばない', () => {
+  const uris = UBUNTU_URIS + "'https://packages.microsoft.com/repos/x/InRelease' y 0 \n";
+  for (const u of [uris, "'http://azure.archive.ubuntu.com.evil.example/x' y 0\n", "'http://evilubuntu.com/x' y 0\n", "'http://a@evil.example/ubuntu.com/' y 0\n"]) {
+    const r = run(setup({ uris: u + UBUNTU_URIS }));
+    assert.notEqual(r.status, 0, u);
+    assert.equal(r.calls.filter((c) => c.startsWith('npx')).length, 0, u);
+    assert.match(r.stderr, /意図しない取得先/);
+  }
+});
+
+test('ci-browser-deps: ミラー一覧（mirror+file）は中身を読む。Ubuntu だけなら通り、他が混ざれば失敗', () => {
+  const uris = "'mirror+file:@MIRRORS@/dists/resolute/InRelease' x 0\n";
+  const ok = run(setup({ uris, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttp://archive.ubuntu.com/ubuntu/\n' }));
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.deps, 1);
+  const bad = run(setup({ uris, mirrors: 'http://azure.archive.ubuntu.com/ubuntu/\nhttp://mirror.example.org/ubuntu/\n' }));
+  assert.notEqual(bad.status, 0);
+  assert.equal(bad.calls.filter((c) => c.startsWith('npx')).length, 0);
+});
+
+test('ci-browser-deps: 形式の分からない取得先は拒否せず「確認できなかった」と出す。確認できた Ubuntu が 0 件なら失敗', () => {
+  const mixed = run(setup({ uris: UBUNTU_URIS + "'ftp://odd.example/x' y 0\n" }));
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.match(mixed.stderr, /確認できなかった/);
+  const none = run(setup({ uris: "'ftp://odd.example/x' y 0\n" }));
+  assert.notEqual(none.status, 0);
+  assert.equal(none.calls.filter((c) => c.startsWith('npx')).length, 0);
+});
+
+test('ci-browser-deps: (h) Ubuntu の配布元の定義がない → 終了 非 0（何も入れない）', () => {
+  const r = run(setup({ sources: false }));
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls.length, 0);
+});
+
+test('ci-browser-deps: (i) 署名の検証を弱める設定を含まない（静的な確認）', () => {
+  const src = fs.readFileSync(script, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  for (const re of [/allow-unauthenticated/i, /trusted=yes/i, /AllowInsecureRepositories/i, /AllowDowngradeToInsecure/i, /AllowUnauthenticated/i, /--force-yes/i, /Verify-Peer\s+"false"/i, /\[trusted/i]) {
+    assert.doesNotMatch(src, re);
+  }
+});
+
+test('ci-browser-deps: root で動かす段の時間上限は sudo の内側に置く（一般ユーザーの timeout は root の処理を止められない）', () => {
+  const src = fs.readFileSync(script, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.doesNotMatch(src, /timeout\b[^\n|;&]*\bsudo\b/); // timeout … sudo … の順は使わない
+  const sudoLines = src.split('\n').filter((l) => /\bsudo\b/.test(l));
+  assert.equal(sudoLines.length, 2);
+  for (const l of sudoLines) assert.match(l, /\bsudo timeout -k \d+ "\$[A-Z_]+_TIMEOUT" /);
+});

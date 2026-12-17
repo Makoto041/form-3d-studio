@@ -151,13 +151,35 @@ test('ci-browser-deps: ミラー一覧（mirror+file）は中身を読む。Ubun
   assert.equal(bad.calls.filter((c) => c.startsWith('npx')).length, 0);
 });
 
-test('ci-browser-deps: 形式の分からない取得先は拒否せず「確認できなかった」と出す。確認できた Ubuntu が 0 件なら失敗', () => {
-  const mixed = run(setup({ uris: UBUNTU_URIS + "'ftp://odd.example/x' y 0\n" }));
+test('ci-browser-deps: スキームが読める別の書き方（mirror+http・tor+http・mirror://・ftp://・大文字・実体のないミラー一覧）は拒否し、何も入れない', () => {
+  for (const uri of ['mirror+http://evil.example/m.txt/dists/x/InRelease', 'mirror+https://evil.example/m.txt/dists/x/InRelease', 'tor+http://evil.example/ubuntu/dists/x/InRelease', 'mirror://evil.example/m.txt/dists/x/InRelease', 'ftp://odd.example/x', 'HTTP://archive.ubuntu.com/ubuntu/dists/x/InRelease', 'mirror+file:/nonexistent-ci-deps-test/list.txt/dists/x/InRelease']) {
+    const r = run(setup({ uris: `${UBUNTU_URIS}'${uri}' y 0\n` }));
+    assert.notEqual(r.status, 0, uri);
+    assert.match(r.stderr, /意図しない取得先/, uri);
+    assert.equal(r.calls.filter((c) => c.startsWith('npx')).length, 0, uri);
+  }
+});
+
+test('ci-browser-deps: スキームが読めない行だけ「確認できなかった」と出して通す。確認できた Ubuntu が 0 件なら失敗', () => {
+  const mixed = run(setup({ uris: `${UBUNTU_URIS}'???' y 0\n` }));
   assert.equal(mixed.status, 0, mixed.stderr);
   assert.match(mixed.stderr, /確認できなかった/);
-  const none = run(setup({ uris: "'ftp://odd.example/x' y 0\n" }));
+  const none = run(setup({ uris: "'???' y 0\n" }));
   assert.notEqual(none.status, 0);
   assert.equal(none.calls.filter((c) => c.startsWith('npx')).length, 0);
+});
+
+test('ci-browser-deps: 空のミラー一覧は拒否する', () => {
+  const r = run(setup({ uris: "'mirror+file:@MIRRORS@/dists/resolute/InRelease' x 0\n", mirrors: '# 何もない\n\n' }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /ミラー一覧が空/);
+  assert.equal(r.calls.filter((c) => c.startsWith('npx')).length, 0);
+});
+
+test('ci-browser-deps: URI に認証情報があっても、ログに出さない（失敗に倒れる）', () => {
+  const r = run(setup({ uris: `${UBUNTU_URIS}'https://someuser:dummyvalue@archive.ubuntu.com/ubuntu/dists/x/InRelease' y 0\n` }));
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(`${r.stdout}${r.stderr}`, /dummyvalue|someuser/);
 });
 
 test('ci-browser-deps: (h) Ubuntu の配布元の定義がない → 終了 非 0（何も入れない）', () => {

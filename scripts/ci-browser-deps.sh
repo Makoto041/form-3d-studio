@@ -17,6 +17,8 @@
 #  3. Chromium の取得にも上限を付ける（通常は準備全体で約 21 秒。上限は 180 秒で、通常の約 8 倍以上の余裕）。
 #
 # 各段の上限（timeout -k のとおり: 本体の上限 + 打ち切れないときに KILL するまでの猶予）。
+# KILL が届くのは、timeout の直下の子が TERM で終わらないときだけ。直下の子が TERM で終わると、TERM を無視する子孫が
+# 孤児で残り得る（待つ時間の上限は変わらない）。それが dpkg のロックを持っていれば、後始末が失敗して、やり直さずに止まる見込み（未検証）。
 #   取得先の確認  30 + 5   = 35 秒（apt-get update --print-uris。取得しないので通常は 1 秒未満）
 #   Chromium      180 + 10 = 190 秒（CHROMIUM_TIMEOUT）
 #   apt の 1 回   75 + 10  = 85 秒（ATTEMPT_TIMEOUT。最大 2 回）
@@ -65,9 +67,10 @@ CONF
 
 # --- 実行時に有効な取得先の確認（取得はしない） ---
 # 許可: http(s)://（*.)ubuntu.com/ だけ。ミラー一覧（mirror+file: / file:）は、一覧の中身を読んで、すべて同じ条件を満たすこと。
-# 拒否: 上に当てはまらない http(s) の取得先、中身が Ubuntu だけでないミラー一覧。
-# 形式が分からない行は拒否せず「確認できなかった」と出す（ミラー一覧の行が --print-uris でどう出るかは実物で未確認で、
-# 想定外の書式で通常の成功経路を壊さないため）。ただし、確認できて Ubuntu と分かった取得先が 1 つもなければ失敗にする。
+# 拒否: 上に当てはまらない http(s) の取得先、中身が Ubuntu だけでない・読めない・空・見つからないミラー一覧、
+#       スキームが読める別の書き方（mirror+http(s):// ・ tor+… ・ mirror:// ・ ftp:// など。取りに行く先を確かめられない）。
+# スキームが読めない行だけは拒否せず「確認できなかった」と出す。ただし、確認できて Ubuntu と分かった取得先が 1 つもなければ失敗にする。
+# 保証の範囲: 確かめるのは設定された取得先の URI。HTTP のリダイレクト先までは見ない（完全性は署名の検証が守る）。
 ubuntu_url_ok() { [[ "$1" =~ ^https?://([A-Za-z0-9-]+\.)*ubuntu\.com(:[0-9]+)?(/|$) ]]; }
 
 check_mirror_list() { # $1: ミラー一覧のパス
@@ -89,7 +92,8 @@ uris="$(timeout -k 5 "$URI_CHECK_TIMEOUT" env "APT_CONFIG=$work/apt.conf" apt-ge
   echo "取得先の確認（apt-get update --print-uris）に失敗した。何も入れずに止める。" >&2
   exit 1
 }
-echo "$uris"
+# ログには、URI に認証情報（user:pass@）が入っていても出さない（公開リポジトリの CI ログに残るため）
+sed -E 's#://[^/@ ]*@#://***@#g' <<< "$uris"
 
 verified=0
 unverified=0
@@ -102,7 +106,7 @@ while IFS= read -r line; do
       if ubuntu_url_ok "$uri"; then
         verified=$((verified + 1))
       else
-        echo "意図しない取得先（Ubuntu 公式ではない）: $uri" >&2
+        echo "意図しない取得先（Ubuntu 公式ではない）: $(sed -E 's#://[^/@ ]*@#://***@#' <<< "$uri")" >&2
         bad=$((bad + 1))
       fi ;;
     mirror+file:* | file:*)
@@ -111,12 +115,19 @@ while IFS= read -r line; do
       if [ -f "$path" ]; then
         if check_mirror_list "$path"; then verified=$((verified + 1)); else bad=$((bad + 1)); fi
       else
-        echo "確認できなかった（ミラー一覧の実体が見つからない）: $uri" >&2
-        unverified=$((unverified + 1))
+        echo "意図しない取得先（ミラー一覧の実体が見つからない）: ${uri%%\?*}" >&2
+        bad=$((bad + 1))
       fi ;;
     *)
-      echo "確認できなかった（未知の形式）: $uri" >&2
-      unverified=$((unverified + 1)) ;;
+      # スキームが読める別の書き方（mirror+http(s):// ・ tor+http:// ・ mirror:// ・ ftp:// ・大文字の HTTP:// など）は、
+      # 取りに行く先を確かめられないので拒否する。スキームが読めない行だけ「確認できなかった」とする
+      if [[ "$uri" =~ ^[A-Za-z0-9+.-]+: ]]; then
+        echo "意図しない取得先（許可していない形式）: $(sed -E 's#://[^/@ ]*@#://***@#' <<< "$uri")" >&2
+        bad=$((bad + 1))
+      else
+        echo "確認できなかった（形式が読めない）: $uri" >&2
+        unverified=$((unverified + 1))
+      fi ;;
   esac
 done <<< "$uris"
 echo "取得先の確認: Ubuntu と確認できた $verified 件、確認できなかった $unverified 件、意図しない $bad 件"

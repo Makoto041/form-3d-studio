@@ -2081,6 +2081,7 @@ function leaveGenResult({ quiet = false } = {}) {
   const restateUnsure = meshOps?.saveUnsureRestate?.() ?? null; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
   const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
   const checkingSame = meshOps?.sameChecking?.() ?? false; // 「いまの確認結果と同じか確かめる」の途中で離れた（版は作らない要求。結果は分からない）
+  const lost = quiet ? '' : meshOps?.takeLost?.() ?? ''; // quiet（通知を出さない）では取り出さない（次に見える機会まで残す）
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
   if (!quiet) meshOps?.sameForget?.(); // 「確かめている途中」は設計に戻る通知で 1 回伝えたら忘れる（同じ結果を見せ直して戻っても繰り返さない）
@@ -2096,8 +2097,15 @@ function leaveGenResult({ quiet = false } = {}) {
   renderHeader();
   if (view) viewer?.setView?.(view);
   // 結果が分からない・保存先を読めていないときは、保存していないと言い切らない（注意の札つきで、長めに出す）
-  const leaveKind = leaveNoticeKind({ unsure, unread, checkingSame });
-  if (!quiet) toast(leaveKind === 'unsure' ? `設計に戻りました。${unsure === 'unsure' ? (restateUnsure ? leftRestateText(restateUnsure, shown?.work) : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : leaveKind === 'unread' ? `設計に戻りました。${SAVE_TEXT_SET.leftUnread}` : leaveKind === 'same' ? `設計に戻りました。${RESTATE_TEXT.sameLeft}` : leaveText(shown?.work, shown?.token ?? null), unsure || unread || checkingSame ? 'caution' : 'info'); // 「保存できたか分からない」「保存先を読めていない」は、確かめる操作の途中より重いので先に言う
+  if (!quiet) {
+    const head = '設計に戻りました。';
+    // 再保存の印の注意があっても、未保存の変更の通知（最新の版のあとの変更）を隠さない
+    const changed = shown?.work && workNote(shown.work, shown?.token ?? null)?.kind === 'changed' ? `v${shown.work.seq} のあとの変更は作品に入っていません。` : '';
+    const leaveKind = leaveNoticeKind({ unsure, unread, checkingSame }); // 保存の不確かさ → 保存先を読めていない → 確かめている途中 → 通常
+    let text = leaveKind === 'unsure' ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : leaveKind === 'unread' ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveKind === 'same' ? `${head}${RESTATE_TEXT.sameLeft}${changed}` : leaveText(shown?.work, shown?.token ?? null);
+    if (lost) text = `${head}${lost}${text.slice(head.length)}`;
+    toast(text, unsure || unread || lost || checkingSame ? 'caution' : 'info');
+  };
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
 }

@@ -5,7 +5,9 @@
 //   gen-ops 345 / gen-mesh-save 317 / flow 296 / gen-ops-conflict 217 / gen-mesh-works 197 / gen 146 / model 80 / save-race-server 76 /
 //   gen-restore-conflict 75 / save-race 66 / gen-assets-list 57 / compare 54 / open-race 37 / static 36 / discard-race 28
 // gen-mesh-restate（再保存。77 件）は CI での実測がまだなく、手元の所要の比から約 380 秒と見積もった（推定）。
-// 「昇順に 3 本ずつ」で積むと、下の分け方の見込みは a 約 400 秒 / b 約 415 秒。全ファイルの合計は約 2400 秒で、2 組・同時 3 本では
+// gen-accept（Phase 6 の受入の通し 1 本。2 件）は CI での実測がまだなく、手元（4 コア・単独）で約 7 秒（3 回とも 6.7〜7.0 秒。CPU を 2 本占有しても 7.3〜7.8 秒）。
+// 同時に 3 本走る CI では 2 倍ほどと見て約 15 秒と見積もり、軽い a に入れた（推定）。これで全体は 17 ファイル。
+// 「昇順に 3 本ずつ」で積むと、下の分け方の見込みは a 約 410 秒 / b 約 415 秒。全ファイルの合計は約 2415 秒で、2 組・同時 3 本では
 // 1 組あたり約 400 秒が下限（これより良い分け方はない）。再保存を足す前は約 340〜360 秒だった。
 // 見込みは 1 回の実測からの推定で、所要は日によって 1.4 倍ほど動く（遅い回は a 約 560 秒 / b 約 580 秒）。ジョブの上限は 600 秒で、
 // 準備（通常 20〜40 秒）を含めると、遅いランナーを引いた回は上限を超え得る。組を増やせば余裕は戻るが、必須チェックの名前の変更が要るため本人の判断（Issue #13）。
@@ -15,7 +17,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/model.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/gen-assets-list.test.js', 'e2e/compare.test.js']),
+  a: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/model.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/gen-assets-list.test.js', 'e2e/compare.test.js', 'e2e/gen-accept.test.js']),
   b: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/flow.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/save-race.test.js', 'e2e/open-race.test.js', 'e2e/static.test.js', 'e2e/discard-race.test.js']),
 });
 

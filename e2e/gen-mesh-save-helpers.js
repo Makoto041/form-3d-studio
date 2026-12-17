@@ -139,6 +139,10 @@ export const toastText = (page) => page.locator('#toast, .toast').allInnerTexts(
 
 export const RESTATE_UNSURE_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。この形を開くと、確かめる操作ができます。/; // 再保存の印のときは、どの保存の話かを言う
 
+export const RESTATE_PENDING_TOAST = /^注意\s*設計に戻りました。再保存は、いまのところ作品に入っていません（v2 のまま）。この形を開くと、もう一度再保存できます。/; // 作品が v(N) のまま: 開くと「いまの確認結果で保存」が出る
+export const RESTATE_UNREAD_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。この形を開くと、確かめ直せます。/; // 作品を読めていない: 開くと読み直す
+export const RESTATE_NONE_TOAST = /^注意\s*設計に戻りました。再保存は、保存できたか分かりません。作品の履歴で確かめてください。/; // 開いても操作を出せない（最新が v(N+2) 以降・壊れた版など）: 操作を約束しない
+
 export const UNSURE_TOAST = /^注意\s*設計に戻りました。保存できたかは分かりません。もう一度開いて保存を押しても、版は重複しません。/;
 
 /** 前の通知の文が残って、新しい通知と取り違えないように消す（試験の DOM 操作だけ） */

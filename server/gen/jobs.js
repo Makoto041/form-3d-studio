@@ -192,6 +192,17 @@ export class GenJobs {
     return { intent, route, providers: this.descriptors().map(describeProvider), intentBy: 'mock-rules' };
   }
 
+  /**
+   * ジョブの行に記録された帳簿の種類が、いま書こうとしている帳簿（expected: 'usage' | 'sim_usage' | 無料なら null）と一致することを確かめる（fail closed）。
+   * 違う・行が無い・読めない値なら、帳簿に何も書かずに 500 ledger_invalid で止める（実行中の登録の変更・配線の事故の検出）。
+   */
+  #assertJobLedger(id, expected) {
+    const row = this.db.prepare('SELECT ledger FROM gen_jobs WHERE id = ?').get(id);
+    if (!row || row.ledger !== expected) {
+      throw new AppError(500, 'ledger_invalid', 'ジョブの記録と帳簿が一致しないため、帳簿には書かずに止めました。');
+    }
+  }
+
   #job(row) {
     if (!row) return null;
     const descriptor = this.descriptors().find((d) => d.id === row.provider);
@@ -206,6 +217,8 @@ export class GenJobs {
       estimatedUsd: row.estimated_usd,
       costUsd: row.cost_usd,
       costEstimated: row.cost_estimated === 1,
+      // 費用を載せた帳簿（記録の列から。旗・登録からは計算しない）。null = 帳簿に載せていない（無料）または不明（列が無かった時代の有料の行）。実の請求とは扱わない。
+      ledger: row.ledger === 'usage' || row.ledger === 'sim_usage' ? row.ledger : null,
       assetId: row.asset_id,
       note: row.note,
       error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
@@ -429,8 +442,10 @@ export class GenJobs {
       const ledger = descriptor.paid ? this.ledger(provider) : this.budget;
       const id = randomUUID();
       const createdAt = this.now().toISOString();
-      const insertJob = () => this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at, quote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt, quote?.id ?? null);
+      // 帳簿の種類は、予約に使う Budget の実体の表の名前から取る（旗・登録の印からは書かない）。無料のジョブ（予約なし）は NULL。
+      const ledgerTable = descriptor.paid ? ledger.table : null;
+      const insertJob = () => this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at, quote_id, ledger) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt, quote?.id ?? null, ledgerTable);
       let reservation = null;
       if (descriptor.paid) {
         try {
@@ -454,6 +469,7 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
+        this.#assertJobLedger(id, ledgerTable); // 帳簿に書く前に、行に記録された帳簿といま使う帳簿の一致を確かめる（違えば書かずに止める）
         if (reservation === null) {
           // 無料のジョブ（予約なし）: 帳簿への記録の失敗は従来どおりそのまま投げる（精算失敗の扱いは有料のときだけ）。
           this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });

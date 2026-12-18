@@ -8,7 +8,7 @@ import path from 'node:path';
 import { openDb, SCHEMA_VERSION, WorkStore } from '../server/db.js';
 
 // 版 5 相当へ戻す SQL（後の移行が増えたら、その分の取り消しをここへ足す）。版の数は SCHEMA_VERSION から取り、試験に数字を埋め込まない
-const BACK_TO_V5 = 'DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;';
+const BACK_TO_V5 = 'ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; PRAGMA user_version = 5;';
 const NEWER = SCHEMA_VERSION + 1;
 import { AppError } from '../server/errors.js';
 import { assetToken } from '../server/gen/token.js';

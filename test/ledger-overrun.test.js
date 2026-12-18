@@ -229,7 +229,7 @@ test('移行: 超過の表が無かった DB（旧版）を開くと表が足さ
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = ' + (SCHEMA_VERSION - 1));
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = ' + (SCHEMA_VERSION - 2));
     db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'p', 'm', 1, 2, 0.3, 0, 'ok')").run();
     const before = JSON.stringify(all(db, 'SELECT * FROM usage'));
     db.close();

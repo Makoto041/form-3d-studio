@@ -161,7 +161,7 @@ test('TypedArray は子プロセスへコピーで渡り（transfer を指定し
 });
 
 test('設定: 既定値と範囲の検証。config.tasks は createTaskPool にそのまま渡せる', async () => {
-  assert.deepEqual(loadConfig({}).tasks, { size: 1, timeoutMs: 30000, maxOldGenerationSizeMb: 256, maxQueue: 16 });
+  assert.deepEqual(loadConfig({}).tasks, { size: 1, timeoutMs: 30000, maxOldGenerationSizeMb: 256, maxQueue: 16, maxRssMb: 768, rssPollMs: 100 });
   assert.equal(loadConfig({ FORM_TASK_HEAP_MB: '512' }).tasks.maxOldGenerationSizeMb, 512);
   assert.equal(loadConfig({ FORM_TASK_WORKERS: '2' }).tasks.size, 2);
   for (const [key, value] of [['FORM_TASK_WORKERS', '0'], ['FORM_TASK_TIMEOUT_MS', '10'], ['FORM_TASK_HEAP_MB', '1'], ['FORM_TASK_MAX_QUEUE', '-1'], ['FORM_TASK_WORKERS', '1.5']]) {

@@ -66,6 +66,61 @@ checkMesh の unverified の「肉厚」、品質レポートの「厳密な実�
   全面（39.8 万サンプル、上限なし）3.4〜3.8 秒・仕事量 3,068 万（既定の上限では limited になる）。
   乱雑な三角形 40 万枚は上限を使い切って 2.5〜3.0 秒で limited。
 
+## 警告の出し方（`shared/mesh/thickness-warning.js`）
+
+状態: 純関数と単体の試験（`test/mesh-thickness-warning.test.js`）だけ。**どこにも結線していない**。
+
+`thicknessWarning(result, context)` は `measureThickness` の戻り値と前提（文脈）から、画面・レポートにそのまま載せられる
+警告を返す。PM の方針（Issue #47 のコメント 7856375534）「肉厚は見逃し・未測定を明示する警告だけにし、安全の関門にしない」に従う。
+
+- `context`: `sized`（assetReport の `sized`）、`watertight`・`closed`・`oriented`・`inverted`・`invertedShells`（checkMesh の同名の値）、
+  `selfIntersection`（`summarizeSelfIntersection` の要約か、その `status` の文字列）。
+- 出力: `id`（`thickness_estimate`）・`label`・`level`・`code`・`text`（どれも assetReport の issues の `id / level / text` に写せる形）と、
+  `complete`・`reasons`・`invalidCode`・`coverage`（数）・`breakdown`（調べられなかった理由ごとの数と文）・`thin`（個数・面の番号・
+  打ち切り）・`values`（表示用に丸めた mm の値）・`unverified`（`THICKNESS_UNVERIFIED` の写し。どの状態でも返す）。
+
+| code | level | いつ | 文言で必ず言うこと | mm の値 |
+| --- | --- | --- | --- | --- |
+| `not_measured` | info | 前提を満たさない（大きさ未確定・閉じていない・向きの不揃い・裏返り・自己交差が `clear` 以外）、`invalid`、結果が無い・読めない・数が食い違う、1 つも厚みとして数えられない（measured 0） | 「測っていません」と理由。「薄い所が無いことは確かめていません」 | 出さない（`values`・`thin` は null） |
+| `partial` | info | 測れた範囲で thin は無いが、全部は測れていない（上限で打ち切り・間引き・misses・oblique・backfacing・面積ゼロの面） | 測れた面の数 / 全体、調べられなかった数と理由の内訳、「調べられなかった所に薄い所がある可能性」、見逃し、印刷の保証ではない | 出す |
+| `thin_found` | warning | しきい値**未満**の点がある（一部しか測れていなくてもこちら。`complete: false` と内訳を添える） | 個数・最小値・しきい値・面の番号（文は 5 個まで）、鋭い角の偽陽性、ほかにも見逃しがありうる、印刷の保証ではない | 出す |
+| `none_found_in_sample` | info | すべての面の重心で測れ、thin が無い | 「調べた点では見つかりませんでした」「薄い所が無いことは確かめていません」、見逃し（大きな三角形の細い縁など）、印刷の保証ではない | 出す |
+
+- **関門にしない理由**: 推定で、偽陽性（鋭い角）と偽陰性（重心の間・粗い三角形の細い縁・斜めの壁）の両方がある。止める根拠にも、
+  通す根拠にもならない。`level` は `info` / `warning` だけで `error` を返さない。`blocking`・`exportable`・`blocksExport` のような
+  関門が読むキーを持たない（試験で確かめる）。issues に `{ id, level, text }` を写しても `blocking`（`level === 'error'` の id）に載らない。
+- **前提の扱い**: 自己交差は `clear`（要約なら `count 0`・`degenerate 0`）だけを確かめたとみなす。`limited`（途中まで）は「不明」として
+  `not_measured` に入れる（交差の検査の打ち切りは書き出しを止めないが、肉厚の値の意味は保てないため）。`not_measured` では、結果に数値が
+  あっても mm の数値を一切出さない（単位の確定していない結果を mm として見せない。試験は出力全体に `/\d\s*mm/` が無いことを確かめる）。
+- **入力を信用しない**: 欠け・型違い・getter / Proxy の例外では例外を投げず `not_measured`（`unreadable` など）。数の食い違い
+  （samples ≠ measured + misses + oblique + backfacing、`allMeasured` が数から決まる値と違う、thin の数と最小値の向きが合わない、
+  打ち切りなのに選んだ面を調べ終えている、など）は `inconsistent` で結果を使わない。`allMeasured` だけを信じず、数え直して両方が合うときだけ
+  `complete`。`thinFaces` は先頭の `THICKNESS_MAX_THIN_FACES` 個だけを読む。入力は書き換えない。
+- **文言の方針**: どの測った状態でも「推定」「見逃しがありえます」「印刷の保証ではありません」を外さない。「薄い所は見つかりませんでした」
+  「安全」「問題ありません」「印刷できます」のような、無いこと・保証に読める言い方をしない（試験で禁止語を確かめる）。
+- **表示の丸め**: 桁はしきい値をちょうど表せる最小の桁（2〜4。既定の 0.8 なら 0.01 mm）。厚み（min・p05・median）は**切り捨て**
+  （表示が実測より厚く見えない）。四捨五入しない: 0.796 は「0.79 mm」で、「しきい値 0.80 mm 未満」と矛盾しない。切り捨てなので
+  `thin_found` では表示の最小値 < 表示のしきい値が必ず成り立ち、しきい値をちょうど表せるときは `partial` / `none_found_in_sample` で
+  表示の最小値 ≥ 表示のしきい値も成り立つ。4 桁でも表せないしきい値は切り上げて表示し（`thresholdRounded: true`）、thin の無い状態では
+  表示の最小値を表示のしきい値で下から押さえる（差は 0.0001 mm 未満）。
+- 既知の見逃し（試験に固定）: 粗い楔（高さ 5 mm から 0.1 mm へ細くなる 8 × 20 mm、12 面）は `none_found_in_sample`（調べた点の最小
+  約 1.73 mm）になる。文言には「見逃しがありえます」「大きな三角形の細い縁」が必ず入るが、警告そのものは細い縁を見つけない。
+
+### 結線するときの論点（未決）
+
+- **どのレポートのどの欄か**: assetReport の `issues` に `{ id, level, text }` を足すなら、`level` の名前を合わせる必要がある
+  （issues は `error` / `warn`。こちらは `warning` / `info`）。`info` を issues に入れると、レポート全体の `level` が `ok` から `warn` に
+  変わる（`issues.length ? 'warn'`）。issues ではなく `report.thickness` のような別の欄に置く案もある。どちらにするかは未決。
+  設計モデル（version 2）の品質レポート（`checks` の `label / detail`）にも載せるかは未決。
+- **未検証の欄**: `unverified` を足しても、checkMesh の「肉厚」・品質レポートの「厳密な実効最小肉厚」は外さない（推定は検証ではない）。
+- **いつ測るか**: 大きさ（scale）が決まった後、checkMesh が watertight、自己交差の検査が `clear` の後。重い（40 万面で 1〜4 秒）ので、
+  selfIntersections と同じく子プロセスのタスクで動かす。タスクの失敗・時間切れのときの `result`（`no_result` 相当か、専用の理由か）と、
+  形の指紋の照合（自己交差と同じ `shape_mismatch` の扱い）は未決。設計モデル（自己交差を調べない）で前提をどう満たすかも未決。
+- **しきい値**: 既定 0.8 mm（ノズル 2 周分）。素材の `minWall` やプリンターの設定から決めるかは未決。
+- **画面の表示**: 文が長い（理由・内訳・注意を全部含む）。段階的表示（要約 1 行 + 詳しく）にするか、thin の面の強調表示をするかは
+  UX レビュー（ui-ux-designer の実画面での確認）が要る。`partial` を `info` にしたのは既定の間引き（10 万面より多い形）で常に出る
+  ためで、`warning` にするかは UX レビューと合わせて決める。
+
 ## 結線するときに決めること（ここでは決めない）
 
 - どこで呼ぶか: 外部メッシュの資産の検査（assetReport の後、selfIntersections と同じくタスクの子プロセス）か、

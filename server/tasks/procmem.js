@@ -1,5 +1,5 @@
 // 子プロセスのメモリ（ヒープ外を含む常駐量）と cgroup の OOM kill を読む下準備のモジュール。依存なし。
-// まだ既存の処理（server/tasks/pool.js など）には配線していない。
+// 子プロセスのプール（server/tasks/pool.js）が、実行中の子の RSS の監視と、子の生死の判定に使う。
 import { readFileSync } from 'node:fs';
 
 const MAX_STATUS_CHARS = 65536; // /proc/<pid>/status の本文の上限。超えたら読まない（正規表現の入力を有限にする）。

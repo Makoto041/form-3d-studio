@@ -3,6 +3,7 @@ import { getHeapStatistics } from 'node:v8';
 import { writeFileSync } from 'node:fs';
 import { serveTasks } from '../server/tasks/serve.js';
 
+let kept = null; // holdThrow が保持する Buffer
 let tally = 0; // この子が実行した tally の件数（断られた件が子へ届いていないことを確かめる）
 const TASKS = {
   echo: (input) => input,
@@ -33,6 +34,12 @@ const TASKS = {
     const end = Date.now() + input.ms;
     while (Date.now() < end);
     return buf.length;
+  },
+  // 失敗の後始末の試験用: ヒープ外の Buffer を確保してモジュールに保持したまま、例外で終わる（子は上限を超えたまま待機に戻る）。
+  holdThrow: (input) => {
+    if (!Number.isInteger(input?.mb) || input.mb < 0 || input.mb > 256) throw new TypeError('invalid input');
+    kept = Buffer.alloc(input.mb * 1048576, 1);
+    throw new Error('after hold');
   },
   touch: (input) => { writeFileSync(input.path, 'x'); return 1; }, // 件が子に届いたことの印（届いてはならない件の確認用）
   pid: () => process.pid,

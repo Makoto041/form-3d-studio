@@ -133,9 +133,10 @@ export class GenJobs {
   }
 
   /**
-   * 有料の方式が使う帳簿。模擬の有料方式（mock && paid）は模擬の帳簿、それ以外は実際の予算。
+   * 有料の方式が使う帳簿。出自で決める: 登録口（asSimulatedProvider）を通した模擬の有料方式の入れ物は模擬の帳簿、それ以外は実際の予算。
+   * 宣言の旗（mock など）の自己申告だけでは模擬の帳簿に入らない（印の上で、旗がそろっていることも確かめる）。
    * 模擬の帳簿が渡されていないのに模擬の有料方式を使おうとしたら、実際の予算へ回さずに止める（fail closed）。
-   * 方式の自己申告 mock だけでは模擬の帳簿へ回さない: 外部へ送信しない（sendsDataOut === false）ことも要る（宣言の検証も mock && sendsDataOut を拒否する）。
+   * @param {{descriptor: object, generate?: Function}} provider 方式の入れ物（記述子だけでは出自が分からない）
    */
   ledger(provider) {
     if (!isSimulated(provider)) return this.budget;

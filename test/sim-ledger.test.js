@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { startTestApp, approve, runPaid } from './helpers.js';
+import { startTestApp, approve, runPaid, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { openDb } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
@@ -416,19 +416,44 @@ const flagOnly = (id) => ({
   async generate() { return { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'flag-1' }; },
 });
 
-test('出自: 外から足した方式が mock・paid・sendsDataOut:false と自己申告しても、模擬の帳簿には 1 行も入らない（実の帳簿へ回る。ルーターは旗を見るので、いまは止まる）', async () => {
-  const app = await startTestApp({ env: { FORM_AI_MONTHLY_BUDGET_USD: '5' }, genProviders: [flagOnly('flag-only')] });
+test('出自: 旗だけの有料の模擬方式（mock・paid・sendsDataOut:false・未登録）は、本番の配線（createGenProviders）で起動時に拒否される。無料の mock は対象外', () => {
+  const gen = loadConfig({}).gen;
+  assert.throws(() => createGenProviders(gen, [flagOnly('flag-only')]), /asSimulatedProvider を通していません/);
+  assert.throws(() => createGenProviders({ ...gen, ultra: 'mock' }, [flagOnly('flag-only')]), /asSimulatedProvider を通していません/, '組み込みと併存しても同じ');
+  assert.doesNotThrow(() => createGenProviders(gen, [asSimulatedProvider(flagOnly('flag-only'))]));
+});
+
+// 配線（createGenProviders）を通さずに GenJobs へ直接渡す: 振り分けが旗でなく出自で決まることを、配線の拒否とは独立に固定する。
+// 実の帳簿の予算だけを変えて、旗だけの方式が模擬の帳簿（残り $2）へ回れば結果が変わる構成。
+function directJobs(monthly) {
+  const config = loadConfig({ FORM_GEN_ULTRA: 'mock', FORM_AI_MONTHLY_BUDGET_USD: monthly });
+  const db = openDb(':memory:');
+  const budget = new Budget(db, config.ai);
+  const simBudget = new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, undefined, { table: LEDGER_TABLES.simulated });
+  const flag = flagOnly('flag-only');
+  const jobs = new GenJobs({ db, budget, simBudget, gen: config.gen, printer: config.printer, providers: [...createGenProviders(config.gen), flag], tasks: inlineTasks({}) });
+  return { db, jobs, flag };
+}
+const n = (db, table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+
+test('出自（配線を通さない）: 旗だけの外部方式が組み込みの模擬方式と併存しても、見積もりと予約は実の帳簿を使う（実の予算が足りれば実行でき、足りなければ見積もりで止まる）', async () => {
+  const ok = directJobs('5');
   try {
-    const entry = app.jobs.providers.find((e) => e.descriptor.id === 'flag-only');
-    assert.equal(app.jobs.ledger(entry), app.budget, '帳簿は実の帳簿');
-    const r = await go(app, 1, { providerId: 'flag-only' });
-    assert.notEqual(r.status, 201, '模擬の残りが無いので、ルーターが止める（実費を模擬の帳簿へも実の帳簿へも書かない）');
-    assert.deepEqual([rowCount(app, 'sim_usage'), rowCount(app, 'usage'), rowCount(app, 'gen_jobs')], [0, 0, 0]);
-    // 見積もりの発行も同じ理由で止まり、模擬の帳簿には何も書かれない
-    const q = app.jobs.quote.bind(app.jobs);
-    assert.throws(() => q({ prompt: '猫の置物', providerId: 'flag-only', approver: 'owner' }), (e) => e.code === 'over_budget');
-    assert.equal(rowCount(app, 'sim_usage'), 0);
-  } finally { await app.close(); }
+    const quote = ok.jobs.quote({ prompt: '猫の置物', providerId: 'flag-only', approver: 'owner' });
+    assert.deepEqual([quote.simulated, quote.ledger.kind], [false, 'real']);
+    assert.equal(ok.db.prepare('SELECT simulated FROM gen_quotes').get().simulated, 0);
+    const done = await ok.jobs.start({ prompt: '猫の置物', image: null, providerId: 'flag-only', approval: { quoteId: quote.id, providerId: 'flag-only', maxUsd: quote.maxUsd }, idempotencyKey: key(1), approver: 'owner' });
+    assert.equal(done.job.status, 'succeeded');
+    assert.deepEqual([ok.db.prepare("SELECT COUNT(*) AS n FROM usage WHERE provider = 'flag-only'").get().n, n(ok.db, 'sim_usage')], [1, 0], 'usage に 1 行、sim_usage は 0 行');
+    // 組み込みの模擬方式は、同じ構成でも模擬の帳簿
+    const sq = ok.jobs.quote({ prompt: '猫の置物', providerId: 'mock-ultra', approver: 'owner' });
+    assert.deepEqual([sq.simulated, sq.ledger.kind], [true, 'simulated']);
+  } finally { ok.db.close(); }
+  const tight = directJobs('0.3'); // 実の予算 0.3 < 費用 0.5（模擬の残り $2 には収まる）
+  try {
+    assert.throws(() => tight.jobs.quote({ prompt: '猫の置物', providerId: 'flag-only', approver: 'owner' }), (e) => e instanceof AppError && e.status === 402 && e.code === 'over_budget');
+    assert.deepEqual([n(tight.db, 'gen_quotes'), n(tight.db, 'sim_usage'), n(tight.db, 'usage')], [0, 0, 0]);
+  } finally { tight.db.close(); }
 });
 
 test('出自: 登録口を通した方式は、宣言を差し替えても同じ入れ物なら模擬の帳簿のまま。入れ物を作り直して旗だけにすれば実の帳簿', async () => {
@@ -443,27 +468,31 @@ test('出自: 登録口を通した方式は、宣言を差し替えても同じ
   } finally { await app.close(); }
 });
 
-test('名前の予約: id mock / mock- で始まる id は、組み込みと登録口を通した方式だけ。外から宣言すると起動時に拒否される', () => {
+test('名前の予約: id mock / mock- で始まる id は、mock は外から使えない。mock- は登録口を通した方式だけ。起動時に拒否される', () => {
   const gen = loadConfig({}).gen;
   const free = (id, extra = {}) => ({ descriptor: defineProvider({ id, tier: 'creative', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: false, costUsd: 0, available: true, ...extra }), generate: async () => ({}) });
   const paid = (id) => ({ descriptor: defineProvider({ id, tier: 'ultra', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.4, available: true, mock: true, sendsDataOut: false }), generate: async () => ({}) });
   for (const id of ['mock', 'mock-x', 'mock-ultra2']) {
     assert.throws(() => createGenProviders(gen, [free(id)]), /予約されています/, `無料: ${id}`);
     assert.throws(() => createGenProviders(gen, [paid(id)]), /予約されています/, `旗だけの有料: ${id}`);
-    assert.doesNotThrow(() => createGenProviders(gen, [asSimulatedProvider(paid(id))]), `登録口を通した方式は使える: ${id}`);
+    if (id === 'mock') assert.throws(() => createGenProviders(gen, [asSimulatedProvider(paid(id))]), /予約されています/, '登録しても id mock は使えない');
+    else assert.doesNotThrow(() => createGenProviders(gen, [asSimulatedProvider(paid(id))]), `登録口を通した方式は使える: ${id}`);
   }
   assert.doesNotThrow(() => createGenProviders(gen, [free('mockery'), free('my-mock')]), 'mock- で始まらない名前は予約の対象外');
   // 組み込みは今までどおり
   assert.deepEqual(createGenProviders({ ...gen, creative: 'mock', ultra: 'mock' }).map((e) => e.descriptor.id), ['precision', 'mock-creative', 'mock-ultra']);
 });
 
-test('名前の予約: id mock の有料方式が実の集計から漏れることは起こり得ない（旗だけの id mock は拒否され、登録した id mock は模擬の帳簿に入る）', async () => {
-  assert.throws(() => createGenProviders(loadConfig({}).gen, [flagOnly('mock')]), /予約されています/);
-  const reg = asSimulatedProvider(flagOnly('mock'));
-  const app = await startTestApp({ genProviders: [reg] });
+test('名前の予約: id mock の有料方式は、旗だけでも登録しても拒否される（実の集計の除外に漏れる行は作れない）。reserve も provider mock を拒否する', async () => {
+  const gen = loadConfig({}).gen;
+  assert.throws(() => createGenProviders(gen, [flagOnly('mock')]), /予約されています/);
+  assert.throws(() => createGenProviders(gen, [asSimulatedProvider(flagOnly('mock'))]), /予約されています/);
+  const app = await startTestApp({ env: SIM });
   try {
-    const r = await go(app, 1, { providerId: 'mock' });
-    assert.equal(r.status, 201);
-    assert.deepEqual([rowCount(app, 'sim_usage'), rowCount(app, 'usage')], [1, 0], '実の集計（provider != mock の除外）に漏れる行は作られない');
+    for (const ledger of [app.budget, app.simBudget]) {
+      assert.throws(() => ledger.reserve({ provider: 'mock', model: 'x', worstCaseUsd: 0.1 }), (e) => e instanceof AppError && e.code === 'ledger_invalid');
+    }
+    assert.deepEqual([rowCount(app, 'usage'), rowCount(app, 'sim_usage')], [0, 0]);
+    assert.doesNotThrow(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.1 }));
   } finally { await app.close(); }
 });

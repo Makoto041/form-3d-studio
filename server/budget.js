@@ -90,6 +90,8 @@ export class Budget {
    * @returns {number} 予約の ID（settle に渡す）
    */
   reserve({ provider, model, worstCaseUsd, providerCapUsd, within }) {
+    // 予約は有料の方式だけが使う。'mock' は実の集計から除く名前（status の provider != 'mock'）なので、予約に使うと数えられない。
+    if (provider === 'mock') throw new AppError(500, 'ledger_invalid', "provider 'mock' では予約できません（予約は有料の方式だけが使います）。");
     // 最大コストが数でない・負なら、上限の比較（NaN は常に偽）をすり抜けて通ってしまうので、書き込む前に止める。
     if (typeof worstCaseUsd !== 'number' || !Number.isFinite(worstCaseUsd) || worstCaseUsd < 0) throw new AppError(500, 'ledger_invalid', '予約する最大コストが不正です。');
     // within は同期の関数だけ。非同期（待つ関数・Promise を返すもの）は、トランザクションの外で書き込みが続くので受け付けない。

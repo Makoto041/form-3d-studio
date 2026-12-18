@@ -35,7 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         group: [a, b]
-    runs-on: ubuntu-latest
+    # ubuntu-latest は 2026-12 に 26.04 へ切り替わった。試験の判定（320px 幅の折り返し・重なり）はフォントの組に左右されるため、
+    # 合格を確かめた版（26.04）に固定し、latest の次の切り替わりで判定が変わらないようにする。
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -44,5 +46,7 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      # Chromium と依存（フォントなど）。--with-deps と同じ一覧を入れるが、apt の配布元を Ubuntu のものだけにし、
+      # 時間の上限と 1 回のやり直しを付ける（理由は scripts/ci-browser-deps.sh の冒頭と docs/architecture.md）。
+      - run: scripts/ci-browser-deps.sh
       - run: node scripts/e2e-group.js ${{ matrix.group }}

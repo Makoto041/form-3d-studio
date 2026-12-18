@@ -331,7 +331,17 @@ function fakePaid(bytes) {
   return provider;
 }
 const goodBytes = () => new Uint8Array(toGlb(blobMesh(3)));
-const post = (app, n, extra = {}) => app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: `rss-job-${String(n).padStart(4, '0')}`, approval: { providerId: 'fake-paid', maxUsd: 0.5 }, ...extra });
+// 有料の方式はサーバーが発行した見積もりへの承認が要る。見積もりは 1 回限りなので、同じ件（同じ冪等キー）のやり直しには同じ見積もりを使う。
+const quotes = new WeakMap();
+async function post(app, n, extra = {}) {
+  const issued = quotes.get(app) ?? quotes.set(app, new Map()).get(app);
+  if (!issued.has(n)) {
+    const q = await app.call('POST', '/api/gen/quotes', { prompt: '猫の置物', providerId: 'fake-paid' });
+    assert.equal(q.status, 201, '前提: 見積もりの発行');
+    issued.set(n, q.data.id);
+  }
+  return app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: `rss-job-${String(n).padStart(4, '0')}`, approval: { quoteId: issued.get(n), providerId: 'fake-paid', maxUsd: 0.5 }, ...extra });
+}
 const usage = (app) => app.db.prepare('SELECT provider, model, cost_usd, estimated, status FROM usage ORDER BY id').all().map((row) => ({ ...row }));
 const counts = (app) => ['mesh_assets', 'mesh_originals', 'mesh_versions', 'works'].map((t) => app.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n);
 const jobRow = (app) => ({ ...app.db.prepare('SELECT provider, tier, status, estimated_usd, cost_usd, cost_estimated, asset_id, model FROM gen_jobs').get() });

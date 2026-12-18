@@ -1,4 +1,4 @@
-// Phase 7B: ローカル画像→3D 生成のモック基盤。実際の生成モデル・GPU・外部通信は使わない（偽のランナー server/gen/local-sim.js）。
+// Phase 7B: ローカル画像→3D 生成のモック基盤。実際の生成モデル・GPU・外部通信は使わない（偽のランナー test/local-sim.fixture.js）。
 // 実機に進む前に、ローカル生成ランナーの失敗の仕方（未対応環境・時間切れ・異常終了・壊れた出力・上限超過）で
 // 「安全に止まる・何も残さない・次が通る・有料へ切り替わらない・帳簿が動かない」ことを固定する。実機の測定は docs/phase7b-local-gen.md。
 // 既に固定されている項目（時間切れの中止の伝達と最大費用: test/server-gen.test.js「時間切れ」、
@@ -9,7 +9,7 @@ import { startTestApp } from './helpers.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
 import { createGenProviders } from '../server/gen/registry.js';
-import { createLocalSimProvider, LOCAL_SIM_MODEL, LOCAL_SIM_NOTE, LOCAL_SIM_MODES } from '../server/gen/local-sim.js';
+import { createLocalSimProvider, LOCAL_SIM_MODEL, LOCAL_SIM_NOTE, LOCAL_SIM_MODES } from './local-sim.fixture.js';
 
 const key = (n) => `p7b-${String(n).padStart(4, '0')}`;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -25,7 +25,11 @@ test('偽ランナーの契約: descriptor は creative・無料・模擬・外�
   const sim = createLocalSimProvider();
   assert.deepEqual([sim.descriptor.tier, sim.descriptor.paid, sim.descriptor.mock, sim.descriptor.sendsDataOut, sim.descriptor.output], ['creative', false, true, false, 'mesh']);
   assert.ok(Object.isFrozen(sim.descriptor));
-  assert.equal(createGenProviders({ creative: 'mock', ultra: 'off' }).some((p) => p.descriptor.id === 'local-sim'), false, '既定では登録しない');
+  for (const creative of ['off', 'mock']) {
+    for (const ultra of ['off', 'mock']) {
+      assert.equal(createGenProviders({ creative, ultra, ultraMockCostUsd: 0.1 }).some((p) => p.descriptor.id === 'local-sim'), false, `既定では登録しない（creative=${creative}, ultra=${ultra}）`);
+    }
+  }
   assert.throws(() => createLocalSimProvider({ mode: 'gpu' }), /未知/);
   assert.throws(() => createLocalSimProvider({ unavailableReason: ' ' }), /unavailableReason/);
   assert.throws(() => sim.setMode('x'), /未知/);
@@ -64,8 +68,11 @@ test('未対応環境: 有料（mock-ultra）が登録されていても、ル�
   // 自由造形の模擬（mock-creative）は外し、使える無料の自由造形がローカルの偽ランナー（未対応）だけの状態にする。
   const { app, sim } = await withSim({ unavailableReason: 'VRAM が足りません（必要 24GB、実際 8GB）。' }, { FORM_GEN_ULTRA: 'mock', FORM_GEN_CREATIVE: 'off' });
   try {
-    const ids = (await app.call('GET', '/api/gen/providers')).data.providers.map((p) => p.id);
+    const providers = (await app.call('GET', '/api/gen/providers')).data.providers;
+    const ids = providers.map((p) => p.id);
     assert.ok(ids.includes('mock-ultra') && ids.includes('local-sim'));
+    const local = providers.find((p) => p.id === 'local-sim');
+    assert.deepEqual([local.available, local.unavailableReason], [false, 'VRAM が足りません（必要 24GB、実際 8GB）。'], 'VRAM 不足の理由が別の文言で出る');
     const before = ledger(app);
     for (const preference of [null, 'creative']) {
       const plan = await app.call('POST', '/api/gen/plan', { prompt: '猫の置物', hasImage: true, ...(preference ? { preference } : {}) });
@@ -152,10 +159,11 @@ test('失敗復旧: 異常終了・メモリ不足のあと、次の正常な生
 
 // ---------------------------------------------------------------- 不信入力
 
-test('不信入力: 壊れた出力・面数の上限超過・極端な大きさは検査で拒否され、書き出せない。拒否した生バイトを保存しない', async () => {
+test('不信入力: 壊れた出力・面数の上限超過・極端な大きさは検査で拒否され、資産が残らない（書き出す対象が無い）。拒否した生バイトを保存しない', async () => {
   const { app, sim } = await withSim({ mode: 'corrupt' });
   try {
     let n = 0;
+    const reasons = { corrupt: 'GLB の先頭が不正です', 'too-many-faces': '三角形が多すぎます', 'extreme-size': '座標が大きすぎます' };
     for (const mode of ['corrupt', 'too-many-faces', 'extreme-size']) {
       sim.setMode(mode);
       n += 1;
@@ -163,14 +171,15 @@ test('不信入力: 壊れた出力・面数の上限超過・極端な大きさ
       assert.equal(r.status, 201, mode);
       const { job } = r.data;
       assert.deepEqual([job.status, job.error.code, job.assetId], ['failed', 'invalid_output', null], mode);
+      assert.ok(job.error.message.includes(reasons[mode]), `${mode}: 想定した理由で拒否された（実際: ${job.error.message}）`);
       assert.equal(count(app, 'mesh_originals'), 0, `${mode}: 拒否した生バイトを残さない`);
       assert.equal(count(app, 'mesh_assets'), 0, mode);
       assert.deepEqual((await app.call('GET', '/api/gen/assets')).data.assets, [], `${mode}: 書き出す資産が無い`);
-      assert.equal((await app.call('GET', '/api/gen/assets/00000000-0000-0000-0000-000000000000/model.stl')).status, 404);
       assert.equal(JSON.stringify(r.data).includes('/secret/'), false);
     }
     sim.setMode('success');
-    assert.equal((await run(app, 9)).data.job.status, 'succeeded', '拒否のあとに正常な生成が通る');
+    const ok = await run(app, 9);
+    assert.equal(ok.data.job.status, 'succeeded', '拒否のあとに正常な生成が通る');
   } finally { await app.close(); }
 });
 
@@ -196,7 +205,7 @@ test('来歴: 資産に方式 id・model・note・模擬の別・画像の有無
 
 // ---------------------------------------------------------------- 予算
 
-test('予算: 無料のローカル方式は予約を作らず、模擬の帳簿（sim_usage）を使わず、月予算の残り・日次の回数を変えない（成功も失敗も）', async () => {
+test('予算: 無料の「模擬」方式（mock を名乗る）は予約を作らず、模擬の帳簿（sim_usage）を使わず、月予算の残り・日次の回数を変えない（成功も失敗も）', async () => {
   const { app, sim } = await withSim({}, { FORM_GEN_ULTRA: 'mock' });
   try {
     const before = { real: app.budget.status(), sim: app.simBudget.status(), view: app.jobs.budgetView() };
@@ -211,6 +220,47 @@ test('予算: 無料のローカル方式は予約を作らず、模擬の帳簿
     assert.deepEqual([...new Set(usage.map((u) => `${u.provider}:${u.cost_usd}`))], ['mock:0'], '無料の方式は費用 0・provider は mock の記録だけ（status() の集計の対象外）');
     assert.deepEqual({ real: app.budget.status(), sim: app.simBudget.status(), view: app.jobs.budgetView() }, before);
     assert.equal(before.real.spentUsd, 0);
+  } finally { await app.close(); }
+});
+
+test('予算（現状の固定。7B の実機の前に扱いを決める）: mock を名乗らない無料のローカル方式は、日次の回数（AI の解釈と共用の上限）に数えられる。費用・月予算の残りは動かない', async () => {
+  // 実機のローカル方式は mock: false になる。budget.status() は provider != 'mock' の行を数えるので、無料でも 1 回ごとに requestsToday が増える。
+  // これが意図した仕様かは未決（増やさない／別枠で数える／数える、のどれにするかを実機の前に決める）。決めたら、この試験を新しい仕様に合わせて書き換える。
+  const { app, sim } = await withSim({ mock: false });
+  try {
+    assert.equal(sim.descriptor.mock, false);
+    const before = app.budget.status();
+    assert.deepEqual([before.requestsToday, before.spentUsd], [0, 0]);
+    const r = await run(app, 1);
+    assert.deepEqual([r.data.job.status, r.data.job.mock, r.data.job.paid, r.data.job.costUsd], ['succeeded', false, false, 0]);
+    const rows = app.db.prepare('SELECT provider, cost_usd, status FROM usage').all().map((u) => ({ ...u }));
+    assert.deepEqual(rows, [{ provider: 'local-sim', cost_usd: 0, status: 'ok' }], 'provider = local-sim の行が実の帳簿に残る');
+    const after = app.budget.status();
+    assert.equal(after.requestsToday, 1, '現状: 日次の回数に数えられる');
+    assert.deepEqual([after.spentUsd, after.remainingUsd, after.monthlyBudgetUsd], [before.spentUsd, before.remainingUsd, before.monthlyBudgetUsd], '費用・月予算の残りは動かない');
+    sim.setMode('crash');
+    await run(app, 2);
+    assert.equal(app.budget.status().requestsToday, 2, '失敗も数えられる');
+    assert.equal(app.budget.status().spentUsd, 0);
+    assert.equal(count(app, 'sim_usage'), 0);
+  } finally { await app.close(); }
+});
+
+test('同時実行（現状の固定（既知の不足））: 時間切れのあと、ランナーが動いたままでも次の生成が受け付けられ、ランナーが 2 つ同時に動く', async () => {
+  // 設計の意図（docs/phase7b-local-gen.md 4・7 章）は「provider が決着する（プロセスを回収する）まで方式のロックを持つ」。いまの実装は時間切れで running を戻すので、そうなっていない。
+  // 実装で直したら、この試験は maxActive === 1 と 429 busy を確かめる形に書き換える。
+  const { app, sim } = await withSim({ mode: 'ignore-abort' });
+  try {
+    shortTimeout(app);
+    const first = await run(app, 1);
+    assert.equal(first.data.job.error.code, 'gen_timeout');
+    assert.equal(sim.active, 1, '1 件目のランナーは時間切れのあとも動いたまま');
+    const second = await run(app, 2);
+    assert.deepEqual([second.status, second.data.job.error.code], [201, 'gen_timeout'], '2 件目が受け付けられた（429 busy にならない）');
+    assert.equal(sim.maxActive, 2, '現状: ランナーが 2 つ同時に動いた');
+    sim.release();
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sim.active, 0);
   } finally { await app.close(); }
 });
 

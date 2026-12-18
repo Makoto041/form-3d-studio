@@ -1492,3 +1492,38 @@ test('32. 提案の取得が終わる前に「結果を受け取り直す」を�
     } finally { await context.close(); }
   }
 });
+
+test('33. 提案の取得が終わる前に未確定のシートを開き、照合を押さずに「提案に戻る」を押しても、読み込み中のまま止まらず提案が出る（取得は中断しない・要求は 1 回）。同じ状態から「結果を確かめずに手放す…」→ 猶予後に「手放す」でも提案が出る', async () => {
+  for (const via of ['back', 'release']) {
+    const server = await serveFile(ULTRA);
+    const { context, page, reqs, problems } = await openApp(server.url);
+    try {
+      await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, prompt: PROMPT, savedAt: Date.now() })]);
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      await page.route('**/api/gen/plan', async (route) => { await gate; await route.continue().catch(() => {}); }); // 提案は、戻る操作のあとに届く
+      await page.fill('#prompt', PROMPT);
+      await page.locator('#open-menu').tap();
+      await page.locator('#menu-gen').tap();
+      await waitState(page, 'unreceived'); // 提案はまだ届いていない。照合は押さない
+      if (via === 'back') {
+        await page.locator('#gen-alt').tap(); // 提案に戻る
+      } else {
+        await page.locator('#gen-release').tap(); // 結果を確かめずに手放す…
+        await waitState(page, 'release-confirm');
+        await waitEnabled(page, '#gen-alt'); // 猶予のあと
+        await page.locator('#gen-alt').tap(); // 手放す
+      }
+      release();
+      await waitState(page, 'mock'); // 読み込み中のまま止まらない
+      assert.equal(await sheetText(page, '#gen-run'), '模擬の形を表示', `${via}: 無料の生成の主操作`);
+      assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), null, `${via}: 押せる`);
+      assert.equal(only(reqs, '/api/gen/plan').length, 1, `${via}: 提案の要求は 1 回だけ`);
+      assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0, 0], `${via}: 費用の出る要求・照合は送らない`);
+      assert.deepEqual(ledger(server), { jobs: 0, sim: 0 });
+      if (via === 'back') assert.notEqual(await pendingOf(page), null, '未確定は残る');
+      else assert.equal(await pendingOf(page), null, '手放したので覚えは消える');
+      assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+    } finally { await context.close(); }
+  }
+});

@@ -882,7 +882,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   /** 費用の承認の流れを画面から外して、提案に戻る（未確定は消さない。何も送らない）。 */
   function leaveFlow() {
     if (flow?.phase === 'quoting' || flow?.phase === 'running' || flow?.phase === 'checking') requests.invalidate(); // 進行中の応答は捨てる（未確定は残る）
-    abort?.abort();
+    if (!(planLoadId !== null && requests.isLatest(planLoadId))) abort?.abort(); // 提案の取得が最新の要求なら、中断しない（中断すると読み込み中のまま止まる。そのまま届かせる）
     stopTimer();
     stopCardTimer();
     // 実行されていないと確定した承認（同じキーで送り直せる）は、同じ指示で開き直したときに戻す。未確定は pending に残っているので、ここでは持たない。自動では何も送らない。

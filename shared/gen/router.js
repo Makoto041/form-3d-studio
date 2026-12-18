@@ -23,7 +23,12 @@ export function paidBlocker(provider, { hasImage = false, budget, limitUsd = Inf
   if (!provider.available) return { code: 'unavailable', message: provider.unavailableReason };
   if (!providerFits(provider, hasImage)) return { code: 'input_not_supported', message: 'この方式は、参考画像のある依頼だけを受け付けます。' };
   if (provider.costUsd === null) return { code: 'cost_unknown', message: '1 回あたりの費用が設定されていないため、使えません。' };
-  if (provider.costUsd > budget.remainingUsd) return { code: 'over_budget', message: `今月の予算の残り（${usd(budget.remainingUsd)}）を超えます。` };
+  // 模擬の方式は模擬の帳簿の残りで判定する（実際の予算は使わない）。残りが分からない（無い・数でない）ときは止める。
+  const remaining = provider.mock === true ? budget.simulatedRemainingUsd : budget.remainingUsd;
+  if (!(typeof remaining === 'number' && provider.costUsd <= remaining)) {
+    const shown = typeof remaining === 'number' && Number.isFinite(remaining) ? remaining : 0;
+    return { code: 'over_budget', message: provider.mock === true ? `模擬の予算の残り（${usd(shown)}）を超えます。` : `今月の予算の残り（${usd(shown)}）を超えます。` };
+  }
   const cap = budget.providerRemainingUsd?.[provider.id];
   if (cap !== undefined && provider.costUsd > cap) return { code: 'over_provider_cap', message: `この方式の今月の上限の残り（${usd(cap)}）を超えます。` };
   if (provider.costUsd > limitUsd) return { code: 'over_approved', message: `見積もり（${usd(provider.costUsd)}）が、承認された上限（${usd(limitUsd)}）を超えます。` };

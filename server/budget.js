@@ -40,6 +40,9 @@ export class Budget {
 
   get simulated() { return this.#table === LEDGER_TABLES.simulated; }
 
+  /** この帳簿が、渡された DB の接続に書くものか（配線の取り違えを構築時に見つけるための照合。値は返さない）。 */
+  usesDb(db) { return this.#db === db; }
+
   #assertLimits() {
     const { monthlyBudgetUsd: m, dailyRequestLimit: d } = this.ai ?? {};
     if (!Number.isFinite(m) || m < 0 || !Number.isInteger(d) || d < 0) throw new AppError(500, 'ledger_invalid', '模擬の帳簿の上限の設定が不正なため、使えません。');

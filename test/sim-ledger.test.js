@@ -496,3 +496,28 @@ test('名前の予約: id mock の有料方式は、旗だけでも登録して�
     assert.doesNotThrow(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.1 }));
   } finally { await app.close(); }
 });
+
+test('帳簿の配線の照合: 実と模擬の取り違え・同じ実体・別の DB の帳簿は、GenJobs の構築で拒否する（fail closed）', async () => {
+  const app = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' } });
+  const other = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' } });
+  try {
+    const { db, budget, config } = app;
+    const base = { db, gen: config.gen, printer: config.printer, providers: app.jobs.providers, tasks: inlineTasks() };
+    const sim = new Budget(db, { monthlyBudgetUsd: 2, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated });
+    assert.doesNotThrow(() => new GenJobs({ ...base, budget, simBudget: sim }));
+    assert.doesNotThrow(() => new GenJobs({ ...base, budget }), '模擬の帳簿なしは従来どおり構築できる（模擬の有料方式は使う時点で止まる）');
+    const otherSim = new Budget(other.db, { monthlyBudgetUsd: 2, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated });
+    const wrong = [
+      ['実の帳簿の位置に模擬の帳簿', { budget: sim, simBudget: sim }],
+      ['実の帳簿の位置に模擬の帳簿（模擬なし）', { budget: sim }],
+      ['模擬の帳簿の位置に実の帳簿（同じ実体）', { budget, simBudget: budget }],
+      ['模擬の帳簿の位置に、別の実体の実の帳簿', { budget, simBudget: new Budget(db, config.ai) }],
+      ['別の DB の実の帳簿', { budget: other.budget, simBudget: sim }],
+      ['別の DB の模擬の帳簿', { budget, simBudget: otherSim }],
+      ['帳簿でないもの', { budget: { simulated: false }, simBudget: sim }],
+      ['実の帳簿なし', { budget: null, simBudget: sim }],
+      ['模擬の帳簿が帳簿でない', { budget, simBudget: { simulated: true } }],
+    ];
+    for (const [label, ledgers] of wrong) assert.throws(() => new GenJobs({ ...base, ...ledgers }), TypeError, label);
+  } finally { await app.close(); await other.close(); }
+});

@@ -74,10 +74,10 @@ function readExportToken(searchParams) {
 /** GET /jobs の照合のクエリ。idempotencyKey と quoteId を 1 つずつだけ（未知の名前・重複・欠落は 400。値の形式は jobs.findApproved が確かめる）。 */
 function readLookup(searchParams) {
   const bad = () => new AppError(400, 'invalid_request', '照合には idempotencyKey と quoteId を 1 つずつ指定します。');
-  const names = searchParams ? [...searchParams.keys()] : [];
-  if (names.some((name) => name !== 'idempotencyKey' && name !== 'quoteId')) throw bad();
-  const keys = searchParams.getAll('idempotencyKey');
-  const quotes = searchParams.getAll('quoteId');
+  const params = searchParams ?? new URLSearchParams(); // 無ければ空（欠落として 400。他の読み取りと同じ）
+  if ([...params.keys()].some((name) => name !== 'idempotencyKey' && name !== 'quoteId')) throw bad();
+  const keys = params.getAll('idempotencyKey');
+  const quotes = params.getAll('quoteId');
   if (keys.length !== 1 || quotes.length !== 1) throw bad();
   return { idempotencyKey: keys[0], quoteId: quotes[0] };
 }

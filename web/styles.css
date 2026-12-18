@@ -695,6 +695,15 @@ dialog.sheet {
 #gen-quote-list p { justify-content: space-between; }
 #gen-quote-list p span { text-align: right; font-variant-numeric: tabular-nums; }
 #gen-quote-note { margin-top: 10px; }
+/* 承認した指示（入力欄の指示と違うことがある）: 見出しの直下に、2 行まで */
+.gen-quote-prompt { margin-top: 4px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* 手放す前の確認: 取り消せない「手放す」は、確認を開いた「結果を確かめずに手放す…」の位置から離す（主操作の「手放さない」の上に置き、枠だけの弱いボタンのまま）。押した直後は受け付けない（gen.js の RELEASE_GUARD_MS） */
+#gen[open][data-state=release-confirm] { display: flex; flex-direction: column; }
+#gen[data-state=release-confirm] > * { flex: none; order: 1; }
+#gen[data-state=release-confirm] > .sheet-head, #gen[data-state=release-confirm] > #gen-target, #gen[data-state=release-confirm] > #gen-quote, #gen[data-state=release-confirm] > #gen-status { order: 0; }
+#gen[data-state=release-confirm] > #gen-alt { order: 0; margin-top: 12px; }
+#gen[data-state=release-confirm] > #gen-run { order: 1; margin-top: 12px; } /* 背の低い画面の規則（#gen > #gen-run { order: 0 }）に負けない */
+#gen-alt[aria-disabled="true"] { border-style: dashed; color: var(--muted); cursor: progress; }
 
 /* ---------- 模擬の形の結果（#app[data-gen]）: 同じステージを使い、設計の操作はすべて隠す ---------- */
 .gen-only { display: none; }

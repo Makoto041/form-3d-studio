@@ -276,6 +276,11 @@ export const UNRECEIVED_TEXT = '承認した実行の結果をまだ受け取っ
 export const REQUOTE_LABEL = '見積もり直す';
 export const RECEIVE_LABEL = '結果を受け取り直す';
 const RECEIVE_LINE = '同じ承認で受け取り直せます（二重には実行・記録されません）。';
+// 応答を受け取れなかったときの 1 文（実行・記録されたかどうかは、まだ分からない。上限額は承認した額）
+const UNKNOWN_COST = (limitUsd) => `実行されたか（${typeof limitUsd === 'number' && money(limitUsd) ? `${usdUp(limitUsd)} までの` : ''}模擬の費用が記録されたか）は、まだ分かりません。`;
+// 手放す・もう一度実行するの「押し間違い」を防ぐ猶予（ms）。確認を出した直後は取り消せない「手放す」を、未実行と確定した直後は費用が記録される「もう一度実行する」を、受け付けない（二度押し・連打が確認を通り抜けない）
+export const RELEASE_GUARD_MS = 500;
+export const RERUN_GUARD_MS = 1200;
 export const NOT_RUN_TEXT = '実行されていません。同じ承認でもう一度実行できます。';
 export const RERUN_LABEL = 'もう一度実行する';
 export const RERUN_COST_TEXT = (limitUsd) => `押すと、${usdUp(limitUsd)} までの費用が模擬で記録されます。`;
@@ -290,6 +295,13 @@ export const PENDING_ROW_TEXT = '前に承認した実行の結果をまだ受�
 export const PENDING_ROW_LABEL = '前の実行を確かめる';
 // サーバーが「実行していない」と確定させて返す code（busy: ジョブを書く前の 429 / busy_db: 予約ごと巻き戻る 503）。届いたか分からない offline・timeout・running とは分ける。
 const NOT_STARTED = new Set(['busy', 'busy_db']);
+// POST /api/gen/jobs がジョブの行を書く前に返す 4xx の code（サーバーを読んで確かめた一覧。server/app.js の入力・ホスト・Content-Type の検査、server/image.js、
+// server/gen/api.js・jobs.js の start の #checkQuote・paidBlocker・予約〔reserve は同じ取引の中で巻き戻る〕）。これ以外の 4xx（本文なし・未知の code。中継の 408・413 など）は、届いたか分からない。
+const REFUSED_BEFORE_JOB = new Set([
+  'invalid_request', 'invalid_json', 'invalid_image', 'unsupported_media_type', 'payload_too_large', 'image_too_large', 'host_not_allowed', 'cross_site', 'unknown_provider',
+  'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded',
+  'cost_unknown', 'daily_limit', 'provider_unavailable', 'idempotency_conflict',
+]);
 
 /** サーバーの文を 1 行にして（改行・制御文字・双方向の制御文字・ゼロ幅の文字は空白）200 字で切る（切ったら「…」）。 */
 function oneLineMessage(message) {
@@ -309,14 +321,21 @@ export function paidOutcome({ code, status = 0, fromJob = false, stage = 'post' 
   if (fromJob) return 'resolved';
   if (stage !== 'post') return 'unknown';
   if ((code === 'busy' && status === 429) || (code === 'busy_db' && status === 503)) return 'not_run';
-  if (Number.isInteger(status) && status >= 400 && status < 500) return 'resolved';
+  if (Number.isInteger(status) && status >= 400 && status < 500 && REFUSED_BEFORE_JOB.has(code)) return 'resolved';
   return 'unknown';
 }
 
+/** 照合（GET /api/gen/jobs?idempotencyKey=&quoteId=）の失敗の分け方。404 no_job（記録が無い）だけが未実行の確定。500・503・通信断・時間切れ・404 not_found・形の違う応答・プレビューの失敗は、すべて分からないまま。 */
+export function reconcileOutcome({ code, status = 0, fromJob = false, stage = 'post' } = {}) {
+  if (fromJob) return 'resolved';
+  return stage === 'post' && code === 'no_job' && status === 404 ? 'not_run' : 'unknown';
+}
+
 /** 実行されたか分からない（応答を受け取れなかった）ときの表示。失敗とは言わず、照合（読むだけ）で受け取り直す操作だけを出す。 */
-export function unknownView(code, message = '') {
+export function unknownView(code, message = '', limitUsd = null) {
   const detail = oneLineMessage(message);
-  const head = code === 'offline' ? 'サーバーに接続できないため、結果を確かめられませんでした。' : code === 'timeout' ? 'サーバーの応答が時間内に届きませんでした。' : code === 'running' ? 'まだ処理中です。' : `結果を確かめられませんでした。${detail}`.trim();
+  const lost = `応答を受け取れませんでした。${UNKNOWN_COST(limitUsd)}`; // 通信断・時間切れ: 届いて記録されたかもしれない
+  const head = code === 'offline' || code === 'timeout' ? lost : code === 'running' ? 'まだ処理中です。' : `結果を確かめられませんでした。${detail}`.trim();
   return { state: 'failed-retry', badge: '未受信', solid: false, text: `${head}\n${RECEIVE_LINE}`, run: { kind: 'reconcile', label: RECEIVE_LABEL }, stop: false, stopLine: null };
 }
 
@@ -388,7 +407,7 @@ export function resultCostLine(job) {
  * record（未確定の記録）があれば、どの指示・いくら・いつ承認したかを 1 行足す。
  */
 export function unreceivedView(record = null, clock) {
-  return { state: 'unreceived', badge: '未受信', solid: false, text: [UNRECEIVED_TEXT, record ? pendingLine(record, clock) : null, RECEIVE_LINE].filter(Boolean).join('\n'), run: { kind: 'reconcile', label: RECEIVE_LABEL }, stop: false, stopLine: null };
+  return { state: 'unreceived', badge: '未受信', solid: false, text: [`${UNRECEIVED_TEXT}${UNKNOWN_COST(record?.quote?.maxUsd ?? null)}`, record ? pendingLine(record, clock) : null, RECEIVE_LINE].filter(Boolean).join('\n'), run: { kind: 'reconcile', label: RECEIVE_LABEL }, stop: false, stopLine: null };
 }
 
 /**
@@ -409,7 +428,7 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
       return { ...failed(text, { kind: 'quote', label: REQUOTE_LABEL }), state: 'failed-retry' };
     }
     if (NOT_STARTED.has(code)) return notRunView(limitUsd); // 同じ承認・同じ冪等キーのまま。自動では送らない
-    return unknownView(code, message); // 結果が分からないだけ（開き直したときと同じ札）。照合（読むだけ）で受け取り直す。サーバーが失敗と答えたときだけ「失敗」
+    return unknownView(code, message, limitUsd); // 結果が分からないだけ（開き直したときと同じ札）。照合（読むだけ）で受け取り直す。サーバーが失敗と答えたときだけ「失敗」
   }
   // 見積もり・承認の確認で止まった（サーバーは費用の予約・ジョブの記録より前に判定する）ので、この要求では記録されていない（server/gen/jobs.js の #checkQuote → 予約）。
   // quote_used だけは、その見積もりを使った別の実行が記録されているので、この一文は足さない。失敗したジョブ（fromJob）が同じ code を返した場合も、ジョブは記録されているので足さない。
@@ -632,6 +651,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   let cardTimer = 0; // 承認のカードの期限の表示を描き直すタイマー（表示だけ。通信はしない）
   let expiryKey = ''; // いまカードに出している期限の表示（変わったときだけ描き直す）
   let expiredShown = false; // いまカードの主ボタンが「見積もり直す」か
+  let guard = { kind: null, until: 0 }; // 押し間違いを防ぐ猶予: kind 'release'（手放す確認の直後の「手放す」）/ 'rerun'（照合で未実行と確定した直後の「もう一度実行する」）
+  let guardTimer = 0;
 
   const elapsed = () => (Date.now() - startedAt) / 1000;
 
@@ -673,9 +694,10 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     const button = $('gen-alt');
     button.hidden = !next;
     button.textContent = next?.label ?? '';
+    if (next?.disabled) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled');
   }
 
-  function paint({ state, view: shownView = null, notice = null, run = null, detail = null, card = null, action: next, release = false }) {
+  function paint({ state, view: shownView = null, notice = null, run = null, detail = null, card = null, cardPrompt = null, action: next, release = false }) {
     const active = document.activeElement;
     root.dataset.state = state;
     const t = target;
@@ -724,6 +746,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     $('gen-quote').hidden = !card;
     if (card) {
       $('gen-quote-heading').textContent = card.title;
+      $('gen-quote-prompt').hidden = !cardPrompt;
+      $('gen-quote-prompt').textContent = cardPrompt ? `承認した指示「${cardPrompt}」` : '';
       $('gen-quote-sim').textContent = card.sim;
       $('gen-quote-method').textContent = card.method;
       $('gen-quote-list').replaceChildren(...card.rows.map((row) => el('li', {}, el('p', {}, el('b', {}, row.label), el('span', {}, row.value)))));
@@ -785,6 +809,17 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (root.open && !$('gen-status').hidden) $('gen-status').focus({ preventScroll: true });
   }
 
+  const guarded = (kind) => guard.kind === kind && Date.now() < guard.until;
+  /** 押し間違いを防ぐ猶予を始める（kind のボタンを ms のあいだ受け付けない。終わったら描き直して押せる形に戻す。通信はしない）。 */
+  function armGuard(kind, ms) {
+    guard = { kind, until: Date.now() + ms };
+    clearTimeout(guardTimer);
+    guardTimer = setTimeout(() => {
+      guardTimer = 0;
+      if (root.open && flow && !flow.releasing === (kind === 'rerun') && (flow.phase === 'failed')) paintFlow({ focus: false });
+    }, ms + 20);
+  }
+
   const cardKey = (card) => `${card.expired}|${card.rows.at(-1).value}`;
 
   /** 費用の承認の流れを描く。承認のカード（card）は見積もりがあるあいだ出し続ける（実行中・失敗のときも、何を承認したかが見える）。 */
@@ -795,28 +830,29 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   function drawFlow(focus) {
     const card = flow.quote ? quoteView(flow.quote, Date.now(), { approved: flow.approved === true }) : null;
+    const cardPrompt = flow.approved === true ? flow.prompt : null; // 承認した指示（入力欄の指示と違うことがある）
     expiredShown = false;
     if (flow.phase === 'quoting') { paint({ state: 'quoting', notice: { badge: null, text: '費用を確かめています…（見積もりを取るだけで、実行・記録はしません）' }, action: null }); focusStatus(); return; }
-    if (flow.phase === 'running') { paint({ state: 'paid-running', card, notice: pendingSaved ? null : { badge: null, text: NO_STORE_TEXT }, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
-    if (flow.phase === 'checking') { paint({ state: 'paid-checking', card, notice: { badge: null, text: '結果を確かめています…（照合だけで、実行・記録はしません）' }, run: { label: '結果を確かめています…', disabled: true }, action: null }); return; }
+    if (flow.phase === 'running') { paint({ state: 'paid-running', card, cardPrompt, notice: pendingSaved ? null : { badge: null, text: NO_STORE_TEXT }, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
+    if (flow.phase === 'checking') { paint({ state: 'paid-checking', card, cardPrompt, notice: { badge: null, text: '結果を確かめています…（照合だけで、実行・記録はしません）' }, run: { label: '結果を確かめています…', disabled: true }, action: null }); return; }
     if (flow.releasing) { // 手放す前の確認（主操作は「手放さない」）
       const f = releaseView();
-      paint({ state: f.state, card, notice: f, run: { label: f.run.label }, action: { kind: 'release', label: RELEASE_GO_LABEL } });
+      paint({ state: f.state, card, cardPrompt, notice: f, run: { label: f.run.label }, action: { kind: 'release', label: RELEASE_GO_LABEL, disabled: guarded('release') } });
       return;
     }
     if (lastBusy && flow.quote && (flow.phase === 'card' || flow.failure?.run?.kind === 'approve')) { // AI の返答を待っている間は、承認を押させない（押せない灰色のボタンは置かず、理由を言う）
-      paint({ state: 'busy-ai', card, notice: { badge: null, text: BUSY_AI_TEXT }, action: { kind: 'flow-back', label: 'やめる' } });
+      paint({ state: 'busy-ai', card, cardPrompt, notice: { badge: null, text: BUSY_AI_TEXT }, action: { kind: 'flow-back', label: 'やめる' } });
       return;
     }
     if (flow.phase === 'failed') {
       const f = flow.failure;
       const keep = f.run?.kind === 'approve' || f.run?.kind === 'reconcile';
-      paint({ state: f.state, card: keep ? card : null, notice: f, run: f.run ? { label: f.run.label } : null, action: { kind: 'flow-back', label: '提案に戻る' }, release: f.run?.kind === 'reconcile' });
+      paint({ state: f.state, card: keep ? card : null, cardPrompt: keep ? cardPrompt : null, notice: f, run: f.run ? { label: f.run.label, disabled: f.run.kind === 'approve' && guarded('rerun') } : null, action: { kind: 'flow-back', label: '提案に戻る' }, release: f.run?.kind === 'reconcile' });
       return;
     }
     expiredShown = card.expired;
     expiryKey = cardKey(card);
-    paint({ state: 'quote', card, run: { label: card.run }, action: { kind: 'flow-back', label: 'やめる' } });
+    paint({ state: 'quote', card, cardPrompt, run: { label: card.run }, action: { kind: 'flow-back', label: 'やめる' } });
     if (focus) $('gen-quote-title').focus({ preventScroll: true });
   }
 
@@ -860,7 +896,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   /** 利用者が「手放す」を確かめて押したとき: 未確定を解く（結果はこの画面では分からないまま）。何も送らない。 */
   function release() {
-    if (!flow?.releasing) return;
+    if (!flow?.releasing || guarded('release')) return; // 確認を出した直後は受け付けない（同じ位置の二度押しが確認を通り抜けない）
     dropPending();
     held = null;
     flow = null;
@@ -880,6 +916,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (showPending()) return; // 未確定があるあいだは新しい見積もりを取らない（照合するか、明示して手放してから）
     const { prompt, source } = target;
     held = null; // 新しい見積もりを取るなら、実行されていないと確定した前の承認は使わない（何も記録されていない）
+    guard = { kind: null, until: 0 };
     flow = { prompt, providerId, label: label ?? providerId, quote: null, key: null, phase: 'quoting', failure: null, source, approved: false };
     const id = requests.begin();
     abort?.abort();
@@ -909,7 +946,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
    */
   function approve() {
     const ready = flow && flow.quote && !flow.releasing && (flow.phase === 'card' || (flow.phase === 'failed' && flow.failure?.run?.kind === 'approve'));
-    if (!ready || isBusy() || typeof api.genPaidJob !== 'function' || typeof api.genPreview !== 'function') return;
+    if (!ready || guarded('rerun') || isBusy() || typeof api.genPaidJob !== 'function' || typeof api.genPreview !== 'function') return;
     const record = currentPending();
     if (record && record.key !== flow.key) { showPending(); return; } // 新しい承認は出さない（未確定を先に）
     const current = flow;
@@ -969,14 +1006,15 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       const status = error instanceof ApiError ? error.status : 0;
       // 照合の「無い」（404 no_job）だけが、照合での未実行の確定。照合のほかの失敗は、すべて分からないまま（未確定を消さない）
       const outcome = mode === 'reconcile'
-        ? (fromJob ? 'resolved' : stage === 'post' && code === 'no_job' && status === 404 ? 'not_run' : 'unknown')
+        ? reconcileOutcome({ code, status, fromJob, stage })
         : paidOutcome({ code, status, fromJob, stage });
       let failure;
       if (outcome === 'unknown') {
-        failure = unknownView(code, message); // 未確定は残す。照合（読むだけ）で受け取り直す
+        failure = unknownView(code, message, current.quote?.maxUsd ?? null); // 未確定は残す。照合（読むだけ）で受け取り直す
       } else if (outcome === 'not_run') {
         dropPending(); // (b) 実行されていないと確定した。同じ承認・同じキーで、押したときだけ送り直せる
         failure = notRunView(current.quote?.maxUsd ?? null);
+        if (mode === 'reconcile') armGuard('rerun', RERUN_GUARD_MS); // 照合で未実行と確定した直後は、同じ位置の主ボタンが「もう一度実行する」に変わる。費用の説明を読む前の二度押しで実行しない
       } else {
         dropPending(); // (b) サーバーが決着を返した（失敗したジョブ・承認の拒否）
         failure = paidFailureView(code, message, { fromJob, cost, step: 'job', limitUsd: current.quote?.maxUsd ?? null });
@@ -1217,10 +1255,12 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   $('gen-release').addEventListener('click', () => { // 手放す前の確認へ（ここでは手放さない）
     if (!flow || flow.phase !== 'failed' || flow.failure?.run?.kind !== 'reconcile') return;
     flow.releasing = true;
+    armGuard('release', RELEASE_GUARD_MS);
     paintFlow();
     focusStatus();
   });
   $('gen-alt').addEventListener('click', () => {
+    if ($('gen-alt').getAttribute('aria-disabled') === 'true') return;
     if (action?.kind === 'release') { release(); return; }
     if (action?.kind === 'retry') { load(); return; }
     if (action?.kind === 'close') { root.close(); return; }

@@ -207,3 +207,95 @@ test('移行: 列が無かった旧版の DB を開くと列が足され、既�
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- 失敗の分岐の固定（挙動は安全側。ここでは「いまの挙動」を試験で固定する） ----
+// 試験の細工: db.prepare を差し替えて、SQL の先頭が合うものだけ失敗させる（外すときは delete app.db.prepare）。
+const failSql = (app, ...prefixes) => {
+  const orig = app.db.prepare.bind(app.db);
+  app.db.prepare = (sql) => { if (prefixes.some((p) => String(sql).startsWith(p))) throw new Error('database is locked'); return orig(sql); };
+};
+const READ_LEDGER = 'SELECT ledger FROM gen_jobs';
+const CLOSE_JOB = 'UPDATE gen_jobs SET status';
+// 取引が開いたままか（開いていれば BEGIN IMMEDIATE が「within a transaction」で失敗する）
+const txOpen = (db) => { try { db.exec('BEGIN IMMEDIATE'); db.exec('ROLLBACK'); return false; } catch (e) { return String(e.message); } };
+const noInternals = /UPDATE|SELECT|INSERT|gen_jobs|usage|sqlite|locked|SQLITE/i;
+
+test('照合の読み取りの失敗（無料のジョブ）: 503 settle_failed・ジョブは failed/ledger_invalid・費用 0・usage に行が増えない・実・模擬の両方に未精算の印', async () => {
+  const app = await startTestApp();
+  try {
+    const free = app.jobs.providers.find((p) => p.descriptor.id === 'mock-creative');
+    const original = free.generate;
+    free.generate = async (input) => { failSql(app, READ_LEDGER); return original(input); };
+    const usageBefore = table(app, 'usage').length;
+    const simBefore = table(app, 'sim_usage').length;
+    const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'mock-creative', idempotencyKey: key(1) });
+    delete app.db.prepare; // 試験の細工を外す
+    assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed']);
+    assert.doesNotMatch(r.data.error.message, noInternals);
+    const [job] = jobRows(app);
+    assert.deepEqual([job.status, job.error_code, job.cost_usd, job.ledger], ['failed', 'ledger_invalid', 0, null]);
+    assert.equal(job.finished_at !== null, true);
+    assert.equal(table(app, 'usage').length, usageBefore, 'usage に行が増えない');
+    assert.equal(table(app, 'sim_usage').length, simBefore);
+    assert.deepEqual([app.budget.unsettled, app.simBudget.unsettled], [true, true], '実・模擬の両方に未精算の印');
+    assert.equal(txOpen(app.db), false);
+  } finally { await app.close(); }
+});
+
+test('ジョブを閉じる書き込みまで失敗（有料・不一致）: 元の例外（500 ledger_invalid）・内部の文は出ない・ジョブは running のまま・印は立つ・帳簿に書かない・取引は開いたまま残らない', async () => {
+  let app;
+  const gen = () => { flipAll(app, 'usage'); failSql(app, CLOSE_JOB); return okOut(0.9); };
+  app = await startTestApp({ genProviders: [fakeSim({ generate: gen })] });
+  try {
+    const usageBefore = table(app, 'usage').length;
+    const r = await run(app, 'fake-sim', 1);
+    delete app.db.prepare;
+    assert.deepEqual([r.status, r.data.error.code], [500, 'ledger_invalid']);
+    assert.doesNotMatch(r.data.error.message, noInternals);
+    const [job] = jobRows(app);
+    assert.deepEqual([job.status, job.error_code, job.finished_at], ['running', null, null], '閉じられず running のまま（起動時に「中断」として閉じられる）');
+    assert.deepEqual([app.budget.unsettled, app.simBudget.unsettled], [true, true]);
+    assert.deepEqual(table(app, 'sim_usage').map((x) => [x.cost_usd, x.estimated, x.model, x.status]), [[0.5, 1, 'pending', 'reserved']], '帳簿は予約のまま');
+    assert.equal(table(app, 'usage').length, usageBefore);
+    assert.equal(txOpen(app.db), false, '取引が開いたまま残らない');
+  } finally { await app.close(); }
+});
+
+test('ジョブを閉じる書き込みまで失敗（無料・照合の読み取りの失敗）: 元の例外（500・汎用の文）・内部の文は出ない・ジョブは running のまま・印は立つ・usage に書かない・取引は開いたまま残らない', async () => {
+  const app = await startTestApp();
+  try {
+    const free = app.jobs.providers.find((p) => p.descriptor.id === 'mock-creative');
+    const original = free.generate;
+    free.generate = async (input) => { failSql(app, READ_LEDGER, CLOSE_JOB); return original(input); };
+    const usageBefore = table(app, 'usage').length;
+    const simBefore = table(app, 'sim_usage').length;
+    const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'mock-creative', idempotencyKey: key(1) });
+    delete app.db.prepare;
+    assert.equal(r.status, 500);
+    assert.deepEqual(r.data.error, { code: 'internal', message: 'サーバー内部でエラーが発生しました。' }, '汎用の文だけ（元の例外が握りつぶされず、内部の文は出ない）');
+    const [job] = jobRows(app);
+    assert.deepEqual([job.status, job.error_code, job.finished_at], ['running', null, null], '閉じられず running のまま');
+    assert.deepEqual([app.budget.unsettled, app.simBudget.unsettled], [true, true]);
+    assert.equal(table(app, 'usage').length, usageBefore, 'usage に書かない');
+    assert.equal(table(app, 'sim_usage').length, simBefore);
+    assert.equal(txOpen(app.db), false, '取引が開いたまま残らない');
+  } finally { await app.close(); }
+});
+
+test('照合の読み取りの失敗（実の有料）: 未精算の印は実の帳簿だけ（模擬には立たない）・ジョブは failed/settle_failed・帳簿は予約のまま', async () => {
+  let app;
+  const gen = () => { failSql(app, READ_LEDGER); return okOut(0.5); };
+  app = await startTestApp({ genProviders: [fakeReal({ generate: gen }), fakeSim()] });
+  try {
+    const r = await run(app, 'fake-real', 1);
+    delete app.db.prepare;
+    assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed']);
+    assert.doesNotMatch(r.data.error.message, noInternals);
+    const [job] = jobRows(app);
+    assert.deepEqual([job.status, job.error_code, job.ledger], ['failed', 'settle_failed', 'usage']);
+    assert.deepEqual([app.budget.unsettled, app.simBudget.unsettled], [true, false], '印は実の帳簿だけ');
+    assert.deepEqual(table(app, 'usage').map((x) => [x.cost_usd, x.estimated, x.model, x.status]), [[0.5, 1, 'pending', 'reserved']]);
+    assert.equal(table(app, 'sim_usage').length, 0);
+    assert.equal(txOpen(app.db), false);
+  } finally { await app.close(); }
+});

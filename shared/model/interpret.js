@@ -39,6 +39,9 @@ const LEGACY_OBJECTS = /受け皿|受皿|ソーサー|水受け|saucer|(?<!ス)�
 const SUBJECT = /^\s*[)」』\]]?\s*(?:を|が|は)?\s*(?:作|つく|デザイン|ほしい|欲しい|新しく|新規)/;
 // 作れない物の語が、置き場所・飾りなどの修飾として出てくるとき（「スタンドに置くので」「スタンド付き」「スタンドライト」）。
 // 動詞の「立てかけ（る・られる）」も修飾として扱う（作る物の名前ではない）。
+// 作らない・要らないと言っているとき（「スタンドは作らなくていいので」「スタンドを作るのではなく、トレーを作って」「スタンドは不要」）は、
+// 主語でも物の名指しでもない。断らずに、ほかの指示をこれまでどおり読む。
+const NEGATED = /^\s*[)」』\]]?\s*(?:を|が|は|も)?\s*(?:作ら(?:ない|なく|ず)|つくら(?:ない|なく|ず)|(?:作る|つくる)(?:の|ん)?(?:では|じゃ)なく|不要|いら(?:ない|ず)|要ら(?:ない|ず)|なし|無し)/;
 const MODIFIER = /^\s*[)」』\]]?\s*(?:に|へ|で|から|と|の上|の下|の横|の前|の後|用|付き|つき|風|ライト|っぽ|みたい|のよう|くらい|ぐらい|ほど)/;
 
 const PATTERNS = [
@@ -75,7 +78,11 @@ const DEVICE_CASE = UNSUPPORTED_OBJECTS[1][0];
 //   - 「内寸」「内のり」「内法」「内側の寸法」は見出し: その節と、同じ文（「。」まで）の続く節の幅・奥行き・高さが内寸。
 //     「外寸」「外径」が出た節からは外寸に戻る。高さは内側の深さとして読む。
 //   - 「内径」はその語の直径だけ（「内径150mm、高さ120mm」の高さは外寸のまま。旧形式の解釈器と同じ）。
-const INNER_HEADER = /内寸|内のり|内法|内側の寸法/;
+//   - 見出しの直後が「変えずに」「そのまま」「気にしない」などのとき（内寸を保つ・問わない、という話）は、見出しとして読まない
+//     （「内寸は変えずに、高さを120mmに」の高さは外寸のまま）。
+const INNER_HEADER = /(?:内寸|内のり|内法|内側の寸法)(?!\s*(?:は|を|も|に)?\s*(?:変えず|変えな|かえず|かえな|そのまま|維持|保っ|保ち|キープ|気にし|問わ|適当|おまかせ|お任せ|任せ))/;
+// 見出しのあと、同じ文の中に寸法の数値の指定があるか（振り分け用）。「内寸 80×60×40」のように語を省いた形も含める。
+const INNER_SIZED = new RegExp(`${INNER_HEADER.source}(?:[^。]*?(?:幅|奥行き?|高さ|深さ|直径|径)\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*\\d|\\s*(?:は|が|を|:|=)?\\s*(?:約)?\\s*\\d)`);
 const OUTER_HEADER = /外寸|外径/;
 const SENTENCE_END = /^(?:。|[.])$/;
 
@@ -94,9 +101,9 @@ function readObject(text, hasCurrent) {
     const matches = [...text.matchAll(pattern)];
     if (!matches.length) continue;
     const after = (m) => text.slice(m.index + m[0].length);
-    const subject = matches.some((m) => SUBJECT.test(after(m)));
+    const subject = matches.some((m) => SUBJECT.test(after(m)) && !NEGATED.test(after(m)));
     // 作れる物の名前が無く、修飾ではなく物の名前として書かれた（「スマホスタンド」「iPhone ケース」）ときも断る。
-    const object = matches.some((m) => !/^立て(?:かけ|掛け)$/.test(m[0]) && !MODIFIER.test(after(m)));
+    const object = matches.some((m) => !/^立て(?:かけ|掛け)$/.test(m[0]) && !MODIFIER.test(after(m)) && !NEGATED.test(after(m)));
     if (subject || (!named && !legacy && creating && object)) return { named, refused: label, unsupportedObject: label };
     return { named, refused: null, unsupportedObject: label };
   }
@@ -110,7 +117,8 @@ function readObject(text, hasCurrent) {
 export function needsModel(prompt, current) {
   const text = clean(prompt);
   const { named, refused } = readObject(text, Boolean(current));
-  return named === 'case' || refused !== null || INNER_HEADER.test(text);
+  // 内寸は、見出しに続いて寸法の数値の指定があるときだけ（「内寸は気にしないので白にして」「内寸を20%大きく」は旧形式のまま）。
+  return named === 'case' || refused !== null || INNER_SIZED.test(text);
 }
 
 /**

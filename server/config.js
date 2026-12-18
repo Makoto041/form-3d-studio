@@ -37,8 +37,16 @@ export function loadConfig(env = process.env) {
   const creative = (env.FORM_GEN_CREATIVE || 'mock').toLowerCase();
   if (!['mock', 'off'].includes(creative)) throw new Error('FORM_GEN_CREATIVE は mock か off です。');
 
+  // 模擬の有料方式（mock-ultra）。既定は無効（off）。デモ・e2e のときだけ mock にする。実際の有料 API のアダプタは無く、ここで選べるのも off と mock だけ。
+  // 費用は仮想の値で、実際の支出ではない（AI の月間予算 FORM_AI_MONTHLY_BUDGET_USD とは別の帳簿で数える）。
+  const ultra = (env.FORM_GEN_ULTRA || 'off').toLowerCase();
+  if (!['off', 'mock'].includes(ultra)) throw new Error('FORM_GEN_ULTRA は off か mock です。');
+
   const build = (env.FORM_PRINTER_BUILD_MM || '256,256,260').split(',').map(Number);
   if (build.length !== 3 || build.some((n) => !Number.isFinite(n) || n <= 0)) throw new Error('FORM_PRINTER_BUILD_MM は "256,256,260" の形式です。');
+
+  const heapMb = number(env, 'FORM_TASK_HEAP_MB', 256, { min: 64, max: 4096, integer: true });
+  if (number(env, 'FORM_TASK_RSS_MB', 768, { min: 64, max: 65536, integer: true }) <= heapMb) throw new Error('FORM_TASK_RSS_MB は FORM_TASK_HEAP_MB より大きくしてください。');
 
   return {
     host: env.FORM_HOST || '127.0.0.1',
@@ -70,12 +78,23 @@ export function loadConfig(env = process.env) {
       timeoutMs: number(env, 'FORM_TASK_TIMEOUT_MS', 30000, { min: 1000, max: 600000, integer: true }),
       maxOldGenerationSizeMb: number(env, 'FORM_TASK_HEAP_MB', 256, { min: 64, max: 4096, integer: true }),
       maxQueue: number(env, 'FORM_TASK_MAX_QUEUE', 16, { min: 0, max: 1000, integer: true }),
+      // 子 1 体の常駐メモリ（RSS）の上限と、読む間隔。既定は実測と独立レビューのあとに決める暫定値（既存のヒープ上限は緩めない）。
+      maxRssMb: number(env, 'FORM_TASK_RSS_MB', 768, { min: 64, max: 65536, integer: true }),
+      rssPollMs: number(env, 'FORM_TASK_RSS_POLL_MS', 100, { min: 10, max: 10000, integer: true }),
+      // 子のメモリを読めない環境（/proc の無い macOS など）では、常に実行しない（task_unlimited）。解除の設定は無い。
     },
     gen: {
       creative,
       // 有料の生成方式 1 つが、1 か月に使える上限（全体の月間予算 FORM_AI_MONTHLY_BUDGET_USD の内側で効く）。
       providerCapUsd: number(env, 'FORM_GEN_PROVIDER_MONTHLY_CAP_USD', 5, { min: 0, max: 1000 }),
       timeoutMs: number(env, 'FORM_GEN_TIMEOUT_MS', 180000, { min: 1000, max: 900000, integer: true }),
+      ultra,
+      // 模擬の有料方式の設定（すべて仮想値）: 1 回の費用 / 模擬の月間予算 / 模擬の日次回数。上限を超える値は起動時に拒否する。
+      ultraMockCostUsd: number(env, 'FORM_GEN_ULTRA_MOCK_COST_USD', 0.4, { min: 0.01, max: 10 }),
+      simMonthlyBudgetUsd: number(env, 'FORM_GEN_SIM_MONTHLY_BUDGET_USD', 2, { min: 0, max: 100 }),
+      simDailyLimit: number(env, 'FORM_GEN_SIM_DAILY_LIMIT', 10, { min: 0, max: 1000, integer: true }),
+      // 有料の生成の見積もり（承認の根拠）の有効秒数。短すぎると承認の前に切れ、長すぎると古い見積もりで実行できてしまう。
+      quoteTtlSec: number(env, 'FORM_GEN_QUOTE_TTL_SEC', 600, { min: 30, max: 3600, integer: true }),
     },
   };
 }

@@ -62,6 +62,12 @@ const server = {
   genPlan: ({ prompt, hasImage }, cancel) => request('POST', '/api/gen/plan', { prompt, hasImage: hasImage === true }, 10000, cancel),
   // 模擬の形の生成（費用なし）。送るのは 3 項目だけ（画像・approval は、ここで取り除く）。表示専用のメッシュ取得は GET のみ。
   genJob: ({ prompt, providerId, idempotencyKey }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey }, 60000, cancel),
+  // 有料の方式の見積もりを取る（費用は発生せず、外部へも送らない。利用者が「費用を確かめる」を押したときだけ呼ぶ）。画像は送らないので imageSha256 は null。
+  genQuote: ({ prompt, providerId }, cancel) => request('POST', '/api/gen/quotes', { prompt, providerId, imageSha256: null }, 10000, cancel),
+  // 模擬の有料方式の実行（承認つき）。送るのは 4 項目だけ（approval は { quoteId, providerId, maxUsd } の 3 項目だけ。画像は送らない）。利用者が承認のボタンを押したときだけ呼ぶ。
+  genPaidJob: ({ prompt, providerId, idempotencyKey, approval }, cancel) => request('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey, approval: { quoteId: approval.quoteId, providerId: approval.providerId, maxUsd: approval.maxUsd } }, 60000, cancel),
+  // 承認つきの実行の照合（読むだけ。実行も記録もしない）。冪等キーと見積もり ID が一致するジョブ（{ job }）か、無ければ 404 no_job。利用者が「結果を受け取り直す」を押したときだけ呼ぶ。
+  genJobLookup: ({ idempotencyKey, quoteId }, cancel) => request('GET', `/api/gen/jobs?idempotencyKey=${encodeURIComponent(idempotencyKey)}&quoteId=${encodeURIComponent(quoteId)}`, undefined, 15000, cancel),
   // 生成したメッシュの一覧（読むだけ。limit は 1〜100）。
   genAssets: (limit, cancel) => request('GET', `/api/gen/assets?limit=${Number.isInteger(limit) ? limit : 50}`, undefined, 15000, cancel),
   genPreview: (assetId, cancel) => request('GET', `/api/gen/assets/${encodeURIComponent(assetId)}/preview`, undefined, 30000, cancel),

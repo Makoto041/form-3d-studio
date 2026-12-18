@@ -301,6 +301,7 @@ const REFUSED_BEFORE_JOB = new Set([
   'invalid_request', 'invalid_json', 'invalid_image', 'unsupported_media_type', 'payload_too_large', 'image_too_large', 'host_not_allowed', 'cross_site', 'unknown_provider',
   'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded',
   'cost_unknown', 'daily_limit', 'provider_unavailable', 'idempotency_conflict',
+  'unavailable', 'input_not_supported', // paidBlocker の 402（server/gen/jobs.js start。reserve・ジョブの書き込みより前）
 ]);
 
 /** サーバーの文を 1 行にして（改行・制御文字・双方向の制御文字・ゼロ幅の文字は空白）200 字で切る（切ったら「…」）。 */
@@ -345,7 +346,8 @@ export function notRunView(limitUsd = null) {
 }
 
 /** 未確定の記録（gen-approval-store.js の形）の 1 行: どの指示・いくら・いつ承認したか。指示は先頭 24 字。clock は時刻の書き方（試験で差し替える）。 */
-export function pendingLine(record, clock = (ms) => { const d = new Date(ms); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; }) {
+export function pendingLine(record, clock = (ms) => { const d = new Date(ms); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; }, { brief = false } = {}) {
+  if (brief) return `承認 ${clock(record.savedAt)}`; // 承認のカードが指示（入力欄と違うとき）と上限を出しているあいだは、時刻だけ（同じ内容を 2 度出さない）
   const chars = Array.from(String(record.prompt ?? '').replace(/\s+/g, ' ').trim());
   return `指示「${chars.slice(0, 24).join('')}${chars.length > 24 ? '…' : ''}」・上限 ${usdUp(record.quote.maxUsd)}・承認 ${clock(record.savedAt)}`;
 }
@@ -407,7 +409,7 @@ export function resultCostLine(job) {
  * record（未確定の記録）があれば、どの指示・いくら・いつ承認したかを 1 行足す。
  */
 export function unreceivedView(record = null, clock) {
-  return { state: 'unreceived', badge: '未受信', solid: false, text: [`${UNRECEIVED_TEXT}${UNKNOWN_COST(record?.quote?.maxUsd ?? null)}`, record ? pendingLine(record, clock) : null, RECEIVE_LINE].filter(Boolean).join('\n'), run: { kind: 'reconcile', label: RECEIVE_LABEL }, stop: false, stopLine: null };
+  return { state: 'unreceived', badge: '未受信', solid: false, text: [`${UNRECEIVED_TEXT}${UNKNOWN_COST(record?.quote?.maxUsd ?? null)}`, record ? `${pendingLine(record, clock, { brief: true })}。${RECEIVE_LINE}` : RECEIVE_LINE].join('\n'), run: { kind: 'reconcile', label: RECEIVE_LABEL }, stop: false, stopLine: null };
 }
 
 /**
@@ -763,6 +765,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     const button = $('gen-run');
     button.hidden = !run;
     button.textContent = run?.label ?? '';
+    if (run?.guard) button.setAttribute('data-guard', ''); else button.removeAttribute('data-guard'); // 猶予（押し間違いの防ぎ）。待機中とは見た目を分ける（styles.css）
     if (run?.disabled) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled'); // disabled にはしない（フォーカスを失わないため）
     $('gen-cancel').hidden = !run?.cancel;
     $('gen-release').hidden = !release;
@@ -809,10 +812,10 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (root.open && !$('gen-status').hidden) $('gen-status').focus({ preventScroll: true });
   }
 
-  const guarded = (kind) => guard.kind === kind && Date.now() < guard.until;
+  const guarded = (kind) => guard.kind === kind && performance.now() < guard.until; // 単調な時計（端末の時計の変更に左右されない）
   /** 押し間違いを防ぐ猶予を始める（kind のボタンを ms のあいだ受け付けない。終わったら描き直して押せる形に戻す。通信はしない）。 */
   function armGuard(kind, ms) {
-    guard = { kind, until: Date.now() + ms };
+    guard = { kind, until: performance.now() + ms };
     clearTimeout(guardTimer);
     guardTimer = setTimeout(() => {
       guardTimer = 0;
@@ -830,7 +833,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   function drawFlow(focus) {
     const card = flow.quote ? quoteView(flow.quote, Date.now(), { approved: flow.approved === true }) : null;
-    const cardPrompt = flow.approved === true ? flow.prompt : null; // 承認した指示（入力欄の指示と違うことがある）
+    const cardPrompt = flow.approved === true && flow.prompt !== target?.prompt ? flow.prompt : null; // 承認した指示は、入力欄（上の枠）の指示と違うときだけ出す（同じなら重複なので出さない）
     expiredShown = false;
     if (flow.phase === 'quoting') { paint({ state: 'quoting', notice: { badge: null, text: '費用を確かめています…（見積もりを取るだけで、実行・記録はしません）' }, action: null }); focusStatus(); return; }
     if (flow.phase === 'running') { paint({ state: 'paid-running', card, cardPrompt, notice: pendingSaved ? null : { badge: null, text: NO_STORE_TEXT }, run: { label: '模擬で実行しています…', disabled: true }, action: null }); return; }
@@ -847,7 +850,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     if (flow.phase === 'failed') {
       const f = flow.failure;
       const keep = f.run?.kind === 'approve' || f.run?.kind === 'reconcile';
-      paint({ state: f.state, card: keep ? card : null, cardPrompt: keep ? cardPrompt : null, notice: f, run: f.run ? { label: f.run.label, disabled: f.run.kind === 'approve' && guarded('rerun') } : null, action: { kind: 'flow-back', label: '提案に戻る' }, release: f.run?.kind === 'reconcile' });
+      paint({ state: f.state, card: keep ? card : null, cardPrompt: keep ? cardPrompt : null, notice: f, run: f.run ? { label: f.run.label, disabled: f.run.kind === 'approve' && guarded('rerun'), guard: f.run.kind === 'approve' && guarded('rerun') } : null, action: { kind: 'flow-back', label: '提案に戻る' }, release: f.run?.kind === 'reconcile' });
       return;
     }
     expiredShown = card.expired;
@@ -1231,7 +1234,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
     } else {
       showBase();
     }
-    if (!root.open) root.showModal();
+    if (!root.open) { root.showModal(); root.scrollTop = 0; } // 前に閉じた位置の scrollTop が残ると、承認した指示が画面外に出る
     $('gen-title').focus({ preventScroll: true });
     if (target) load();
   }

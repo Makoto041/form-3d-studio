@@ -280,11 +280,11 @@ test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx
     assert.equal(paidOutcome({ code, status }), 'resolved', code);
   }
   // ジョブの行を書く前にサーバーが返す 4xx の code だけが決着（server/app.js・image.js・gen/api.js・jobs.js の start を読んで確かめた一覧）
-  for (const [code, status] of [['invalid_json', 400], ['invalid_image', 400], ['unsupported_media_type', 415], ['payload_too_large', 413], ['image_too_large', 413], ['host_not_allowed', 421], ['cross_site', 403], ['unknown_provider', 404], ['approval_required', 403], ['quote_invalid', 403], ['over_provider_cap', 402], ['cost_unknown', 402], ['provider_unavailable', 409]]) {
+  for (const [code, status] of [['invalid_json', 400], ['invalid_image', 400], ['unsupported_media_type', 415], ['payload_too_large', 413], ['image_too_large', 413], ['host_not_allowed', 421], ['cross_site', 403], ['unknown_provider', 404], ['approval_required', 403], ['quote_invalid', 403], ['over_provider_cap', 402], ['cost_unknown', 402], ['provider_unavailable', 409], ['unavailable', 402], ['input_not_supported', 402]]) {
     assert.equal(paidOutcome({ code, status }), 'resolved', code);
   }
   // 本文なし・未知の code の 4xx（中継の 408・413 など。api.js は本文なしを offline / http_error にする）は、届いたか分からない
-  for (const [code, status] of [['offline', 408], ['offline', 413], ['http_error', 404], ['http_error', 400], ['proxy_timeout', 408], ['なにか', 499], [undefined, 400], ['offline', 429], ['not_found', 404]]) {
+  for (const [code, status] of [['offline', 408], ['offline', 413], ['http_error', 404], ['http_error', 400], ['proxy_timeout', 408], ['なにか', 499], [undefined, 400], ['offline', 429], ['not_found', 404], ['task_bad_input', 400], ['unknown_task', 400]]) { // task_bad_input・unknown_task は成立後（再検査）に返りうる 400。ジョブは記録済みかもしれない
     assert.equal(paidOutcome({ code, status }), 'unknown', `${code} ${status}`);
   }
   // 4xx でない状態コードは、既知の code でも決着にしない
@@ -317,8 +317,10 @@ test('未確定の表示: 照合の操作だけ（新しい承認ではない）
   assert.equal(pendingLine(record, () => '9:05'), '指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05');
   assert.equal(pendingLine({ ...record, prompt: '短い\n指示' }, () => '9:05'), '指示「短い 指示」・上限 $0.40・承認 9:05');
   assert.match(pendingLine(record), /・承認 \d{1,2}:\d{2}$/, '既定の時刻は端末の時計の時:分');
+  assert.equal(pendingLine(record, () => '9:05', { brief: true }), '承認 9:05', '短い形は時刻だけ');
   const un = unreceivedView(record, () => '9:05');
-  assert.equal(un.text, '承認した実行の結果をまだ受け取っていません。実行されたか（$0.40 までの模擬の費用が記録されたか）は、まだ分かりません。\n指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05\n同じ承認で受け取り直せます（二重には実行・記録されません）。');
+  // 指示と上限は承認のカードが出すので、状態の文には承認の時刻だけ（同じ内容を 2 度出さない）
+  assert.equal(un.text, '承認した実行の結果をまだ受け取っていません。実行されたか（$0.40 までの模擬の費用が記録されたか）は、まだ分かりません。\n承認 9:05。同じ承認で受け取り直せます（二重には実行・記録されません）。');
   assert.deepEqual(un.run, { kind: 'reconcile', label: '結果を受け取り直す' });
   const rel = releaseView();
   assert.deepEqual([rel.state, rel.badge, rel.solid, rel.run], ['release-confirm', '確認', false, { kind: 'keep', label: '手放さない' }], '既定（主操作）は手放さない');

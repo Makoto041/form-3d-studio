@@ -681,6 +681,8 @@ dialog.sheet {
 /* 生成の操作（#gen-run）: 塗りのボタンはシートの中で 1 つだけ。待機中は押せない形（破線の枠）にして、色以外でも区別する。 */
 #gen-run { justify-content: center; width: 100%; margin-top: 18px; padding: 0 12px; font-size: 14px; white-space: nowrap; }
 #gen-run[aria-disabled="true"] { background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--ink); cursor: progress; }
+/* 猶予（未実行と確定した直後 1.2 秒の「もう一度実行する」）は、#gen-alt の猶予と同じ見た目（破線・灰色の文字）。待機中（照合・実行）の見た目は上のまま */
+#gen-run[aria-disabled="true"][data-guard] { box-shadow: none; border: 1.5px dashed var(--ink); color: var(--muted); }
 #gen-cancel { display: block; margin-top: 4px; font-size: 13px; }
 /* 未確定の実行を手放す入口: 主操作（受け取り直す）・戻る、より弱い文字のボタン。押すと確認を挟む（ここでは手放さない） */
 #gen-release { display: block; margin-top: 8px; }

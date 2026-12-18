@@ -85,8 +85,9 @@ const jobsOf = (reqs) => only(reqs, '/api/gen/jobs');
 const lookupsOf = (reqs) => only(reqs, '/api/gen/jobs', 'GET').map((r) => Object.fromEntries(new URLSearchParams(r.search)));
 const shot = async (page, name, viewport) => { if (SHOTS) { await page.waitForTimeout(300); await page.screenshot({ path: path.join(SHOTS, `${viewport ? '320' : '390'}-${name}.png`) }); } };
 
-async function openPlan(page, state = 'mock') {
-  await page.fill('#prompt', PROMPT);
+const EVIL = '猫の置物を作って<b>x</b>'; // 要素として描かれたら子要素ができる（textContent で入れる検査用）
+async function openPlan(page, state = 'mock', prompt = PROMPT) {
+  await page.fill('#prompt', prompt);
   await page.locator('#open-menu').tap();
   await page.locator('#menu-gen').tap();
   await page.waitForSelector(`#gen[data-state=${state}]`);
@@ -145,7 +146,10 @@ async function closeSheet(page) {
   await page.evaluate(() => document.getElementById('close-gen').click());
   await page.waitForFunction(() => !document.getElementById('gen').open);
 }
-const PENDING_LINE = /指示「猫の置物を作って」・上限 \$0\.40・承認 \d{1,2}:\d{2}/;
+// 状態の文には承認の時刻だけ（指示と上限は承認のカードが出す。同じ内容を 2 度出さない）
+/** #gen-run の下端（画面の上端から。主操作が画面に見えているかの検査用） */
+const runBottom = (page) => page.evaluate(() => Math.round(document.getElementById('gen-run').getBoundingClientRect().bottom));
+const PENDING_LINE = /承認 \d{1,2}:\d{2}。同じ承認で受け取り直せます/;
 
 test('1. 既定の設定（模擬の有料方式なし）では入口が出ない。見積もりも呼ばれない', async () => {
   const server = await serve();
@@ -321,6 +325,7 @@ test('6. 通信断（要求は届き、応答だけ失う）: 未確定として
       await page.waitForTimeout(700);
       assert.equal(jobsOf(reqs).length, 1, '自動では再送しない');
       assert.deepEqual(lookupsOf(reqs), [], '自動では照合もしない');
+      if (viewport) assert.ok(await runBottom(page) <= SMALL.height, `320×568 応答を失った直後: #gen-run の下端 ${await runBottom(page)}px が画面（${SMALL.height}px）に収まる`);
       await shot(page, '5-retry', viewport);
       await checkSheet(page, `6 retry ${viewport ? '320' : '390'}`);
       await page.locator('#gen-run').tap();
@@ -358,7 +363,9 @@ test('6b. 通信断 → 提案に戻る → 閉じる → 別の指示で開い�
     assert.match(await sheetText(page, '#gen-target'), /犬の置物を作って/, 'いま開いた指示は上に出る');
     const status = await sheetText(page, '#gen-status');
     assert.match(status, /承認した実行の結果をまだ受け取っていません。/);
-    assert.match(status, PENDING_LINE, '前の指示・上限・承認の時刻');
+    assert.match(status, PENDING_LINE, '承認の時刻');
+    assert.doesNotMatch(status, /指示「|上限 \$/, '指示と上限は状態の文には出さない（カードにある）');
+    assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「猫の置物を作って」', '入力欄の指示と違うので、承認の対象はカードに出す');
     assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す', '主操作は照合');
     assert.equal(await ask(page).count(), 0, '新しい見積もりの入口は出さない');
     assert.equal(await page.locator('#gen-release').isVisible(), true);
@@ -402,6 +409,7 @@ test('6c. 通信断 → 提案に戻る: 同じシートの入口は「前の実
     await openPlan(page, 'unreceived');
     assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
     assert.match(await sheetText(page, '#gen-status'), PENDING_LINE);
+    assert.equal(await page.locator('#gen-quote-prompt').isVisible(), false, '入力欄の指示と同じなら、承認した指示は重ねて出さない');
     await page.locator('#gen-run').tap();
     await waitResult(page);
     assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length, lookupsOf(reqs).length], [1, 1, 1]);
@@ -865,15 +873,19 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
     try {
       let hold = true;
       await page.route('**/api/gen/jobs', async (route) => { if (hold) { hold = false; await route.fetch(); await new Promise((r) => setTimeout(r, 1500)); await route.abort('connectionreset').catch(() => {}); return; } await route.continue(); });
-      await toCard(page);
+      await openPlan(page, 'mock', EVIL);
+      await ask(page).first().tap();
+      await waitState(page, 'quote');
       await approveButton(page).tap();
       await page.waitForSelector('#gen[data-state=paid-running]');
+      await page.evaluate(() => { document.getElementById('gen').scrollTop = 9999; }); // 下へスクロールしたまま閉じる
       await closeSheet(page);
       await page.waitForFunction(async () => (await (await fetch('/api/gen/assets')).json()).assets.length === 1); // サーバーは実行・記録した
       await page.fill('#prompt', '犬の置物を作って');
       await page.locator('#open-menu').tap();
       await page.locator('#menu-gen').tap();
       await waitState(page, 'unreceived');
+      assert.equal(await page.evaluate(() => document.getElementById('gen').scrollTop), 0, '開いたら一番上から（承認した指示が画面外に出ない）');
       const status = await sheetText(page, '#gen-status');
       assert.match(status, /承認した実行の結果をまだ受け取っていません。/);
       assert.match(status, PENDING_LINE);
@@ -882,9 +894,9 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
       assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
       assert.equal(await page.locator('#gen-quote').isVisible(), true, '承認した上限が見える');
       // 承認の対象の指示は、カードの見出しのすぐ下（「模擬の金額です」の 1 行の次）に出る（入力欄の指示「犬の置物を作って」を承認したように見えない）
-      assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「猫の置物を作って」');
+      assert.equal(await page.locator('#gen-quote-prompt').innerText(), `承認した指示「${EVIL}」`);
       assert.equal(await page.evaluate(() => document.getElementById('gen-quote-prompt').previousElementSibling.id), 'gen-quote-sim');
-      assert.equal(await page.locator('#gen-quote-prompt *').count(), 0, 'textContent で入れる');
+      assert.equal(await page.locator('#gen-quote-prompt *').count(), 0, 'textContent で入れる（HTML の文字は要素にならず、そのまま出る）');
       assert.match(await sheetText(page, '#gen-quote-list'), /上限[\s\S]*\$0\.40[\s\S]*承認済み/);
       assert.equal(await sheetText(page, '#gen-release'), '結果を確かめずに手放す…');
       await shot(page, 'P1-pending-other-prompt', viewport);
@@ -1040,6 +1052,7 @@ test('20. 承認して応答を受け取る前に再読み込み → 開くと�
       assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未受信');
       assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
       assert.equal(await page.locator('#gen-offers').isVisible(), false, '新しい見積もりの入口は出さない');
+      if (viewport) assert.ok(await runBottom(page) <= 613, `320×568 再読み込みの後: #gen-run の下端 ${await runBottom(page)}px が前の版（613px）以下`);
       await shot(page, '7-reload-unreceived', viewport);
       await checkSheet(page, `20 reload ${viewport ? '320' : '390'}`);
       await page.waitForTimeout(500);
@@ -1274,6 +1287,9 @@ test('26. 「結果を確かめずに手放す…」を同じ位置で二度押�
         assert.equal(inside(point, altBox), false, `${size}: 確認の「手放す」は、押した位置（${Math.round(point.x)},${Math.round(point.y)}）の外にある`);
         assert.equal(await page.locator('#gen-alt').getAttribute('aria-disabled'), 'true', '出した直後は押せない形');
         assert.equal(await sheetText(page, '#gen-run'), '手放さない', '主操作は「手放さない」のまま');
+        await page.evaluate(() => document.getElementById('gen-alt').click()); // 猶予中に、位置を通さず直接押しても手放さない
+        assert.notEqual(await pendingOf(page), null, `${size}: 猶予中の直接の押下では手放さない`);
+        assert.equal(await stateOf(page), 'release-confirm', `${size}: 確認の画面のまま`);
         await page.waitForTimeout(gap);
         await page.touchscreen.tap(point.x, point.y); // 同じ位置をもう一度
         await page.waitForTimeout(150);
@@ -1365,7 +1381,7 @@ test('28. 照合の 1 回目が 500・2 回目が通信断でも「未受信」�
   } finally { await context.close(); }
 });
 
-const OTHER_PENDING = { v: 1, prompt: '別の指示', providerId: 'mock-ultra', key: 'g-0123456789abcdef', quote: { id: `qt_${'A'.repeat(43)}`, providerId: 'mock-ultra', maxUsd: 0.4, label: '自由造形（有料・模擬）' } };
+const OTHER_PENDING = { v: 1, prompt: '別の指示<b>x</b>', providerId: 'mock-ultra', key: 'g-0123456789abcdef', quote: { id: `qt_${'A'.repeat(43)}`, providerId: 'mock-ultra', maxUsd: 0.4, label: '自由造形（有料・模擬）' } };
 
 test('29. 別のタブなどで未確定が書かれたあとに、古い入口（費用を確かめる）を押しても、新しい見積もりは取らず、未確定の表示へ戻る', async () => {
   const server = await serveFile(ULTRA);
@@ -1375,7 +1391,7 @@ test('29. 別のタブなどで未確定が書かれたあとに、古い入口�
     await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, savedAt: Date.now() })]);
     await ask(page).first().tap(); // 画面はまだ「費用を確かめる」の入口を出している
     await waitState(page, 'unreceived');
-    assert.match(await sheetText(page, '#gen-status'), /指示「別の指示」/);
+    assert.match(await sheetText(page, '#gen-status'), /承認 \d{1,2}:\d{2}/);
     assert.equal(quotesOf(reqs).length, 0, '新しい見積もりは取らない');
     assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0]);
     assert.notEqual(await pendingOf(page), null);
@@ -1391,10 +1407,36 @@ test('30. 承認のカードを出したあとに、別のタブなどで未確�
     await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, savedAt: Date.now() })]);
     await approveButton(page).tap();
     await waitState(page, 'unreceived');
-    assert.match(await sheetText(page, '#gen-status'), /指示「別の指示」/);
-    assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「別の指示」');
+    assert.match(await sheetText(page, '#gen-status'), /承認 \d{1,2}:\d{2}/);
+    assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「別の指示<b>x</b>」');
+    assert.equal(await page.locator('#gen-quote-prompt *').count(), 0, 'textContent で入れる（子要素 0 個・文字がそのまま出る）');
     assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0], '実行の要求は送らない');
     assert.deepEqual(ledger(server), { jobs: 0, sim: 0 });
     assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('31. 未実行と確定した直後 1.2 秒の「もう一度実行する」は、押せない見た目（破線・灰色の文字。#gen-alt の猶予と同じ）。待機中の見た目とは別。320×568 で主操作が画面に収まる', async () => {
+  const server = await serve(ULTRA);
+  const { context, page, reqs } = await openApp(server.url, SMALL);
+  try {
+    await page.route('**/api/gen/jobs', (route) => (route.request().method() === 'POST' ? route.abort('connectionreset') : route.continue())); // 要求はサーバーに届かない
+    await toCard(page);
+    await approveButton(page).tap();
+    await waitState(page, 'failed-retry');
+    await page.locator('#gen-run').tap(); // 照合 → 記録なし → 未実行と確定（猶予の始まり）
+    await page.waitForFunction(() => document.getElementById('gen-run').textContent === 'もう一度実行する');
+    const style = (selector) => page.evaluate((sel) => { const s = getComputedStyle(document.querySelector(sel)); return [s.borderTopStyle, s.color]; }, selector);
+    assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), 'true', '出した直後は押せない');
+    assert.equal(await page.locator('#gen-run').getAttribute('data-guard'), '', '猶予の印');
+    const guarded = await style('#gen-run');
+    assert.equal(guarded[0], 'dashed', '破線');
+    assert.ok(await runBottom(page) <= SMALL.height, `未実行 320×568: #gen-run の下端 ${await runBottom(page)}px が画面に収まる`);
+    await page.evaluate(() => { document.getElementById('gen-alt').setAttribute('aria-disabled', 'true'); });
+    assert.deepEqual(guarded, await style('#gen-alt'), '#gen-alt の猶予と同じ（破線・文字色）');
+    await waitEnabled(page);
+    assert.equal(await page.locator('#gen-run').getAttribute('data-guard'), null);
+    assert.notEqual((await style('#gen-run'))[0], 'dashed', '猶予が終われば、塗りの主操作に戻る');
+    assert.equal(jobsOf(reqs).length, 1, '自動では送らない');
   } finally { await context.close(); }
 });

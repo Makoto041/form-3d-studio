@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startTestApp, approve, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { defineProvider } from '../shared/gen/providers.js';
@@ -202,14 +202,14 @@ test('移行 10: 版 9 の DB（置き換えの列が無い）を開くと列が
   const file = path.join(dir, 'v9.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; PRAGMA user_version = 9;');
+    db.exec('ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = 9;');
     const quoteId = `qt_${'E'.repeat(43)}`;
     db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at, voided_at, voided_key) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z', 'v', 'k')").run(quoteId, 'a'.repeat(64));
     const before = JSON.stringify({ ...db.prepare('SELECT * FROM gen_quotes').get() });
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 10);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.deepEqual({ ...re.prepare('SELECT voided_at, voided_key, superseded_at, superseded_by FROM gen_quotes').get() }, { voided_at: 'v', voided_key: 'k', superseded_at: null, superseded_by: null });
       assert.equal(JSON.stringify({ ...re.prepare('SELECT id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at, voided_at, voided_key FROM gen_quotes').get() }), JSON.stringify(JSON.parse(before), ['id', 'provider', 'approver', 'prompt_sha256', 'estimated_usd', 'max_usd', 'simulated', 'sends_data_out', 'created_at', 'expires_at', 'voided_at', 'voided_key']));
       re.close();

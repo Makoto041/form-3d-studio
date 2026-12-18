@@ -77,8 +77,20 @@ export class Budget {
     return this.#db.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS total FROM ${this.#table} WHERE provider = ? AND substr(at, 1, 7) = ?`).get(provider, month).total;
   }
 
+  /**
+   * この帳簿の永続的な停止の印（実費が予約額を超えたときに settle が立てる。自動では解除しない）。無ければ null。
+   * 読めない（表が無い・DB の異常）ときは例外のまま（呼び出し側は止める。fail closed）。
+   */
+  halted() {
+    return this.#db.prepare('SELECT ledger, overrun_id AS overrunId, at FROM ledger_halts WHERE ledger = ?').get(this.#table) ?? null;
+  }
+
   /** @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む） */
   check(worstCaseUsd) {
+    // 停止中は、日次・月の余裕に関係なく有料の予約・見積もりを拒否する（reserve もこの check を通る）。
+    if (this.halted()) {
+      throw new AppError(402, 'budget_halted', '実費が予約額を超えたため、有料の AI 生成を停止しています（自動では解除されません）。寸法スライダーでの編集は引き続き使えます。');
+    }
     const s = this.status();
     if (s.requestsToday >= s.dailyRequestLimit) {
       throw new AppError(429, 'daily_limit', `本日の AI 呼び出し上限（${s.dailyRequestLimit} 回）に達しました。寸法スライダーでの編集は引き続き使えます。`);
@@ -122,10 +134,38 @@ export class Budget {
     }
   }
 
-  /** 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。 */
-  settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status }) {
-    this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
-      .run(inputTokens, outputTokens, cost, estimated ? 1 : 0, status, id);
+  /**
+   * 予約を実際の結果で置き換える。呼ばれなかった予約（プロセスの停止など）は最大コストのまま残る。
+   * 実費は決して切り詰めない（予約額・承認額・上限を超えていても、そのまま書く）。実費が予約額を超えたら（わずかでも）、
+   * 精算の書き込みと同じトランザクションで、超過の記録と永続的な停止の印を書く（どちらかが失敗すれば全部戻る）。
+   * 実費が数でない・負なら、実費は不明として、予約額のまま（推定）で残す（過小に書かない）。
+   * @param {{ref?: string|null}} entry ref: 超過の記録に残すジョブの ID など（任意）
+   */
+  settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status, ref = null }) {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.#db.prepare(`SELECT provider, cost_usd, status FROM ${this.#table} WHERE id = ?`).get(id);
+      if (!row) throw new AppError(500, 'ledger_invalid', '精算する予約が見つかりません。');
+      const reserved = row.status === 'reserved' ? row.cost_usd : null;
+      let actual = cost;
+      let isEstimate = estimated;
+      if (typeof actual !== 'number' || !Number.isFinite(actual) || actual < 0) {
+        actual = row.cost_usd; // 不明な実費は、いま記録されている額（予約額）のまま残す
+        isEstimate = true;
+      }
+      this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
+        .run(inputTokens, outputTokens, actual, isEstimate ? 1 : 0, status, id);
+      if (reserved !== null && actual > reserved) {
+        const at = this.#now().toISOString();
+        const { lastInsertRowid } = this.#db.prepare('INSERT INTO ledger_overruns (ledger, usage_id, ref, provider, reserved_usd, actual_usd, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(this.#table, id, ref, row.provider, reserved, actual, at);
+        this.#db.prepare('INSERT OR IGNORE INTO ledger_halts (ledger, overrun_id, at) VALUES (?, ?, ?)').run(this.#table, Number(lastInsertRowid), at);
+      }
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /** 精算した行のモデル名を直す（この帳簿の表の行だけ）。 */

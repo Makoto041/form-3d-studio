@@ -142,6 +142,25 @@ const MIGRATIONS = [
   // 取り消し（voided_*。利用者が明示した操作）とは別の列にして、利用者に「取り消した」と「置き換えられた」を区別して伝える。どちらも NULL = 置き換えられていない（既存の行はそのまま読める）。
   `ALTER TABLE gen_quotes ADD COLUMN superseded_at TEXT;
    ALTER TABLE gen_quotes ADD COLUMN superseded_by TEXT;`,
+  // 実費の超過（overrun。FORM-PREAPI-APPROVAL-01 の D）。精算（settle）で実費が予約額を超えたとき、超過の記録（ledger_overruns）と
+  // 永続的な停止の印（ledger_halts。帳簿ごとに最大 1 行）を、精算の UPDATE と同じトランザクションで書く（server/budget.js）。
+  // 停止の印は自動では消さない（月が変わっても、再起動しても残る）。解除する手段はまだ無い（本人判断待ち。docs/architecture.md）。
+  // 帳簿の名前は表の名前（usage = 実際の AI 予算 / sim_usage = 模擬）。既存の表・行は変えない。
+  `CREATE TABLE ledger_overruns (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     ledger TEXT NOT NULL CHECK (ledger IN ('usage', 'sim_usage')),
+     usage_id INTEGER NOT NULL,
+     ref TEXT,
+     provider TEXT NOT NULL,
+     reserved_usd REAL NOT NULL,
+     actual_usd REAL NOT NULL CHECK (actual_usd > reserved_usd),
+     at TEXT NOT NULL
+   );
+   CREATE TABLE ledger_halts (
+     ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
+     overrun_id INTEGER NOT NULL REFERENCES ledger_overruns(id),
+     at TEXT NOT NULL
+   );`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

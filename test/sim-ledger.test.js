@@ -375,7 +375,7 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; PRAGMA user_version = 6;');
+    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = 6;');
     db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'anthropic', 'm', 1, 2, 0.5, 0, 'ok')").run();
     db.close();
     for (let i = 0; i < 2; i += 1) {

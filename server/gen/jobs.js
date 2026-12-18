@@ -177,8 +177,11 @@ export class GenJobs {
         providerRemainingUsd[descriptor.id] = 0;
       }
     }
+    // 停止の印（実費の超過で立つ。残りの額とは別に出す。有料の予約・見積もりの拒否は、予約の側 = Budget.check が行う）。
     const view = { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    if (this.budget.halted()) view.halted = true; // 停止していないときは項目を出さない（従来の形のまま）
     if (hasSimulated) Object.assign(view, { simulatedRemainingUsd: simulated?.remainingUsd ?? null, simulatedRequestsToday: simulated?.requestsToday ?? null, simulatedDailyLimit: simulated?.dailyRequestLimit ?? null });
+    if (hasSimulated && this.simBudget.halted()) view.simulatedHalted = true;
     return view;
   }
 
@@ -217,6 +220,7 @@ export class GenJobs {
     const code = STOP_NAMES[error.code] ?? error.code;
     const simulated = isSimulated(provider);
     if (code === 'over_budget' && simulated) return new AppError(error.status, code, '模擬の予算の上限に達するため、実行しませんでした。');
+    if (code === 'budget_halted' && simulated) return new AppError(error.status, code, '模擬の帳簿の実費が予約額を超えたため、模擬の有料方式を停止しています（自動では解除されません）。');
     if (code === 'daily_limit' && simulated) return new AppError(error.status, code, '本日の模擬の呼び出し上限に達しました。');
     return code === error.code ? error : new AppError(error.status, code, error.message);
   }
@@ -451,7 +455,7 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
-        if (reservation !== null) ledger.settle(reservation, entry);
+        if (reservation !== null) ledger.settle(reservation, { ...entry, ref: id });
         else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
       };
 

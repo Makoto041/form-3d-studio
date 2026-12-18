@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
@@ -273,7 +273,7 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
   const file = path.join(dir, 'v8.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_quotes DROP COLUMN voided_at; ALTER TABLE gen_quotes DROP COLUMN voided_key; ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; PRAGMA user_version = 8;');
+    db.exec('ALTER TABLE gen_quotes DROP COLUMN voided_at; ALTER TABLE gen_quotes DROP COLUMN voided_key; ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = 8;');
     const quoteId = `qt_${'D'.repeat(43)}`;
     db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z')").run(quoteId, 'a'.repeat(64));
     db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, model, status, prompt, has_image, estimated_usd, cost_usd, cost_estimated, note, created_at, finished_at, quote_id) VALUES ('job_v8', ?, 'mock-ultra', 'ultra', 'm', 'succeeded', ?, 0, 0.4, 0.4, 1, 'n', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z', ?)").run(key(8), PROMPT, quoteId);
@@ -282,7 +282,7 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 10);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.deepEqual({ ...re.prepare('SELECT provider, approver, max_usd, voided_at, voided_key FROM gen_quotes').get() }, { provider: 'mock-ultra', approver: 'owner', max_usd: 0.4, voided_at: null, voided_key: null });
       assert.equal(rows(re), before, '見積もりとジョブの既存の列は移行の前後で一致する');
       assert.equal(count(re, 'gen_jobs'), 1);

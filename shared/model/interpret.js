@@ -19,9 +19,9 @@ const DOWN = '小さく|小さめ|狭く|低く|短く|薄く|細く|浅く|弱�
 const OBJECTS = [
   ['pot-set', /鉢セット|鉢と受け皿|受け皿付き|受け皿つき/],
   ['vase', /花瓶|一輪挿し|フラワーベース|vase/],
-  ['organizer', /収納|オーガナイザー|ペン立て|小物入れ|organizer/],
+  ['organizer', /収納|オーガナイザー|ペン立て|ペンスタンド|小物入れ|organizer/],
   ['tray', /(?<!ス)トレー(?!ト)|トレイ|ペン皿|tray/],
-  // 蓋なしの箱。
+  // 蓋なしの箱。機器に沿わせる外装（スマホケースなど）は下の UNSUPPORTED_OBJECTS で断る。
   ['case', /ケース|ボックス|(?<![a-z])(?:case|box)(?![a-z])/],
   ['pot', /植木鉢/],
   ['planter', /鉢カバー|プランター|planter/],
@@ -48,6 +48,13 @@ const UNSUPPORTED = [
   [/脚を|足を|脚付き|猫脚/, '脚'],
   [/輪の取っ手|リング状の取っ手|マグカップ|持ち手を輪/, '輪になった取っ手（縁の切り欠きのみ対応）'],
   [/写真|画像から|スキャン/, '画像からの形状の再現（参考画像は実 AI の接続後に対応）'],
+];
+
+// 器の語彙（断面 × 輪郭 × 模様 × 加工）では作れない物。近い原型で代用して黙って別の物を作らないよう、新しく作る指示は断る
+// （いまの設計への指示に含まれるときは、未対応の項目として返し、ほかの変更だけを適用する）。
+export const UNSUPPORTED_OBJECTS = [
+  [/(?<!ペン)スタンド|(?<![a-z])stand(?![a-z])|立てかけ|立て掛け/, 'スタンド（板と支えからなる形）'],
+  [/(?:スマホ|スマートフォン|携帯|iphone|タブレット|端末)の?(?:ケース|カバー)/, '機器に沿わせるケース（スマホケースなど）'],
 ];
 
 // 内寸の指定。幅・奥行き・高さ（深さ）の数値を、外寸ではなく内側の寸法として読む。
@@ -81,6 +88,7 @@ export function planFromPrompt(prompt, current, archetypes) {
   const assumptions = [];
   const summary = [];
   const unsupported = UNSUPPORTED.filter(([pattern]) => pattern.test(text)).map(([, label]) => label);
+  const refusedObject = UNSUPPORTED_OBJECTS.find(([pattern]) => pattern.test(text))?.[1] ?? null;
 
   // 1. 新しく作るか、いまの形を変えるか
   const existing = current ? upgradeSpec(current) : null;
@@ -89,6 +97,13 @@ export function planFromPrompt(prompt, current, archetypes) {
   if (!existing) start = named ?? 'planter';
   else if (named && FAMILY[named] !== FAMILY[kindOf(existing)]) start = named;
   else if (named && CREATE.test(text)) start = named;
+  if (refusedObject) {
+    // 作れない物を新しく作る指示（いまの設計が無い、または別の物を作り直す指示）は、何も変えずに断る。
+    if (start !== 'current' || (!named && CREATE.test(text))) {
+      return { plan: { start: 'current', changes: [], intent: { summary: '', assumptions: [] } }, unsupported: [...unsupported, refusedObject], refused: refusedObject };
+    }
+    unsupported.push(refusedObject);
+  }
   const model = start === 'current' ? existing : structuredClone(archetypes[start]);
   if (start !== 'current') summary.push(`${model.name}を新しく作る`);
   const main = model.parts.find((part) => !part.fit) ?? model.parts[0];

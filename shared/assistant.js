@@ -10,7 +10,7 @@ import { applyPlan } from './model/plan.js';
 import { ARCHETYPES } from './model/samples.js';
 
 // 旧形式では表せない指示の目印。
-const NEEDS_MODEL = /花瓶|一輪挿し|収納|オーガナイザー|ペン立て|仕切|区切|排水|水抜き|底穴|持ち手|取っ手|ハンドル|非対称|アシンメトリ|有機|オーガニック|ゆらぎ|別部品|鉢セット|受け皿(?:付き|つき|を(?:付け|つけ|追加))|\d\s*号|陶器|セラミック|高級感|上部|下部|口元|胴を|首を|くびれ|絞って|絞る|すぼめ|膨ら|ふくら|フィン|建築的|波模様|波形|ウェーブ|ファセット|多角形|ダイヤ|キルト|曲線|カーブ|なめらか|滑らか|[%％]|パーセント|\d\s*割|\d\s*倍|半分|デザインは(?:維持|そのまま)|ケース|ボックス|内寸|内のり|内法/;
+const NEEDS_MODEL = /花瓶|一輪挿し|収納|オーガナイザー|ペン立て|仕切|区切|排水|水抜き|底穴|持ち手|取っ手|ハンドル|非対称|アシンメトリ|有機|オーガニック|ゆらぎ|別部品|鉢セット|受け皿(?:付き|つき|を(?:付け|つけ|追加))|\d\s*号|陶器|セラミック|高級感|上部|下部|口元|胴を|首を|くびれ|絞って|絞る|すぼめ|膨ら|ふくら|フィン|建築的|波模様|波形|ウェーブ|ファセット|多角形|ダイヤ|キルト|曲線|カーブ|なめらか|滑らか|[%％]|パーセント|\d\s*割|\d\s*倍|半分|デザインは(?:維持|そのまま)|ケース|ボックス|内寸|内のり|内法|スタンド|立てかけ|立て掛け/;
 
 /** 参考画像を受け取ったときに必ず添える文言。モックは画像を解析しない（解析したかのように振る舞わない）。サーバーのモックとプレビュー版で共用。 */
 export const MOCK_IMAGE_NOTE = '参考画像は受け取りましたが、モック応答では画像を解析していません（文章の指示だけを反映しました）。画像の読み取りは実際の AI を接続したときの機能で、実 API での動作は未検証です。';
@@ -44,9 +44,11 @@ export function composeReply({ applied, plan, unsupported = [], lead = null }) {
 export function respond(prompt, current = null) {
   if (!usesModel(prompt, current)) return interpret(prompt, current);
 
-  const { plan, unsupported } = planFromPrompt(prompt, current, ARCHETYPE_MODELS);
+  const { plan, unsupported, refused } = planFromPrompt(prompt, current, ARCHETYPE_MODELS);
   const fallback = current;
   const failure = (reply) => ({ reply, spec: fallback, notes: [], changed: false, plan });
+  // 作れない物（スタンドなど）を、近い原型で代用して作らない。何も変えずに理由を返す。
+  if (refused) return failure(`${refused}は、精密設計の形の語彙（器の断面・輪郭・模様・加工）では作れないため、作成していません。${current ? '形は変えていません。' : ''}外部で作ったファイルの取り込みは準備中です。`);
   const applied = applyPlan(current, plan);
   if (!applied.ok) return failure(`その指示は適用できませんでした。${applied.message}`);
   if (!applied.created && !applied.changes.length) {

@@ -12,7 +12,7 @@
 //   gen-restore-conflict 58 / model 58 / save-race-server 46 / compare 38 / save-race 37 / static 28 / open-race 24 / gen-assets-list 22 / discard-race 17（合計 1812）
 // 単独の秒の合計を半分（約 906）ずつにしたのが下の分け方（a 906 秒・236 件 / b 906 秒・233 件）。同時に走らせたときの CI の秒とは比が違うので、CI で確かめて直す。
 // 2026-12-18 に未確定の承認の是正で gen-approval が 29 → 31 件になり、単独で 210 秒（手元 1 回）だった。b は約 937 秒・235 件の見込み（推定。組は変えていない）。
-// 2026-12-18 に押し間違いの防ぎ・承認した指示の表示・照合の分類の試験（26〜30）を足し、gen-approval は 36 件になった。単独で 238 秒（手元 1 回。画像を撮る設定〔2 倍の解像度〕のとき。撮らない設定は未計測）。b は約 965 秒・240 件の見込み（推定。組は変えていない）。
+// 2026-12-18 に押し間違いの防ぎ・承認した指示の表示・照合の分類の試験（26〜30）を足し、gen-approval は 36 件になった。単独で 238 秒（手元 1 回。画像を撮る設定〔2 倍の解像度〕のとき。撮らない設定は未計測）。b は約 965 秒・240 件の見込みになるため、static（28 秒）を a へ移して a 約 934 秒 / b 約 937 秒にそろえた（推定。件数・試験の中身は変えていない）。
 // 見込みは 1 回の実測からの推定で、所要は日によって 1.4 倍ほど動く（遅い回は a 約 560 秒 / b 約 580 秒）。ジョブの上限は 600 秒で、
 // 準備（通常 20〜40 秒）を含めると、遅いランナーを引いた回は上限を超え得る。組を増やせば余裕は戻るが、必須チェックの名前の変更が要るため本人の判断（Issue #13）。
 // 準備のやり直し（scripts/ci-browser-deps.sh。1 回目が時間切れなら約 2 分が加わる。準備全体の上限は約 7 分 10 秒、内訳はスクリプトの冒頭）は、この見込みに含まない。
@@ -23,8 +23,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/model.test.js']),
-  b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-approval.test.js', 'e2e/flow.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/save-race-server.test.js', 'e2e/compare.test.js', 'e2e/save-race.test.js', 'e2e/static.test.js', 'e2e/open-race.test.js', 'e2e/gen-assets-list.test.js', 'e2e/discard-race.test.js']),
+  a: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/model.test.js', 'e2e/static.test.js']),
+  b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-approval.test.js', 'e2e/flow.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/save-race-server.test.js', 'e2e/compare.test.js', 'e2e/save-race.test.js', 'e2e/open-race.test.js', 'e2e/gen-assets-list.test.js', 'e2e/discard-race.test.js']),
 });
 
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる

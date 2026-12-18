@@ -207,6 +207,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
    * - ready: 読めなければ即拒否（件を送る前）。
    * - poll: ready で読めた子が読めなくなっても、すぐには断じない。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していないだけのことがある
    *   （断じると、異常終了・ヒープ超過が task_unlimited に化ける）。終了の処理（close）に任せ、連続 POLL_NULL_GRACE 回を超えたら拒否する。
+   * - dispatch: 待機中の子（再利用）へ件を送る直前。読めなければ入力を送らず拒否する（子は捨てる）。上限を超えていれば、子を捨てて
+   *   同じ件を新しい子で実行する（超過は件のせいではなく、待機のあいだに起きたため。件を task_out_of_memory にしない）。新しい子は ready の確認を通るので、無限の作り直しにはならない。
+   *   子がすでに死んでいる（終了済み・ゾンビ）なら、終了の処理（close）に任せる（死んだ子は入力を処理できない）。
    * - result: 読めなければ、また子がすでに終了済みなら、ピークを確かめられないので拒否する（出力を通さない）。
    * rejectWith を渡すと、子を捨てるとき件にはその失敗を返す（件自身の失敗の段階で使う。理由は onEvent にだけ残る）。
    */
@@ -225,6 +228,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
         if (state === 'dead') return false;
         if (state === 'dying' && ++slot.dyingPolls <= POLL_DYING_GRACE) return false;
       }
+      if (phase === 'dispatch' && liveness(worker.pid) === 'dead') return false;
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
         discard(slot, rejectWith ?? ERRORS.unmeasured());
@@ -238,8 +242,27 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     if (m.rssBytes <= maxRssBytes && m.hwmBytes <= maxRssBytes) return false;
     const reason = phase !== 'result' && m.rssBytes > maxRssBytes ? 'rss_poll' : 'rss_peak';
     emit({ reason, phase, rssMb: Math.round(m.rssBytes / MB), peakMb: Math.round(m.hwmBytes / MB) });
+    if (phase === 'dispatch') {
+      replace(slot);
+      return true;
+    }
     discard(slot, rejectWith ?? ERRORS.oom(reason)); // kill して slot から外す = 再利用しない
     return true;
+  }
+
+  /** 待機中の子を捨て、割り当て済みの件（slot.job）はそのまま、新しい子で実行する。件の制限時間のタイマーは動き続ける。 */
+  function replace(slot) {
+    const worker = slot.worker;
+    clearTimeout(slot.startTimer);
+    clearInterval(slot.pollTimer);
+    slot.worker = null;
+    slot.ready = false;
+    kill(worker);
+    try {
+      spawn(slot);
+    } catch {
+      discard(slot, ERRORS.crashed());
+    }
   }
 
   /** 実行中の件の間、rssPollMs ごとに子のメモリを読む。 */
@@ -316,7 +339,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       job.timer = setTimeout(() => {
         if (slot.job === job) discard(slot, ERRORS.timeout());
       }, job.timeoutMs);
-      if (slot.ready) dispatch(slot, job);
+      // 待機中の子へ送る直前にも、メモリを確かめる（ready の確認のあと、待機のあいだに状態が変わりうる）。
+      // true なら、件は拒否された（計測不能）か、新しい子へ移った（超過。ready の後に送られる）。
+      if (slot.ready && !checkMemory(slot, slot.worker, 'dispatch')) dispatch(slot, job);
     }
   }
 

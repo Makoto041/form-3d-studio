@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startTestApp, approve, runPaid, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { createGenProviders } from '../server/gen/registry.js';
@@ -329,14 +329,14 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, 0);
       assert.deepEqual(re.prepare('SELECT provider, cost_usd FROM usage').all().map((r) => ({ ...r })), [{ provider: 'anthropic', cost_usd: 0.5 }]);
       re.close();
     }
     const newer = openDb(file);
-    newer.exec('PRAGMA user_version = 9');
+    newer.exec('PRAGMA user_version = 10');
     newer.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

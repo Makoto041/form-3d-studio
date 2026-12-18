@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, runPaid, imageSha256Of, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs, MAX_OPEN_QUOTES, QUOTE_ID } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
@@ -584,7 +584,7 @@ test('移行 8: 版 7 の DB（見積もりの表も quote_id も無い）を開
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.deepEqual({ ...re.prepare("SELECT id, status, quote_id FROM gen_jobs WHERE id = 'old'").get() }, { id: 'old', status: 'succeeded', quote_id: null });
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
       assert.ok(re.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gen_jobs_quote'").get());

@@ -132,6 +132,11 @@ const MIGRATIONS = [
      expires_at TEXT NOT NULL
    );
    CREATE INDEX gen_quotes_expires ON gen_quotes(expires_at);`,
+  // 見積もりの取り消し（void。利用者の明示的な POST /api/gen/quotes/void だけが書く）。取り消した時刻と、取り消しに使った冪等キーを持つ。
+  // どちらも NULL = 取り消していない（既存の行はそのまま読める）。取り消した見積もりは、承認（start）の照合で quote_voided として拒否する。
+  // 取り消しと開始の排他は、どちらも BEGIN IMMEDIATE の中で「ジョブの有無」「取り消しの印」を確かめて書くことで決まる（server/gen/jobs.js）。
+  `ALTER TABLE gen_quotes ADD COLUMN voided_at TEXT;
+   ALTER TABLE gen_quotes ADD COLUMN voided_key TEXT;`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

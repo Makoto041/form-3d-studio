@@ -194,12 +194,14 @@ export class GenJobs {
 
   /**
    * ジョブの行に記録された帳簿の種類が、いま書こうとしている帳簿（expected: 'usage' | 'sim_usage' | 無料なら null）と一致することを確かめる（fail closed）。
-   * 違う・行が無い・読めない値なら、帳簿に何も書かずに 500 ledger_invalid で止める（実行中の登録の変更・配線の事故の検出）。
+   * 違う・行が無い・読めない値なら、帳簿に何も書かずに止める（LedgerMismatch。呼び出し側が未精算の印を立ててジョブを閉じる）。読み取り自体の失敗はそのまま投げる（同じ扱い）。
+   * 捕まえるのは「別の書き手が DB の行を書き換えた」場合。実行中の登録の変更は、比べる値が同じ実体から来るので検出しない。
+   * 有料のジョブでは、Budget.settle の within としてこの検査が精算と同じ BEGIN IMMEDIATE の中で動く（照合と精算の間の書き換えは入らない）。無料のジョブは精算が単独の INSERT で取引を持たないので、照合は書く直前の別の読み取り（その間の書き換えは防がない）。
    */
   #assertJobLedger(id, expected) {
     const row = this.db.prepare('SELECT ledger FROM gen_jobs WHERE id = ?').get(id);
     if (!row || row.ledger !== expected) {
-      throw new AppError(500, 'ledger_invalid', 'ジョブの記録と帳簿が一致しないため、帳簿には書かずに止めました。');
+      throw new LedgerMismatch(500, 'ledger_invalid', 'ジョブの記録と帳簿が一致しないため、帳簿には書かずに止めました。');
     }
   }
 
@@ -217,8 +219,9 @@ export class GenJobs {
       estimatedUsd: row.estimated_usd,
       costUsd: row.cost_usd,
       costEstimated: row.cost_estimated === 1,
-      // 費用を載せた帳簿（記録の列から。旗・登録からは計算しない）。null = 帳簿に載せていない（無料）または不明（列が無かった時代の有料の行）。実の請求とは扱わない。
-      ledger: row.ledger === 'usage' || row.ledger === 'sim_usage' ? row.ledger : null,
+      // 費用を載せた帳簿（記録の列から。旗・登録からは計算しない）。見積もりの応答の ledger.kind と同じ語彙: 'real'（usage）| 'simulated'（sim_usage）| null。
+      // null = 予約・精算をしない（無料のジョブ）または不明（列が無かった時代の有料の行）。実の請求とは扱わない。DB の列の値（usage / sim_usage）は変えない。
+      ledger: row.ledger === 'usage' ? 'real' : row.ledger === 'sim_usage' ? 'simulated' : null,
       assetId: row.asset_id,
       note: row.note,
       error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
@@ -468,30 +471,44 @@ export class GenJobs {
           .run(row.status, row.model, row.cost_usd, row.cost_estimated, row.asset_id, row.note, row.error_code, row.error_message, this.now().toISOString(), id);
         return { job: this.get(id), replayed: false };
       };
+      // 精算（または照合）が失敗したときの閉じ方（共通）。帳簿には書かない（有料なら予約額のまま残る）。ジョブを running のまま残さず failed で閉じる。
+      // ジョブの費用は「予約額と、有効な報告額（有限・非負。推定でないもの）の大きいほう」（無料のジョブは 0）。報告額が予約額を超えたら、報告された額・note に痕跡を残す。
+      // 閉じる書き込みも失敗したら、握りつぶさず元の例外を投げる。呼び出し元へは、内部の情報を含まない 503 settle_failed を返す。
+      const failClosed = (entry, errorCode, original) => {
+        const failure = settleFailure({ job: true });
+        const paid = reservation !== null;
+        const reportedUsd = !entry.estimated && typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd) && entry.costUsd >= 0 ? entry.costUsd : null;
+        const exceeded = paid && reportedUsd !== null && reportedUsd > estimate;
+        try {
+          ledger.withBusyRetry(() => finish({
+            status: 'failed', cost_usd: paid ? (exceeded ? reportedUsd : estimate) : 0, cost_estimated: paid && !exceeded ? 1 : 0,
+            note: exceeded ? '報告された費用が予約額を超えていました。帳簿の記録は確定していません。' : null,
+            error_code: errorCode, error_message: failure.message,
+          }));
+        } catch { throw original; } // 閉じられなければ、起動時に「中断」として閉じられる
+        throw failure;
+      };
+      // 照合の不一致: 行に書かれていた帳簿（相手側）も含め、実・模擬の両方に未精算の印を立てる（安全側。自動では消えない）。
+      const haltAllLedgers = () => { for (const b of [this.budget, this.simBudget]) b?.markUnsettled('ledger_invalid'); };
       const settle = (entry) => {
-        this.#assertJobLedger(id, ledgerTable); // 帳簿に書く前に、行に記録された帳簿といま使う帳簿の一致を確かめる（違えば書かずに止める）
         if (reservation === null) {
-          // 無料のジョブ（予約なし）: 帳簿への記録の失敗は従来どおりそのまま投げる（精算失敗の扱いは有料のときだけ）。
+          // 無料のジョブ（予約なし）: 帳簿に書く前に照合する。不一致・読み取りの失敗は、書かずに止めてジョブを閉じ、実・模擬の帳簿に印を立てる。
+          // 帳簿への記録（INSERT）自体の失敗は、従来どおりそのまま投げる（精算失敗の扱いは有料のときだけ）。
+          try { this.#assertJobLedger(id, ledgerTable); } catch (error) {
+            haltAllLedgers();
+            failClosed(entry, 'ledger_invalid', error);
+          }
           this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
           return;
         }
         try {
-          ledger.settle(reservation, { ...entry, ref: id });
+          // 照合は精算と同じトランザクションの中（Budget.settle の within）。不一致・読み取りの失敗なら何も書かれず、この帳簿に未精算の印が立つ。
+          ledger.settle(reservation, { ...entry, ref: id }, { within: () => this.#assertJobLedger(id, ledgerTable) });
         } catch (error) {
-          // 精算できなかった（帳簿には未精算の印が立っている。帳簿の行は予約額のまま残る）。ジョブを running のまま残さず failed として閉じる。
-          // ジョブの費用は「予約額と、有効な報告額（有限・非負。推定でないもの）の大きいほう」。報告額が予約額を超えたら、報告された額・note に痕跡を残す。
-          // 閉じる書き込みも失敗したら、握りつぶさず元の例外を投げる。呼び出し元へは、内部の情報を含まない 503 を返す。
-          const failure = settleFailure({ job: true });
-          const reportedUsd = !entry.estimated && typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd) && entry.costUsd >= 0 ? entry.costUsd : null;
-          const exceeded = reportedUsd !== null && reportedUsd > estimate;
-          try {
-            ledger.withBusyRetry(() => finish({
-              status: 'failed', cost_usd: exceeded ? reportedUsd : estimate, cost_estimated: exceeded ? 0 : 1,
-              note: exceeded ? '報告された費用が予約額を超えていました。帳簿の記録は確定していません。' : null,
-              error_code: failure.code, error_message: failure.message,
-            }));
-          } catch { throw error; } // 閉じられなければ、起動時に「中断」として閉じられる
-          throw failure;
+          // 精算できなかった（帳簿には未精算の印が立っている。帳簿の行は予約額のまま残る）。
+          const mismatch = error instanceof LedgerMismatch;
+          if (mismatch) haltAllLedgers();
+          failClosed(entry, mismatch ? 'ledger_invalid' : settleFailure().code, error);
         }
       };
 
@@ -1020,6 +1037,9 @@ export class GenJobs {
 }
 
 /** 組み立てで操作を適用できない（rejected）・元のファイルが読めない（broken）。PUT では 400、それ以外の経路では 500（内部の誤り）。 */
+/** ジョブの記録の帳簿と、いま書こうとする帳簿が一致しない（または行が無い）。呼び出し側が未精算の印を立てて閉じる。 */
+class LedgerMismatch extends AppError {}
+
 class BuildRefused extends Error {
   constructor(message) {
     super(message);

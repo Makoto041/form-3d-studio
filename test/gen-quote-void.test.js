@@ -286,6 +286,7 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
       assert.deepEqual({ ...re.prepare('SELECT provider, approver, max_usd, voided_at, voided_key FROM gen_quotes').get() }, { provider: 'mock-ultra', approver: 'owner', max_usd: 0.4, voided_at: null, voided_key: null });
       assert.equal(rows(re), before, '見積もりとジョブの既存の列は移行の前後で一致する');
       assert.equal(count(re, 'gen_jobs'), 1);
+      assert.equal(re.prepare('SELECT ledger FROM gen_jobs').get().ledger, null, '追加した ledger 列は既存の行で NULL');
       re.close();
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }

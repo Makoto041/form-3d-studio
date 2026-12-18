@@ -39,6 +39,7 @@ export class Budget {
   #ai;
   // 精算できなかったことの印（このプロセスの中で消えない。自動では消さない）。立っている間、check（reserve・見積もり）は budget_unsettled で拒否する。
   #unsettled = false;
+  #unsettledReason = null;
   #retry;
 
   /**
@@ -68,6 +69,18 @@ export class Budget {
 
   /** 精算できなかった印が立っているか（このプロセスの中だけ。再起動で消える。docs/architecture.md の限界）。 */
   get unsettled() { return this.#unsettled; }
+
+  /** 未精算の印の理由（印が立っていなければ null。内部の記録用で、利用者への応答には出さない）。 */
+  get unsettledReason() { return this.#unsettledReason; }
+
+  /**
+   * 未精算の印を立てる（公開の口。精算の失敗・ジョブの記録と帳簿の照合の不一致で使う）。自動では消えない。立っている間、check（予約・見積もり）は 402 budget_unsettled で拒否する。
+   * 理由は最初に立てたものを残す（上書きしない）。reason は短い固定の文字列（表示しない）。
+   */
+  markUnsettled(reason = 'unspecified') {
+    this.#unsettled = true;
+    this.#unsettledReason ??= String(reason).slice(0, 80);
+  }
 
   /** この帳簿が、渡された DB の接続に書くものか（配線の取り違えを構築時に見つけるための照合。値は返さない）。 */
   usesDb(db) { return this.#db === db; }
@@ -183,13 +196,14 @@ export class Budget {
    * 精算の書き込みが busy なら、上限つきで短く再試行する。それでも失敗したら、未精算の印（unsettled）を立てて元の例外を投げる（check が budget_unsettled で拒否する）。
    * 精算済みの行への再精算は、同じ値なら何もしない・違う値なら 500 ledger_invalid。
    * @param {{ref?: string|null}} entry ref: 超過の記録に残すジョブの ID など（任意）
+   * @param {{within?: () => void}} [options] within: 精算の BEGIN IMMEDIATE の直後（書く前）に実行する同期の検査。例外なら何も書かずに戻し、未精算の印を立てて投げる（照合と精算の間の書き換えを防ぐ）。
    */
-  settle(id, entry) {
+  settle(id, entry, { within } = {}) {
     try {
-      this.#settle(id, entry);
+      this.#settle(id, entry, within);
     } catch (error) {
       // 精算できなかった（予約は予約額のまま残る）。以後、このプロセスは有料の予約・見積もりを拒否する。精算済みの行への取り違えは、記録が確定しているので印を立てない。
-      if (!(error instanceof SettledMismatch)) this.#unsettled = true;
+      if (!(error instanceof SettledMismatch)) this.markUnsettled(error instanceof AppError && error.code === 'ledger_invalid' ? 'ledger_invalid' : 'settle_failed');
       throw error;
     }
   }
@@ -209,9 +223,14 @@ export class Budget {
     }
   }
 
-  #settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status, ref = null, model = null }) {
+  #settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status, ref = null, model = null }, within) {
     this.withBusyRetry(() => this.#db.exec('BEGIN IMMEDIATE'));
     try {
+      if (within !== undefined) {
+        if (typeof within !== 'function') throw new AppError(500, 'ledger_invalid', 'within は関数だけです。');
+        const returned = within();
+        if (returned !== null && returned !== undefined && (typeof returned === 'object' || typeof returned === 'function') && typeof returned.then === 'function') throw new AppError(500, 'ledger_invalid', 'within は Promise を返せません（同期の検査だけ）。');
+      }
       const row = this.#db.prepare(`SELECT provider, cost_usd, status, input_tokens, output_tokens, estimated FROM ${this.#table} WHERE id = ?`).get(id);
       if (!row) throw new AppError(500, 'ledger_invalid', '精算する予約が見つかりません。');
       const reserved = row.status === 'reserved' ? row.cost_usd : null;

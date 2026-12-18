@@ -294,6 +294,25 @@ test('失敗の段階: 確保してから例外で終わった子は、上限を
   } finally { await ok.pool.close(); }
 });
 
+test('失敗の段階の順序: 後ろに件が待っていても、上限を超えて失敗した件は task_failed、待っていた無関係な件は新しい子で成功する（捨てる確認が、次の件の割り当てより先）', async () => {
+  let first = null; // 最初の子だけが、失敗の時点で peak 超過（ready は正常）。次の子は正常
+  const read = fake((pid, nth) => { first ??= pid; return nth === 1 || pid !== first ? mem(20) : mem(20, 180); });
+  const { pool, events } = make(read, { size: 1, rssPollMs: 10000 }); // 1 体だけ。2 件目は 1 件目の終わりを待つ
+  try {
+    const failing = pool.run('throws', 1);
+    const queued = pool.run('pid', null); // 同時に投入（待ち行列に入る）
+    const [a, b] = await Promise.allSettled([failing, queued]);
+    assert.equal(a.status, 'rejected');
+    assert.equal(a.reason.code, 'task_failed'); // 元の失敗のまま（task_out_of_memory にならない）
+    assert.equal(a.reason.extra?.reason, undefined);
+    assert.equal(b.status, 'fulfilled', `待っていた件は成功する: ${JSON.stringify(b.reason?.code)}`); // 順序が逆だと、上限超過の子に割り当てられて task_out_of_memory になる
+    assert.notEqual(b.value, first, '待っていた件は、捨てた子ではなく新しい子で動いた');
+    assert.ok(events.some((e) => e.reason === 'rss_peak' && e.phase === 'result'), '超過は記録に残る');
+    await waitUntil(() => !alive(first));
+    assert.equal(alive(first), false);
+  } finally { await pool.close(); }
+});
+
 test('実際の /proc: 200MB を確保して保持したまま例外で終わっても、その子は残らず、次の無関係な件は新しい子で正常に通る', { skip: NO_PROC }, async () => {
   const pids = new Set();
   const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, maxRssMb: 96, rssPollMs: 10000, rssUnmeasured: 'reject', onEvent: () => {}, timeoutMs: 20000, readMemory: (pid) => { pids.add(pid); return readProcMemory(pid); } });
@@ -415,7 +434,7 @@ test('結果の段階（result）では、liveness が何であっても読め�
 
 test('製品の createTaskPool に readMemory / liveness を渡しても効かない: 実際に 1 件流すと、実際の /proc の読み取りで成功する', { skip: NO_PROC }, async () => {
   const huge = () => ({ rssBytes: 1e15, hwmBytes: 1e15 }); // 効いていれば ready の時点で task_out_of_memory
-  const pool = createTaskPool({ size: 1, readMemory: huge, liveness: () => 'dead', isDead: () => true, rssUnmeasured: undefined });
+  const pool = createTaskPool({ size: 1, readMemory: huge, liveness: () => 'dead', isExited: () => true, isDead: () => true, rssUnmeasured: undefined }); // isExited が効けば、結果の段階で task_unlimited になる
   try {
     const result = await pool.run('asset.ingest', { bytes: new Uint8Array([1, 2, 3]) });
     assert.equal(result.ok, false); // 取り込めない入力への通常の結果（拒否ではなく成功の応答）

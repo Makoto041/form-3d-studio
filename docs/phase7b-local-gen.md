@@ -91,3 +91,51 @@
 - 有料の方式の取消: 取消しても相手側の処理は続き、課金が起こりうる。したがって (1) 取消後の再実行は見積もりを取り直す（取消したジョブの見積もりは使用済みのまま。再利用しない）、(2) 画面は「費用が発生しているかもしれない」と示す、(3) #47 の FORM-PREAPI-APPROVAL-01 の A・B（見積もりの無効化と 1 件化）と結び付けて実装する（取消・失敗・時間切れのあとに同じ見積もりで再実行できてはならない）。
 - 競合: 取消が完了の直前に来たときは、先に確定した状態を優先する（上の更新件数の規則）。
 - 試験案（本書の偽ランナーで書ける）: ① hang のランナーを取消すと `aborted` が 1 になり、ジョブが `cancelled`、資産・原本が増えない。② ignore-abort のランナーが取消のあとに結果を返しても資産にならない。③ 取消のあと、ランナーが決着したら次の生成が成功する（決着するまでは 429。2 章の不足を直した後の挙動）。④ 終わったジョブへの取消は状態を変えない（冪等）。⑤ 有料（模擬）の取消が最大の費用を残す。⑥ 同じ id への取消の二重送信で帳簿・状態が二重に動かない。
+
+## 8. 時間切れ・取消のあとの占有（`server/gen/occupancy.js`。**製品には未結線**）
+
+2 章の不足（時間切れのあとランナーが動いたままでも次が始まる）への対策の準備。純粋な状態機械と模擬の試験（`test/gen-occupancy.test.js`）だけで、`jobs.js`・`api.js`・予算・帳簿は変えていない。**製品の挙動はいまも 2 章のとおり**（`test/p7b-local-sim.test.js` の現状固定の試験は残してある）。実ランナー・実 GPU・実プロセスの kill・実際の再起動は未検証。
+
+### 8.1 インターフェース
+
+`createOccupancy({ now, limits })`（`now()` はミリ秒を返す注入の時計。タイマーは持たず、操作のたびに期限を評価する。`limits`: `stopConfirmMs` 既定 30 秒・`historyMax` 既定 50・`maxProviders` 既定 64）。操作は例外を投げず `{ ok, code?, state }` を返す。
+
+- `acquire(providerId, jobId)` / `release(providerId, jobId, 'succeeded'|'failed')` / `markTimedOut(providerId, jobId, { reason: 'timeout'|'cancel' })` / `confirmStopped(providerId, jobId, { kind: 'exit'|'settled'|'resource_released', detail? })` / `recover(providerId, { confirmedBy, basis })`
+- `state(providerId)` / `history(providerId)` / `snapshot()` / `restore(snapshot)` / `size()`
+- 拒否コード: `busy`・`stopping`・`stuck`・`unknown_job`（そのジョブは占有していない）・`not_stopping`・`not_stuck`・`bad_input`・`limit`（方式の数の上限）。
+
+### 8.2 状態遷移（試験の `TABLE` と同じ。J = 占有中のジョブ、O = 別のジョブ）
+
+| 状態＼操作 | acquire | release(J) | release(O) | markTimedOut(J) | confirmStopped(J) | recover |
+|---|---|---|---|---|---|---|
+| free | 成功 → running | unknown_job | unknown_job | unknown_job | unknown_job | not_stuck |
+| running | busy | 成功 → free | unknown_job | 成功 → stopping | not_stopping | not_stuck |
+| stopping | stopping（拒否） | 成功 → free（決着 = 終了の確認） | unknown_job | 成功（冪等。期限は延びない） | 成功 → free | not_stuck |
+| stuck | stuck（拒否） | stuck（拒否。解放しない） | unknown_job | stuck（拒否） | stuck（拒否） | 成功 → free（記録つき） |
+
+- `stopping` に入ってから `stopConfirmMs` 経っても確認が無ければ `stuck`（自動）。時計が戻っても期限は早まらず、`stuck` は解けない。
+- 試験は、4 状態 × 9 操作（J と O の別を含む）の全 36 組を、表を試験の中に書いて照合する。
+
+### 8.3 fail closed の理由
+
+終了を確認できないまま次を受け付けると、ランナーが 2 つ同時に動き、GPU メモリ・VRAM の枯渇や 4 章の「同時 1 件」の破れになる（模擬で `maxActive` = 2 を実測済み）。確認が取れない状態は「たぶん止まった」ではなく「結果不明」として扱い、その方式だけを止める（他の方式は動く）。遅れて届いた決着（`stuck` 後の `release`）でも自動では解放しない。解放は、人の確認を記録する `recover` だけにする。上限・帳簿・予算は緩めない・除外しない（占有は別の層で、数え方に触れない）。
+
+### 8.4 再起動
+
+永続化はこのモジュールではしない。`snapshot()`（JSON にできる写し）と `restore(snapshot)`（厳格な検証。失敗なら何も変えない）の形だけを実装した。**復元の規則: `running` / `stopping` だったものは、終了を確認できないので `stuck`（理由 `restart`）として復元する**。`free` はそのまま。`stuck` は理由を保つ。履歴は方式ごとに上限つきの輪で、記録は方式の数（上限 64）に比例するだけ。
+
+### 8.5 結線するときの手順と論点（jobs.js の所有者向け。すべて未決を含む）
+
+1. `start` の「`running` 真偽値」の代わりに、生成の呼び出しの直前に `acquire(descriptor.id, jobId)`。拒否は 429（`busy` / `stopping` / `stuck` に応じた利用者向けの文。`stuck` は「ローカル生成が使えない状態」）。予約・ジョブの行を書く**前**に取る（拒否で何も書かない）。**未決**: 方式ごとの占有に変えると、現在の `running`（全方式で 1 件）の意味が変わる。全体で 1 件も残すか。
+2. 正常終了・失敗は、provider の Promise の決着（`finally`）で `release`。これを `finish`（利用者への応答）とは**別の時点**にする: 時間切れで先に `finish` しても、`release` はランナーの決着まで行わない。
+3. 時間切れ・取消では、`finish` の直前に `markTimedOut`。ランナーが `signal` に従って決着すれば `finally` の `release` が free にする。
+4. 終了の確認の取り方（**未決**。実ランナーの形による）: 子プロセスなら `exit` イベント（子孫・GPU メモリの回収を含めるか）、同一プロセス内の呼び出しなら Promise の決着。確認の根拠は `evidence.kind` で区別する。確認が無い場合（ハング）は `stopConfirmMs` で `stuck`。この秒数は実測で決める（**未決**）。
+5. 永続化（**未決**）: 保存先（SQLite の表か、既存の起動時の「中断」処理と同じ場所か）、書き込みのタイミング（`acquire` と状態変化のたびに同期で書かないと、保存前の異常終了で記憶が消える）、起動時に `restore` を呼ぶ位置。保存できない場合の扱い（fail closed なら生成を拒否）も未決。
+6. 復旧の操作を誰に許すか（**未決**）: 認証が無い（`OWNER` は固定の文字列。7 章の認可の注記と同じ）ので、`recover` を API として出すなら、本人だけが実行できる経路（サーバーのローカルな操作など）にするか、画面から出すか。`confirmedBy` は自己申告の文字列で、認証ではない。`basis` を必須にして履歴に残す。
+7. 画面の表示（**未決**。DESIGN.md に従う）: `stopping`「停止を確認中」・`stuck`「ローカル生成を停止しています。ランナーの状態を確認してください」。有料の方式に誘導しない（有料へ自動で切り替えない）。
+8. 試験: 結線のとき、2 章・`p7b-local-sim.test.js` の現状固定の試験（同時に 2 つ動く）を `maxActive === 1`・429 の形に書き換える。既存の失敗経路（crash・oom・corrupt の後に次が成功）の回帰は、本モジュールの試験（`hang`・`crash` のあとに free）で先に固定してある。
+9. 取消（7 章）との関係: 取消は `markTimedOut(..., { reason: 'cancel' })` と同じ経路にできる。取消した利用者への応答は先に返しても、占有は終了の確認まで保つ。
+
+### 8.6 未検証
+
+実ランナー・実 GPU・実プロセスの kill・孫プロセスの回収・実際の再起動・永続化・並行する HTTP 要求の下での挙動（このモジュールは同期で、単一プロセスの Node の中だけを想定。複数プロセスの排他は対象外）・独立安全性レビュー（PM の判断の「独立安全性レビュー」は未実施）。

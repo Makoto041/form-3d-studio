@@ -5,12 +5,13 @@
 import { interpret } from './interpret.js';
 import { checkDesign, isModel } from './design.js';
 import { describeModel } from './model/describe.js';
-import { planFromPrompt } from './model/interpret.js';
+import { needsModel, planFromPrompt } from './model/interpret.js';
 import { applyPlan } from './model/plan.js';
 import { ARCHETYPES } from './model/samples.js';
 
-// 旧形式では表せない指示の目印。
-const NEEDS_MODEL = /花瓶|一輪挿し|収納|オーガナイザー|ペン立て|仕切|区切|排水|水抜き|底穴|持ち手|取っ手|ハンドル|非対称|アシンメトリ|有機|オーガニック|ゆらぎ|別部品|鉢セット|受け皿(?:付き|つき|を(?:付け|つけ|追加))|\d\s*号|陶器|セラミック|高級感|上部|下部|口元|胴を|首を|くびれ|絞って|絞る|すぼめ|膨ら|ふくら|フィン|建築的|波模様|波形|ウェーブ|ファセット|多角形|ダイヤ|キルト|曲線|カーブ|なめらか|滑らか|[%％]|パーセント|\d\s*割|\d\s*倍|半分|デザインは(?:維持|そのまま)|ケース|ボックス|内寸|内のり|内法|スタンド|立てかけ|立て掛け/;
+// 旧形式では表せない指示の目印。ケースの作成・内寸の指定・作れない物の作成を断るかは、文脈で決まるので needsModel が判定する
+// （「ケースに入るように」「スタンドに置くので」のような修飾だけの文は、これまでどおり旧形式の解釈器が扱う）。
+const NEEDS_MODEL = /花瓶|一輪挿し|収納|オーガナイザー|ペン立て|仕切|区切|排水|水抜き|底穴|持ち手|取っ手|ハンドル|非対称|アシンメトリ|有機|オーガニック|ゆらぎ|別部品|鉢セット|受け皿(?:付き|つき|を(?:付け|つけ|追加))|\d\s*号|陶器|セラミック|高級感|上部|下部|口元|胴を|首を|くびれ|絞って|絞る|すぼめ|膨ら|ふくら|フィン|建築的|波模様|波形|ウェーブ|ファセット|多角形|ダイヤ|キルト|曲線|カーブ|なめらか|滑らか|[%％]|パーセント|\d\s*割|\d\s*倍|半分|デザインは(?:維持|そのまま)|ペンスタンド/;
 
 /** 参考画像を受け取ったときに必ず添える文言。モックは画像を解析しない（解析したかのように振る舞わない）。サーバーのモックとプレビュー版で共用。 */
 export const MOCK_IMAGE_NOTE = '参考画像は受け取りましたが、モック応答では画像を解析していません（文章の指示だけを反映しました）。画像の読み取りは実際の AI を接続したときの機能で、実 API での動作は未検証です。';
@@ -18,7 +19,7 @@ export const MOCK_IMAGE_NOTE = '参考画像は受け取りましたが、モッ
 const ARCHETYPE_MODELS = Object.fromEntries(ARCHETYPES.map((archetype) => [archetype.id, archetype.model]));
 const HINT = '「上部を少し絞って」「仕切りを追加」「受け皿と本体を別部品に」「サイズを 20% 小さく」「高さを 150mm に」のように指示してください。';
 
-export const usesModel = (prompt, current) => (current ? isModel(current) : false) || NEEDS_MODEL.test(String(prompt).normalize('NFKC'));
+export const usesModel = (prompt, current) => (current ? isModel(current) : false) || NEEDS_MODEL.test(String(prompt).normalize('NFKC')) || needsModel(prompt, current);
 
 /** プランの適用結果から返答文を組み立てる（モック・実 API で共通）。 */
 export function composeReply({ applied, plan, unsupported = [], lead = null }) {

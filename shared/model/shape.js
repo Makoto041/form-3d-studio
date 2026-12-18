@@ -78,9 +78,12 @@ export function profileCurve(points) {
   };
 }
 
+/** 断面の超楕円 |x/a|^n + |y/b|^n = 1 の指数 n。角ばり 0 で 2（楕円）、1 で 10（角の丸い四角。角は直角にならない）。 */
+export const sectionExponent = (squareness) => 2 / (1 - 0.8 * clamp(squareness, 0, 1));
+
 /** 断面の基本形。角ばり 0 で楕円、1 に近づくほど角丸の四角（超楕円）。 */
 function superellipse(a, b, squareness, phi) {
-  const n = 2 / (1 - 0.8 * clamp(squareness, 0, 1));
+  const n = sectionExponent(squareness);
   const c = Math.abs(Math.cos(phi)) / a;
   const s = Math.abs(Math.sin(phi)) / b;
   return (c ** n + s ** n) ** (-1 / n);

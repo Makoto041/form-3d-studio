@@ -1,11 +1,11 @@
 // 決定論的モック（設計モデル version 2 用）: 自然言語の指示をルールでプランへ変換する。
 // 実 API と同じ「設計意図 + 出発点 + 変更操作」を返すので、適用・検証・返答の組み立ては実 API と共通。
 // 乱数・時刻・通信を使わない。ここにない言い回しは理解できないので、その場合は正直にそう返す。
-import { COLORS, MATERIAL_IDS } from '../spec.js';
+import { COLORS, MATERIAL_IDS, snap } from '../spec.js';
 import { kindOf } from './describe.js';
-import { SURFACE_PRESETS } from './edit.js';
-import { FEATURES, FORM_FIELDS, PROFILE_MAX_POINTS, defaultPart } from './schema.js';
-import { profileCurve } from './shape.js';
+import { SURFACE_PRESETS, applyChanges } from './edit.js';
+import { FEATURES, FORM_FIELDS, PROFILE_MAX_POINTS, SURFACE_FIELDS, defaultPart } from './schema.js';
+import { partGeometry, profileCurve, sectionExponent } from './shape.js';
 import { upgradeSpec } from './upgrade.js';
 
 const NUMBER = '(-?\\d+(?:\\.\\d+)?)\\s*(mm|cm|ミリ|センチ|度|°|本|個|つ|%|％|パーセント|倍)?';
@@ -21,13 +21,25 @@ const OBJECTS = [
   ['vase', /花瓶|一輪挿し|フラワーベース|vase/],
   ['organizer', /収納|オーガナイザー|ペン立て|ペンスタンド|小物入れ|organizer/],
   ['tray', /(?<!ス)トレー(?!ト)|トレイ|ペン皿|tray/],
-  // 蓋なしの箱。機器に沿わせる外装（スマホケースなど）は下の UNSUPPORTED_OBJECTS で断る。
-  ['case', /ケース|ボックス|(?<![a-z])(?:case|box)(?![a-z])/],
   ['pot', /植木鉢/],
   ['planter', /鉢カバー|プランター|planter/],
+  // 蓋なしの箱。ほかの物の名前があればそちらを作るよう最後に置く（「ボックス型の鉢カバー」は鉢カバー）。
+  // 作る物の名前として書かれたときだけ当てる: 「ショーケース」「ケースに入る」「ケースの中」「ボックスくらいの大きさ」「ボックス型」のような修飾は除く。
+  // 機器に沿わせる外装（スマホケースなど）は下の UNSUPPORTED_OBJECTS で断る。
+  ['case', /(?<!ショー)(?:ケース|ボックス)(?!\s*(?:に|へ|の中|の内|内|くらい|ぐらい|ほど|並み|のよう|みたい|風|型|形|状|っぽ|サイズ))|(?<![a-z])(?:case|box)(?![a-z])/],
 ];
-const FAMILY = { planter: 'vessel', pot: 'vessel', 'pot-set': 'vessel', vase: 'vase', tray: 'tray', organizer: 'organizer', case: 'case' };
+const CASE_WORD = OBJECTS.at(-1)[1];
+// 作り直すかを決める系統。ケースは鉢カバーと同じ系統（角ばった鉢カバーをケースと呼ぶようにしても、指示の解釈は変えない）。
+const FAMILY = { planter: 'vessel', pot: 'vessel', 'pot-set': 'vessel', vase: 'vase', tray: 'tray', organizer: 'organizer', case: 'vessel' };
 const CREATE = /作って|作成|つくって|作りたい|ほしい|欲しい|デザインして|新しく|新規/;
+// 旧形式の解釈器（shared/interpret.js）が種類として読む語。これがある指示は、ケースとしても、作れない物としても扱わない
+// （「スタンドに載せる鉢を作って」は、これまでどおり鉢カバーを作る）。
+const LEGACY_OBJECTS = /受け皿|受皿|ソーサー|水受け|saucer|(?<!ス)トレー(?!ト)|トレイ|小物入れ|ペン皿|tray|鉢|ポット|プランター|planter|pot/;
+// 作れない物が主語のとき（「スタンドを作って」「スタンドがほしい」）。語の直後に作成の語が続く。
+const SUBJECT = /^\s*[)」』\]]?\s*(?:を|が|は)?\s*(?:作|つく|デザイン|ほしい|欲しい|新しく|新規)/;
+// 作れない物の語が、置き場所・飾りなどの修飾として出てくるとき（「スタンドに置くので」「スタンド付き」「スタンドライト」）。
+// 動詞の「立てかけ（る・られる）」も修飾として扱う（作る物の名前ではない）。
+const MODIFIER = /^\s*[)」』\]]?\s*(?:に|へ|で|から|と|の上|の下|の横|の前|の後|用|付き|つき|風|ライト|っぽ|みたい|のよう|くらい|ぐらい|ほど)/;
 
 const PATTERNS = [
   ['none', /模様なし|模様をなく|模様を消|リブなし|無地|プレーン|つるつる|シンプルに/],
@@ -50,17 +62,101 @@ const UNSUPPORTED = [
   [/写真|画像から|スキャン/, '画像からの形状の再現（参考画像は実 AI の接続後に対応）'],
 ];
 
-// 器の語彙（断面 × 輪郭 × 模様 × 加工）では作れない物。近い原型で代用して黙って別の物を作らないよう、新しく作る指示は断る
-// （いまの設計への指示に含まれるときは、未対応の項目として返し、ほかの変更だけを適用する）。
+// 器の語彙（断面 × 輪郭 × 模様 × 加工）では作れない物。近い原型で代用して黙って別の物を作らない。
+// 断るのは、その物が主語のとき（「スマホスタンドを作って」）と、作れる物の名前が無いまま新しく作る指示のとき。
+// 作れる物の名前があるとき（「立てかけられるトレーを作って」）や、いまの設計への指示に含まれるときは、未対応の項目として返し、ほかの変更だけを適用する。
 export const UNSUPPORTED_OBJECTS = [
-  [/(?<!ペン)スタンド|(?<![a-z])stand(?![a-z])|立てかけ|立て掛け/, 'スタンド（板と支えからなる形）'],
-  [/(?:スマホ|スマートフォン|携帯|iphone|タブレット|端末)の?(?:ケース|カバー)/, '機器に沿わせるケース（スマホケースなど）'],
+  [/(?<!ペン)スタンド|(?<![a-z])stand(?![a-z])|立てかけ|立て掛け/g, 'スタンド（板と支えからなる形）'],
+  [/(?:スマホ|スマートフォン|携帯|iphone|タブレット|端末)の?(?:ケース|カバー)/g, '機器に沿わせるケース（スマホケースなど）'],
 ];
+const DEVICE_CASE = UNSUPPORTED_OBJECTS[1][0];
 
-// 内寸の指定。幅・奥行き・高さ（深さ）の数値を、外寸ではなく内側の寸法として読む。
-// 内寸は「中に入れる物が通る寸法」なので、模様の溝のぶんも差し引く（旧形式の「内径」と同じ考え方）。外寸と同時に書かれたときは読み替えない。
-const INNER = /内寸|内径|内のり|内法|内側の寸法/;
-const OUTER = /外寸|外径/;
+// 内寸の指定。数値を外寸ではなく内側の寸法として読む。範囲は節（「、」「。」で区切った単位）ごとに決める。
+//   - 「内寸」「内のり」「内法」「内側の寸法」は見出し: その節と、同じ文（「。」まで）の続く節の幅・奥行き・高さが内寸。
+//     「外寸」「外径」が出た節からは外寸に戻る。高さは内側の深さとして読む。
+//   - 「内径」はその語の直径だけ（「内径150mm、高さ120mm」の高さは外寸のまま。旧形式の解釈器と同じ）。
+const INNER_HEADER = /内寸|内のり|内法|内側の寸法/;
+const OUTER_HEADER = /外寸|外径/;
+const SENTENCE_END = /^(?:。|[.])$/;
+
+/** 作る物の名前（OBJECTS の id か null）と、作れない物（断るときはその名前、未対応として返すときはその名前）を読む。 */
+function readObject(text, hasCurrent) {
+  const device = text.search(DEVICE_CASE) !== -1;
+  const legacy = LEGACY_OBJECTS.test(text);
+  // 旧形式の種類の語（鉢・受け皿など）があるときは、ケースが主語のとき（「6 号鉢が入るケースを作って」）だけケースにする。
+  const caseWord = CASE_WORD.exec(text);
+  const caseSubject = caseWord !== null && SUBJECT.test(text.slice(caseWord.index + caseWord[0].length));
+  let named = OBJECTS.find(([id, pattern]) => (id !== 'case' || (!device && (!legacy || caseSubject))) && pattern.test(text))?.[0] ?? null;
+  // いまの設計があるときは、作成の語があるときだけケースを作る（「ケースの高さを 50mm に」で作り直さない）。
+  if (named === 'case' && hasCurrent && !CREATE.test(text)) named = null;
+  const creating = !hasCurrent || CREATE.test(text);
+  for (const [pattern, label] of UNSUPPORTED_OBJECTS) {
+    const matches = [...text.matchAll(pattern)];
+    if (!matches.length) continue;
+    const after = (m) => text.slice(m.index + m[0].length);
+    const subject = matches.some((m) => SUBJECT.test(after(m)));
+    // 作れる物の名前が無く、修飾ではなく物の名前として書かれた（「スマホスタンド」「iPhone ケース」）ときも断る。
+    const object = matches.some((m) => !/^立て(?:かけ|掛け)$/.test(m[0]) && !MODIFIER.test(after(m)));
+    if (subject || (!named && !legacy && creating && object)) return { named, refused: label, unsupportedObject: label };
+    return { named, refused: null, unsupportedObject: label };
+  }
+  return { named, refused: null, unsupportedObject: null };
+}
+
+/**
+ * 旧形式の解釈器ではなく設計モデルで扱う指示か（旧形式に無い新しい挙動を、指示が明示しているときだけ）。
+ * ケースを作る・内寸を指定する・作れない物の作成を断る。shared/assistant.js の振り分けが使う。
+ */
+export function needsModel(prompt, current) {
+  const text = clean(prompt);
+  const { named, refused } = readObject(text, Boolean(current));
+  return named === 'case' || refused !== null || INNER_HEADER.test(text);
+}
+
+/**
+ * 内寸 → 外寸の換算（幅・奥行き）。断面は超楕円 |x/a|^n + |y/b|^n ≤ 1（a・b は外寸の半分、n は角ばりで決まる。shape.js）。
+ * 空洞は外形を肉厚だけ内側へずらし、模様の溝（深さ ≤ 模様の深さ）を彫った形なので、外形から距離 t = 肉厚 + 模様の深さ 以上
+ * 離れた点はすべて空洞に入る。内寸 w × d の直方体の各辺を t だけ広げた長方形の角 (w/2 + t, d/2 + t) が外形の内側にあれば、
+ * 直方体は空洞に入る（外形は凸なので、角が入れば長方形全体が入る）。角の条件を x・y で半分ずつ受け持つと
+ *   ((w/2 + t) / a)^n ≤ 1/2  →  外寸 = (内寸 + 2t) × 2^(1/n)
+ * になり、幅と奥行きを別々に決められる（片方だけ変えても、もう片方の内寸は変わらない）。角ばり 1（n = 10）で 2^(1/10) ≈ 1.072 倍。
+ * 式は滑らかな断面についての条件。メッシュは断面を折れ線で近似するので、細長い形では角の弦が直方体に食い込むことがある
+ * （内寸 200 × 36mm の式の値 219 × 43mm で 6mm³）。そのため 9b で書き出し品質の空洞の輪で確かめ、入らなければ広げる。
+ */
+const boxFactor = (squareness) => 2 ** (1 / sectionExponent(squareness));
+const toOuter = { box: (inner, t, k) => (inner + 2 * t) * k, diameter: (inner, t) => inner + 2 * t, height: (inner, base) => inner + base };
+const toInner = { box: (outer, t, k) => outer / k - 2 * t, diameter: (outer, t) => outer - 2 * t, height: (outer, base) => outer - base };
+
+/** 変更を当てた後の本体の、書き出し品質の空洞の輪（床から口まで、高さごとの折れ線）。 */
+function cavityRings(model, changes, id) {
+  const after = applyChanges(model, changes).model;
+  return partGeometry(after.parts.find((part) => part.id === id), 'export').cavity;
+}
+
+/**
+ * 中心が原点の長方形（半幅 hw・半奥行き hd）が、どの輪の内側にも入るか。輪は原点から見て星形（どの向きにも境界が 1 回）なので、
+ * どの辺も長方形の内部を通らず、輪の点が長方形の外にあれば、長方形は輪の内側にある。辺との交差は線分の切り取り（Liang–Barsky）で調べる。
+ */
+function rectangleInside(rings, hw, hd) {
+  const crosses = (p, q) => {
+    let lo = 0;
+    let hi = 1;
+    const dx = q[0] - p[0];
+    const dy = q[1] - p[1];
+    for (const [step, gap] of [[-dx, p[0] + hw], [dx, hw - p[0]], [-dy, p[1] + hd], [dy, hd - p[1]]]) {
+      if (Math.abs(step) < 1e-12) { if (gap <= 1e-9) return false; continue; }
+      const s = gap / step;
+      if (step < 0) lo = Math.max(lo, s); else hi = Math.min(hi, s);
+      if (lo >= hi - 1e-12) return false;
+    }
+    return true;
+  };
+  for (const ring of rings) {
+    if (Math.abs(ring[0][0]) < hw && Math.abs(ring[0][1]) < hd) return false;
+    for (let i = 0; i < ring.length; i++) if (crosses(ring[i], ring[(i + 1) % ring.length])) return false;
+  }
+  return true;
+}
 
 // 加工の名前がついた寸法の行き先。[加工, 呼び名, [[寸法の言葉, 項目, 表示名, 単位]]]
 const FEATURE_DIMENSIONS = [
@@ -88,22 +184,17 @@ export function planFromPrompt(prompt, current, archetypes) {
   const assumptions = [];
   const summary = [];
   const unsupported = UNSUPPORTED.filter(([pattern]) => pattern.test(text)).map(([, label]) => label);
-  const refusedObject = UNSUPPORTED_OBJECTS.find(([pattern]) => pattern.test(text))?.[1] ?? null;
 
   // 1. 新しく作るか、いまの形を変えるか
   const existing = current ? upgradeSpec(current) : null;
-  const named = OBJECTS.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
+  const { named, refused, unsupportedObject } = readObject(text, Boolean(existing));
+  // 作れない物（スタンドなど）の作成は、近い原型で代用せず、何も変えずに断る。
+  if (refused) return { plan: { start: 'current', changes: [], intent: { summary: '', assumptions: [] } }, unsupported: [...unsupported, refused], refused };
+  if (unsupportedObject) unsupported.push(unsupportedObject);
   let start = 'current';
   if (!existing) start = named ?? 'planter';
   else if (named && FAMILY[named] !== FAMILY[kindOf(existing)]) start = named;
   else if (named && CREATE.test(text)) start = named;
-  if (refusedObject) {
-    // 作れない物を新しく作る指示（いまの設計が無い、または別の物を作り直す指示）は、何も変えずに断る。
-    if (start !== 'current' || (!named && CREATE.test(text))) {
-      return { plan: { start: 'current', changes: [], intent: { summary: '', assumptions: [] } }, unsupported: [...unsupported, refusedObject], refused: refusedObject };
-    }
-    unsupported.push(refusedObject);
-  }
   const model = start === 'current' ? existing : structuredClone(archetypes[start]);
   if (start !== 'current') summary.push(`${model.name}を新しく作る`);
   const main = model.parts.find((part) => !part.fit) ?? model.parts[0];
@@ -114,8 +205,9 @@ export function planFromPrompt(prompt, current, archetypes) {
   // 2. 「6 号」: 号数 × 3cm が鉢の直径。幅は輪郭と模様が決まってから（下の 5b）口の寸法に合わせて決める。
   const go = /(\d+(?:\.\d+)?)\s*号/.exec(text);
   const sized = go ? { pot: Number(go[1]) * 30, width: { op: 'set', path: `${main.id}.form.width`, value: 0 }, depth: { op: 'set', path: `${main.id}.form.depth`, value: 0 } } : null;
+  // 鉢カバーの式（鉢が口から入る）を使うのは鉢カバーとケース。ケースは鉢カバーだった形の一部なので、既存の作品の結果は変わらない。
+  const cover = sized && ['planter', 'case'].includes(kindOf(model));
   if (sized) {
-    const cover = kindOf(model) === 'planter';
     changes.push(sized.width, sized.depth);
     set(`${main.id}.form.height`, Math.round(sized.pot * (cover ? 0.95 : 0.9)));
     summary.push(`${go[1]} 号の大きさ`);
@@ -196,7 +288,6 @@ export function planFromPrompt(prompt, current, archetypes) {
 
   // 5b. 号数からの寸法: 口（輪郭の上端）の外径を決め、最も太い位置の幅に直す。
   if (sized) {
-    const cover = kindOf(model) === 'planter';
     const carved = (pattern ?? main.surface.kind) === 'none' ? 0 : preset.depth;
     // 鉢カバーは、中の鉢が口から入るよう、左右 4mm ずつのゆとり・肉厚・模様の深さを足す。鉢そのものは口の直径を号数に合わせる。
     const mouth = cover ? sized.pot + 8 + 2 * (main.form.wall + carved) : sized.pot;
@@ -305,9 +396,15 @@ export function planFromPrompt(prompt, current, archetypes) {
   const saucerAfter = partChange ? (partChange.enabled ? saucer() ?? defaultPart('saucer') : null) : saucer();
   const partAt = (id) => (saucerAfter && id === saucerAfter.id ? saucerAfter : model.parts.find((part) => part.id === id));
   const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], partAt(path.split('.')[0]));
-  const inner = INNER.test(text) && !OUTER.test(text);
   const innerSets = []; // 内寸として受けた幅・奥行き・高さの set（肉厚・底厚・模様が決まった後で外寸に直す）
-  for (const clause of rest.split(CLAUSE_BREAK)) {
+  // 節と区切りを交互に並べる（区切りが「。」なら、内寸の見出しの範囲はそこで終わる）。
+  const pieces = rest.split(new RegExp(`(${CLAUSE_BREAK.source})`));
+  let scope = null; // 'inner' | 'outer' | null（見出しの無い文）
+  for (let index = 0; index < pieces.length; index += 2) {
+    const clause = pieces[index];
+    if (index > 0 && SENTENCE_END.test(pieces[index - 1])) scope = null;
+    const headers = [...clause.matchAll(new RegExp(`${INNER_HEADER.source}|${OUTER_HEADER.source}`, 'g'))];
+    if (headers.length) scope = OUTER_HEADER.test(headers.at(-1)[0]) ? 'outer' : 'inner';
     const aboutSaucer = /受け皿|ソーサー/.test(clause);
     // 受け皿が無い（この指示で削除する）のに「受け皿の高さ」などと指定された節は、本体へ回さずに適用しない。
     if (aboutSaucer && !saucerAfter && /(?:受け皿|ソーサー)の/.test(clause)) {
@@ -354,19 +451,24 @@ export function planFromPrompt(prompt, current, archetypes) {
       const re = new RegExp(`(?:${word.source})\\s*(?:を|は|が|:|=)?\\s*(?:約)?\\s*${NUMBER}\\s*(?:ほど|くらい|ぐらい|だけ)?\\s*(${UP}|${DOWN})?`);
       const m = re.exec(remaining);
       if (!m) continue;
+      const innerDiameter = remaining.slice(0, m.index).endsWith('内') && m[0].startsWith('径'); // 「内径」
       remaining = remaining.replace(re, ' ');
       const percent = /%|％|パーセント/.test(m[2] ?? '');
       const direction = m[3] ? (new RegExp(UP).test(m[3]) ? 1 : -1) : 0;
+      // 内寸として読むか: 「内径」の直径（どの節でも）、内寸の見出しの範囲にある幅・奥行き・直径・高さ。外径は読み替えない。
+      const diameterWord = word.source.includes('径');
+      const mode = diameterWord ? (innerDiameter || (scope === 'inner' && !m[0].startsWith('外径')) ? 'diameter' : null)
+        : scope === 'inner' && /幅/.test(word.source) ? 'box' : scope === 'inner' && /奥行/.test(word.source) ? 'box' : scope === 'inner' && /高さ/.test(word.source) ? 'height' : null;
       for (const path of resolve(target)) {
         const before = valueAt(path);
         if (typeof before !== 'number') continue;
-        const value = m[2] === '倍' ? before * Number(m[1])
-          : percent ? before * (1 + (direction || 1) * Number(m[1]) / 100) : direction ? before + direction * toMm(Number(m[1]), m[2]) : toMm(Number(m[1]), m[2]);
+        const factor = m[2] === '倍' ? Number(m[1]) : percent ? 1 + (direction || 1) * Number(m[1]) / 100 : null;
+        const delta = factor === null && direction ? direction * toMm(Number(m[1]), m[2]) : null;
+        const value = factor !== null ? before * factor : delta !== null ? before + delta : toMm(Number(m[1]), m[2]);
         set(path, round(value));
-        // 内寸の数値（絶対値）だけを読み替える。差分（「10mm 大きく」）は内外で同じ量、割合・倍率は外寸に掛ける。
         const key = path.split('.').at(-1);
-        if (inner && target === main.id && path === `${main.id}.form.${key}` && ['width', 'depth', 'height'].includes(key) && !percent && m[2] !== '倍' && !direction) {
-          innerSets.push({ change: changes.at(-1), key });
+        if (mode && target === main.id && path === `${main.id}.form.${key}` && ['width', 'depth', 'height'].includes(key)) {
+          innerSets.push({ change: changes.at(-1), key, mode: key === 'height' ? 'height' : mode, factor, delta, amount: toMm(Number(m[1]), m[2]) });
         }
       }
     }
@@ -389,24 +491,89 @@ export function planFromPrompt(prompt, current, archetypes) {
     }
   }
 
-  // 9b. 内寸 → 外寸。幅・奥行きは肉厚と模様の溝の深さを両側に、高さは底厚を足す（この指示で変えた値を使う）。
+  // 9b. 内寸 → 外寸（肉厚・底厚・模様・角ばりは、この指示で変えた後の値を使う。式の導出は boxFactor の注釈）。
+  //   幅・奥行き（内寸の見出し）: 中に入る直方体の寸法。外寸 = (内寸 + 2t) × 2^(1/n)、t = 肉厚 + 模様の深さ
+  //   直径（内径）: 外寸 = 内径 + 2t（旧形式の「内径」と同じ）。高さ: 外寸 = 内側の深さ + 底厚
+  //   肉厚・底厚・模様の深さは、適用時の丸め（上下限と刻み）の後の値で足す（「肉厚 10mm」は上限 6mm、「模様の深さ 30mm」は 8mm になる）。
+  //   刻み（1mm）へは切り上げる（最も近い値に丸めると、内寸が指定より狭くなることがある）。
+  //   式は滑らかな断面についての条件なので、最後に書き出し品質の空洞の輪（折れ線）で直方体が入るかを確かめ、入らなければ 1mm ずつ広げる。
+  //   外寸の上限で丸められて内寸が指定より狭くなるときは、実際の内寸を前提に書く。
   if (innerSets.length) {
     const latest = (path, fallback) => changes.findLast((change) => change.op === 'set' && change.path === path)?.value ?? fallback;
-    // 肉厚・底厚は、範囲外の指定が適用時に丸められた後の値で足す（「肉厚 10mm」は上限 6mm になる）。
-    const bounded = (key) => { const field = FORM_FIELDS.find((candidate) => candidate.key === key); return Math.min(field.max, Math.max(field.min, latest(`${main.id}.form.${key}`, main.form[key]))); };
-    const wall = bounded('wall');
-    const base = bounded('base');
-    const kind = latest(`${main.id}.surface.kind`, main.surface.kind);
-    const carved = kind === 'none' ? 0 : latest(`${main.id}.surface.depth`, preset.depth);
-    // 刻み（1mm）へは切り上げる。最も近い値に丸めると、内寸が指定より狭くなることがある（肉厚 2.2mm で 84.4 → 84mm など）。
-    for (const { change, key } of innerSets) {
-      const { step } = FORM_FIELDS.find((field) => field.key === key);
-      change.value = round(Math.ceil((change.value + (key === 'height' ? base : 2 * (wall + carved))) / step - 1e-9) * step);
+    const fieldOf = (key) => FORM_FIELDS.find((field) => field.key === key);
+    const formAfter = (key) => snap(latest(`${main.id}.form.${key}`, main.form[key]), fieldOf(key));
+    const carvedOf = (kind, depth) => (kind === 'none' ? 0 : snap(depth, SURFACE_FIELDS.find((field) => field.key === 'depth')));
+    const wall = formAfter('wall');
+    const base = formAfter('base');
+    const carved = carvedOf(latest(`${main.id}.surface.kind`, main.surface.kind), latest(`${main.id}.surface.depth`, preset.depth));
+    const t = round(wall + carved, 4);
+    const squareness = Math.min(formAfter('squareness'), formAfter('squarenessTop'));
+    const k = boxFactor(squareness);
+    // 増減・倍率の基準になる、いまの内寸（この指示の前の値で逆算する）
+    const t0 = main.form.wall + carvedOf(main.surface.kind, main.surface.depth);
+    const k0 = boxFactor(Math.min(main.form.squareness, main.form.squarenessTop));
+    const innerOf = (mode, outer, thickness, factor, floorBase) => (mode === 'height' ? toInner.height(outer, floorBase) : toInner[mode](outer, thickness, factor));
+    const floor1 = (x) => Math.floor(x * 10 + 1e-6) / 10;
+    const relative = [];
+    const labels = { width: '幅', depth: '奥行き', height: '深さ' };
+    for (const item of innerSets) {
+      const { change, key, mode } = item;
+      const now = innerOf(mode, main.form[key], t0, k0, main.form.base);
+      item.wanted = item.factor !== null ? now * item.factor : item.delta !== null ? now + item.delta : item.amount;
+      if (item.factor !== null || item.delta !== null) relative.push(`${labels[key]} 約 ${floor1(now)}mm`);
+      const outer = mode === 'height' ? toOuter.height(item.wanted, base) : toOuter[mode](item.wanted, t, k);
+      change.value = round(Math.ceil(outer / fieldOf(key).step - 1e-9) * fieldOf(key).step);
     }
-    const vertical = profile.every((point) => point.scale === profile[0].scale);
-    assumptions.push(`内寸として読み、外寸の幅・奥行きは内寸 + ${carved ? `(肉厚 ${wall}mm + 模様の深さ ${carved}mm)` : `肉厚 ${wall}mm`} × 2、高さは内側の深さ + 底厚 ${base}mm にしました`
-      + `（${FORM_FIELDS.find((field) => field.key === 'width').step}mm 単位に切り上げ）`
-      + (vertical ? '。' : '。壁が垂直でない形では、内側の最も広い高さでの寸法です。'));
+    const has = (mode) => innerSets.some((item) => item.mode === mode);
+    const boxItem = (key) => innerSets.findLast((item) => item.mode === 'box' && item.key === key) ?? null;
+    const organicAfter = latest(`${main.id}.form.organic`, main.form.organic);
+    const straight = profile.every((point) => point.scale === profile[0].scale) && organicAfter === 0
+      && ['twist', 'leanX', 'leanY'].every((key) => latest(`${main.id}.form.${key}`, main.form[key]) === 0);
+    const divided = changes.findLast((change) => change.op === 'feature' && change.kind === 'dividers')?.enabled ?? Boolean(main.features.dividers);
+    // 入る直方体（幅・奥行き）: 内寸を指定した向きは指定の値（上限で丸めたときは式の値）、指定しなかった向きは式で逆算した値。
+    const rectangle = () => ['width', 'depth'].map((key) => {
+      const formula = toInner.box(formAfter(key), t, k);
+      const item = boxItem(key);
+      return item ? Math.min(item.wanted, formula) : formula;
+    });
+    let verified = null; // 書き出し品質の空洞で確かめた結果（true / false）。確かめないときは null
+    if (has('box') && straight && !divided) {
+      for (let attempt = 0; attempt <= 12; attempt++) {
+        let rings;
+        try { rings = cavityRings(model, changes, main.id); } catch { break; }
+        const [w, d] = rectangle();
+        if (rectangleInside(rings, w / 2, d / 2)) { verified = true; break; }
+        verified = false;
+        // 角の折れ線が直方体の角に食い込む。内寸を指定した向きの外寸を 1mm 広げて確かめ直す（上限に達したら止める）。
+        const growable = ['width', 'depth'].map(boxItem).filter((item) => item && item.change.value < fieldOf(item.key).max);
+        if (!growable.length) break;
+        for (const item of growable) item.change.value += fieldOf(item.key).step;
+      }
+    }
+    const narrower = [];
+    for (const item of innerSets) {
+      const actual = innerOf(item.mode, snap(item.change.value, fieldOf(item.key)), t, k, base);
+      if (actual < item.wanted - 0.05) narrower.push(`${fieldOf(item.key).label}は上限 ${fieldOf(item.key).max}mm のため、内寸の${labels[item.key]}は約 ${floor1(actual)}mm（指定より ${round(item.wanted - floor1(actual), 1)}mm 狭い）です。`);
+    }
+    const tText = carved ? `(肉厚 ${wall}mm + 模様の深さ ${carved}mm)` : `肉厚 ${wall}mm`;
+    const outerAfter = ['width', 'depth', 'height'].map((key) => formAfter(key));
+    // 前提は 1 件 160 字・最大 6 件（plan.js の PLAN_LIMITS）。内寸の読み替えは先頭に置いて、切られないようにする。
+    const lines = [];
+    if (has('box')) {
+      const n = round(sectionExponent(squareness), 2);
+      const fits = [...rectangle(), toInner.height(outerAfter[2], base)].map(floor1);
+      lines.push(`内寸は中に入る直方体の寸法として読みました。角ばり ${squareness} の断面は角の丸い超楕円（指数 ${n}）のため、外寸の幅・奥行き = (内寸 + ${tText} × 2) × ${round(k, 3)} 以上、高さ = 深さ + 底厚 ${base}mm を 1mm 単位に切り上げました。`);
+      lines.push(`外寸は ${outerAfter.join(' × ')}mm で、入る直方体は ${fits.join(' × ')}mm です${verified ? '（書き出すメッシュで確認。角の内側は丸く、直角の隅にはなりません）' : '（式の上の値）'}。`);
+    }
+    if (has('diameter')) lines.push(`内径は、外寸 = 内径 + ${tText} × 2 として読みました（1mm 単位に切り上げ）。`);
+    if (has('height') && !has('box')) lines.push(`内側の深さは、高さ = 深さ + 底厚 ${base}mm として読みました（1mm 単位に切り上げ）。`);
+    lines.push(...narrower);
+    if (relative.length) lines.push(`内寸の増減・倍率は、いまの内寸（${relative.join('、')}）に対して計算しました。`);
+    if (!straight) lines.push('壁が垂直でない・ゆらぎ・ひねり・傾きのある形では、この内寸は最も太い高さでの目安で、全高で入るとは限りません（確かめていません）。');
+    else if (has('box') && divided) lines.push('仕切りがあるため、内寸は仕切りを除いた空洞の寸法です（区画ごとの寸法ではありません）。');
+    else if (verified === false) lines.push('書き出すメッシュでは、この直方体が角で壁に触れます（外寸の上限などで広げられませんでした）。');
+    if (has('box') && squareness < 0.9) lines.push('丸みのある断面では、直方体の角が入るよう外寸が大きくなります。円の内側の直径なら「内径」と書いてください。');
+    assumptions.unshift(...lines);
   }
 
   // 10. 素材・色

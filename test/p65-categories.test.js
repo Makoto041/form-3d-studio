@@ -66,6 +66,31 @@ function cavities(mesh, top) {
   });
 }
 
+/**
+ * 中心をそろえた直方体（幅 × 奥行き × 高さ、下端 z0）と立体の重なりの体積（mm³）を形状カーネルで測る。
+ * 内寸の判定に使う: 指定の内寸よりわずかに小さい直方体の重なりが 0 なら、その直方体は空洞に入る。
+ */
+function boxOverlap(mesh, [w, d, h], z0) {
+  const { Manifold } = kernel();
+  return scope((track) => {
+    const solid = track(toManifold(mesh));
+    const b = solid.boundingBox();
+    const [cx, cy] = [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2];
+    const box = track(track(Manifold.cube([w, d, h])).translate([cx - w / 2, cy - d / 2, z0]));
+    return track(box.intersect(solid)).volume();
+  });
+}
+const EPS = 0.01; // 直方体を各面でこれだけ小さくして、接しているだけの面を重なりと数えない
+/** 内寸 [幅, 奥行き, 深さ] の直方体（床の上に置く）が入るか。tight を渡すと、幅・奥行きを tight 倍した直方体は壁に重なることも確かめる。 */
+function assertFits(mesh, base, inner, label, tight = null) {
+  const overlap = boxOverlap(mesh, inner.map((x) => x - 2 * EPS), base + EPS);
+  assert.ok(overlap < 1e-6, `${label}: 内寸 ${inner.join(' × ')}mm の直方体と立体の重なり ${overlap.toFixed(4)}mm³（0 であること）`);
+  if (tight) {
+    const larger = boxOverlap(mesh, [inner[0] * tight, inner[1] * tight, inner[2] - 2 * EPS], base + EPS);
+    assert.ok(larger > 0.1, `${label}: 幅・奥行きを ${tight} 倍した直方体は壁に重なる（判定が甘くない）: ${larger.toFixed(3)}mm³`);
+  }
+}
+
 /** 書き出して読み戻す（STL・GLB は不信入力の読み取り口 parseMesh、3MF は試験用の読み戻し）。外寸・閉鎖性・三角形の数を返す。 */
 async function roundTrip(spec, design) {
   const stl = parseMesh(new Uint8Array(toStl(design.plate))).mesh;
@@ -80,7 +105,7 @@ async function roundTrip(spec, design) {
 }
 
 /** 設計を組み立てて実測し、品質レポートと書き出しの読み戻しまで確かめる。 */
-async function inspectDesign(spec, label, { outer, inner = null, compartments = null }) {
+async function inspectDesign(spec, label, { outer, fits = null, tight = null, cavity: cavityBox = null, compartments = null }) {
   assert.equal(validateModel(spec).ok, true, `${label}: 保存の入口の厳格な検証を通る`);
   assert.equal(checkModel(spec, { thorough: true }), null, `${label}: 表示用・書き出し用の両方で形が成立する`);
   const design = buildDesign(spec, 'export', { measure: true });
@@ -99,9 +124,11 @@ async function inspectDesign(spec, label, { outer, inner = null, compartments = 
   assert.equal(design.built.parts[0].metrics.components, 1, `${label}: ひとつながり`);
 
   let cavity = null;
-  if (inner) {
+  if (fits) assertFits(design.parts[0].mesh, spec.parts[0].form.base, fits, label, tight);
+  if (cavityBox) {
+    // 空洞の外接直方体（軸の上での壁と壁の間）。内寸の判定ではない（角が丸いので、この大きさの直方体は入らない）。
     [cavity] = cavities(design.parts[0].mesh, outer[2]);
-    near(cavity.dims, inner, `${label}: 内寸（空洞の実測）`);
+    near(cavity.dims, cavityBox, `${label}: 空洞の外接直方体（実測）`);
   }
   let cells = null;
   if (compartments) {
@@ -141,8 +168,10 @@ const TASKS = [
   {
     id: 'C3', category: 'ケース', kind: 'ケース',
     prompt: '内寸が幅80mm、奥行60mm、高さ40mmのケースを作って',
-    target: { outer: [84, 64, 42], inner: [80, 60, 40] },
-    edit: { prompt: '内寸の幅を100mmに', target: { outer: [104, 64, 42], inner: [100, 60, 40] }, changed: ['body.form.width'] },
+    // 角ばり 1 の断面は角の丸い超楕円（指数 10）なので、80 × 60 の直方体の角が入るよう外寸は (80 + 2 × 2) × 2^(1/10) = 90.03 → 91mm（奥行き 69mm）。
+    // 内寸は「指定の直方体と立体の重なりが 0」を形状カーネルで実測して判定し、3% 大きい直方体は重なることも確かめる。
+    target: { outer: [91, 69, 42], fits: [80, 60, 40], tight: 1.03, cavity: [87, 65, 40] },
+    edit: { prompt: '内寸の幅を100mmに', target: { outer: [112, 69, 42], fits: [100, 60, 40], tight: 1.03, cavity: [108, 65, 40] }, changed: ['body.form.width'] },
   },
   {
     id: 'C5', category: '装飾品', kind: '花瓶',
@@ -209,40 +238,137 @@ test('固定課題 C1: 仕切りの区画は実測で 4 × 2・左右対称。�
   assert.ok(end[0] > middle[0] && end[0] - middle[0] < part.features.dividers.thickness + 2, `端の列 ${end[0].toFixed(2)} / 中の列 ${middle[0].toFixed(2)}`);
 });
 
-test('固定課題 C3（ケース）: 内寸の指定は肉厚・底厚・模様の溝を足して外寸に直し、上下限では理由を返す', async () => {
-  // 肉厚を同じ指示で変えたときは、変えた後の肉厚で外寸を決める（指示の順序によらない）
+test('固定課題 C3（ケース）: 以前の式（外寸 = 内寸 + 肉厚 × 2）では、角の丸みのため内寸の直方体が入らない（判定が実際に落とすこと）', () => {
+  // 修正前の外寸 84 × 64 × 42mm。80 × 60 × 40mm の直方体は角で壁に約 1,959mm³ 重なる
+  const old = respond('幅84mm、奥行64mm、高さ42mmのケースを作って', null).spec;
+  const mesh = buildModel(old, { quality: 'export' }).parts[0].mesh;
+  const overlap = boxOverlap(mesh, [80 - 2 * EPS, 60 - 2 * EPS, 40 - 2 * EPS], old.parts[0].form.base + EPS);
+  assert.ok(overlap > 1000, `重なり ${overlap.toFixed(1)}mm³`);
+  assert.throws(() => assertFits(mesh, old.parts[0].form.base, [80, 60, 40], '修正前の外寸'), /重なり/);
+});
+
+test('固定課題 C3（ケース）: 内寸は肉厚・底厚・模様の溝・角の丸みを含めて外寸に直し、書き出すメッシュで直方体が入る。上下限では理由と実際の内寸を返す', async () => {
+  const dims = (spec, keys = ['width', 'depth', 'height']) => keys.map((key) => spec.parts[0].form[key]);
+  // 肉厚・底厚を同じ指示で変えたときは、変えた後の値で外寸を決める（指示の順序によらない）
   const thick = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。肉厚3mm、底厚4mm', null).spec;
-  assert.deepEqual(['width', 'depth', 'height', 'wall', 'base'].map((key) => thick.parts[0].form[key]), [86, 66, 44, 3, 4]);
-  await inspectDesign(thick, 'C3 肉厚 3mm', { outer: [86, 66, 44], inner: [80, 60, 40] });
-  // 刻み（1mm）へは切り上げ、内寸が指定より狭くならない（肉厚 2.2mm: 80 + 4.4 = 84.4 → 85mm。実測の内寸 80.6mm）
+  assert.deepEqual(dims(thick, ['width', 'depth', 'height', 'wall', 'base']), [93, 71, 44, 3, 4]);
+  await inspectDesign(thick, 'C3 肉厚 3mm', { outer: [93, 71, 44], fits: [80, 60, 40], tight: 1.04 });
+  // 肉厚 2.2mm: (80 + 4.4) × 1.072 = 90.46 → 切り上げて 91mm（最も近い値への丸めでは狭くなる）
   const odd = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。肉厚2.2mm', null).spec;
-  assert.deepEqual(['width', 'depth', 'height'].map((key) => odd.parts[0].form[key]), [85, 65, 42]);
-  await inspectDesign(odd, 'C3 肉厚 2.2mm', { outer: [85, 65, 42], inner: [80.6, 60.6, 40] });
-  // 模様があるときは溝の深さも両側に足す（中に入れる物が通る寸法）。フルートの初期値は深さ 2.4mm: 80 + 2 × (2 + 2.4) = 88.8 → 89mm
+  assert.deepEqual(dims(odd), [91, 70, 42]);
+  await inspectDesign(odd, 'C3 肉厚 2.2mm', { outer: [91, 70, 42], fits: [80, 60, 40] });
+  // 模様があるときは溝の深さも両側に足す。フルートの初期値は深さ 2.4mm: (80 + 2 × 4.4) × 1.072 = 95.2 → 96mm
   const fluted = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。フルート模様', null);
-  assert.deepEqual(['width', 'depth', 'height'].map((key) => fluted.spec.parts[0].form[key]), [89, 69, 42]);
-  assert.match(fluted.reply, /内寸 \+ \(肉厚 2mm \+ 模様の深さ 2.4mm\) × 2/);
-  // 範囲外の肉厚（上限 6mm）は、丸めた後の値で足す
+  assert.deepEqual(dims(fluted.spec), [96, 74, 42]);
+  assert.match(fluted.reply, /外寸の幅・奥行き = \(内寸 \+ \(肉厚 2mm \+ 模様の深さ 2.4mm\) × 2\) × 1.072 以上/);
+  assert.match(fluted.reply, /外寸は 96 × 74 × 42mm で、入る直方体は 80 × 60 × 40mm です（書き出すメッシュで確認/);
+  await inspectDesign(fluted.spec, 'C3 フルート', { outer: [96, 74, 42], fits: [80, 60, 40] });
+  // ダイヤ模様（凸の頂点が断面ごとにずれる模様）でも入る
+  const diamond = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。ダイヤ模様', null).spec;
+  assert.deepEqual(dims(diamond), [95, 74, 42]);
+  assertFits(buildModel(diamond, { quality: 'export' }).parts[0].mesh, 2, [80, 60, 40], 'C3 ダイヤ', 1.06);
+  // 範囲外の肉厚（上限 6mm）・模様の深さ（上限 8mm）は、丸めた後の値で足す
   const clamped = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。肉厚10mm', null).spec;
-  assert.deepEqual(['width', 'depth', 'wall'].map((key) => clamped.parts[0].form[key]), [92, 72, 6]);
-  // 外寸と書かれた指示は読み替えない
-  const outer = respond('外寸が幅80mm、奥行60mm、高さ40mmのケースを作って', null).spec;
-  assert.deepEqual(['width', 'depth', 'height'].map((key) => outer.parts[0].form[key]), [80, 60, 40]);
-  // 差分の指示（10mm 大きく）は内外で同じ量
-  const wider = respond('内寸の幅を10mm大きく', respond(TASKS[2].prompt, null).spec).spec;
-  assert.equal(wider.parts[0].form.width, 94);
-  // 下限: 内寸 30mm → 外寸 34mm は幅の下限 40mm に丸め、理由を返す。実測の内寸は 36mm（指定より広い）
+  assert.deepEqual(dims(clamped, ['width', 'depth', 'wall']), [99, 78, 6]);
+  assertFits(buildModel(clamped, { quality: 'export' }).parts[0].mesh, 2, [80, 60, 40], 'C3 肉厚 上限');
+  const deep = respond('内寸が幅80mmのケースを作って。フルート模様、模様の深さ30mm', null);
+  assert.equal(deep.spec.parts[0].form.width, 108, '(80 + 2 × (2 + 8)) × 1.072 = 107.2 → 108mm（30mm のままなら 151mm）');
+  assert.match(deep.reply, /模様の深さ 8mm/);
+  const thin = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。肉厚0.1mm', null).spec;
+  assert.deepEqual(dims(thin, ['width', 'depth', 'wall']), [89, 67, 1.2]);
+  assertFits(buildModel(thin, { quality: 'export' }).parts[0].mesh, 2, [80, 60, 40], 'C3 肉厚 下限', 1.03);
+  // 細長い内寸: 式の値（219 × 43mm）では角の折れ線が直方体に触れるため、書き出すメッシュで確かめて 1mm 広げる
+  const long = respond('内寸が幅200mm、奥行36mm、高さ20mmのケースを作って', null);
+  assert.deepEqual(dims(long.spec), [220, 44, 22]);
+  assert.match(long.reply, /書き出すメッシュで確認/);
+  await inspectDesign(long.spec, 'C3 細長い', { outer: [220, 44, 22], fits: [200, 36, 20] });
+  // 外寸と書かれた指示は読み替えない。同じ文で内寸と外寸が混ざるときは、節ごとに読む
+  assert.deepEqual(dims(respond('外寸が幅80mm、奥行60mm、高さ40mmのケースを作って', null).spec), [80, 60, 40]);
+  const mixed = respond('内寸 幅80mm、外寸 奥行70mmのケースを作って', null);
+  assert.deepEqual(dims(mixed.spec, ['width', 'depth']), [91, 70]);
+  assert.match(mixed.reply, /入る直方体は 80 × 61.3 × 50mm/);
+  // 差分・倍率は、いまの内寸（逆算）に対して計算し、前提に書く
+  const c3 = respond(TASKS[2].prompt, null).spec;
+  const wider = respond('内寸の幅を10mm大きく', c3);
+  assert.equal(wider.spec.parts[0].form.width, 102);
+  assert.match(wider.reply, /いまの内寸（幅 約 80.9mm）に対して計算しました/);
+  const times = respond('内寸の幅を1.2倍に', c3);
+  assert.equal(times.spec.parts[0].form.width, 109);
+  assert.match(times.reply, /入る直方体は 97 × 60.3 × 40mm/);
+  assertFits(buildModel(times.spec, { quality: 'export' }).parts[0].mesh, 2, [97, 60, 40], 'C3 内寸 1.2 倍');
+  // 下限: 外寸の下限（幅 40mm・高さ 10mm）に丸め、理由を返す。内寸は指定より広い
   const small = respond('内寸が幅30mm、奥行30mm、高さ5mmのケースを作って', null);
   assert.equal(small.changed, true);
-  assert.deepEqual(['width', 'depth', 'height'].map((key) => small.spec.parts[0].form[key]), [40, 40, 10]);
+  assert.deepEqual(dims(small.spec), [40, 40, 10]);
   assert.match(small.reply, /幅は 40〜250mm の範囲のため、40mm にしました/);
   assert.match(small.reply, /高さは 10〜250mm の範囲のため、10mm にしました/);
-  await inspectDesign(small.spec, 'C3 下限', { outer: [40, 40, 10], inner: [36, 36, 8] });
-  // 上限: 内寸 250mm → 外寸 254mm は上限 250mm に丸める。造形範囲（256 × 256 × 260mm）に収まる
+  await inspectDesign(small.spec, 'C3 下限', { outer: [40, 40, 10], fits: [30, 30, 5], cavity: [36, 36, 8] });
+  // 上限: 内寸の幅 250mm は外寸の上限 250mm に丸められ、内寸が指定より狭くなることを、実際の内寸とともに返す
   const large = respond('内寸が幅250mm、奥行200mm、高さ245mmのケースを作って', null);
-  assert.deepEqual(['width', 'depth', 'height'].map((key) => large.spec.parts[0].form[key]), [250, 204, 247]);
+  assert.deepEqual(dims(large.spec), [250, 219, 247]);
   assert.match(large.reply, /幅は 40〜250mm の範囲のため、250mm にしました/);
-  await inspectDesign(large.spec, 'C3 上限', { outer: [250, 204, 247], inner: [246, 200, 245] });
+  assert.match(large.reply, /幅は上限 250mm のため、内寸の幅は約 229.2mm（指定より 20.8mm 狭い）です/);
+  await inspectDesign(large.spec, 'C3 上限', { outer: [250, 219, 247], fits: [229.2, 200, 245] });
+  // 高さの上限: 内側の深さ 260mm は、高さ 250mm（深さ 248mm）に丸めたと返す
+  assert.match(respond('内寸が幅80mm、奥行60mm、高さ260mmのケースを作って', null).reply, /高さは上限 250mm のため、内寸の深さは約 248mm（指定より 12mm 狭い）です/);
+});
+
+test('内寸の範囲は節ごと: 「内径」はその直径だけ（旧形式と同じ）、内寸の見出しは同じ文の続く節まで、「外寸」から外寸に戻る', () => {
+  const planter = SAMPLES.find((sample) => sample.id === 'spiral').model; // 肉厚 2.4mm、リブの深さ 3mm
+  const v2 = respond('内径150mm、高さ120mmにして', planter).spec.parts[0].form;
+  assert.deepEqual([v2.width, v2.depth, v2.height], [161, 161, 120], '内径は 150 + 2 × (2.4 + 3) = 160.8 → 161mm。高さは外寸のまま');
+  const v1 = respond('内径150mm、高さ120mmにして', defaultSpec('planter')).spec.params;
+  assert.deepEqual([v1.diameter, v1.height], [161, 120], '旧形式の解釈器も同じ読み方');
+  // 見出しは「。」で終わる
+  const sentence = respond('内寸が幅80mm。高さ40mmのケースを作って', null).spec.parts[0].form;
+  assert.deepEqual([sentence.width, sentence.height], [91, 40]);
+  // 内寸として読んだ項目は前提に書く
+  assert.match(respond('内寸の深さ30mm', respond(TASKS[2].prompt, null).spec).reply, /内側の深さは、高さ = 深さ \+ 底厚 2mm として読みました/);
+});
+
+test('内寸の前提は、前提の上限（6 件）で切られない', () => {
+  const crowded = respond('内寸が幅80mm、奥行60mm、高さ40mmのケースを作って。上部を少し絞って、仕切りを追加、持ち手を追加、受け皿を追加、脚の高さを5mmに', null);
+  assert.equal(crowded.changed, true, crowded.reply);
+  assert.equal(crowded.plan.intent.assumptions.length, 6);
+  assert.match(crowded.plan.intent.assumptions[0], /^内寸は中に入る直方体の寸法として読みました/);
+  assert.match(crowded.plan.intent.assumptions[2], /全高で入るとは限りません/);
+});
+
+test('種類名「ケース」は指示の解釈を変えない: 角ばった鉢カバーへの号数・名指しの指示は main と同じ。ケースから変形しても作り直さない', () => {
+  const boxy = structuredClone(SAMPLES.find((sample) => sample.id === 'spiral').model);
+  Object.assign(boxy.parts[0].form, { squareness: 1, squarenessTop: 1, organic: 0, leanX: 0, leanY: 0, twist: 0 });
+  boxy.parts[0].profile = [{ at: 0, scale: 1 }, { at: 1, scale: 1 }];
+  assert.equal(kindOf(boxy), 'case');
+  const fitted = respond('6号鉢が入るように', boxy);
+  assert.deepEqual(['width', 'depth', 'height'].map((key) => fitted.spec.parts[0].form[key]), [199, 199, 171], '鉢カバーの式（main と同じ）');
+  const named = respond('鉢カバーの高さを100mmに', boxy);
+  assert.equal(named.plan.start, 'current', '作品を捨てて初期値の鉢カバーを作らない');
+  assert.equal(named.spec.parts[0].form.width, 212);
+  // 6 号鉢が入るケース: 鉢カバーの式で口の外径を決め、直径 180mm の円柱が空洞に入る
+  const pot = respond('6号鉢が入るケースを作って', null);
+  assert.equal(kindLabel(pot.spec), 'ケース');
+  assert.deepEqual(['width', 'depth', 'height'].map((key) => pot.spec.parts[0].form[key]), [192, 192, 171]);
+  const mesh = buildModel(pot.spec, { quality: 'export' }).parts[0].mesh;
+  const cylinder = scope((track) => {
+    const { Manifold } = kernel();
+    const solid = track(toManifold(mesh));
+    const b = solid.boundingBox();
+    const centre = [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, pot.spec.parts[0].form.base + EPS];
+    return track(track(track(Manifold.cylinder(160, 90, 90, 256)).translate(centre)).intersect(solid)).volume();
+  });
+  assert.ok(cylinder < 1e-6, `直径 180mm の鉢（円柱）との重なり ${cylinder.toFixed(4)}mm³`);
+  // C3 のケースを絞る・丸める・仕切ると種類名は変わるが、「ケースの〜を」で初期値のケースに作り直さない（内寸から決めた寸法を失わない）
+  const c3 = respond(TASKS[2].prompt, null).spec;
+  for (const change of ['上部を絞って', '丸く', '2つに仕切って']) {
+    const changed = respond(change, c3).spec;
+    for (const edit of ['ケースの高さを50mmに', 'ケースの幅を100mmに']) {
+      const r = respond(edit, changed);
+      assert.equal(r.plan.start, 'current', `${change} → ${edit}`);
+      assert.equal(r.spec.parts[0].form.depth, 69, `${change} → ${edit}: 奥行きを保つ`);
+    }
+  }
+  // 作成の語があれば、いまの作品があってもケースを作る
+  assert.equal(respond('ケースを作って', boxy).plan.start, 'case');
 });
 
 test('ケースの原型: どの項目を上下限まで動かしても、正しいメッシュか理由つきの拒否になる', () => {
@@ -283,6 +409,19 @@ test('固定課題 C4（スタンド）: 器の語彙では作れないので、
   assert.equal(mixed.changed, true);
   assert.equal(mixed.spec.parts[0].form.height, 30);
   assert.match(mixed.reply, /未対応のため反映していません: スタンド/);
+  // 作れる物の名前があるときは、それを作り、スタンドは未対応として返す（修飾だけの「スタンド」で断らない。main と同じ形）
+  for (const [prompt, kind] of [['立てかけられるトレーを作って', 'トレー'], ['スタンドライトの下に置くトレー', 'トレー'], ['鉢カバーを作って。ブックスタンド風', '鉢カバー'], ['デスク収納。スタンド付き', 'デスク収納']]) {
+    const r = respond(prompt, null);
+    assert.equal(r.changed, true, `${prompt}: ${r.reply}`);
+    assert.equal(kindLabel(r.spec), kind, prompt);
+  }
+  assert.match(respond('デスク収納。スタンド付き', null).reply, /未対応のため反映していません: スタンド/);
+  // 名前が無く、スタンドを物として名指ししたときは断る。置き場所としての「スタンドに」は断らない
+  assert.equal(respond('スマホスタンド', null).changed, false);
+  assert.equal(respond('iPhoneケース', null).changed, false);
+  assert.equal(respond('スタンドに置くので高さを100mmに', null).spec.params.height, 100);
+  // スタンドが主語なら、作れる物の名前があっても断る
+  assert.equal(respond('トレー付きのスタンドを作って', null).changed, false);
   // 「ペンスタンド」「ペン立て」は器で表せる収納として扱う（スタンドとして断らない）
   for (const prompt of ['ペンスタンドを作って', 'ペン立てを作って']) assert.equal(kindLabel(respond(prompt, null).spec), 'デスク収納', prompt);
   // 断るときのプランは「何も変えない」形で、適用しても設計は変わらない
@@ -295,7 +434,8 @@ test('ケースの原型: AI 向けのスキーマ・語彙の説明・プラン
   assert.ok(planSchema().properties.start.enum.includes('case'));
   const vocabulary = planVocabulary();
   assert.match(vocabulary, /case=ケース（蓋なしの箱形ケース。/);
-  assert.match(vocabulary, /内寸（内側の寸法・内径）を指定されたら外寸に直して set/);
+  assert.match(vocabulary, /内寸（中に入れる直方体の寸法）を指定されたら外寸に直して set/);
+  assert.match(vocabulary, /2\^\(1\/n\)/);
   const plan = { start: 'case', changes: [{ op: 'set', path: 'body.form.width', value: 120 }], intent: { summary: 'ケース', assumptions: [] } };
   assert.equal(validatePlan(plan), null);
   const applied = applyPlan(null, plan);

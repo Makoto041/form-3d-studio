@@ -24,15 +24,19 @@ const isCase = (body) => body.form.squareness >= 0.9 && body.form.squarenessTop 
   && body.profile.every((point) => point.scale === body.profile[0].scale)
   && body.form.organic === 0 && body.form.leanX === 0 && body.form.leanY === 0 && body.form.twist === 0;
 
-/** いまの設計が何に近いか（字幕の種類名と、新しく作り直すべきかの判断に使う）。 */
+/**
+ * いまの設計が何に近いか（字幕の種類名と、新しく作り直すべきかの判断に使う）。
+ * ケースの判定は最後（鉢カバーの手前）に置く: ケースになるのは、これまで「鉢カバー」と判定していた形の一部だけ。
+ * モック解釈はケースを鉢カバーと同じ系統として扱い（作り直しの判断・号数の式）、既存の作品への指示の結果を変えない。
+ */
 export function kindOf(model) {
   const body = mainPart(model);
   if (model.parts.length > 1) return 'pot-set';
   if (body.features.dividers) return 'organizer';
   if (body.form.height < 0.4 * Math.min(body.form.width, body.form.depth)) return 'tray';
   if (body.features.drain) return 'pot';
-  if (isCase(body)) return 'case';
   if (body.form.height > 1.4 * Math.max(body.form.width, body.form.depth)) return 'vase';
+  if (isCase(body)) return 'case';
   return 'planter';
 }
 

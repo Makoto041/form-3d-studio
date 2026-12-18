@@ -336,7 +336,7 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
       re.close();
     }
     const newer = openDb(file);
-    newer.exec('PRAGMA user_version = 10');
+    newer.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
     newer.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

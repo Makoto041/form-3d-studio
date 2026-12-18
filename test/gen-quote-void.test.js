@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { openDb } from '../server/db.js';
-import { Budget } from '../server/budget.js';
+import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
@@ -185,29 +185,43 @@ test('GET の照合は状態を変えない: 取り消し前後・ジョブの�
   } finally { await app.close(); }
 });
 
-test('取り消しと開始の競合: どちらか一方だけが成立する（取り消しが先 → 開始は quote_voided・呼び出し 0 / 開始が先 → 取り消しは job_exists）。GenJobs が 2 つ（別プロセス相当）でも', async () => {
+test('取り消しと開始の競合: どちらか一方だけが成立する（取り消しが先 → 開始は quote_voided・呼び出し 0 / 開始が先 → 取り消しは job_exists）。別接続の GenJobs が 2 つ（同じ DB ファイル）でも', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-void-race-'));
+  const file = path.join(dir, 'race.sqlite');
+  const dbA = openDb(file);
+  const dbB = openDb(file);
   let release;
   const slow = fake({ generate: () => new Promise((resolve) => { release = () => resolve({ bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'm' }); }) });
-  const app = await startTestApp({ genProviders: [slow] });
+  let running = null;
   try {
-    const other = new GenJobs({ db: app.db, budget: app.budget, simBudget: app.simBudget, gen: app.config.gen, printer: app.config.printer, providers: app.jobs.providers, tasks: app.jobs.tasks });
-    // 取り消しが先
-    const a = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
-    other.voidQuote({ idempotencyKey: key(1), quoteId: a.quote.id, approver: 'owner' });
-    assert.equal((await errorOf(start(app.jobs, a.quote, 1))).code, 'quote_voided');
-    assert.deepEqual([slow.calls, count(app.db, 'gen_jobs'), count(app.db, 'sim_usage')], [0, 0, 0]);
-    // 開始が先（処理の途中。ジョブの行と予約は書かれている）
-    const b = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
-    const running = start(app.jobs, b.quote, 2);
-    const e = await errorOf(Promise.resolve().then(() => other.voidQuote({ idempotencyKey: key(2), quoteId: b.quote.id, approver: 'owner' })));
+    const config = loadConfig({});
+    const simOf = (db) => new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, undefined, { table: LEDGER_TABLES.simulated });
+    const simB = simOf(dbB);
+    const make = (db, simBudget) => new GenJobs({ db, budget: new Budget(db, config.ai), simBudget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, [slow]), tasks: inlineTasks({}) });
+    const jobsA = make(dbA, simOf(dbA)); // 接続 A と B は別の接続（別プロセス相当）。帳簿もそれぞれの接続で持つ
+    const jobsB = make(dbB, simB);
+    assert.notEqual(dbA, dbB);
+    // 取り消しが先（B で取り消し、A で開始）
+    const a = jobsA.quote({ prompt: PROMPT, providerId: 'fake-sim', approver: 'owner' });
+    assert.deepEqual(jobsB.voidQuote({ idempotencyKey: key(1), quoteId: a.id, approver: 'owner' }), { voided: true, replayed: false });
+    assert.equal((await errorOf(start(jobsA, a, 1))).code, 'quote_voided');
+    assert.deepEqual([slow.calls, count(dbA, 'gen_jobs'), count(dbA, 'sim_usage')], [0, 0, 0]);
+    // 開始が先（A で開始し処理の途中。ジョブの行と予約は書かれている。B で取り消し）
+    const b = jobsA.quote({ prompt: PROMPT, providerId: 'fake-sim', approver: 'owner' });
+    running = start(jobsA, b, 2);
+    const e = await errorOf(Promise.resolve().then(() => jobsB.voidQuote({ idempotencyKey: key(2), quoteId: b.id, approver: 'owner' })));
     assert.deepEqual([e.code, e.extra.job.status], ['job_exists', 'running'], '処理中のジョブを隠さない');
-    assert.equal(app.db.prepare('SELECT voided_at FROM gen_quotes WHERE id = ?').get(b.quote.id).voided_at, null);
+    assert.equal(dbB.prepare('SELECT voided_at FROM gen_quotes WHERE id = ?').get(b.id).voided_at, null);
     while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
     release();
     assert.equal((await running).job.status, 'succeeded');
-    assert.deepEqual([slow.calls, count(app.db, 'gen_jobs'), count(app.db, 'sim_usage')], [1, 1, 1], '予約は 1 回だけ（二重・漏れなし）');
-    assert.equal(app.simBudget.status().spentUsd, 0.5);
-  } finally { await app.close(); }
+    running = null;
+    assert.deepEqual([slow.calls, count(dbB, 'gen_jobs'), count(dbB, 'sim_usage')], [1, 1, 1], '予約は 1 回だけ（二重・漏れなし）。別の接続からも同じに見える');
+    assert.equal(simB.status().spentUsd, 0.5, '別の接続の帳簿にも同じ額が見える');
+  } finally {
+    if (running) { release?.(); await running.catch(() => {}); }
+    dbA.close(); dbB.close(); rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('予約の直前に取り消しが入っても（外側の確認の後・BEGIN IMMEDIATE の前）、予約のトランザクション内の再確認が止める（呼び出し 0・予約 0）', async () => {
@@ -258,12 +272,18 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
   try {
     const db = openDb(file);
     db.exec('ALTER TABLE gen_quotes DROP COLUMN voided_at; ALTER TABLE gen_quotes DROP COLUMN voided_key; PRAGMA user_version = 8;');
-    db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z')").run(`qt_${'D'.repeat(43)}`, 'a'.repeat(64));
+    const quoteId = `qt_${'D'.repeat(43)}`;
+    db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z')").run(quoteId, 'a'.repeat(64));
+    db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, model, status, prompt, has_image, estimated_usd, cost_usd, cost_estimated, note, created_at, finished_at, quote_id) VALUES ('job_v8', ?, 'mock-ultra', 'ultra', 'm', 'succeeded', ?, 0, 0.4, 0.4, 1, 'n', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z', ?)").run(key(8), PROMPT, quoteId);
+    const rows = (d) => JSON.stringify({ job: { ...d.prepare('SELECT * FROM gen_jobs').get() }, quote: { ...d.prepare('SELECT id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at FROM gen_quotes').get() } });
+    const before = rows(db);
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
       assert.equal(re.prepare('PRAGMA user_version').get().user_version, 9);
       assert.deepEqual({ ...re.prepare('SELECT provider, approver, max_usd, voided_at, voided_key FROM gen_quotes').get() }, { provider: 'mock-ultra', approver: 'owner', max_usd: 0.4, voided_at: null, voided_key: null });
+      assert.equal(rows(re), before, '見積もりとジョブの既存の列は移行の前後で一致する');
+      assert.equal(count(re, 'gen_jobs'), 1);
       re.close();
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }

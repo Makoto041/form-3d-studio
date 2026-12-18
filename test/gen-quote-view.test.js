@@ -154,7 +154,7 @@ test('サーバーの文: U+2060〜2064・U+FEFF・U+061C・U+180E も空白に�
 });
 
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
-  for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
+  for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved']) {
     assert.equal(retryKind(code), 'requote', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), null, `${code}: キーを引き継がない`);
     const view = paidFailureView(code, 'サーバーの文');
@@ -276,7 +276,7 @@ test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx
   // サーバーが決着を返した（失敗したジョブ・ジョブを書く前の判定での拒否）
   assert.equal(paidOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved');
   assert.equal(paidOutcome({ code: 'timeout', status: 0, fromJob: true }), 'resolved', 'ジョブ由来は code にかかわらず決着');
-  for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
+  for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_superseded', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
     assert.equal(paidOutcome({ code, status }), 'resolved', code);
   }
   // ジョブの行を書く前にサーバーが返す 4xx の code だけが決着（server/app.js・image.js・gen/api.js・jobs.js の start を読んで確かめた一覧）

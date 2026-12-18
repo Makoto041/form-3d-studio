@@ -122,6 +122,29 @@ test('発行と置き換えは原子的: 発行が失敗すれば（上限・書
   } finally { await app.close(); }
 });
 
+test('発行と置き換えは同じトランザクション: 置き換えの UPDATE が失敗すれば、新しい見積もりの行も残らず（件数は増えない）、古い見積もりは置き換えられない', async () => {
+  const app = await startTestApp({ genProviders: [fake()] });
+  try {
+    const a = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
+    assert.equal(count(app.db, 'gen_quotes'), 1);
+    // 置き換えの書き込み（superseded_at の更新）だけを拒む触発器（試験だけ）。INSERT より前に失敗するだけでなく、INSERT が確定しないことも確かめる
+    app.db.exec("CREATE TRIGGER sup_upd_fail BEFORE UPDATE OF superseded_at ON gen_quotes BEGIN SELECT RAISE(ABORT, 'update refused'); END");
+    try {
+      assert.throws(() => app.jobs.quote({ prompt: PROMPT, providerId: 'fake-sim', approver: 'owner' }), /update refused/);
+    } finally { app.db.exec('DROP TRIGGER sup_upd_fail'); }
+    assert.equal(count(app.db, 'gen_quotes'), 1, '新しい見積もりの行が残らない');
+    assert.deepEqual(stateOf(app.db, a.quote.id), { voided_at: null, superseded_at: null, superseded_by: null }, '古い見積もりは置き換えられていない');
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes WHERE superseded_by IS NOT NULL').get().n, 0);
+    assert.equal(app.db.isTransaction, false, 'トランザクションが開いたままではない');
+    const ok = await app.call('POST', '/api/gen/jobs', { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(1), approval: a.approval });
+    assert.equal(ok.status, 201, '古い見積もりはまだ使える');
+    // 復旧: 触発器が無ければ、次の発行は通る
+    const b = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
+    assert.ok(b.ok);
+    assert.equal(count(app.db, 'gen_quotes'), 2);
+  } finally { await app.close(); }
+});
+
 test('予約の直前に別の見積もりが発行されても（外側の確認の後）、予約のトランザクション内の再確認が止める（呼び出し 0・予約 0）', async () => {
   const sim = fake();
   const app = await startTestApp({ genProviders: [sim] });

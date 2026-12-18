@@ -18,6 +18,7 @@
 // 2026-12-18 に、未確定を照合せずに「提案に戻る」・手放す試験（33）を足し、gen-approval は 39 件になった（単独で 231〜248 秒、手元 2 回。組は変えていない）。
 // 2026-12-18 に、成立後に組み立てが 1 度失敗して記憶されたときの「結果を受け取り直す」（照合 + 明示の再検査。試験 24b）を足し、gen-approval は 40 件になった（単独で 240 秒、手元 1 回。組は変えていない）。
 // gen-accept（Phase 6 の受入の通し 1 本。2 件）は CI での実測がまだなく、手元（4 コア・単独）で約 7 秒。同時に 3 本走る CI では 2 倍ほどと見て約 15 秒と見積もり、a に入れた（推定。a は 245 件になる）。
+// gen-provenance（来歴の再表示。3 件）は CI での実測がまだなく、手元で単独 数十秒の見込み（推定）。a に入れた。
 // 見込みは 1 回の実測からの推定で、所要は日によって 1.4 倍ほど動く（遅い回は a 約 560 秒 / b 約 580 秒）。ジョブの上限は 600 秒で、
 // 準備（通常 20〜40 秒）を含めると、遅いランナーを引いた回は上限を超え得る。組を増やせば余裕は戻るが、必須チェックの名前の変更が要るため本人の判断（Issue #13）。
 // 準備のやり直し（scripts/ci-browser-deps.sh。1 回目が時間切れなら約 2 分が加わる。準備全体の上限は約 7 分 10 秒、内訳はスクリプトの冒頭）は、この見込みに含まない。
@@ -28,7 +29,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/model.test.js', 'e2e/static.test.js', 'e2e/gen-accept.test.js']),
+  a: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/model.test.js', 'e2e/static.test.js', 'e2e/gen-accept.test.js', 'e2e/gen-provenance.test.js']),
   b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-approval.test.js', 'e2e/flow.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/save-race-server.test.js', 'e2e/compare.test.js', 'e2e/save-race.test.js', 'e2e/open-race.test.js', 'e2e/gen-assets-list.test.js', 'e2e/discard-race.test.js']),
 });
 

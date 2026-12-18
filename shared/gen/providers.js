@@ -47,6 +47,8 @@ export function defineProvider(input) {
   if (input.tier === 'ultra' && !input.paid) fail('ultra は有料の方式だけです。');
   if (input.tier !== 'ultra' && input.paid) fail('precision / creative に、生成 1 回ごとに費用がかかる方式は登録できません（ultra に登録します）。');
   if (!input.paid && input.costUsd !== null && input.costUsd !== 0) fail('費用のかからない方式の costUsd は 0 か null です。');
+  // 模擬（mock）は外部へ何も送らない。自己申告の mock が、実際の外部送信・実課金の方式を模擬の帳簿へ回す抜け道にならないように、組み合わせを拒否する。
+  if (input.mock === true && input.sendsDataOut === true) fail('mock の方式は外部へ送信できません（mock と sendsDataOut は同時に true にできません）。');
   if (input.tier === 'precision' && input.output !== 'design') fail('precision の出力は design です。');
   if (input.tier !== 'precision' && input.output !== 'mesh') fail('creative / ultra の出力は mesh です。');
   return Object.freeze({

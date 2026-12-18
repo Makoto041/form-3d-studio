@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import { startTestApp, approve } from './helpers.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';
-import { blobMesh } from '../server/gen/mock.js';
+import * as mockModule from '../server/gen/mock.js';
+const { blobMesh } = mockModule;
+// 模擬の有料方式の登録口（asSimulatedProvider）がある版では、偽物もその口を通す（無い版ではそのまま）。旗だけの有料の模擬方式を起動時に拒否する変更の前後どちらでも動くようにするため。
+const asSimulated = mockModule.asSimulatedProvider ?? ((provider) => provider);
 
 const PROMPT = '猫の置物';
 const KEY = 'running-key-0001';
@@ -38,7 +41,7 @@ test('生成の途中の照合は 200 の running（読むだけ。何度でも�
       return new Promise((resolve) => { release = () => resolve({ bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-1' }); });
     },
   };
-  const app = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' }, genProviders: [sim] });
+  const app = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' }, genProviders: [asSimulated(sim)] });
   try {
     const a = await approve(app, { prompt: PROMPT, providerId: 'fake-sim' });
     const posting = app.call('POST', '/api/gen/jobs', { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: KEY, approval: a.approval });

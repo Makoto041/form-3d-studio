@@ -8,7 +8,10 @@ import assert from 'node:assert/strict';
 import { startTestApp, approve } from './helpers.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';
-import { blobMesh } from '../server/gen/mock.js';
+import * as mockModule from '../server/gen/mock.js';
+const { blobMesh } = mockModule;
+// 模擬の有料方式の登録口（asSimulatedProvider）がある版では、偽物もその口を通す（無い版ではそのまま）。旗だけの有料の模擬方式を起動時に拒否する変更の前後どちらでも動くようにするため。
+const asSimulated = mockModule.asSimulatedProvider ?? ((provider) => provider);
 
 const SIM = { FORM_GEN_ULTRA: 'mock', FORM_GEN_QUOTE_TTL_SEC: '60' };
 const PROMPT = '猫の置物';
@@ -24,7 +27,7 @@ function fakeSim() {
     descriptor: defineProvider({ id: 'fake-sim', tier: 'ultra', label: '有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.5, available: true, mock: true, sendsDataOut: false }),
     async generate() { provider.calls += 1; return { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-1' }; },
   };
-  return provider;
+  return asSimulated(provider);
 }
 
 test('期限切れ・掃除の後も、同じ冪等キー・同じ承認の再送と照合は記録されたジョブを返す（呼び出し・帳簿・実の記録は増えない）', async () => {

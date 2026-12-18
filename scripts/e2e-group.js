@@ -11,6 +11,7 @@
 //   gen-mesh-restate 326 / gen-mesh-save 303 / gen-approval 179 / gen-ops 179 / gen-mesh-works 161 / flow 140 / gen-ops-conflict 109 / gen 87 /
 //   gen-restore-conflict 58 / model 58 / save-race-server 46 / compare 38 / save-race 37 / static 28 / open-race 24 / gen-assets-list 22 / discard-race 17（合計 1812）
 // 単独の秒の合計を半分（約 906）ずつにしたのが下の分け方（a 906 秒・236 件 / b 906 秒・233 件）。同時に走らせたときの CI の秒とは比が違うので、CI で確かめて直す。
+// 2026-12-18 に未確定の承認の是正で gen-approval が 29 → 31 件になり、単独で 210 秒（手元 1 回）だった。b は約 937 秒・235 件の見込み（推定。組は変えていない）。
 // 見込みは 1 回の実測からの推定で、所要は日によって 1.4 倍ほど動く（遅い回は a 約 560 秒 / b 約 580 秒）。ジョブの上限は 600 秒で、
 // 準備（通常 20〜40 秒）を含めると、遅いランナーを引いた回は上限を超え得る。組を増やせば余裕は戻るが、必須チェックの名前の変更が要るため本人の判断（Issue #13）。
 // e2e/ にテストのファイルを足したら、ここのどちらかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。

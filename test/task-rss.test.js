@@ -57,7 +57,7 @@ test('RSS 設定: プールの options の検証', () => {
 
 test('ポーリング: RSS が上限を超えたら子を kill して task_out_of_memory（内部の理由は rss_poll）。その子は再利用せず、次の件は新しい子で動く', async () => {
   let over = false; // 1 件目が終わったあとに切り替える（読み取りの回数では決めない。負荷でポーリングの回数が増えても結果が変わらない）
-  const read = fake(() => (over ? mem(150) : mem(20)));
+  const read = fake((pid, nth) => (over && nth >= 4 ? mem(150) : mem(20))); // 1: ready、2: 1 件目の結果、3: 2 件目の送信直前（上限内）、4 回目以降のポーリングで超過
   const { pool, events } = make(read);
   try {
     const first = await pool.run('pid', null); // 上限内の件は通る
@@ -211,6 +211,65 @@ test('計測不能: 件が子に送られていない（ready の時点で止め
     await new Promise((r) => setTimeout(r, 400)); // 送られていれば、この間に子が印を書く
     assert.equal(existsSync(mark), false, '件は子に届いていない');
   } finally { await pool.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 再利用（待機中）の子への送信の直前の確認。待機のあいだに状態が変わった子へ、入力を送らない。
+test('送信直前（再利用の子）: 待機中に計測不能になった子へは入力を送らず task_unlimited。子は捨て、以後の件は新しい子の ready の確認（fail closed）で止まる', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-rss-'));
+  const mark = path.join(dir, 'touched');
+  let mode = 'ok';
+  const read = fake(() => (mode === 'ok' ? mem(20) : null));
+  const { pool, events } = make(read, { rssUnmeasured: 'reject', rssPollMs: 10000 });
+  try {
+    const first = await pool.run('pid', null); // 子は待機に戻る（ready の確認は済み）
+    assert.equal(pool.stats().workers, 1);
+    mode = 'none';
+    const error = await rejection(pool.run('touch', { path: mark }));
+    assert.equal(error.code, 'task_unlimited');
+    assert.equal(error.status, 503);
+    assert.equal(error.extra.reason, 'rss_unmeasured');
+    assert.ok(events.some((e) => e.reason === 'rss_unmeasured' && e.phase === 'dispatch'), JSON.stringify(events));
+    await new Promise((r) => setTimeout(r, 400)); // 送られていれば、この間に子が印を書く
+    assert.equal(existsSync(mark), false, '入力は子に届いていない');
+    await waitUntil(() => !alive(first));
+    assert.equal(alive(first), false, '計測不能になった子は捨てられている');
+    assert.equal(pool.stats().workers, 0);
+    assert.equal((await rejection(pool.run('echo', 1))).code, 'task_unlimited', '読めない間は新しい子の ready の確認で止まる（無限に作り直さない）');
+    mode = 'ok';
+    assert.notEqual(await pool.run('pid', null), first, '読めるように戻れば、新しい子で通る');
+  } finally { await pool.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('送信直前（再利用の子）: 待機中に上限を超えた子へは入力を送らず捨て、同じ件は新しい子で実行する。待っていた件も巻き込まれない', async () => {
+  let overPid = null; // 超過にするのは、待機している最初の子だけ（新しい子は正常）
+  let armed = false;
+  let first = null;
+  const read = fake((pid) => { first ??= pid; return armed && pid === first ? mem(150) : mem(20); });
+  const { pool, events } = make(read, { size: 1, rssPollMs: 10000 });
+  try {
+    assert.equal(await pool.run('tally', null), 1); // 最初の子の 1 件目。待機に戻る
+    overPid = first;
+    armed = true;
+    const results = await Promise.all([pool.run('tally', null), pool.run('pid', null), pool.run('tally', null)]); // 後ろに待ちがある
+    assert.equal(results[0], 1, '入力は超過した子へ送られず、新しい子（tally が 1 から数え直し）で実行された');
+    assert.notEqual(results[1], overPid);
+    assert.equal(results[2], 2, '待っていた件は同じ新しい子で、巻き込まれずに成功した');
+    assert.ok(events.some((e) => e.reason === 'rss_poll' && e.phase === 'dispatch' && e.rssMb === 150), JSON.stringify(events));
+    await waitUntil(() => !alive(overPid));
+    assert.equal(alive(overPid), false, '超過した子は捨てられている');
+    assert.equal(read.pids().length, 2, '子は 2 体だけ（作り直しは 1 回）');
+  } finally { await pool.close(); }
+  // 新しい子も超過なら、無限に作り直さず、ready の確認で task_out_of_memory にする
+  let startPid = null;
+  let tight = false;
+  const all = make(fake((pid) => { startPid ??= pid; return tight || pid !== startPid ? mem(150) : mem(20); }), { size: 1, rssPollMs: 10000 });
+  try {
+    await all.pool.run('echo', 1);
+    tight = true;
+    const error = await rejection(all.pool.run('echo', 2));
+    assert.equal(error.code, 'task_out_of_memory');
+    assert.equal(all.pool.stats().workers, 0, '作り直した子も超過なら捨てて止まる');
+  } finally { await all.pool.close(); }
 });
 
 test('件が終わったらポーリングのタイマーが止まる（子は生きたまま、読み取りが増え続けない）', async () => {

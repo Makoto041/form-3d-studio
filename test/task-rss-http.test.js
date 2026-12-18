@@ -240,8 +240,36 @@ test('失敗の後に処理を続ける子は、失敗した子と別のプロ�
     c.app.jobs.builds.clear();
     assert.equal((await c.app.call('GET', url(c, '?recheck=1'))).status, 200);
     const pids = c.gate.pids();
-    assert.equal(pids.length, 2, '新しい子が 1 体だけ増えた');
-    assert.ok(alive(pids[1]) && !alive(pids[0]));
+    // 待機中の子は送信直前の確認で捨てられ（1 体目）、置き換えた子が結果の段階で超過して捨てられ（2 体目）、回復後は 3 体目が動く
+    assert.equal(pids.length, 3, '失敗のたびに作り直した（再利用していない）');
+    assert.ok(alive(pids[2]) && !alive(pids[0]) && !alive(pids[1]));
+  } finally { await c.close(); }
+});
+
+// ---------------------------------------------------------------- 待機中の子への送信の直前の確認
+
+test('待機中の子が計測不能になっていたら、入力を子へ送らず 503 task_unlimited（固定の応答）。DB 不変・子を捨て、回復後は新しい子で通る', { timeout: 120_000 }, async () => {
+  const c = await ready(300);
+  try {
+    const healthy = c.gate.pids();
+    assert.equal(healthy.length, 1);
+    // 子ごとの読み取りの回数に頼らず、直接「読めない」に切り替える（待機中に読めなくなった状態）。
+    c.gate.only = 'asset.build';
+    c.gate.mode = 'unmeasured';
+    c.app.jobs.builds.clear();
+    c.app.jobs.failedBuilds.clear();
+    const before = dump(c.app.db);
+    c.events.length = 0;
+    const res = await c.app.call('GET', url(c, '?recheck=1'));
+    assertSafeFailure(res, 'unmeasured', c.gate.pids(), '待機中の子が計測不能');
+    assert.ok(c.events.some((e) => e.phase === 'dispatch' && e.reason === 'rss_unmeasured'), `送信の直前で止まった ${JSON.stringify(c.events)}`);
+    assert.equal(c.gate.pids().length, 1, '新しい子を起動していない（作り直す前に拒否した）');
+    assert.deepEqual(dump(c.app.db), before);
+    await assertDiscarded(c, '待機中の子が計測不能');
+    c.gate.mode = 'ok';
+    c.app.jobs.builds.clear();
+    assert.equal((await c.app.call('GET', url(c, '?recheck=1'))).status, 200);
+    assert.ok(!c.gate.pids().filter(alive).includes(healthy[0]));
   } finally { await c.close(); }
 });
 

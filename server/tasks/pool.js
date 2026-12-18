@@ -1,5 +1,4 @@
 // 重い処理を子プロセス（child_process.fork）に隔離して実行するプール。時間切れ・ヒープ超過・異常終了を決まったコードで返す。
-// まだ既存の処理（server/app.js など）には配線していない。
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../errors.js';
@@ -46,7 +45,9 @@ const MB = 1048576;
 // RSS の監視（段階②）。親が実行中の子の VmRSS を rssPollMs ごとに /proc で読み、maxRssMb を超えたら子を kill して捨てる（再利用しない）。
 // 結果を受け取る時点でも VmHWM（ピーク）を確かめ、超えていれば出力を捨てる。
 // 限界: これは補助で、OS が強制する上限ではない。ポーリングの間隔のあいだの短時間のピーク、子孫プロセスの合算は保証しない
-// （VmHWM も子 1 体の分だけ）。OS による強制（コンテナの memory など）は別の段階で行う。
+// （VmHWM も子 1 体の分だけ）。親のイベントループが同期の処理で止まっている間は、ポーリングも止まる
+// （そのあいだに子が上限を超えても、結果の段階の VmHWM の確認で出力を捨てるまで止められない）。
+// OS による強制（コンテナの memory など）は別の段階で行う。
 // 既定値は実測と独立レビューのあとに決める暫定値。既存の制限（ヒープ 256MB など）は緩めない。
 const DEFAULT_MAX_RSS_MB = 768;
 const DEFAULT_RSS_POLL_MS = 100;
@@ -91,15 +92,15 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
- * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
+ * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。isExited は子がすでに終了しているかの判定（worker → boolean。結果の段階の「終了済みなら拒否」を、処理順に頼らず決定論的に試すため）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, liveness = procLiveness }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -169,8 +170,14 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
         finish(slot, job, null, msg.result);
       }
       else {
+        // 失敗でも、結果の段階と同じ確認をする。確保してから例外で終わった子は、上限を超えたまま待機に戻り、次の無関係な件を巻き込むため。
+        // 上限超え・計測不能なら子を捨てる。ただし呼び出し元へ返すのは元の失敗のまま（task_failed / unknown_task）にする。
+        // 失敗には返す出力が無く（漏れるものが無い）、原因は件自身の例外で、メモリの超過が原因だと確かめられたわけではないため。
+        // 超過の事実は onEvent（rss_peak / rss_unmeasured）に残る。
         const code = msg.error?.code;
-        finish(slot, job, code === 'unknown_task' ? ERRORS.unknown() : ERRORS.failed());
+        const error = code === 'unknown_task' ? ERRORS.unknown() : ERRORS.failed();
+        if (checkMemory(slot, worker, 'result', error)) return;
+        finish(slot, job, error);
       }
     });
     // 'close' は終了と標準エラーの読み切りのあと。終了の理由（ヒープ超過か）は標準エラーの末尾も見て決める。
@@ -201,10 +208,11 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
    * - poll: ready で読めた子が読めなくなっても、すぐには断じない。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していないだけのことがある
    *   （断じると、異常終了・ヒープ超過が task_unlimited に化ける）。終了の処理（close）に任せ、連続 POLL_NULL_GRACE 回を超えたら拒否する。
    * - result: 読めなければ、また子がすでに終了済みなら、ピークを確かめられないので拒否する（出力を通さない）。
+   * rejectWith を渡すと、子を捨てるとき件にはその失敗を返す（件自身の失敗の段階で使う。理由は onEvent にだけ残る）。
    */
-  function checkMemory(slot, worker, phase) {
+  function checkMemory(slot, worker, phase, rejectWith) {
     if (slot.worker !== worker) return false;
-    const exited = worker.exitCode !== null || worker.signalCode !== null;
+    const exited = isExited(worker);
     if (exited && phase !== 'result') return false; // 理由の判定は close の処理に任せる
     const m = exited ? null : readMemory(worker.pid);
     if (m === null) {
@@ -219,7 +227,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       }
       if (unmeasuredPolicy === 'reject') {
         emit({ reason: 'rss_unmeasured', phase });
-        discard(slot, ERRORS.unmeasured());
+        discard(slot, rejectWith ?? ERRORS.unmeasured());
         return true;
       }
       if (!warnedUnmeasured) { warnedUnmeasured = true; emit({ reason: 'rss_unmeasured_allowed_dev', phase }); }
@@ -230,7 +238,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     if (m.rssBytes <= maxRssBytes && m.hwmBytes <= maxRssBytes) return false;
     const reason = phase !== 'result' && m.rssBytes > maxRssBytes ? 'rss_poll' : 'rss_peak';
     emit({ reason, phase, rssMb: Math.round(m.rssBytes / MB), peakMb: Math.round(m.hwmBytes / MB) });
-    discard(slot, ERRORS.oom(reason)); // kill して slot から外す = 再利用しない
+    discard(slot, rejectWith ?? ERRORS.oom(reason)); // kill して slot から外す = 再利用しない
     return true;
   }
 

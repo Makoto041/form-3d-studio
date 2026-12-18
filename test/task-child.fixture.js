@@ -27,7 +27,7 @@ if (scenario === 'idle-exit') {
   const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false });
   code(pool.run('slow', { ms: 800, tag: 'done' })).then(out);
 } else if (scenario === 'product-heap') {
-  // 製品の createTaskPool。NODE_OPTIONS の有無で、実行できるか task_unlimited で拒否されるか。
+  // 製品のワーカーを起こす createDevTaskPool（test/task-dev-pool.js。製品の createTaskPool に、メモリを読めない開発機向けの解除だけを足したもの）。NODE_OPTIONS の有無で、実行できるか task_unlimited で拒否されるか。
   // 3 つ目の引数で old の上限（MB）を変えられる（既定は 64）。
   const pool = createTaskPool({ size: 1, maxOldGenerationSizeMb: process.argv[3] ? Number(process.argv[3]) : 64 });
   out(await code(pool.run('mesh.check', { mesh: cube })));

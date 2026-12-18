@@ -1,7 +1,7 @@
 // Phase 6 の受入（CLAUDE.md「受入条件」）のうち、自由造形の通し 1 本を固定する。
 // iPhone 14 相当の画面で: 指示 → 模擬の生成（無料）→ 実メッシュの回転 → 加工（長辺の指定）→ 作品として保存（v1）→
 // 再修正して v2 → 版の履歴 2 件 → STL / GLB の書き出し（長さ・三角形数・外寸）→ ページを読み直して資産一覧から再表示 → 再書き出し。
-// あわせて (b) canvas のドラッグで描画が実際に変わること、(c) 通しの間 localhost（127.0.0.1）以外への request が 0 件であること。
+// あわせて (b) canvas のドラッグで描画が実際に変わること、(c) 通しの間、ページと service worker から localhost（127.0.0.1）以外への HTTP(S) の request が 0 件であること。
 // 鍵・実 API・外部通信なし（サーバーは一時ポート・メモリ上の DB。生成は模擬の mock-creative で費用は 0）。Chromium による模擬で、実機 Safari の確認ではない。
 // 費用の承認の段（PR #78）はここには入れない。
 import test, { after, before } from 'node:test';
@@ -20,7 +20,7 @@ let browser;
 let context;
 let page;
 const problems = [];
-const requests = []; // 通しの間にブラウザが出した request（ページ・service worker を含む全部）の URL
+const requests = []; // 通しの間にページと service worker が出した HTTP(S) の request の URL（WebSocket・ブラウザ本体の通信・サーバー側からの通信は入らない）
 before(async () => {
   server = await startServer({ FORM_PORT: '0', FORM_DB_FILE: ':memory:' }, { log: () => {} });
   browser = await chromium.launch();
@@ -52,6 +52,8 @@ const resultText = () => page.locator('#ops-result').innerText();
 const waitResult = (re) => page.waitForFunction((src) => new RegExp(src).test(document.getElementById('ops-result').innerText), re.source);
 /** 描画が画面に出るまで（次の 2 フレーム）待つ。画面の写真を撮る前に使う。 */
 const painted = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const byNumber = (a, b) => a - b;
+const SHOWN_STEP = 0.06; // 画面の寸法は小数 1 桁に丸める（最大 0.05 mm の差）。float32 の誤差の分だけ広げた
 const sizeOf = async () => (await page.locator('#ops-size').innerText()).replace(' mm', '').split(' × ').map(Number);
 
 async function addScale(to) {
@@ -87,7 +89,8 @@ function readStl(buf) {
   return { triangles: n, extent: max.map((m, i) => m - min[i]) };
 }
 
-/** GLB を読む: magic・version・total length と、メッシュの三角形数（非インデックス = 頂点数 ÷ 3）を返す。 */
+/** GLB を読む: magic・version・total length・BIN チャンクの型と長さを確かめ、メッシュの三角形数（非インデックス = 頂点数 ÷ 3）と、
+ *  BIN の座標（m の float32）から求めた外寸（mm）を返す。外寸はアクセサの min / max に頼らず、実際の座標から数える。 */
 function readGlb(buf) {
   assert.equal(buf.subarray(0, 4).toString('latin1'), 'glTF');
   assert.equal(buf.readUInt32LE(4), 2, 'version');
@@ -101,7 +104,27 @@ function readGlb(buf) {
   assert.equal(primitive.indices, undefined, '非インデックスのはず（面ごとに頂点を持つ）');
   const vertices = gltf.accessors[primitive.attributes.POSITION].count;
   assert.equal(vertices % 3, 0);
-  return { triangles: vertices / 3 };
+  const binStart = 20 + jsonLength;
+  const binLength = buf.readUInt32LE(binStart);
+  assert.equal(buf.readUInt32LE(binStart + 4), 0x004e4942, '2 つ目のチャンクが BIN ではない');
+  assert.equal(binLength, buf.length - 20 - jsonLength - 8, 'BIN チャンクの長さが全体の長さと合わない');
+  const accessor = gltf.accessors[primitive.attributes.POSITION];
+  assert.equal(accessor.componentType, 5126, 'POSITION は float32');
+  assert.equal(accessor.type, 'VEC3');
+  const view = gltf.bufferViews[accessor.bufferView];
+  const stride = view.byteStride ?? 12;
+  const base = binStart + 8 + (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
+  assert.ok(base + (vertices - 1) * stride + 12 <= buf.length, 'POSITION が BIN の外を指している');
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < vertices; i++) {
+    for (let a = 0; a < 3; a++) {
+      const x = buf.readFloatLE(base + i * stride + a * 4);
+      if (x < min[a]) min[a] = x;
+      if (x > max[a]) max[a] = x;
+    }
+  }
+  return { triangles: vertices / 3, extent: max.map((m, i) => (m - min[i]) * 1000) };
 }
 
 /** PNG（8 bit・RGB / RGBA・非インターレース）を復号する。ページの CSP は data: URL の fetch を拒むので、画素の比較は Node 側で行う。 */
@@ -250,11 +273,18 @@ test('1. 指示 → 模擬の生成 → 回転 → 長辺 100 → v1 → 長辺 
   const stl = readStl(stlBuf);
   assert.ok(stl.triangles > 100, `三角形 ${stl.triangles}`);
   assert.ok(Math.abs(Math.max(...stl.extent) - 80) < 0.05, `STL の長辺 ${stl.extent}`);
+  // 長辺だけでなく 3 辺とも、画面の寸法（表示の丸めの幅以内）と合う
+  const shown = (await sizeOf()).sort(byNumber);
+  const stlSides = [...stl.extent].sort(byNumber);
+  for (let a = 0; a < 3; a++) assert.ok(Math.abs(stlSides[a] - shown[a]) <= SHOWN_STEP, `STL の 3 辺 ${stlSides} と画面の寸法 ${shown} が合わない`);
 
-  // 9. GLB: magic・version・total length、三角形数は STL と同じ
+  // 9. GLB: magic・version・total length・BIN チャンク、三角形数は STL と同じ、外寸（m → mm）も STL と同じ
   const glb = readGlb(await exportFile('#ops-export-glb'));
   await waitResult(/-mock\.glb を書き出しました/);
   assert.equal(glb.triangles, stl.triangles, 'GLB と STL の三角形数が違う');
+  assert.ok(Math.abs(Math.max(...glb.extent) - 80) < 0.05, `GLB の長辺 ${glb.extent}`);
+  const glbSides = [...glb.extent].sort(byNumber);
+  for (let a = 0; a < 3; a++) assert.ok(Math.abs(glbSides[a] - stlSides[a]) < 0.05, `GLB の 3 辺 ${glbSides} と STL の 3 辺 ${stlSides} が合わない`);
 
   // 10. ページを読み直すと、作品一覧に作品（最新 v2）が残る
   await page.reload();

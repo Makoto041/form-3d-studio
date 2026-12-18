@@ -1,13 +1,16 @@
 // 自由造形の生成ジョブ。プロバイダーを 1 回呼び、返ってきたメッシュを不信入力として検証して、アセットとして保存する。
 //
 // 費用に関する規則（有料の方式）:
-//   - 開始には、その 1 回に対する承認（方式の名前と上限額）が要る。承認が無ければ始めない。自動での切り替えも再試行もしない。
+//   - 開始には、その 1 回に対する承認が要る。承認は、サーバーが発行した見積もり（quote。期限つき・一回限り）の ID と、方式の名前・上限額。
+//     承認が無ければ始めない。見積もりが指示・参考画像・方式・上限額・承認した主体のどれかと違う・期限切れ・使用済み・存在しないなら、何も書かずに断る。
+//     自動での切り替えも再試行もしない。
+//   - 見積もりの使用済みの印（gen_jobs.quote_id の UNIQUE）・予約・ジョブの行は同じトランザクションで書く（どれか 1 つだけが残ることはない）。
 //   - 呼ぶ前に、最大の費用を予約として書き込む（全体の月間予算と、方式ごとの上限を同じトランザクションで確かめる）。
 //   - 同じ冪等キーの依頼は、最初のジョブを返すだけで、もう一度は呼ばない（通信の再送や二重タップで二重に課金されない）。
 //   - 失敗しても費用が発生し得る。プロバイダーが「課金なし」と明示したとき以外は、最大の費用を使ったものとして記録する。
 //   - 時間切れは、相手側で処理が続いている可能性があるので、最大の費用で記録する。
 //   - 途中でプロセスが止まったジョブは、起動時に「中断」として閉じる（予約は最大の費用のまま残る）。
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { AppError } from '../errors.js';
 import { classifyIntent } from '../../shared/gen/intent.js';
 import { describeProvider } from '../../shared/gen/providers.js';
@@ -22,6 +25,17 @@ import { appendMeshVersion, assertNoOtherMeshWork, assertRestateCandidate, listM
 import { COLORS, NAME_MAX, PROMPT_MAX } from '../../shared/spec.js';
 
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
+/** 見積もりの ID（推測できない値: 暗号学的な乱数 32 バイトの base64url）。形式が違えば、DB を引かずに拒否する。 */
+export const QUOTE_ID = /^qt_[A-Za-z0-9_-]{43}$/;
+/** 承認した主体（個人用で認証が無いので、固定の 'owner'。認証を足すときは、その識別子を渡す）。 */
+export const APPROVER = /^[a-z][a-z0-9_-]{0,31}$/;
+/** 期限内で、まだ使っていない見積もりを持てる数（発行を繰り返しても表が溜まらない）。 */
+export const MAX_OPEN_QUOTES = 50;
+const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+/** 模擬の帳簿で数える方式: 模擬の有料方式（mock・paid・外部へ送らない）。自己申告の mock だけでは足りない。 */
+const isSimulated = (descriptor) => descriptor.mock === true && descriptor.paid === true && descriptor.sendsDataOut === false;
+/** 予約の側の停止の名前を、画面が扱う 1 つの語彙（over_budget / over_provider_cap / daily_limit / cost_unknown）にそろえる。 */
+const STOP_NAMES = Object.freeze({ budget_exceeded: 'over_budget', provider_cap_exceeded: 'over_provider_cap' });
 /**
  * 組み立て結果（操作を適用したメッシュ・手順・検査結果）を持っておく件数。表示（GET）と書き出しのたびに
  * 全操作を適用し直さないため。キーは（元のメッシュの sha256, 操作一覧の JSON）で、同じキーなら結果は同じ（決定論的）。
@@ -63,6 +77,15 @@ const INGEST_RETRY_WAIT_MS = 200;
  */
 export const FAILURE_MEMORY_ENTRIES = 256;
 
+/**
+ * 別の接続・プロセスが書き込みトランザクションを持っていて BEGIN IMMEDIATE が取れなかった（database is locked）ときだけ、再試行できる 503 にする。
+ * 書き込みの前に失敗するので、予約・見積もりは何も変わらない（見積もりは未使用のまま）。busy_timeout は足さない（待たずに断る）。
+ */
+function busyDb(error) {
+  if (error instanceof AppError || !/database is (locked|busy)/i.test(String(error?.message))) return error;
+  return new AppError(503, 'busy_db', 'データベースが別の処理で使われています。少し待ってから、同じ見積もりでもう一度お試しください（見積もりは使われていません）。');
+}
+
 export class GenJobs {
   /**
    * @param {object} deps
@@ -76,11 +99,12 @@ export class GenJobs {
    *   inlineTasks）を注入する。プールが無い・run を持たないときは構築しない（TypeError。fail closed）。
    *   プールが使えないとき（task_unlimited など）は、エラーか書き出せないレポートを返す（同じプロセスへ切り替える先が無い）。
    */
-  constructor({ db, budget, gen, printer, providers, tasks, now = () => new Date() }) {
+  constructor({ db, budget, simBudget = null, gen, printer, providers, tasks, now = () => new Date() }) {
     if (tasks === null || typeof tasks !== 'object' || typeof tasks.run !== 'function') {
       throw new TypeError('GenJobs にはタスクのプール（run を持つもの）が必要です。重い形状処理を同じプロセスで実行する経路はありません。');
     }
-    Object.assign(this, { db, budget, gen, printer, providers, tasks, now });
+    if (!Number.isInteger(gen?.quoteTtlSec) || gen.quoteTtlSec < 30 || gen.quoteTtlSec > 3600) throw new TypeError('gen.quoteTtlSec（見積もりの有効秒数。30〜3600 の整数）が必要です。');
+    Object.assign(this, { db, budget, simBudget, gen, printer, providers, tasks, now });
     this.pending = new Map(); // 実行中の組み立て・書き出し（キー → Promise）。同じキーは同時に 1 回だけ実行する
     this.recheckWanted = new Set(); // 実行中の組み立てに、やり直しを求める要求（recheck）が合流した組み立てのキー
     this.serial = new Map(); // 資産ごとの操作の置き換えの直列化（id → 最後の Promise）
@@ -94,20 +118,51 @@ export class GenJobs {
     // 前回の起動中に終わらなかったジョブを閉じる。予約した費用は最大のまま残す（過小に計上しない）。
     this.db.prepare("UPDATE gen_jobs SET status = 'failed', error_code = 'interrupted', error_message = ?, finished_at = ? WHERE status = 'running'")
       .run('サーバーが止まったため、生成は完了しませんでした。有料の方式では、費用が発生している可能性があります。', this.now().toISOString());
+    this.db.prepare('DELETE FROM gen_quotes WHERE expires_at <= ?').run(this.now().toISOString()); // 期限切れの見積もりを掃除する
   }
 
   descriptors() {
     return this.providers.map((provider) => provider.descriptor);
   }
 
-  /** ルーターに渡す予算の残り（全体と、有料の方式ごと）。 */
+  /**
+   * 有料の方式が使う帳簿。模擬の有料方式（mock && paid）は模擬の帳簿、それ以外は実際の予算。
+   * 模擬の帳簿が渡されていないのに模擬の有料方式を使おうとしたら、実際の予算へ回さずに止める（fail closed）。
+   * 方式の自己申告 mock だけでは模擬の帳簿へ回さない: 外部へ送信しない（sendsDataOut === false）ことも要る（宣言の検証も mock && sendsDataOut を拒否する）。
+   */
+  ledger(descriptor) {
+    if (!isSimulated(descriptor)) return this.budget;
+    if (!this.simBudget) throw new AppError(500, 'ledger_invalid', '模擬の帳簿が設定されていないため、模擬の有料方式は使えません。');
+    return this.simBudget;
+  }
+
+  /** ルーターに渡す予算の残り（全体と、有料の方式ごと）。模擬の有料方式があるときだけ、模擬の帳簿の残りを別の項目で足す。 */
   budgetView() {
     const status = this.budget.status();
     const providerRemainingUsd = {};
+    let simulated = null;
+    let hasSimulated = false;
     for (const descriptor of this.descriptors()) {
-      if (descriptor.paid) providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - this.budget.providerSpentUsd(descriptor.id));
+      if (!descriptor.paid) continue;
+      const ledger = this.ledger(descriptor);
+      if (ledger === this.budget) {
+        providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
+        continue;
+      }
+      // 模擬の帳簿が読めない（壊れた行・不正な上限）ときは、例外にせず残りを null にする（paidBlocker が over_budget で止める）。
+      // 例外のままだと、無料の方式（providers・plan・mock-creative のジョブ）まで 500 になる。予約の側（reserve）は今までどおり例外で止まる。
+      hasSimulated = true;
+      try {
+        simulated = ledger.status();
+        providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
+      } catch {
+        simulated = null;
+        providerRemainingUsd[descriptor.id] = 0;
+      }
     }
-    return { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    const view = { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    if (hasSimulated) Object.assign(view, { simulatedRemainingUsd: simulated?.remainingUsd ?? null, simulatedRequestsToday: simulated?.requestsToday ?? null, simulatedDailyLimit: simulated?.dailyRequestLimit ?? null });
+    return view;
   }
 
   /** どの方式で作るかの提案。費用は発生せず、外部へも何も送らない。 */
@@ -139,16 +194,127 @@ export class GenJobs {
     };
   }
 
+  /** 予約の側（Budget）の停止を、画面が扱う名前にそろえて返す（模擬の帳簿の文は、実際の AI 予算の文にしない）。AppError 以外はそのまま。 */
+  #stop(error, descriptor) {
+    if (!(error instanceof AppError)) return error;
+    const code = STOP_NAMES[error.code] ?? error.code;
+    const simulated = isSimulated(descriptor);
+    if (code === 'over_budget' && simulated) return new AppError(error.status, code, '模擬の予算の上限に達するため、実行しませんでした。');
+    if (code === 'daily_limit' && simulated) return new AppError(error.status, code, '本日の模擬の呼び出し上限に達しました。');
+    return code === error.code ? error : new AppError(error.status, code, error.message);
+  }
+
+  /**
+   * 有料の方式の見積もりを発行する（書くのは見積もりの行だけ。費用は発生せず、外部へも何も送らない）。
+   * 「寸法が要る依頼には有料の方式を使わない」規則もここで効かせる（ルーターを通し、offers に入っていて止まっていない方式だけ）。
+   * 日次の回数・月の予算も、書き込まない check で先に確かめる。承認（start）は、ここで結び付けた内容と一致するときだけ通る。
+   * @param {{prompt: string, imageSha256?: string|null, providerId: string, approver: string}} input
+   */
+  quote({ prompt, imageSha256 = null, providerId, approver }) {
+    if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > PROMPT_MAX) throw new AppError(400, 'invalid_request', `指示は 1〜${PROMPT_MAX} 文字で入力してください。`);
+    if (imageSha256 !== null && !(typeof imageSha256 === 'string' && /^[0-9a-f]{64}$/.test(imageSha256))) throw new AppError(400, 'invalid_request', 'imageSha256 は null か 64 桁の 16 進（小文字）です。');
+    if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
+    const text = prompt.trim();
+    const hasImage = imageSha256 !== null;
+    const provider = this.providers.find((entry) => entry.descriptor.id === providerId);
+    if (!provider) throw new AppError(404, 'unknown_provider', '指定の生成方式が見つかりません。');
+    const { descriptor } = provider;
+    if (!descriptor.paid || descriptor.output !== 'mesh' || !provider.generate) throw new AppError(409, 'not_paid', 'この方式は費用がかからないため、見積もりは要りません。');
+
+    const route = routeGeneration({ intent: classifyIntent(text, { hasImage }), hasImage, providers: this.descriptors(), budget: this.budgetView() });
+    const offer = route.offers.find((entry) => entry.providerId === descriptor.id);
+    if (!offer) throw new AppError(403, 'not_needed', '寸法や機能で決まる依頼のため、費用のかからない精密設計で作ります（有料の方式の見積もりは出しません）。');
+    if (offer.blocked) {
+      const unusable = offer.blocked.code === 'unavailable' || offer.blocked.code === 'input_not_supported';
+      throw new AppError(unusable ? 409 : 402, unusable ? 'provider_unavailable' : offer.blocked.code, offer.blocked.message);
+    }
+    const cost = descriptor.costUsd;
+    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) throw new AppError(402, 'cost_unknown', '1 回あたりの費用が設定されていないため、使えません。');
+    const ledger = this.ledger(descriptor);
+    try { ledger.check(cost); } catch (error) { throw this.#stop(error, descriptor); } // 日次の回数・月の予算（書き込まない）
+
+    const now = this.now();
+    const createdAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + this.gen.quoteTtlSec * 1000).toISOString();
+    const id = `qt_${randomBytes(32).toString('base64url')}`;
+    try { this.db.exec('BEGIN IMMEDIATE'); } catch (error) { throw busyDb(error); }
+    try {
+      this.db.prepare('DELETE FROM gen_quotes WHERE expires_at <= ?').run(createdAt);
+      const open = this.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes q WHERE NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = q.id)').get().n;
+      if (open >= MAX_OPEN_QUOTES) throw new AppError(429, 'too_many_quotes', '使っていない見積もりが多すぎます。しばらくしてからやり直してください。');
+      this.db.prepare('INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, image_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(descriptor) ? 1 : 0, descriptor.sendsDataOut ? 1 : 0, createdAt, expiresAt);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    const status = ledger.status();
+    return {
+      id,
+      providerId: descriptor.id,
+      label: descriptor.label,
+      estimatedUsd: cost,
+      maxUsd: cost,
+      simulated: isSimulated(descriptor),
+      sendsDataOut: descriptor.sendsDataOut,
+      expiresAt,
+      ledger: {
+        kind: isSimulated(descriptor) ? 'simulated' : 'real',
+        monthRemainingUsd: status.remainingUsd,
+        providerRemainingUsd: Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id)),
+        requestsToday: status.requestsToday,
+        dailyLimit: status.dailyRequestLimit,
+      },
+    };
+  }
+
+  /**
+   * 承認（approval.quoteId）が指す見積もりが、この依頼にそのまま使えるかを確かめる（読むだけ）。使えなければ何も書かずに AppError。
+   * 順序: 存在しない → 期限切れ → 使用済み → 内容の食い違い（方式・指示・参考画像・上限額・承認した主体・模擬か実か）。
+   * 開始前の確認と、予約のトランザクションの中（within）の両方で呼ぶ（後者が確定の判定。同時に来たもう 1 つの承認に負けたら使用済みになる）。
+   */
+  #checkQuote(approval, { descriptor, text, imageSha256, approver }) {
+    if (typeof approval?.quoteId !== 'string' || !QUOTE_ID.test(approval.quoteId)) throw new AppError(403, 'quote_invalid', '見積もりが見つかりません。費用を確かめ直してください。');
+    const row = this.db.prepare('SELECT * FROM gen_quotes WHERE id = ?').get(approval.quoteId);
+    if (!row) throw new AppError(403, 'quote_invalid', '見積もりが見つかりません。費用を確かめ直してください。');
+    if (!(Date.parse(row.expires_at) > this.now().getTime())) throw new AppError(403, 'quote_expired', '見積もりの有効期限が切れました。費用を確かめ直してください。');
+    if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE quote_id = ?').get(row.id)) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
+    const sound = Number.isFinite(row.estimated_usd) && row.estimated_usd > 0 && Number.isFinite(row.max_usd) && row.max_usd >= row.estimated_usd;
+    if (!sound || row.provider !== descriptor.id || row.approver !== approver || row.prompt_sha256 !== sha256Hex(text) || (row.image_sha256 ?? null) !== imageSha256
+      || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(descriptor) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {
+      throw new AppError(403, 'quote_mismatch', '見積もりの内容と、実行しようとした依頼が一致しません。費用を確かめ直してください。');
+    }
+    return row;
+  }
+
   get(id) {
     return this.#job(this.db.prepare('SELECT * FROM gen_jobs WHERE id = ?').get(id));
   }
 
   /**
+   * 承認つきの実行の照合（読むだけ）。冪等キーと見積もり ID の両方が一致するジョブだけを返す。無ければ null（その承認での実行は、いまは記録されていない）。
+   * 書き込み・組み立て・検査・タスクは行わない。だから、POST /jobs の成立後に応答を作る処理（再検査・budgetView）が失敗したあとでも、
+   * 記録されたジョブ（費用を含む）をそのまま返せる。見積もりの行は期限切れで消えるので引かない（gen_jobs.quote_id だけで照合する）。
+   * approver: 照合する主体。ジョブの行は主体を持たない（個人用で固定の 'owner'）ので、ここでは形式だけを確かめる。
+   * 認証を入れるときは、ジョブに主体を記録して、ここで比べる（docs/architecture.md）。
+   * @returns {object|null} get(id) と同じ形のジョブ
+   */
+  findApproved({ idempotencyKey, quoteId, approver }) {
+    if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || typeof quoteId !== 'string' || !QUOTE_ID.test(quoteId)) {
+      throw new AppError(400, 'invalid_request', '照合には idempotencyKey（8〜64 文字の英数字・ハイフン・下線）と quoteId（見積もりの ID）が必要です。');
+    }
+    if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
+    return this.#job(this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId));
+  }
+
+  /**
    * ジョブを始めて、終わるまで待つ。
-   * @param {{prompt: string, image: object|null, providerId: string, approval: object|null, idempotencyKey: string}} input
+   * @param {{prompt: string, image: object|null, providerId: string, approval: {quoteId: string, providerId: string, maxUsd: number}|null, idempotencyKey: string, approver?: string|null}} input
+   *   approver: 承認した主体（見積もりを発行した主体と同じでなければ使えない。省くと、有料の方式は始まらない）
    * @returns {Promise<{job: object, replayed: boolean}>}
    */
-  async start({ prompt, image, providerId, approval, idempotencyKey }) {
+  async start({ prompt, image, providerId, approval, idempotencyKey, approver = null }) {
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > PROMPT_MAX) throw new AppError(400, 'invalid_request', `指示は 1〜${PROMPT_MAX} 文字で入力してください。`);
     if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey)) throw new AppError(400, 'invalid_request', 'idempotencyKey は 8〜64 文字の英数字・ハイフン・下線です。');
     const text = prompt.trim();
@@ -162,6 +328,8 @@ export class GenJobs {
       // 画像は有無と内容のハッシュの両方を比べる。ハッシュ列が無かった時代の行（NULL）は、画像ありでも内容を比べられないので、有無だけで判定する。
       const sameImage = (existing.has_image === 1) === hasImage && (existing.image_sha256 === null || existing.image_sha256 === imageSha256);
       if (existing.provider !== providerId || existing.prompt !== text || !sameImage) throw new AppError(409, 'idempotency_conflict', '同じ冪等キーが、別の内容の依頼で使われています。');
+      // 有料のジョブは、承認を付けた再送なら同じ見積もりであること（別の見積もりで同じキーを使うのは誤り。承認なしの再送は、そのまま返す）。
+      if (existing.quote_id !== null && approval && approval.quoteId !== existing.quote_id) throw new AppError(409, 'idempotency_conflict', '同じ冪等キーが、別の見積もりで使われています。');
       return { job: this.#job(existing), replayed: true };
     }
 
@@ -171,12 +339,16 @@ export class GenJobs {
     if (descriptor.output !== 'mesh' || !provider.generate) throw new AppError(400, 'invalid_request', '精密設計は /api/generate を使います。');
 
     let estimate = 0;
+    let quote = null;
+    const binding = { descriptor, text, imageSha256, approver };
     if (descriptor.paid) {
-      // 有料の方式: この 1 回に対する承認が必須。規則はルーターと同じ関数で判定する。
+      // 有料の方式: この 1 回に対する承認（サーバーが発行した見積もりへの承認）が必須。規則はルーターと同じ関数で判定する。
       if (!validApproval(approval) || approval.providerId !== descriptor.id) {
         throw new AppError(403, 'approval_required', `${descriptor.label} は 1 回ごとに費用がかかるため、費用の見積もりを確認して承認した場合にだけ実行します。`);
       }
-      const blocked = paidBlocker(descriptor, { hasImage, budget: this.budgetView(), limitUsd: approval.maxUsd });
+      quote = this.#checkQuote(approval, binding);
+      // 上限は見積もりに結び付いた額（価格が上がっていれば over_approved）。
+      const blocked = paidBlocker(descriptor, { hasImage, budget: this.budgetView(), limitUsd: quote.max_usd });
       if (blocked) throw new AppError(blocked.code === 'over_approved' ? 403 : 402, blocked.code, blocked.message);
       estimate = descriptor.costUsd;
     } else if (!providerFits(descriptor, hasImage)) {
@@ -186,13 +358,27 @@ export class GenJobs {
     this.running = true;
     try {
       // 呼ぶ前に、最大の費用を予約として書き込む（上限を超えるなら、ここで止まって何も呼ばない）。
-      const reservation = descriptor.paid
-        ? this.budget.reserve({ provider: descriptor.id, model: 'pending', worstCaseUsd: estimate, providerCapUsd: this.gen.providerCapUsd })
-        : null;
+      const ledger = descriptor.paid ? this.ledger(descriptor) : this.budget;
       const id = randomUUID();
       const createdAt = this.now().toISOString();
-      this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt);
+      const insertJob = () => this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at, quote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt, quote?.id ?? null);
+      let reservation = null;
+      if (descriptor.paid) {
+        try {
+          // 予約・見積もりの再確認・ジョブの行（quote_id の UNIQUE = 使用済みの印）を、同じトランザクションで書く。どれかが失敗すれば全部戻る。
+          reservation = ledger.reserve({
+            provider: descriptor.id, model: 'pending', worstCaseUsd: estimate, providerCapUsd: this.gen.providerCapUsd,
+            within: () => { this.#checkQuote(approval, binding); insertJob(); },
+          });
+        } catch (error) {
+          // 同時に別の承認が同じ見積もりを使い切っていた（UNIQUE 違反）: 使用済み。予約は戻っている。
+          if (!(error instanceof AppError) && /UNIQUE constraint failed: gen_jobs\.quote_id/.test(String(error?.message))) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
+          throw this.#stop(busyDb(error), descriptor);
+        }
+      } else {
+        insertJob();
+      }
       const finish = (fields) => {
         const row = { model: null, cost_usd: 0, cost_estimated: 0, asset_id: null, note: null, error_code: null, error_message: null, ...fields };
         this.db.prepare('UPDATE gen_jobs SET status = ?, model = ?, cost_usd = ?, cost_estimated = ?, asset_id = ?, note = ?, error_code = ?, error_message = ?, finished_at = ? WHERE id = ?')
@@ -200,7 +386,7 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
-        if (reservation !== null) this.budget.settle(reservation, entry);
+        if (reservation !== null) ledger.settle(reservation, entry);
         else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
       };
 
@@ -228,7 +414,7 @@ export class GenJobs {
       const costEstimated = descriptor.paid && actual === estimate && !(typeof result?.costUsd === 'number');
       const model = typeof result?.model === 'string' && result.model ? result.model.slice(0, 80) : 'unknown';
       settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
-      if (reservation !== null) this.db.prepare('UPDATE usage SET model = ? WHERE id = ?').run(model, reservation);
+      if (reservation !== null) ledger.setModel(reservation, model);
 
       // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
       // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。

@@ -69,6 +69,41 @@ export function blobMesh(seed, { around = 56, stacks = 28 } = {}) {
   return { v, f };
 }
 
+function mockGlb(prompt) {
+  // 実際の生成モデルと同じく、1 前後に正規化された無次元の大きさで返す（toGlb は 1/1000 にするので、先に 1000 倍しておく）。
+  const unit = blobMesh(seedOf(prompt));
+  return new Uint8Array(toGlb({ v: unit.v.map((p) => [p[0] * 1000, p[1] * 1000, p[2] * 1000]), f: unit.f }, { name: 'mock' }));
+}
+
+export const MOCK_PAID_MODEL = 'mock-ultra-v1';
+export const MOCK_PAID_NOTE = '模擬の有料方式です。実際の課金・外部送信はありません（費用は模擬の帳簿に仮想の値で記録します）。決まった作り方の形を返し、指示の内容は形に反映していません。';
+
+/**
+ * 模擬の有料方式（mock-ultra）。有料方式の承認・予約・精算の経路を、実 API なしで通すためのもの。通信・鍵・実課金は無い。
+ * 登録は server/gen/registry.js が FORM_GEN_ULTRA=mock のときだけ行う（既定は登録しない）。費用は模擬の帳簿（sim_usage）に記録される。
+ * @param {{costUsd: number}} options 1 回の費用（仮想）。0 以下・数でないものは宣言の検証ではなく、ここで拒否する。
+ */
+export function createMockPaidProvider({ costUsd }) {
+  if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd <= 0) throw new Error('模擬の有料方式の費用は、0 より大きい有限の数で指定します。');
+  return {
+    descriptor: defineProvider({
+      id: 'mock-ultra',
+      tier: 'ultra',
+      label: '自由造形（有料・模擬）',
+      output: 'mesh',
+      accepts: { text: true, image: true },
+      paid: true,
+      costUsd,
+      available: true,
+      mock: true,
+      sendsDataOut: false,
+    }),
+    async generate({ prompt }) {
+      return { bytes: mockGlb(prompt), model: MOCK_PAID_MODEL, license: null, note: MOCK_PAID_NOTE };
+    },
+  };
+}
+
 export function createMockMeshProvider() {
   return {
     descriptor: defineProvider({
@@ -84,10 +119,7 @@ export function createMockMeshProvider() {
       sendsDataOut: false,
     }),
     async generate({ prompt }) {
-      // 実際の生成モデルと同じく、1 前後に正規化された無次元の大きさで返す（toGlb は 1/1000 にするので、先に 1000 倍しておく）。
-      const unit = blobMesh(seedOf(prompt));
-      const bytes = new Uint8Array(toGlb({ v: unit.v.map((p) => [p[0] * 1000, p[1] * 1000, p[2] * 1000]), f: unit.f }, { name: 'mock' }));
-      return { bytes, model: MOCK_MESH_MODEL, license: null, note: MOCK_MESH_NOTE };
+      return { bytes: mockGlb(prompt), model: MOCK_MESH_MODEL, license: null, note: MOCK_MESH_NOTE };
     },
   };
 }

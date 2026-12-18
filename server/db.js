@@ -137,6 +137,11 @@ const MIGRATIONS = [
   // 取り消しと開始の排他は、どちらも BEGIN IMMEDIATE の中で「ジョブの有無」「取り消しの印」を確かめて書くことで決まる（server/gen/jobs.js）。
   `ALTER TABLE gen_quotes ADD COLUMN voided_at TEXT;
    ALTER TABLE gen_quotes ADD COLUMN voided_key TEXT;`,
+  // 見積もりの置き換え（supersede。FORM-PREAPI-APPROVAL-01 の B）。主体ごとに、生きている未使用の見積もりは 1 件だけ。新しい見積もりの発行は、同じ主体の
+  // 古い（ジョブが無く・取り消されておらず・まだ置き換えられていない）見積もりに、置き換えた時刻と置き換えた見積もりの ID を書く（同じトランザクション）。
+  // 取り消し（voided_*。利用者が明示した操作）とは別の列にして、利用者に「取り消した」と「置き換えられた」を区別して伝える。どちらも NULL = 置き換えられていない（既存の行はそのまま読める）。
+  `ALTER TABLE gen_quotes ADD COLUMN superseded_at TEXT;
+   ALTER TABLE gen_quotes ADD COLUMN superseded_by TEXT;`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

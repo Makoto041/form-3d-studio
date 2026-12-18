@@ -492,9 +492,9 @@ test('6e. 実行されていない（busy・busy_db）: 札は「未実行」・
   }
 });
 
-test('7. 承認が使えなくなった（quote_expired・quote_used・quote_mismatch・over_approved・quote_invalid）: 「見積もり直す」だけ。自動では実行しない。押すと新しい見積もりだけ取る', async () => {
-  const cases = [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['quote_invalid', 403]];
-  const server = await serve(ULTRA);
+test('7. 承認が使えなくなった（quote_expired・quote_used・quote_superseded・quote_mismatch・over_approved・quote_invalid）: 「見積もり直す」だけ。自動では実行しない。押すと新しい見積もりだけ取る', async () => {
+  const cases = [['quote_expired', 403], ['quote_used', 409], ['quote_superseded', 409], ['quote_mismatch', 403], ['over_approved', 403], ['quote_invalid', 403]];
+  const server = await serve({ ...ULTRA, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '10' }); // 6 件が各 $0.40 を記録する（既定の月 $2 では 6 件目が予算で止まる）
   for (const [code, status] of cases) {
     const { context, page, reqs, problems } = await openApp(server.url, code === 'quote_used' ? SMALL : null);
     try {

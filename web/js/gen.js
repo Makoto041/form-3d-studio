@@ -164,7 +164,7 @@ export function newKey(random = (bytes) => crypto.getRandomValues(bytes)) {
 const SAME_KEY = new Set(['offline', 'timeout', 'busy', 'busy_db', 'running']); // running: 同じキーの依頼がまだ処理中（同じキーで待てば結果が返る）
 const NEW_KEY = new Set(['gen_timeout', 'gen_failed', 'interrupted']);
 const NO_RETRY = new Set(['invalid_output', 'invalid_request', 'unknown_provider', 'idempotency_conflict', 'invalid_response', 'invalid_preview', 'preview_too_large', 'asset_broken', 'not_paid']);
-const REQUOTE = new Set(['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']);
+const REQUOTE = new Set(['quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved']);
 const STOP = new Set(['over_budget', 'over_provider_cap', 'cost_unknown', 'daily_limit', 'budget_exceeded', 'provider_cap_exceeded']);
 const UNAVAILABLE = new Set(['provider_unavailable', 'approval_required', 'not_found']);
 
@@ -299,7 +299,7 @@ const NOT_STARTED = new Set(['busy', 'busy_db']);
 // server/gen/api.js・jobs.js の start の #checkQuote・paidBlocker・予約〔reserve は同じ取引の中で巻き戻る〕）。これ以外の 4xx（本文なし・未知の code。中継の 408・413 など）は、届いたか分からない。
 const REFUSED_BEFORE_JOB = new Set([
   'invalid_request', 'invalid_json', 'invalid_image', 'unsupported_media_type', 'payload_too_large', 'image_too_large', 'host_not_allowed', 'cross_site', 'unknown_provider',
-  'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded',
+  'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded',
   'cost_unknown', 'daily_limit', 'provider_unavailable', 'idempotency_conflict',
   'unavailable', 'input_not_supported', // paidBlocker の 402（server/gen/jobs.js start。reserve・ジョブの書き込みより前）
 ]);

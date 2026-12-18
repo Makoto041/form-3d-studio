@@ -150,9 +150,11 @@ test('同時の予約: 上限を超えて予約されない（Budget の層・HT
   } finally { await app.close(); }
   const http = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    const rs = await Promise.all([1, 2, 3, 4, 5].map((n) => go(http, n)));
-    assert.ok(rs.filter((r) => r.status === 201).length <= 2);
-    assert.ok(rs.every((r) => [201, 429, 402].includes(r.status)));
+    // 主体ごとに生きている見積もりは 1 件だけ（B）。同じ主体の go() を並べると互いに置き換えるので、主体を分けた 5 件の見積もりを同時に開始する
+    const quotes = [1, 2, 3, 4, 5].map((n) => http.jobs.quote({ prompt: '猫の置物', providerId: 'mock-ultra', approver: `p${n}` }));
+    const rs = await Promise.allSettled(quotes.map((q, i) => http.jobs.start({ prompt: '猫の置物', image: null, providerId: 'mock-ultra', approval: { quoteId: q.id, providerId: 'mock-ultra', maxUsd: q.maxUsd }, idempotencyKey: key(i + 1), approver: `p${i + 1}` })));
+    assert.ok(rs.filter((r) => r.status === 'fulfilled').length <= 2);
+    assert.ok(rs.filter((r) => r.status === 'rejected').every((r) => [429, 402].includes(r.reason.status)));
     assert.ok(http.simBudget.status().spentUsd <= 0.8);
   } finally { await http.close(); }
 });

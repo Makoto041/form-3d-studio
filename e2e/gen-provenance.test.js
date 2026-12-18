@@ -77,7 +77,12 @@ async function gotoApp(page) {
   await page.goto(server.url);
   await page.waitForFunction(() => window.__form?.state().online === true);
 }
-const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png` }); };
+// 画像を撮るときだけ、シートが開く動き（rise）などのアニメーションの終了を待つ（通常の実行では待たない）。
+const shot = async (page, name) => {
+  if (!SHOTS) return;
+  await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== 'running'));
+  await page.screenshot({ path: `${SHOTS}/${name}.png` });
+};
 
 /** 詳細（結果の画面）を読む。操作の欄が開いていれば閉じてから開く。 */
 async function detailText(page, name = null) {

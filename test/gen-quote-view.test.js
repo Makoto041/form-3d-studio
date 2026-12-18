@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
-import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, reconcileOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
 
 const PROMPT = '猫の置物を作って';
 const AT = new Date('2026-12-12T10:00:00.000Z');
@@ -224,7 +224,7 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
   // 結果を受け取れていない（閉じた・開き直した）: 失敗とは言わない
   const un = unreceivedView();
   assert.deepEqual([un.badge, un.state, un.run], ['未受信', 'unreceived', { kind: 'reconcile', label: '結果を受け取り直す' }]);
-  assert.match(un.text, /^承認した実行の結果をまだ受け取っていません。\n同じ承認で受け取り直せます（二重には実行・記録されません）。$/);
+  assert.match(un.text, /^承認した実行の結果をまだ受け取っていません。実行されたか（模擬の費用が記録されたか）は、まだ分かりません。\n同じ承認で受け取り直せます（二重には実行・記録されません）。$/);
   assert.doesNotMatch(un.text + un.badge + un.state, /失敗|もう一度/);
   assert.ok(!paidFailureView('gen_failed', '', { fromJob: true }).text.includes('記録された費用'), '費用が分からなければ書かない');
   // 未知の code は、同じキーでの再試行に倒さない
@@ -279,6 +279,17 @@ test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx
   for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
     assert.equal(paidOutcome({ code, status }), 'resolved', code);
   }
+  // ジョブの行を書く前にサーバーが返す 4xx の code だけが決着（server/app.js・image.js・gen/api.js・jobs.js の start を読んで確かめた一覧）
+  for (const [code, status] of [['invalid_json', 400], ['invalid_image', 400], ['unsupported_media_type', 415], ['payload_too_large', 413], ['image_too_large', 413], ['host_not_allowed', 421], ['cross_site', 403], ['unknown_provider', 404], ['approval_required', 403], ['quote_invalid', 403], ['over_provider_cap', 402], ['cost_unknown', 402], ['provider_unavailable', 409]]) {
+    assert.equal(paidOutcome({ code, status }), 'resolved', code);
+  }
+  // 本文なし・未知の code の 4xx（中継の 408・413 など。api.js は本文なしを offline / http_error にする）は、届いたか分からない
+  for (const [code, status] of [['offline', 408], ['offline', 413], ['http_error', 404], ['http_error', 400], ['proxy_timeout', 408], ['なにか', 499], [undefined, 400], ['offline', 429], ['not_found', 404]]) {
+    assert.equal(paidOutcome({ code, status }), 'unknown', `${code} ${status}`);
+  }
+  // 4xx でない状態コードは、既知の code でも決着にしない
+  assert.equal(paidOutcome({ code: 'quote_expired', status: 500 }), 'unknown');
+  assert.equal(paidOutcome({ code: 'quote_expired', status: 0 }), 'unknown');
   // 実行していないと確定（ジョブを書く前の混雑）。状態コードも合っているときだけ
   assert.equal(paidOutcome({ code: 'busy', status: 429 }), 'not_run');
   assert.equal(paidOutcome({ code: 'busy_db', status: 503 }), 'not_run');
@@ -295,8 +306,8 @@ test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx
 });
 
 test('未確定の表示: 照合の操作だけ（新しい承認ではない）。どの指示・いくら・いつを 1 行。手放す前の確認は「手放さない」が主。未実行は同じ承認で送り直す', () => {
-  for (const [code, head] of [['offline', 'サーバーに接続できないため、結果を確かめられませんでした。'], ['timeout', 'サーバーの応答が時間内に届きませんでした。'], ['running', 'まだ処理中です。'], ['task_timeout', '結果を確かめられませんでした。時間切れ']]) {
-    const v = unknownView(code, '時間切れ');
+  for (const [code, head] of [['offline', '応答を受け取れませんでした。実行されたか（$0.40 までの模擬の費用が記録されたか）は、まだ分かりません。'], ['timeout', '応答を受け取れませんでした。実行されたか（$0.40 までの模擬の費用が記録されたか）は、まだ分かりません。'], ['running', 'まだ処理中です。'], ['task_timeout', '結果を確かめられませんでした。時間切れ']]) {
+    const v = unknownView(code, '時間切れ', 0.4);
     assert.deepEqual([v.state, v.badge, v.solid, v.run], ['failed-retry', '未受信', false, { kind: 'reconcile', label: '結果を受け取り直す' }], code);
     assert.equal(v.text, `${head}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, code);
     assert.doesNotMatch(v.text, /失敗|実行されていません/, `${code}: 成否を断定しない`);
@@ -307,7 +318,7 @@ test('未確定の表示: 照合の操作だけ（新しい承認ではない）
   assert.equal(pendingLine({ ...record, prompt: '短い\n指示' }, () => '9:05'), '指示「短い 指示」・上限 $0.40・承認 9:05');
   assert.match(pendingLine(record), /・承認 \d{1,2}:\d{2}$/, '既定の時刻は端末の時計の時:分');
   const un = unreceivedView(record, () => '9:05');
-  assert.equal(un.text, '承認した実行の結果をまだ受け取っていません。\n指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05\n同じ承認で受け取り直せます（二重には実行・記録されません）。');
+  assert.equal(un.text, '承認した実行の結果をまだ受け取っていません。実行されたか（$0.40 までの模擬の費用が記録されたか）は、まだ分かりません。\n指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05\n同じ承認で受け取り直せます（二重には実行・記録されません）。');
   assert.deepEqual(un.run, { kind: 'reconcile', label: '結果を受け取り直す' });
   const rel = releaseView();
   assert.deepEqual([rel.state, rel.badge, rel.solid, rel.run], ['release-confirm', '確認', false, { kind: 'keep', label: '手放さない' }], '既定（主操作）は手放さない');
@@ -317,4 +328,14 @@ test('未確定の表示: 照合の操作だけ（新しい承認ではない）
   assert.doesNotMatch(rel.text, /実行されました|実行されていません|前に|後に/, '成否・前後を断定しない');
   assert.deepEqual(notRunView(0.4), { state: 'failed-retry', badge: '未実行', solid: false, text: '実行されていません。同じ承認でもう一度実行できます。\n押すと、$0.40 までの費用が模擬で記録されます。', run: { kind: 'approve', label: 'もう一度実行する' }, stop: false, stopLine: null });
   assert.equal(notRunView(null).text, '実行されていません。同じ承認でもう一度実行できます。');
+});
+
+test('照合の分け方（reconcileOutcome）: 404 no_job だけが未実行。500・503・通信断・時間切れ・404 not_found・形の違う応答・プレビューの失敗は、すべて分からないまま', () => {
+  assert.equal(reconcileOutcome({ code: 'no_job', status: 404 }), 'not_run');
+  for (const [code, status] of [['internal', 500], ['task_busy', 503], ['busy_db', 503], ['offline', 0], ['timeout', 0], ['not_found', 404], ['invalid_response', 0], ['running', 0], ['invalid_request', 400], ['no_job', 0], ['no_job', 500], ['no_job', 200], ['http_error', 404], ['offline', 404]]) {
+    assert.equal(reconcileOutcome({ code, status }), 'unknown', `${code} ${status}`);
+  }
+  assert.equal(reconcileOutcome({ code: 'no_job', status: 404, stage: 'preview' }), 'unknown', 'プレビューの失敗は、no_job でも未実行にしない');
+  assert.equal(reconcileOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved', '失敗したジョブを受け取った');
+  assert.equal(reconcileOutcome(), 'unknown');
 });

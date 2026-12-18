@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp, approve } from './helpers.js';
 import { AppError } from '../server/errors.js';
+import { createGenApi } from '../server/gen/api.js';
 
 const SIM = { FORM_GEN_ULTRA: 'mock' };
 const PROMPT = '猫の置物';
@@ -109,5 +110,16 @@ test('別の主体: 別の主体が発行した見積もりでは実行も記録
     for (const approver of [null, '', 'Owner', 'x'.repeat(40), 42]) {
       assert.throws(() => app.jobs.findApproved({ idempotencyKey: KEY, quoteId: quote.id, approver }), (e) => e instanceof AppError && e.status === 400, String(approver));
     }
+  } finally { await app.close(); }
+});
+
+test('照合の口: searchParams が渡されなくても落ちない（他の読み取りと同じく、欠落として 400 invalid_request）', async () => {
+  const app = await startTestApp({ env: SIM });
+  try {
+    const api = createGenApi({ jobs: app.jobs });
+    for (const searchParams of [undefined, null, new URLSearchParams()]) {
+      await assert.rejects(() => api({ method: 'GET', pathname: '/api/gen/jobs', searchParams, readJson: async () => ({}) }), (error) => error instanceof AppError && error.status === 400 && error.code === 'invalid_request');
+    }
+    assert.deepEqual([count(app, 'gen_jobs'), count(app, 'sim_usage')], [0, 0]);
   } finally { await app.close(); }
 });

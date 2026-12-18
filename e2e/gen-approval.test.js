@@ -130,6 +130,8 @@ async function toCard(page) {
   await waitState(page, 'quote');
 }
 const approveButton = (page) => page.locator('#gen-run');
+/** 押し間違いを防ぐ猶予（aria-disabled）が終わるのを待つ。猶予の中の押下は受け付けない仕様（確認を出した直後の「手放す」・照合で未実行と確定した直後の「もう一度実行する」）。 */
+const waitEnabled = (page, selector = '#gen-run') => page.waitForFunction((sel) => { const b = document.querySelector(sel); return b && b.getAttribute('aria-disabled') !== 'true'; }, selector);
 
 /** 承認の要求（POST）を 1 回だけ、サーバーに届けてから応答を失わせる（サーバーは実行・記録済み）。照合（GET）は止めない。 */
 async function cutOnce(page) {
@@ -306,7 +308,7 @@ test('6. 通信断（要求は届き、応答だけ失う）: 未確定として
       await toCard(page);
       await approveButton(page).tap();
       await waitState(page, 'failed-retry');
-      assert.match(await sheetText(page, '#gen-status'), /サーバーに接続できないため、結果を確かめられませんでした。\s*同じ承認で受け取り直せます/);
+      assert.match(await sheetText(page, '#gen-status'), /応答を受け取れませんでした。実行されたか（\$0\.40 までの模擬の費用が記録されたか）は、まだ分かりません。\s*同じ承認で受け取り直せます/);
       assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
       assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未受信', '結果が分からないだけ: 開き直したときと同じ札');
       assert.equal(await page.locator('#gen-status .badge.solid').count(), 0, '黒塗りの「失敗」の札にしない');
@@ -730,6 +732,7 @@ test('13. 想定外の 500（この試験ではサーバーに届いていない
     assert.deepEqual(lookupsOf(reqs), [{ idempotencyKey: first.idempotencyKey, quoteId: first.approval.quoteId }]);
     await page.waitForTimeout(500);
     assert.equal(jobsOf(reqs).length, 1, '照合のあとも自動では送らない');
+    await waitEnabled(page);
     await page.locator('#gen-run').tap(); // 利用者が押したときだけ、同じ承認・同じキーで送る
     await waitResult(page);
     const jobs = jobsOf(reqs).map((r) => JSON.parse(r.body));
@@ -874,9 +877,14 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
       const status = await sheetText(page, '#gen-status');
       assert.match(status, /承認した実行の結果をまだ受け取っていません。/);
       assert.match(status, PENDING_LINE);
+      assert.match(status, /実行されたか（\$0\.40 までの模擬の費用が記録されたか）は、まだ分かりません。/, '費用が記録された可能性を言う');
       assert.doesNotMatch(status, /失敗|実行されていません|実行されました/, '成否を断定しない');
       assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
       assert.equal(await page.locator('#gen-quote').isVisible(), true, '承認した上限が見える');
+      // 承認の対象の指示は、カードの見出しのすぐ下（「模擬の金額です」の 1 行の次）に出る（入力欄の指示「犬の置物を作って」を承認したように見えない）
+      assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「猫の置物を作って」');
+      assert.equal(await page.evaluate(() => document.getElementById('gen-quote-prompt').previousElementSibling.id), 'gen-quote-sim');
+      assert.equal(await page.locator('#gen-quote-prompt *').count(), 0, 'textContent で入れる');
       assert.match(await sheetText(page, '#gen-quote-list'), /上限[\s\S]*\$0\.40[\s\S]*承認済み/);
       assert.equal(await sheetText(page, '#gen-release'), '結果を確かめずに手放す…');
       await shot(page, 'P1-pending-other-prompt', viewport);
@@ -1085,6 +1093,7 @@ test('21. 再読み込みのあと別の指示で開いても未確定は消さ�
     await page.locator('#gen-run').tap();
     await page.waitForFunction(() => document.getElementById('gen-run').textContent === 'もう一度実行する');
     assert.equal(await pendingOf(page), null, '記録が無いと確定したので消す');
+    await waitEnabled(page);
     await page.locator('#gen-run').tap();
     await waitState(page, 'failed');
     assert.match(await sheetText(page, '#gen-status'), /承認が使えなくなりました。[\s\S]*費用は記録されていません。/);
@@ -1096,6 +1105,7 @@ test('21. 再読み込みのあと別の指示で開いても未確定は消さ�
     await reopen(page);
     await page.locator('#gen-run').tap();
     await page.waitForFunction(() => document.getElementById('gen-run').textContent === 'もう一度実行する');
+    await waitEnabled(page);
     await page.locator('#gen-run').tap();
     await waitState(page, 'failed');
     assert.match(await sheetText(page, '#gen-status'), /費用は記録されていません。/);
@@ -1217,6 +1227,7 @@ test('25. 明示して手放したあとの新しい承認は、独立の決定�
     await page.locator('#gen-release').tap();
     await waitState(page, 'release-confirm');
     assert.match(await sheetText(page, '#gen-status'), /新しく承認すると、別の実行として記録されます。/);
+    await waitEnabled(page, '#gen-alt');
     await page.locator('#gen-alt').tap(); // 手放す
     await waitState(page, 'mock');
     assert.equal(await pendingOf(page), null, '手放したら未確定を解く');
@@ -1232,6 +1243,158 @@ test('25. 明示して手放したあとの新しい承認は、独立の決定�
     assert.notEqual(jobs[1].idempotencyKey, jobs[0].idempotencyKey, '新しいキー');
     assert.notEqual(jobs[1].approval.quoteId, jobs[0].approval.quoteId, '新しい見積もり');
     assert.deepEqual(ledger(server), { jobs: 2, sim: 2 }, '独立の 2 回の承認として 2 行（意図どおり）');
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+/** 押す位置（要素の中心）。 */
+async function centerOf(page, selector) {
+  await page.locator(selector).scrollIntoViewIfNeeded();
+  const box = await page.locator(selector).boundingBox();
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+const inside = (point, box) => box !== null && point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
+
+test('26. 「結果を確かめずに手放す…」を同じ位置で二度押ししても、確認を通り抜けない: 確認の「手放す」は押した位置から離れ、出した直後は受け付けない（150ms・350ms。390×664・320×568）。未確定は残り、あとから押せば手放せる', async () => {
+  for (const viewport of [null, SMALL]) {
+    for (const gap of [150, 350]) {
+      const server = await serveFile(ULTRA);
+      const { context, page, reqs, problems } = await openApp(server.url, viewport);
+      const size = viewport ? '320' : '390';
+      try {
+        await cutOnce(page);
+        await toCard(page);
+        await approveButton(page).tap();
+        await waitState(page, 'failed-retry');
+        const point = await centerOf(page, '#gen-release');
+        await page.touchscreen.tap(point.x, point.y);
+        await waitState(page, 'release-confirm');
+        if (gap === 150) await shot(page, 'R1-release-confirm', viewport);
+        const altBox = await page.locator('#gen-alt').boundingBox();
+        assert.equal(inside(point, altBox), false, `${size}: 確認の「手放す」は、押した位置（${Math.round(point.x)},${Math.round(point.y)}）の外にある`);
+        assert.equal(await page.locator('#gen-alt').getAttribute('aria-disabled'), 'true', '出した直後は押せない形');
+        assert.equal(await sheetText(page, '#gen-run'), '手放さない', '主操作は「手放さない」のまま');
+        await page.waitForTimeout(gap);
+        await page.touchscreen.tap(point.x, point.y); // 同じ位置をもう一度
+        await page.waitForTimeout(150);
+        assert.notEqual(await pendingOf(page), null, `${size} ${gap}ms: 二度押しでは手放さない（未確定が残る）`);
+        assert.equal(await page.evaluate(() => /^(unreceived|failed-retry|release-confirm)$/.test(document.getElementById('gen').dataset.state)), true);
+        assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [1, 0], '何も送らない');
+        await page.waitForTimeout(700);
+        // 猶予のあとに「手放す」を明示して押せば、手放せる（猶予で塞がったままにしない）
+        if ((await stateOf(page)) !== 'release-confirm') { await page.locator('#gen-release').tap(); await waitState(page, 'release-confirm'); }
+        await waitEnabled(page, '#gen-alt');
+        await page.locator('#gen-alt').tap();
+        await waitState(page, 'mock');
+        assert.equal(await pendingOf(page), null);
+        assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+      } finally { await context.close(); }
+    }
+  }
+});
+
+test('27. 「結果を受け取り直す」の二度押し（150・400・800ms）: 照合が「記録なし」を返して「もう一度実行する」に変わっても、続けて押した 2 回目は実行にならない。帳簿は 0 行、実行の要求（POST）は最初の 1 回だけ', async () => {
+  for (const [viewport, gaps] of [[null, [150, 400, 800]], [SMALL, [400, 800]]]) {
+    for (const gap of gaps) {
+      const server = await serveFile(ULTRA);
+      const { context, page, reqs, problems } = await openApp(server.url, viewport);
+      const size = viewport ? '320' : '390';
+      try {
+        let dropped = false;
+        await page.route('**/api/gen/jobs', async (route) => { // 届けずに切る（サーバーには何も記録されない）
+          if (!dropped && route.request().method() === 'POST') { dropped = true; await route.abort('connectionreset'); return; }
+          await route.continue();
+        });
+        await toCard(page);
+        await approveButton(page).tap();
+        await waitState(page, 'failed-retry');
+        assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
+        const point = await centerOf(page, '#gen-run');
+        await page.touchscreen.tap(point.x, point.y);
+        await page.waitForFunction(() => document.getElementById('gen-run').textContent === 'もう一度実行する');
+        if (gap === 400) await shot(page, 'R2-notrun-guard', viewport);
+        assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), 'true', `${size} ${gap}ms: 変わった直後は押せない形`);
+        await page.waitForTimeout(gap);
+        await page.touchscreen.tap(point.x, point.y); // 同じ位置をもう一度
+        await page.waitForTimeout(400);
+        assert.deepEqual(ledger(server), { jobs: 0, sim: 0 }, `${size} ${gap}ms: 帳簿 0 行（費用の説明を読まないまま実行にならない）`);
+        assert.equal(jobsOf(reqs).length, 1, '実行の要求（POST）は最初の 1 回だけ');
+        assert.equal(lookupsOf(reqs).length, 1, '照合も 1 回');
+        assert.equal(await sheetText(page, '#gen-run'), 'もう一度実行する');
+        // 猶予が終われば、利用者が押したときだけ実行できる
+        await waitEnabled(page);
+        await page.locator('#gen-run').tap();
+        await waitResult(page);
+        assert.deepEqual(ledger(server), { jobs: 1, sim: 1 });
+        assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+      } finally { await context.close(); }
+    }
+  }
+});
+
+test('28. 照合の 1 回目が 500・2 回目が通信断でも「未受信」のまま未確定が残り（未実行にしない）、3 回目で受け取れる。帳簿は 1 行', async () => {
+  const server = await serveFile(ULTRA);
+  const { context, page, reqs, problems } = await openApp(server.url);
+  try {
+    await cutOnce(page); // サーバーは実行・記録済みで、POST の応答だけ失う
+    let n = 0;
+    await page.route('**/api/gen/jobs?*', async (route) => {
+      n += 1;
+      if (n === 1) { await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: '内部のエラー' } }) }); return; }
+      if (n === 2) { await route.abort('connectionreset'); return; }
+      await route.continue();
+    });
+    await toCard(page);
+    await approveButton(page).tap();
+    await waitState(page, 'failed-retry');
+    for (const [round, text] of [[1, /結果を確かめられませんでした。内部のエラー/], [2, /応答を受け取れませんでした。実行されたか（\$0\.40 までの模擬の費用が記録されたか）は、まだ分かりません。/]]) {
+      await page.locator('#gen-run').tap();
+      await page.waitForFunction(([, re]) => document.getElementById('gen-run').textContent === '結果を受け取り直す' && !document.getElementById('gen-run').hasAttribute('aria-disabled') && new RegExp(re).test(document.getElementById('gen-status').innerText), [round, text.source]);
+      assert.equal(lookupsOf(reqs).length, round, `${round} 回目の照合`);
+      assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未受信', `${round} 回目: 未実行にしない`);
+      assert.notEqual(await pendingOf(page), null, `${round} 回目: 未確定が残る`);
+      assert.deepEqual(ledger(server), { jobs: 1, sim: 1 });
+    }
+    await page.locator('#gen-run').tap();
+    await waitResult(page);
+    assert.equal(lookupsOf(reqs).length, 3);
+    assert.equal(jobsOf(reqs).length, 1, '実行の要求（POST）は 1 回だけ');
+    assert.deepEqual(ledger(server), { jobs: 1, sim: 1 }, '帳簿は 1 行');
+    assert.equal(await pendingOf(page), null);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_|50[0-9]/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+const OTHER_PENDING = { v: 1, prompt: '別の指示', providerId: 'mock-ultra', key: 'g-0123456789abcdef', quote: { id: `qt_${'A'.repeat(43)}`, providerId: 'mock-ultra', maxUsd: 0.4, label: '自由造形（有料・模擬）' } };
+
+test('29. 別のタブなどで未確定が書かれたあとに、古い入口（費用を確かめる）を押しても、新しい見積もりは取らず、未確定の表示へ戻る', async () => {
+  const server = await serveFile(ULTRA);
+  const { context, page, reqs, problems } = await openApp(server.url);
+  try {
+    await openPlan(page);
+    await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, savedAt: Date.now() })]);
+    await ask(page).first().tap(); // 画面はまだ「費用を確かめる」の入口を出している
+    await waitState(page, 'unreceived');
+    assert.match(await sheetText(page, '#gen-status'), /指示「別の指示」/);
+    assert.equal(quotesOf(reqs).length, 0, '新しい見積もりは取らない');
+    assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0]);
+    assert.notEqual(await pendingOf(page), null);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+  } finally { await context.close(); }
+});
+
+test('30. 承認のカードを出したあとに、別のタブなどで未確定が書かれたら、承認を押しても実行の要求は送らず、未確定の表示へ戻る（新しい承認を出さない）', async () => {
+  const server = await serveFile(ULTRA);
+  const { context, page, reqs, problems } = await openApp(server.url);
+  try {
+    await toCard(page);
+    await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, savedAt: Date.now() })]);
+    await approveButton(page).tap();
+    await waitState(page, 'unreceived');
+    assert.match(await sheetText(page, '#gen-status'), /指示「別の指示」/);
+    assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「別の指示」');
+    assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0], '実行の要求は送らない');
+    assert.deepEqual(ledger(server), { jobs: 0, sim: 0 });
     assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
   } finally { await context.close(); }
 });

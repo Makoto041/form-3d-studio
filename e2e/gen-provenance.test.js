@@ -129,7 +129,7 @@ function assertFree({ text, method }, where) {
 function assertPaid({ text, method }, where) {
   assert.match(text, /^方式: 自由造形（有料・模擬）$/m, `${where}: 方式の表示名`);
   assert.match(method, /自由造形（有料・模擬）\s*模擬/, `${where}: 模擬のバッジ`);
-  assert.match(text, /^費用（模擬）: \$0\.40（記録された額）$/m, `${where}: 模擬の費用（実費とは書かない）`);
+  assert.match(text, /^費用（模擬）: \$0\.40（請求なし）$/m, `${where}: 模擬の費用（実費とは書かない）`);
   assert.doesNotMatch(text, FORBIDDEN_COST, where);
   assert.doesNotMatch(text + method, NO_INTERNAL, `${where}: 内部の識別子・メモ・ライセンスは出さない`);
 }
@@ -191,9 +191,37 @@ test('応答の値が想定外のとき（provider が未知・費用が不正�
     await openFromAssets(page, paid.assetId);
     const shown = await detailText(page, 'reshown-unknown');
     assert.match(shown.text, /^方式: 不明$/m);
-    assert.match(shown.text, /^費用（模擬）: 不明$/m);
+    assert.equal(await page.locator('#gen-method-name').innerText(), '方式は不明');
+    assert.match(shown.text, /^費用（模擬）: 不明（請求なし）$/m);
     assert.match(shown.method, /模擬/);
     assert.doesNotMatch(shown.text + shown.method, /secret-x|abc|無料|\$0/);
     assert.deepEqual(problems, []);
+  } finally { await context.close(); }
+});
+
+test('詳細を開き直すと、前回のスクロール位置が残らず、方式名が固定の見出しに覆われない（320×568）', async () => {
+  const context = await browser.newContext({ ...iphone, viewport: { width: 320, height: 568 }, screen: { width: 320, height: 568 } });
+  const page = await context.newPage();
+  try {
+    await gotoApp(page);
+    await openFromAssets(page, paid.assetId);
+    await page.locator('#close-ops').tap();
+    await page.locator('#gen-detail').tap();
+    await page.waitForSelector('#gen[open]');
+    const line = await page.locator('#gen-detail-list li', { hasText: '費用（模擬）' }).innerText();
+    assert.equal(line, '費用（模擬）: $0.40（請求なし）');
+    assert.equal(await page.locator('#gen-detail-list li', { hasText: '費用（模擬）' }).evaluate((el) => { const r = document.createRange(); r.selectNodeContents(el); return r.getClientRects().length; }), 1, '320 幅で 1 行に収まる');
+    await page.locator('#gen-detail-list li').last().scrollIntoViewIfNeeded();
+    assert.ok(await page.evaluate(() => document.getElementById('gen').scrollTop) > 0, '前提: 下へ送れている');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.getElementById('gen').open);
+    await page.locator('#gen-detail').tap();
+    await page.waitForSelector('#gen[open]');
+    assert.equal(await page.evaluate(() => document.getElementById('gen').scrollTop), 0);
+    const { name, head } = await page.evaluate(() => {
+      const h = document.querySelector('#gen .sheet-head, #gen header');
+      return { name: document.getElementById('gen-method-name').getBoundingClientRect().top, head: h.getBoundingClientRect().bottom };
+    });
+    assert.ok(name >= head, `方式名の上端 ${name} は見出しの下端 ${head} 以上`);
   } finally { await context.close(); }
 });

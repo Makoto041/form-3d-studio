@@ -397,7 +397,7 @@ export function readJobCost(raw) {
   return { usd: job.costUsd, estimated: job.costEstimated === true };
 }
 
-const costText = (cost) => `費用（模擬）: ${usdUp(cost.usd)}（${cost.estimated === true ? '見積もり額で記録' : cost.estimated === false ? '報告された額で記録' : '記録された額'}）`;
+const costText = (cost) => `費用（模擬）: ${usdUp(cost.usd)}（${cost.estimated ? '見積もり額で記録' : '報告された額で記録'}）`;
 
 // 一覧・作品から開き直したときの来歴（資産の source。応答の値は不信な値として扱い、内部の識別子は画面に出さない）。
 // 表示名は、生成直後の方式の名前（server/gen/mock.js のラベル）と同じ。表を持つ方式だけ（層と方式の組が合うときだけ）。知らないものは「不明」。
@@ -413,10 +413,11 @@ export function provenanceView(source) {
   const src = isObject(source) ? source : null;
   const entry = src && src.mock === true && typeof src.provider === 'string' && Object.hasOwn(PROVENANCE_LABELS, src.provider) && PROVENANCE_LABELS[src.provider].tier === src.tier ? PROVENANCE_LABELS[src.provider] : null;
   const method = entry ? entry.label : UNKNOWN;
-  const usd = src ? src.costUsd : undefined;
-  if (!money(usd)) return { method, costLine: `費用（模擬）: ${UNKNOWN}` };
-  if (usd === 0) return { method, costLine: src.tier === 'creative' ? null : `費用（模擬）: ${UNKNOWN}` };
-  return { method, costLine: costText({ usd, estimated: null }) };
+  const unknownCost = `費用（模擬）: ${UNKNOWN}（請求なし）`; // 実際の支払いと読めないよう「請求なし」を添える（模擬の帳簿に仮想の値を記録しただけ）
+  const usd = src && src.mock === true ? src.costUsd : undefined; // 模擬と確かめられない source の額は、模擬の費用として出さない
+  if (!money(usd)) return { method, costLine: unknownCost };
+  if (usd === 0) return { method, costLine: src.tier === 'creative' ? null : unknownCost };
+  return { method, costLine: `費用（模擬）: ${usdUp(usd)}（請求なし）` }; // 「記録された額・請求なし」は 320 幅で 2 行に折り返すため「請求なし」だけ。見積もりか報告かは source に無いので言わない
 }
 
 /** 結果の画面の 1 行。承認つきの実行の結果（応答に記録額があるとき）だけ。無料の形・一覧から開いた形では null。 */
@@ -1237,8 +1238,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (!shown) return;
       target = { prompt: shown.prompt, source: shown.source, hasImage: false };
       fromNote = false;
-      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true, costLine: shown.costLine ?? null }), action: { kind: 'back', label: '設計に戻る' } });
-      if (!root.open) root.showModal();
+      paint({ state: 'result', view: { method: shown.method === UNKNOWN ? '方式は不明' : shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true, costLine: shown.costLine ?? null }), action: { kind: 'back', label: '設計に戻る' } });
+      if (!root.open) { root.showModal(); root.scrollTop = 0; } // 前に閉じた位置が残ると、固定の見出しが方式名を覆う
       $('gen-title').focus({ preventScroll: true });
       return;
     }

@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, runPaid } from './helpers.js';
 import { loadConfig } from '../server/config.js';
 import { openDb, SCHEMA_VERSION } from '../server/db.js';
@@ -20,12 +22,13 @@ const AI = { monthlyBudgetUsd: 20, dailyRequestLimit: 100 };
 const SIMAI = { monthlyBudgetUsd: 2, dailyRequestLimit: 10 };
 
 /** 模擬の有料方式の偽物。generate が返す costUsd（実費）を試験が決める（承認額・予約額より高くできる）。 */
-function fakeSim({ costUsd = 0.5, actual, fail } = {}) {
+function fakeSim({ costUsd = 0.5, actual, fail, before } = {}) {
   const p = {
     calls: 0,
     descriptor: defineProvider({ id: 'fake-sim', tier: 'ultra', label: '模擬の有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd, available: true, mock: true, sendsDataOut: false }),
     async generate() {
       p.calls += 1;
+      if (before) await before();
       if (fail) throw fail;
       return { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-sim-1', ...(actual === undefined ? {} : { costUsd: actual }) };
     },
@@ -207,13 +210,14 @@ test('2 回の超過: 停止の印は 1 つのまま（最初の超過を指す�
   assert.deepEqual(real.halted(), first);
 });
 
-test('不正な実費（NaN・負・数でない）は、予約額のまま（推定）で残し、過小に書かない。存在しない予約の精算は拒否', () => {
+test('不正な実費（NaN・負・無限・数でない・null）は、予約額のまま（推定）で残し、過小に書かない。帳簿は止まる（reason invalid_cost・超過の記録は書かない）。存在しない予約の精算は拒否', () => {
   for (const bad of [NaN, -1, Infinity, '3', null]) {
     const { db, real } = pair();
     const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
     real.settle(id, { costUsd: bad, status: 'ok' });
     assert.deepEqual(all(db, 'SELECT cost_usd, estimated FROM usage'), [{ cost_usd: 0.5, estimated: 1 }], String(bad));
-    assert.equal(real.halted(), null);
+    assert.deepEqual([real.halted()?.reason, real.halted()?.overrunId, counts(db)], ['invalid_cost', null, { overruns: 0, halts: 1 }], String(bad));
+    assert.throws(() => real.check(0), (e) => e.code === 'budget_halted' && e.status === 402 && !/超過|超えた/.test(e.message), '不正な報告のとき「超過した」と言わない');
   }
   const { real } = pair();
   assert.throws(() => real.settle(999, { costUsd: 1, status: 'ok' }), (e) => e.code === 'ledger_invalid');
@@ -237,4 +241,196 @@ test('移行: 超過の表が無かった DB（旧版）を開くと表が足さ
       re.close();
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------- 精算の失敗（busy）・報告が読めない実費・再精算・停止の読み取り失敗
+
+/** 別プロセスが、指定の時間だけ DB の書き込みの権利（BEGIN IMMEDIATE）を持つ。権利を取ったら解決する（取れなかったら拒否）。 */
+function holdLock(file, ms) {
+  const code = `const { DatabaseSync } = require('node:sqlite'); const d = new DatabaseSync(process.argv[1]); d.exec('BEGIN IMMEDIATE'); console.log('locked'); setTimeout(() => { d.exec('ROLLBACK'); process.exit(0); }, Number(process.argv[2]));`;
+  const child = spawn(process.execPath, ['-e', code, file, String(ms)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+  return new Promise((resolve, reject) => {
+    child.stdout.once('data', () => resolve({ exited }));
+    child.on('error', reject);
+    child.on('exit', (c) => reject(new Error(`ロックを取れませんでした（${c}）`)));
+  });
+}
+const RAW_SQLITE = /database is locked|SQLITE|sqlite|BEGIN IMMEDIATE/i;
+const withFile = async (fn) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-busy-'));
+  try { await fn(path.join(dir, 'db.sqlite')); } finally { rmSync(dir, { recursive: true, force: true }); }
+};
+
+test('精算が busy のまま失敗: 未精算の印が立ち、次の見積もり・予約が budget_unsettled で拒否される。予約も呼び出しも増えず、ジョブは running で残らず、応答に SQLite の文が出ない', async () => {
+  await withFile(async (file) => {
+    let held;
+    const p = fakeSim({ costUsd: 0.5, actual: 0.9, before: async () => { held = await holdLock(file, 300); } }); // 精算の再試行（200ms）より長く、閉じる書き込みの再試行（さらに 200ms）の中で放す
+    const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 200, intervalMs: 10 } });
+    try {
+      const r = await run(app, 1);
+      assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed']);
+      assert.doesNotMatch(JSON.stringify(r.data), RAW_SQLITE);
+      await held.exited;
+      assert.deepEqual(all(app.db, 'SELECT cost_usd, status FROM sim_usage'), [{ cost_usd: 0.5, status: 'reserved' }], '予約は予約額のまま（過小に書かない）');
+      assert.deepEqual(all(app.db, 'SELECT status, cost_usd, cost_estimated, error_code FROM gen_jobs'), [{ status: 'failed', cost_usd: 0.5, cost_estimated: 1, error_code: 'settle_failed' }], 'ジョブは running で残らない');
+      assert.deepEqual([app.simBudget.unsettled, app.budget.unsettled, counts(app.db)], [true, false, { overruns: 0, halts: 0 }]);
+      // 次の見積もり・予約は専用の code で拒否される（実の帳簿は止まらない）
+      const q = await app.call('POST', '/api/gen/quotes', { prompt: '犬', providerId: 'fake-sim' });
+      assert.deepEqual([q.status, q.data.error.code], [402, 'budget_unsettled']);
+      assert.match(q.data.error.message, /費用の記録.*確定できなかった.*止めています.*再起動しても解消しない場合があります/);
+      assert.doesNotMatch(q.data.error.message, /実費|AI 生成/, '模擬の帳簿の文を、実の帳簿の文と取り違えない');
+      assert.throws(() => app.simBudget.reserve({ provider: 'fake-sim', model: 'x', worstCaseUsd: 0.01 }), (e) => e.code === 'budget_unsettled' && e.status === 402);
+      assert.doesNotThrow(() => app.budget.check(0));
+      assert.deepEqual([p.calls, all(app.db, 'SELECT id FROM sim_usage').length, all(app.db, 'SELECT id FROM gen_quotes').length], [1, 1, 1], '呼び出し・予約・見積もりは増えない');
+      // 印は自動では消えない（ロックが外れても）
+      assert.equal(app.simBudget.unsettled, true);
+      assert.throws(() => app.simBudget.check(0), (e) => e.code === 'budget_unsettled');
+    } finally { await app.close(); }
+  });
+});
+
+test('精算の再試行: 別接続が短時間でロックを放せば、再試行で精算が成功する（超過なら停止の印が立つ。未精算の印は立たない）', async () => {
+  await withFile(async (file) => {
+    let held;
+    const p = fakeSim({ costUsd: 0.5, actual: 0.9, before: async () => { held = await holdLock(file, 250); } });
+    const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 5000, intervalMs: 20 } });
+    try {
+      const r = await run(app, 1);
+      assert.deepEqual([r.status, r.data.job.status, r.data.job.costUsd], [201, 'succeeded', 0.9]);
+      await held.exited;
+      assert.deepEqual(all(app.db, 'SELECT cost_usd, status FROM sim_usage'), [{ cost_usd: 0.9, status: 'ok' }]);
+      assert.equal(app.simBudget.halted()?.reason, 'overrun');
+      assert.deepEqual([app.simBudget.unsettled, counts(app.db)], [false, { overruns: 1, halts: 1 }]);
+    } finally { await app.close(); }
+  });
+});
+
+test('精算もジョブを閉じる書き込みも失敗: 握りつぶさず元の例外を投げ（500。SQLite の文は出ない）、未精算の印は立つ。busy 以外の失敗は再試行しない', async () => {
+  await withFile(async (file) => {
+    const other = new DatabaseSync(file);
+    const p = fakeSim({ costUsd: 0.5, actual: 0.9, before: () => other.exec('BEGIN IMMEDIATE') }); // ロックを放さない
+    const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 40, intervalMs: 10 } });
+    try {
+      const r = await run(app, 1);
+      assert.equal(r.status, 500);
+      assert.doesNotMatch(JSON.stringify(r.data), RAW_SQLITE);
+      assert.equal(app.simBudget.unsettled, true);
+      other.exec('ROLLBACK');
+      assert.deepEqual(all(app.db, 'SELECT status FROM gen_jobs'), [{ status: 'running' }], '閉じられなかったジョブは、起動時に「中断」として閉じられる（この試験は事実を固定する）');
+      assert.deepEqual(all(app.db, 'SELECT cost_usd, status FROM sim_usage'), [{ cost_usd: 0.5, status: 'reserved' }]);
+    } finally { other.close(); await app.close(); }
+  });
+  // busy 以外の失敗（トリガーの失敗）は、待たずに 1 回で失敗し、未精算の印が立つ
+  const db = openDb(':memory:');
+  const real = new Budget(db, AI, undefined, { settleRetry: { maxMs: 60_000, intervalMs: 1000 } });
+  const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+  db.exec("CREATE TRIGGER boom BEFORE UPDATE ON usage BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  const t0 = Date.now();
+  assert.throws(() => real.settle(id, { costUsd: 0.4, status: 'ok' }), /boom/);
+  assert.ok(Date.now() - t0 < 1000, '再試行しない');
+  assert.equal(real.unsettled, true);
+  assert.throws(() => real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.01 }), (e) => e.code === 'budget_unsettled' && /有料の AI 生成/.test(e.message));
+});
+
+test('AI 解釈（/api/generate）の精算の失敗: 未精算の印が立ち、応答に SQLite の文が出ない。次の呼び出しは budget_unsettled で拒否される', async () => {
+  await withFile(async (file) => {
+    const other = new DatabaseSync(file);
+    const provider = { name: 'fake-ai', model: 'm', billable: true, worstCaseUsd: () => 0.5, generate: async () => { other.exec('BEGIN IMMEDIATE'); return { reply: 'ok', spec: null, usage: { inputTokens: 10, outputTokens: 10 } }; } };
+    const app = await startTestApp({ dbFile: file, provider, settleRetry: { maxMs: 40, intervalMs: 10 } });
+    try {
+      const r = await app.call('POST', '/api/generate', { prompt: '鉢カバー' });
+      assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed']);
+      assert.doesNotMatch(JSON.stringify(r.data), RAW_SQLITE);
+      assert.equal(app.budget.unsettled, true);
+      other.exec('ROLLBACK');
+      const again = await app.call('POST', '/api/generate', { prompt: '鉢カバー' });
+      assert.deepEqual([again.status, again.data.error.code], [402, 'budget_unsettled']);
+      assert.match(again.data.error.message, /有料の AI 生成を止めています/);
+      assert.equal(all(app.db, 'SELECT status FROM usage').length, 1, '予約は増えない');
+    } finally { other.close(); await app.close(); }
+  });
+});
+
+test('報告された実費が読めない（P2-1）: 報告なしは予約額・推定で止めない。報告が不正（"9.9"・NaN・負・Infinity）は予約額・推定で記録し、帳簿を止める（invalid_cost。超過の記録なし）。文言は「超過」と言わない', async () => {
+  for (const [label, actual, invalid] of [['未報告', undefined, false], ['null', null, false], ['文字列', '9.9', true], ['NaN', NaN, true], ['負', -1, true], ['Infinity', Infinity, true], ['1e308 は有限の数', 1e308, false]]) {
+    const app = await startTestApp({ genProviders: [fakeSim({ costUsd: 0.5, actual })] });
+    try {
+      const r = await run(app, 1);
+      assert.equal(r.status, 201, label);
+      if (label === '1e308 は有限の数') { // 読める数の報告は、そのまま記録する（超過として止まる）
+        assert.deepEqual([r.data.job.costEstimated, app.simBudget.halted()?.reason], [false, 'overrun'], label);
+        continue;
+      }
+      assert.deepEqual([r.data.job.costUsd, r.data.job.costEstimated], [0.5, true], `${label}: 予約額・推定の印（画面・API でも推定）`);
+      assert.deepEqual(all(app.db, 'SELECT cost_usd, estimated, status FROM sim_usage'), [{ cost_usd: 0.5, estimated: 1, status: 'ok' }], label);
+      assert.equal(app.simBudget.halted()?.reason ?? null, invalid ? 'invalid_cost' : null, label);
+      assert.equal(app.budget.halted(), null, `${label}: 実の帳簿は止まらない`);
+      assert.deepEqual(counts(app.db), { overruns: 0, halts: invalid ? 1 : 0 }, label);
+      if (invalid) {
+        const q = await app.call('POST', '/api/gen/quotes', { prompt: '犬', providerId: 'fake-sim' });
+        assert.deepEqual([q.status, q.data.error.code], [402, 'budget_halted'], label);
+        assert.match(q.data.error.message, /模擬の費用を読めなかった/, label);
+        assert.doesNotMatch(q.data.error.message, /超過|超えた|実費/, `${label}: 不正な報告のとき「超過した」と言わない`);
+      }
+    } finally { await app.close(); }
+  }
+  // 超過のときの文言は「模擬の費用（報告された額）」（実費とは言わない）。実の帳簿は従来どおり「実費」
+  const app = await startTestApp({ genProviders: [fakeSim({ costUsd: 0.5, actual: 0.9 })] });
+  try {
+    await run(app, 1);
+    const q = await app.call('POST', '/api/gen/quotes', { prompt: '犬', providerId: 'fake-sim' });
+    assert.match(q.data.error.message, /模擬の費用（報告された額）が予約額を超えた/);
+    assert.doesNotMatch(q.data.error.message, /実費/);
+  } finally { await app.close(); }
+  const { real } = pair();
+  real.settle(real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 }), { costUsd: 0.6, status: 'ok' });
+  assert.throws(() => real.check(0), (e) => e.code === 'budget_halted' && /実費が予約額を超えた/.test(e.message));
+});
+
+test('停止の理由の列: reason は overrun / invalid_cost だけ、overrun のときだけ overrun_id がある（移行 11 の制約）', () => {
+  const { db } = pair();
+  const at = '2026-12-18T00:00:00.000Z';
+  assert.throws(() => db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', NULL, 'overrun', ?)").run(at), /constraint/i);
+  assert.throws(() => db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', NULL, 'other', ?)").run(at), /constraint/i);
+  assert.doesNotThrow(() => db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', NULL, 'invalid_cost', ?)").run(at));
+});
+
+test('再精算: 精算済みの行へ、同じ値なら何もしない・違う値なら 500 ledger_invalid で拒否（書き換えない・未精算の印は立てない）', () => {
+  const { db, real } = pair();
+  const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+  real.settle(id, { inputTokens: 3, outputTokens: 4, costUsd: 0.4, status: 'ok' });
+  const before = JSON.stringify(all(db, 'SELECT * FROM usage'));
+  real.settle(id, { inputTokens: 3, outputTokens: 4, costUsd: 0.4, status: 'ok' });
+  assert.equal(JSON.stringify(all(db, 'SELECT * FROM usage')), before);
+  for (const other of [{ costUsd: 0.9 }, { status: 'error' }, { inputTokens: 9 }, { estimated: true }]) {
+    assert.throws(() => real.settle(id, { inputTokens: 3, outputTokens: 4, costUsd: 0.4, status: 'ok', ...other }), (e) => e.status === 500 && e.code === 'ledger_invalid', JSON.stringify(other));
+  }
+  assert.equal(JSON.stringify(all(db, 'SELECT * FROM usage')), before, '書き換えない');
+  assert.deepEqual([real.unsettled, real.halted(), counts(db)], [false, null, { overruns: 0, halts: 0 }]);
+});
+
+test('停止の印が読めない（ledger_halts が無い）: reserve も見積もりも例外になり、通さない（fail closed）', async () => {
+  const { db, real } = pair();
+  db.exec('DROP TABLE ledger_halts');
+  assert.throws(() => real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.1 }), /ledger_halts/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage').get().n, 0);
+  const app = await startTestApp({ genProviders: [fakeSim()] });
+  try {
+    app.db.exec('DROP TABLE ledger_halts');
+    const q = await app.call('POST', '/api/gen/quotes', { prompt: '猫', providerId: 'fake-sim' });
+    assert.ok(q.status >= 500, `見積もりは通らない（${q.status}）`);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
+  } finally { await app.close(); }
+});
+
+test('budgetView: 実の帳簿が停止すると halted: true（模擬は simulatedHalted。互いに出ない）。API の応答にも出る', async () => {
+  const app = await startTestApp({ genProviders: [fakeSim()] });
+  try {
+    assert.deepEqual([app.jobs.budgetView().halted, app.jobs.budgetView().simulatedHalted], [undefined, undefined]);
+    app.budget.settle(app.budget.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 }), { costUsd: 0.6, status: 'ok' });
+    const view = app.jobs.budgetView();
+    assert.deepEqual([view.halted, view.simulatedHalted], [true, undefined]);
+    assert.equal((await app.call('GET', '/api/gen/providers')).data.budget.halted, true);
+  } finally { await app.close(); }
 });

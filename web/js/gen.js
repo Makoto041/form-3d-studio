@@ -165,7 +165,7 @@ const SAME_KEY = new Set(['offline', 'timeout', 'busy', 'busy_db', 'running']); 
 const NEW_KEY = new Set(['gen_timeout', 'gen_failed', 'interrupted']);
 const NO_RETRY = new Set(['invalid_output', 'invalid_request', 'unknown_provider', 'idempotency_conflict', 'invalid_response', 'invalid_preview', 'preview_too_large', 'asset_broken', 'not_paid']);
 const REQUOTE = new Set(['quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved']);
-const STOP = new Set(['over_budget', 'over_provider_cap', 'cost_unknown', 'daily_limit', 'budget_exceeded', 'provider_cap_exceeded', 'budget_halted']);
+const STOP = new Set(['over_budget', 'over_provider_cap', 'cost_unknown', 'daily_limit', 'budget_exceeded', 'provider_cap_exceeded', 'budget_halted', 'budget_unsettled']);
 const UNAVAILABLE = new Set(['provider_unavailable', 'approval_required', 'not_found']);
 
 /**
@@ -272,6 +272,9 @@ export const QUOTE_SIM_LINE = '模擬の金額です。実際には支払いま�
 export const QUOTE_NOTE = '模擬の実行です。実際の課金・外部送信はありません。費用は模擬の記録として、AI の月間予算とは別に数えます。失敗しても、課金なしと分かる場合を除き最大額を記録します。承認はこの 1 回だけ有効です。';
 export const QUOTE_FREE_HINT = '無料の模擬の形と精密設計は、そのまま使えます。';
 export const STOP_TEXT = '上限に達したため、いまは有料の方式を使えません。';
+// 上限ではなく、費用の記録（超過・読めない報告・確定できなかった精算）のために止めているとき。「上限に達した」とは言わない。
+export const HALT_TEXT = '費用の記録のため、いまは有料の方式を使えません。';
+const HALT_CODES = new Set(['budget_halted', 'budget_unsettled']);
 export const UNRECEIVED_TEXT = '承認した実行の結果をまだ受け取っていません。';
 export const REQUOTE_LABEL = '見積もり直す';
 export const RECEIVE_LABEL = '結果を受け取り直す';
@@ -299,7 +302,7 @@ const NOT_STARTED = new Set(['busy', 'busy_db']);
 // server/gen/api.js・jobs.js の start の #checkQuote・paidBlocker・予約〔reserve は同じ取引の中で巻き戻る〕）。これ以外の 4xx（本文なし・未知の code。中継の 408・413 など）は、届いたか分からない。
 const REFUSED_BEFORE_JOB = new Set([
   'invalid_request', 'invalid_json', 'invalid_image', 'unsupported_media_type', 'payload_too_large', 'image_too_large', 'host_not_allowed', 'cross_site', 'unknown_provider',
-  'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded', 'budget_halted',
+  'approval_required', 'quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved', 'over_budget', 'over_provider_cap', 'budget_exceeded', 'provider_cap_exceeded', 'budget_halted', 'budget_unsettled',
   'cost_unknown', 'daily_limit', 'provider_unavailable', 'idempotency_conflict',
   'unavailable', 'input_not_supported', // paidBlocker の 402（server/gen/jobs.js start。reserve・ジョブの書き込みより前）
 ]);
@@ -435,7 +438,10 @@ export function paidFailureView(code, message = '', { fromJob = false, cost = nu
   // 見積もり・承認の確認で止まった（サーバーは費用の予約・ジョブの記録より前に判定する）ので、この要求では記録されていない（server/gen/jobs.js の #checkQuote → 予約）。
   // quote_used だけは、その見積もりを使った別の実行が記録されているので、この一文は足さない。失敗したジョブ（fromJob）が同じ code を返した場合も、ジョブは記録されているので足さない。
   if (kind === 'requote') return failed(`承認が使えなくなりました。${detail}${step === 'job' && !fromJob && code !== 'quote_used' ? '\n費用は記録されていません。' : ''}`.trim(), { kind: 'quote', label: REQUOTE_LABEL });
-  if (kind === 'stop') return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || STOP_TEXT}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${STOP_TEXT}${detail}` };
+  if (kind === 'stop') {
+    const lead = HALT_CODES.has(code) ? HALT_TEXT : STOP_TEXT;
+    return { state: 'unavailable-stop', badge: '停止', solid: true, text: `${detail || lead}\n${QUOTE_FREE_HINT}`, run: null, stop: true, stopLine: `${lead}${detail}` };
+  }
   if (kind === 'wait') return failed('使っていない見積もりが多すぎます。しばらく時間を置いてから、見積もり直してください。');
   if (kind === 'precision') return failed('寸法や機能で決まる依頼なので、有料の方式は使いません。精密設計で作れます。入力欄で寸法を指定してください。');
   if (kind === 'unavailable') return { state: 'unavailable', badge: '利用不可', solid: false, text: `この方式は使えません。${detail}`.trim(), run: null, stop: false, stopLine: null };

@@ -49,13 +49,13 @@ export function inlineTasks({ selfIntersect } = {}) {
  * tasks: タスクのプール（または試験の代役）。省くと、同じプロセスの代役 inlineTasks を使う。
  * selfIntersect: 自己交差の検査を差し替える（tasks を省いたときだけ。inlineTasks に渡す）。
  */
-export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], tasks = null, selfIntersect, now } = {}) {
+export async function startTestApp({ env = {}, provider = createMockProvider(), genProviders = [], tasks = null, selfIntersect, now, dbFile = ':memory:', settleRetry } = {}) {
   if (selfIntersect && tasks) throw new Error('selfIntersect は tasks と同時に使えません。');
   if (!tasks) tasks = inlineTasks({ selfIntersect });
   const config = loadConfig(env);
-  const db = openDb(':memory:');
-  const budget = new Budget(db, config.ai, now);
-  const simBudget = new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, now, { table: LEDGER_TABLES.simulated });
+  const db = openDb(dbFile);
+  const budget = new Budget(db, config.ai, now, settleRetry ? { settleRetry } : undefined);
+  const simBudget = new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, now, { table: LEDGER_TABLES.simulated, ...(settleRetry ? { settleRetry } : {}) });
   const logs = [];
   // genProviders: 追加の生成方式（有料の方式の規則を確かめるための偽物。実際の通信はしない）。
   const jobs = new GenJobs({ db, budget, simBudget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), tasks, now });

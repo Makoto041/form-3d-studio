@@ -144,6 +144,8 @@ const MIGRATIONS = [
    ALTER TABLE gen_quotes ADD COLUMN superseded_by TEXT;`,
   // 実費の超過（overrun。FORM-PREAPI-APPROVAL-01 の D）。精算（settle）で実費が予約額を超えたとき、超過の記録（ledger_overruns）と
   // 永続的な停止の印（ledger_halts。帳簿ごとに最大 1 行）を、精算の UPDATE と同じトランザクションで書く（server/budget.js）。
+  // 停止の理由（reason）: 'overrun' = 実費が予約額を超えた（overrun_id が超過の記録を指す）/ 'invalid_cost' = プロバイダーが費用を報告したが読めない値だった
+  // （文字列・NaN・負・無限。予約額のまま推定で記録し、超過の記録は書かない = overrun_id は NULL）。
   // 停止の印は自動では消さない（月が変わっても、再起動しても残る）。解除する手段はまだ無い（本人判断待ち。docs/architecture.md）。
   // 帳簿の名前は表の名前（usage = 実際の AI 予算 / sim_usage = 模擬）。既存の表・行は変えない。
   `CREATE TABLE ledger_overruns (
@@ -158,8 +160,10 @@ const MIGRATIONS = [
    );
    CREATE TABLE ledger_halts (
      ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
-     overrun_id INTEGER NOT NULL REFERENCES ledger_overruns(id),
-     at TEXT NOT NULL
+     overrun_id INTEGER REFERENCES ledger_overruns(id),
+     reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost')),
+     at TEXT NOT NULL,
+     CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
    );`,
 ];
 

@@ -19,7 +19,7 @@ import { ASSET_FORMAT, ASSET_VERSION, hasSizing, mergeSelfIntersection, summariz
 import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
-import { Budget } from '../budget.js';
+import { Budget, settleFailure } from '../budget.js';
 import { isSimulatedProvider } from './mock.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
@@ -220,7 +220,6 @@ export class GenJobs {
     const code = STOP_NAMES[error.code] ?? error.code;
     const simulated = isSimulated(provider);
     if (code === 'over_budget' && simulated) return new AppError(error.status, code, '模擬の予算の上限に達するため、実行しませんでした。');
-    if (code === 'budget_halted' && simulated) return new AppError(error.status, code, '模擬の帳簿の実費が予約額を超えたため、模擬の有料方式を停止しています（自動では解除されません）。');
     if (code === 'daily_limit' && simulated) return new AppError(error.status, code, '本日の模擬の呼び出し上限に達しました。');
     return code === error.code ? error : new AppError(error.status, code, error.message);
   }
@@ -455,8 +454,18 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
-        if (reservation !== null) ledger.settle(reservation, { ...entry, ref: id });
-        else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+        try {
+          if (reservation !== null) ledger.settle(reservation, { ...entry, ref: id });
+          else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+        } catch (error) {
+          // 精算できなかった（帳簿には未精算の印が立っている。予約は予約額のまま残る）。ジョブを running のまま残さず、予約額・推定の印つきで failed として閉じる。
+          // 閉じる書き込みも失敗したら、握りつぶさず元の例外を投げる。呼び出し元へは、内部の情報を含まない 503 を返す。
+          const failure = settleFailure();
+          try {
+            ledger.withBusyRetry(() => finish({ status: 'failed', cost_usd: estimate, cost_estimated: descriptor.paid ? 1 : 0, error_code: failure.code, error_message: failure.message }));
+          } catch { throw error; } // 閉じられなければ、起動時に「中断」として閉じられる
+          throw failure;
+        }
       };
 
       let result;
@@ -479,15 +488,20 @@ export class GenJobs {
       }
 
       // 成功の応答でも、実費が分からなければ見積もり額（最大）で記録する。見積もりを超える額は、見積もりの誤りとして記録に残す。
-      const actual = descriptor.paid && typeof result?.costUsd === 'number' && Number.isFinite(result.costUsd) && result.costUsd >= 0 ? result.costUsd : estimate;
-      const costEstimated = descriptor.paid && actual === estimate && !(typeof result?.costUsd === 'number');
+      // 「報告なし」（costUsd が無い・null。mock-ultra はこれ）は予約額・推定の印で記録し、止めない。
+      // 「報告が不正」（costUsd があるのに有限の非負の数でない）も予約額・推定の印で記録するが、帳簿は永続的に止める（Budget.settle が停止の印を書く）。
+      const reportedCost = result?.costUsd;
+      const validReport = typeof reportedCost === 'number' && Number.isFinite(reportedCost) && reportedCost >= 0;
+      const invalidReport = descriptor.paid && reportedCost !== undefined && reportedCost !== null && !validReport;
+      const actual = descriptor.paid && validReport ? reportedCost : estimate;
+      const costEstimated = descriptor.paid && !validReport;
       const model = typeof result?.model === 'string' && result.model ? result.model.slice(0, 80) : 'unknown';
-      settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
-      if (reservation !== null) ledger.setModel(reservation, model);
+      settle({ model, costUsd: invalidReport ? reportedCost : actual, estimated: costEstimated, status: 'ok' });
 
       // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
       // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。
       try {
+        if (reservation !== null) ledger.setModel(reservation, model);
         // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
         let parsed;
         try {

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inlineTasks, startTestApp } from './helpers.js';
-import { createTaskPool } from '../server/tasks/pool.js';
+import { createDevTaskPool as createTaskPool } from './task-dev-pool.js';
 
 const scale = (to) => [{ op: 'scale', axis: 'z', to }];
 const url = (id) => `/api/gen/assets/${id}/operations`;

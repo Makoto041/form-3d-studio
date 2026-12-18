@@ -996,6 +996,13 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (job.status === 'running') throw new ApiError('running', RUNNING_TEXT);
       if (job.status === 'failed') { fromJob = true; throw new ApiError(job.error.code, job.error.message); }
       stage = 'preview'; // ここから先の失敗は、ジョブが成功したあとの表示の失敗（未確定のまま、照合で受け取り直す）
+      // 照合で受け取るときだけ、preview の前に明示の再検査を 1 回通す（利用者が「結果を受け取り直す」を押した操作 1 回につき高々 1 回。自動の繰り返しはしない）。
+      // 成立後の応答の作成中に組み立てが 1 度 task_busy・task_timeout で失敗していると、サーバーはその失敗を記憶し、読むだけの preview は同じ失敗を返し続ける。
+      // 再検査（GET /assets/:id?recheck=1）は組み立て・検査だけをやり直す（生成・費用の記録は再実行しない）。失敗したら未確定のまま「未受信」へ戻る。
+      if (mode === 'reconcile' && typeof api.genAsset === 'function') {
+        await api.genAsset(job.assetId, abort.signal, { recheck: true });
+        if (!requests.isLatest(id)) return;
+      }
       const checked = validatePreview(await api.genPreview(job.assetId, abort.signal));
       if (!requests.isLatest(id)) return;
       if (!checked.ok) throw new ApiError('invalid_preview', `形のデータが想定と違うため、表示しません。（${checked.reason}）`);

@@ -2,7 +2,7 @@
 // 記録された結果をそのまま返す（ジョブ・模擬の帳簿は 1 回分のまま）。費用はすべて模擬。実 API・鍵・外部通信は無い。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startTestApp, approve } from './helpers.js';
+import { startTestApp, approve, inlineTasks } from './helpers.js';
 import { AppError } from '../server/errors.js';
 import { createGenApi } from '../server/gen/api.js';
 
@@ -122,4 +122,45 @@ test('照合の口: searchParams が渡されなくても落ちない（他の�
     }
     assert.deepEqual([count(app, 'gen_jobs'), count(app, 'sim_usage')], [0, 0]);
   } finally { await app.close(); }
+});
+
+test('成立後の応答の作成中に最初の組み立て（asset.build）だけが task_busy・task_timeout で失敗: 照合を繰り返しても preview は同じ失敗のまま。明示の再検査（GET /assets/:id?recheck=1）だけが受け取りを復旧する。再検査は生成・費用を再実行しない', async () => {
+  for (const [label, status, code] of [['task_busy', 503, 'task_busy'], ['task_timeout', 504, 'task_timeout']]) {
+    let builds = 0;
+    let failBuilds = 1; // 最初の組み立てだけ失敗（再検査も失敗させたいときは増やす）
+    const inner = inlineTasks();
+    const tasks = {
+      ...inner,
+      async run(name, input) {
+        if (name === 'asset.build') { builds += 1; if (failBuilds > 0) { failBuilds -= 1; throw new AppError(status, code, 'x'); } }
+        return inner.run(name, input);
+      },
+    };
+    const app = await startTestApp({ env: SIM, tasks });
+    try {
+      const a = await approve(app, { prompt: PROMPT, providerId: 'mock-ultra' });
+      const post = await app.call('POST', '/api/gen/jobs', { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: KEY, approval: a.approval });
+      assert.deepEqual([post.status, post.data.error.code], [status, code], `${label}: 成立後の応答の組み立てが失敗`);
+      assert.deepEqual([count(app, 'gen_jobs'), count(app, 'sim_usage'), builds], [1, 1, 1], label);
+      const { assetId } = (await lookup(app, q(KEY, a.quote.id))).data.job;
+      // 照合（読むだけ）→ preview は、記憶された失敗をそのまま返す（組み立てはやり直されない）
+      for (let i = 0; i < 2; i++) {
+        assert.equal((await lookup(app, q(KEY, a.quote.id))).status, 200, label);
+        const preview = await app.call('GET', `/api/gen/assets/${assetId}/preview`);
+        assert.deepEqual([preview.status, preview.data.error.code], [status, code], `${label}: 照合だけでは復旧しない`);
+      }
+      assert.equal(builds, 1, `${label}: 読むだけの口は組み立てをやり直さない`);
+      // 再検査も失敗するとき（まだ混雑）: 同じ失敗。何も増えない。もう一度の再検査で復旧する
+      failBuilds = 1;
+      const again = await app.call('GET', `/api/gen/assets/${assetId}?recheck=1`);
+      assert.deepEqual([again.status, again.data.error.code, builds], [status, code, 2], `${label}: 再検査も失敗`);
+      assert.deepEqual([count(app, 'gen_jobs'), count(app, 'sim_usage')], [1, 1], label);
+      const ok = await app.call('GET', `/api/gen/assets/${assetId}?recheck=1`);
+      assert.equal(ok.status, 200, label);
+      const preview = await app.call('GET', `/api/gen/assets/${assetId}/preview`);
+      assert.deepEqual([preview.status, preview.data.id, preview.data.displayOnly], [200, assetId, true], label);
+      assert.deepEqual([count(app, 'gen_jobs'), count(app, 'sim_usage'), builds], [1, 1, 3], `${label}: 再検査は組み立てだけ。ジョブ・帳簿は 1 行のまま`);
+      assert.equal(app.simBudget.status().spentUsd, 0.4, label);
+    } finally { await app.close(); }
+  }
 });

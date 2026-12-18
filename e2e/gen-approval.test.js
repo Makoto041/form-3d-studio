@@ -1240,6 +1240,52 @@ test('24. 成立後の応答の失敗（500・task_busy・task_timeout。サー�
   }
 });
 
+test('24b. 成立後の応答の作成中に組み立てが 1 度 task_busy で失敗（サーバーはその失敗を記憶し、preview は復旧するまで 503）: 「結果を受け取り直す」1 回につき照合 1 回 + 明示の再検査 1 回。再検査も失敗なら未確定のまま「未受信」。次の押下で受け取る。実行の要求・帳簿は 1 回分', async () => {
+  const server = await serveFile(ULTRA);
+  const { context, page, reqs, problems } = await openApp(server.url);
+  try {
+    let postFailed = false;
+    let rechecks = 0;
+    let healed = false;
+    const busy = { status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'task_busy', message: '処理が混み合っています。' } }) };
+    await page.route('**/api/gen/jobs', async (route) => {
+      if (postFailed || route.request().method() !== 'POST') { await route.continue(); return; }
+      postFailed = true;
+      await route.fetch(); // サーバーはジョブを書き、模擬の費用を記録した
+      await route.fulfill(busy);
+    });
+    // 記憶された組み立ての失敗の模擬: 再検査（?recheck=1）が成功するまで、preview は同じ失敗を返す。再検査の 1 回目はまだ混雑
+    await page.route('**/api/gen/assets/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith('/preview')) { if (healed) await route.continue(); else await route.fulfill(busy); return; }
+      if (url.searchParams.get('recheck') !== '1') { await route.continue(); return; }
+      rechecks += 1;
+      if (rechecks === 1) { await route.fulfill(busy); return; }
+      healed = true;
+      await route.continue();
+    });
+    await toCard(page);
+    await approveButton(page).tap();
+    await waitState(page, 'failed-retry');
+    assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す');
+    await page.locator('#gen-run').tap(); // 1 回目: 照合は成功、再検査が混雑で失敗
+    await waitState(page, 'failed-retry');
+    assert.equal(await page.locator('#gen-status .badge').first().innerText(), '未受信', '再検査も失敗: 未確定のまま');
+    assert.notEqual(await pendingOf(page), null);
+    assert.equal(await sheetText(page, '#gen-run'), '結果を受け取り直す', 'もう一度押せる');
+    assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length, rechecks], [1, 1, 1], '自動の繰り返しはしない');
+    await page.waitForTimeout(300);
+    assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length, rechecks], [1, 1, 1]);
+    await page.locator('#gen-run').tap(); // 2 回目: 照合 + 再検査が通り、結果を受け取る
+    await waitResult(page);
+    assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length, rechecks], [1, 2, 2], '押下 1 回につき照合 1 回・再検査 1 回');
+    assert.equal(await sheetText(page, '#gen-note-cost'), '模擬の費用 $0.40 を記録しました。指示は形に反映されません。');
+    assert.deepEqual(ledger(server), { jobs: 1, sim: 1 }, '帳簿は 1 行のまま');
+    assert.equal(await pendingOf(page), null);
+    assert.deepEqual(problems.filter((p) => !/Failed to load resource|50[0-9]/.test(p)), []);
+  } finally { await context.close(); }
+});
+
 test('25. 明示して手放したあとの新しい承認は、独立の決定として実行できる。最初の実行が記録済みなら、帳簿は 2 行になる（意図どおり: 手放す確認でそのことを示している）', async () => {
   const server = await serveFile(ULTRA);
   const { context, page, reqs, problems } = await openApp(server.url);

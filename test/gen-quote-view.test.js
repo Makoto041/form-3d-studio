@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
-import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
 
 const PROMPT = '猫の置物を作って';
 const AT = new Date('2026-12-12T10:00:00.000Z');
@@ -193,7 +193,7 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
       assert.equal(job.text, '実行されていません。同じ承認でもう一度実行できます。', code);
       assert.doesNotMatch(job.text, /未受信|受け取り直|失敗/);
     } else {
-      assert.deepEqual(job.run, { kind: 'approve', label: '結果を受け取り直す' }, code);
+      assert.deepEqual(job.run, { kind: 'reconcile', label: '結果を受け取り直す' }, `${code}: 新しい承認ではなく、照合（読むだけ）で受け取り直す`);
       assert.deepEqual([job.badge, job.solid], ['未受信', false], `${code}: 結果が分からないだけ。開き直したときと同じ札（失敗とは言わない）`);
     }
     assert.deepEqual([paidFailureView(code, '', { step: 'quote' }).badge, paidFailureView(code, '', { step: 'quote' }).solid], ['失敗', true], `${code}: 見積もりの取得の段は今のまま`);
@@ -223,7 +223,7 @@ test('失敗の分け方: 承認が使えない → 見積もり直す / 上限�
   assert.equal(retryKind('quote_expired', { paid: true, fromJob: true }), 'requote');
   // 結果を受け取れていない（閉じた・開き直した）: 失敗とは言わない
   const un = unreceivedView();
-  assert.deepEqual([un.badge, un.state, un.run], ['未受信', 'unreceived', { kind: 'approve', label: '結果を受け取り直す' }]);
+  assert.deepEqual([un.badge, un.state, un.run], ['未受信', 'unreceived', { kind: 'reconcile', label: '結果を受け取り直す' }]);
   assert.match(un.text, /^承認した実行の結果をまだ受け取っていません。\n同じ承認で受け取り直せます（二重には実行・記録されません）。$/);
   assert.doesNotMatch(un.text + un.badge + un.state, /失敗|もう一度/);
   assert.ok(!paidFailureView('gen_failed', '', { fromJob: true }).text.includes('記録された費用'), '費用が分からなければ書かない');
@@ -270,4 +270,51 @@ test('失敗したジョブが承認の code を返したときは、「費用�
   const v = paidFailureView('quote_expired', 'm', { fromJob: true, cost: { usd: 0.4 } });
   assert.doesNotMatch(v.text, /費用は記録されていません/);
   assert.match(paidFailureView('quote_expired', 'm').text, /費用は記録されていません。/); // HTTP の拒否（予約・記録より前）では言う
+});
+
+test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx は resolved / POST への 429 busy・503 busy_db だけ not_run / 成立後の 5xx・通信断・プレビューの失敗は unknown', () => {
+  // サーバーが決着を返した（失敗したジョブ・ジョブを書く前の判定での拒否）
+  assert.equal(paidOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved');
+  assert.equal(paidOutcome({ code: 'timeout', status: 0, fromJob: true }), 'resolved', 'ジョブ由来は code にかかわらず決着');
+  for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
+    assert.equal(paidOutcome({ code, status }), 'resolved', code);
+  }
+  // 実行していないと確定（ジョブを書く前の混雑）。状態コードも合っているときだけ
+  assert.equal(paidOutcome({ code: 'busy', status: 429 }), 'not_run');
+  assert.equal(paidOutcome({ code: 'busy_db', status: 503 }), 'not_run');
+  assert.equal(paidOutcome({ code: 'busy_db', status: 0 }), 'unknown', '状態コードの無い busy_db は確定させない');
+  // 分からない: 成立後の応答の組み立ての失敗（500・task_busy・task_timeout）を「未実行」にしない
+  for (const [code, status] of [['internal', 500], ['task_busy', 503], ['task_timeout', 504], ['surprise', 500], ['offline', 0], ['timeout', 0], ['running', 0], ['invalid_response', 0], ['offline', 503]]) {
+    assert.equal(paidOutcome({ code, status }), 'unknown', `${code} ${status}`);
+  }
+  // プレビュー（ジョブの成功のあと）の失敗は、code・状態コードにかかわらず分からないまま（busy・4xx でも未確定を解かない）
+  for (const [code, status] of [['busy', 429], ['busy_db', 503], ['not_found', 404], ['task_busy', 503], ['invalid_preview', 0]]) {
+    assert.equal(paidOutcome({ code, status, stage: 'preview' }), 'unknown', `preview ${code}`);
+  }
+  assert.equal(paidOutcome(), 'unknown');
+});
+
+test('未確定の表示: 照合の操作だけ（新しい承認ではない）。どの指示・いくら・いつを 1 行。手放す前の確認は「手放さない」が主。未実行は同じ承認で送り直す', () => {
+  for (const [code, head] of [['offline', 'サーバーに接続できないため、結果を確かめられませんでした。'], ['timeout', 'サーバーの応答が時間内に届きませんでした。'], ['running', 'まだ処理中です。'], ['task_timeout', '結果を確かめられませんでした。時間切れ']]) {
+    const v = unknownView(code, '時間切れ');
+    assert.deepEqual([v.state, v.badge, v.solid, v.run], ['failed-retry', '未受信', false, { kind: 'reconcile', label: '結果を受け取り直す' }], code);
+    assert.equal(v.text, `${head}\n同じ承認で受け取り直せます（二重には実行・記録されません）。`, code);
+    assert.doesNotMatch(v.text, /失敗|実行されていません/, `${code}: 成否を断定しない`);
+  }
+  assert.match(unknownView('internal', '一行目\n\u202e二行目').text, /^結果を確かめられませんでした。一行目 二行目\n/, 'サーバーの文は 1 行に');
+  const record = { prompt: '猫の置物を作って。しっぽは長めで、耳は少し大きめにしてください', providerId: 'mock-ultra', key: 'g-0123456789abcdef', quote: { id: `qt_${'A'.repeat(43)}`, providerId: 'mock-ultra', maxUsd: 0.4, label: '自由造形（有料・模擬）' }, savedAt: 0 };
+  assert.equal(pendingLine(record, () => '9:05'), '指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05');
+  assert.equal(pendingLine({ ...record, prompt: '短い\n指示' }, () => '9:05'), '指示「短い 指示」・上限 $0.40・承認 9:05');
+  assert.match(pendingLine(record), /・承認 \d{1,2}:\d{2}$/, '既定の時刻は端末の時計の時:分');
+  const un = unreceivedView(record, () => '9:05');
+  assert.equal(un.text, '承認した実行の結果をまだ受け取っていません。\n指示「猫の置物を作って。しっぽは長めで、耳は少し大きめ…」・上限 $0.40・承認 9:05\n同じ承認で受け取り直せます（二重には実行・記録されません）。');
+  assert.deepEqual(un.run, { kind: 'reconcile', label: '結果を受け取り直す' });
+  const rel = releaseView();
+  assert.deepEqual([rel.state, rel.badge, rel.solid, rel.run], ['release-confirm', '確認', false, { kind: 'keep', label: '手放さない' }], '既定（主操作）は手放さない');
+  assert.equal(rel.text, RELEASE_TEXT);
+  assert.match(rel.text, /実行されていた場合、模擬の費用は記録済み/);
+  assert.match(rel.text, /新しく承認すると、別の実行として記録されます/);
+  assert.doesNotMatch(rel.text, /実行されました|実行されていません|前に|後に/, '成否・前後を断定しない');
+  assert.deepEqual(notRunView(0.4), { state: 'failed-retry', badge: '未実行', solid: false, text: '実行されていません。同じ承認でもう一度実行できます。\n押すと、$0.40 までの費用が模擬で記録されます。', run: { kind: 'approve', label: 'もう一度実行する' }, stop: false, stopLine: null });
+  assert.equal(notRunView(null).text, '実行されていません。同じ承認でもう一度実行できます。');
 });

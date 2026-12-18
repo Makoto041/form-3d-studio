@@ -4,12 +4,15 @@
 // 実測（2026-12-16、CI の 1 回の実行。同時に走らせたときのファイル別の合計秒）:
 //   gen-ops 345 / gen-mesh-save 317 / flow 296 / gen-ops-conflict 217 / gen-mesh-works 197 / gen 146 / model 80 / save-race-server 76 /
 //   gen-restore-conflict 75 / save-race 66 / gen-assets-list 57 / compare 54 / open-race 37 / static 36 / discard-race 28
-// gen-mesh-restate（再保存。91 件）は 1 本で CI の実測 約 441 秒を占める（下限。これより短い組はできない）。
 // 2026-12-18 の CI の実測（成功した main の実行。ログにファイル名はないため、試験名をファイルの中身と照らして、ファイルごとに試験の所要を足した。
-// 件数は組ごとの合計と一致。同時に走らせたときの秒）: restate 441 / save 371 / approval 340 / ops 234 / flow 221 / works 182 / ops-conflict 145 / gen 108 /
-//   model 78 / restore-conflict 71 / save-race 62 / save-race-server 60 / compare 51 / static 39 / assets-list 35 / open-race 29 / discard-race 25 / accept 12（合計 約 2507 秒、482 件）。
-// 組の見込み（同時 3 本で長い順に積んだ、実測から推定した所要）: a 約 281 秒（151 件）/ b 約 441 秒（146 件。restate が決める）/ c 約 371 秒（185 件）。
-// 作業量の合計は 834 / 835 / 835 秒にそろえた。2 組のときの実測は a 442 秒 / b 456 秒（試験の合計）で、遅い回は 1.2〜1.57 倍（10 分上限で取り消された回がある）。
+// 件数は組ごとの合計と一致。同時に走らせたときの秒）: gen-mesh-restate 441（91 件）/ gen-mesh-save 371（74 件）/ approval 340 / ops 234 / flow 221 / works 182 /
+//   ops-conflict 145 / gen 108 / model 78 / restore-conflict 71 / save-race 62 / save-race-server 60 / compare 51 / static 39 / assets-list 35 / open-race 29 / discard-race 25 / accept 12（合計 約 2507 秒、482 件）。
+// 1 つのファイルの中の試験は直列に走るので、1 本で 355 秒（遅い回の 1.6 倍 + 30 秒が 10 分上限に収まる目安）を超えるファイルがあると、どう配っても組の所要は下がらない。
+// そこで gen-mesh-restate と gen-mesh-save を、所要がほぼ半々になる位置で 2 つに分けた（試験の中身は同じ。移しただけ。共通の補助は gen-mesh-save-helpers.js）。
+// 分けたあとの所要（同じ実測から）: restate 216（42 件）/ restate-2 226（49 件）/ save 162（34 件）/ save-2 210（40 件）。approval（340 秒）は目安に収まるので分けていない。
+// 組の見込み（同時 3 本・パスの昇順に取りかかる想定で積んだ所要。通常時 → 遅い回の 1.6 倍 + 30 秒）:
+//   a 255 秒 → 438 秒（181 件）/ b 251 秒 → 432 秒（139 件）/ c 340 秒 → 574 秒（162 件。approval の 340 秒が決める）。いずれも 10 分（600 秒）以内。
+// 2 組のときの実測は a 442 秒 / b 456 秒（試験の合計）で、遅い回は 1.2〜1.57 倍（10 分上限で取り消された回がある）。
 // 組の増減には必須チェックの名前の変更（ブランチ保護）が要るため本人の判断（Issue #13）。承認済みの変更 FORM-CI-3GROUPS-01。
 // 準備のやり直し（scripts/ci-browser-deps.sh。準備全体の上限は約 7 分 10 秒、内訳はスクリプトの冒頭）は、この見込みに含まない。
 // e2e/ にテストのファイルを足したら、ここのどれかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。
@@ -18,9 +21,9 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/model.test.js', 'e2e/save-race.test.js', 'e2e/save-race-server.test.js', 'e2e/compare.test.js', 'e2e/gen-assets-list.test.js']),
-  b: Object.freeze(['e2e/gen-mesh-restate.test.js', 'e2e/gen-approval.test.js', 'e2e/open-race.test.js', 'e2e/discard-race.test.js']),
-  c: Object.freeze(['e2e/gen-mesh-save.test.js', 'e2e/gen-ops.test.js', 'e2e/gen.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/static.test.js', 'e2e/gen-accept.test.js']),
+  a: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/static.test.js', 'e2e/gen-accept.test.js']),
+  b: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate-2.test.js', 'e2e/gen-mesh-save-2.test.js', 'e2e/gen-assets-list.test.js', 'e2e/open-race.test.js', 'e2e/discard-race.test.js']),
+  c: Object.freeze(['e2e/gen-approval.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/save-race.test.js', 'e2e/save-race-server.test.js', 'e2e/compare.test.js']),
 });
 
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる

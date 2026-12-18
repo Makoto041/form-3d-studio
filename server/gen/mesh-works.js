@@ -1,7 +1,7 @@
 // 生成メッシュの確定版を「作品・版」として持つデータ層（works.content = 'mesh' と mesh_versions。追記のみ）。
 // 重い形状処理（組み立て・検査・書き出しの符号化）の関数は取り込まない。ここは検証済みの値の写しを DB に書く・読むだけ。
 // 保存 API・関門は GenJobs.save（C-1b）。ここでは「比較つきの追記」と「壊れた行を読まない」ことだけを受け持つ。
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from '../errors.js';
 import { validateAsset } from '../../shared/mesh/asset.js';
 import { assetToken } from './token.js';
@@ -102,6 +102,12 @@ export function readMeshVersion(row) {
 
 const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : isObject(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v);
 
+/** 版の中身（id・seq・時刻を除き、キーを並べ替えたもの）。sameVersion・違いの分類・再保存のキーが、同じ比較対象を使う。 */
+function comparable(version) {
+  const { id, seq, savedAt, confirmedAt, ...rest } = version;
+  return sortKeys(rest);
+}
+
 /**
  * 既存の版が、いま確かめた状態から作った版（written）と同じ中身か（キーの順序は無視）。
  * 版の識別（id・seq）と時刻（savedAt は再送のたびに、confirmedAt は同じ形を確かめ直すたびに変わる）は比べない。
@@ -109,15 +115,68 @@ const sortKeys = (v) => (Array.isArray(v) ? v.map(sortKeys) : isObject(v) ? Obje
  * それ以外（shape・token・original の sha256・asset・check・printer）は比べる。
  */
 function sameVersion(existing, written) {
-  const pick = ({ id, seq, savedAt, confirmedAt, ...rest }) => JSON.stringify(sortKeys(rest));
-  return pick(existing) === pick(written);
+  return JSON.stringify(comparable(existing)) === JSON.stringify(comparable(written));
 }
 
-/** 既存の版（再送の相手）を読む。読めなければ 500 version_broken、中身が違えば 409 version_mismatch。 */
-function checkedExisting(row, written) {
+/**
+ * 違いの分類。shape・check・printer のどれが違うか、check はどの項目が違うか。
+ * other は、それ以外の項目（token・asset・名前など、版の中身のすべて）のどれかが違うこと。
+ * 版の項目が増えても other に倒れる（再保存を通さない側＝安全側）。
+ * @returns {{kinds: Array<'shape'|'check'|'printer'>, checkFields: string[], other: boolean}}
+ */
+export function versionDifference(existing, written) {
+  const a = comparable(existing);
+  const b = comparable(written);
+  const differ = (x, y) => JSON.stringify(x) !== JSON.stringify(y);
+  const kinds = [];
+  if (differ(a.shape, b.shape)) kinds.push('shape');
+  const checkFields = differ(a.check, b.check) ? CHECK_KEYS.filter((k) => differ(a.check?.[k], b.check?.[k])) : [];
+  if (differ(a.check, b.check)) kinds.push('check');
+  if (differ(a.printer, b.printer)) kinds.push('printer');
+  const other = [...new Set([...Object.keys(a), ...Object.keys(b)])].some((k) => !['shape', 'check', 'printer'].includes(k) && differ(a[k], b[k]));
+  // check の違いが CHECK_KEYS に無い項目（形式の外）なら、項目名で説明できない。other に倒す
+  return { kinds, checkFields, other: other || (kinds.includes('check') && checkFields.length === 0) };
+}
+
+/**
+ * 再保存の照合キー。最新の版（id・seq を含む）と、いま作る版の写しを、時刻を除いて正規化したハッシュ。サーバーは何も保存せず、
+ * 実行時に計算し直して比べる。秘密ではない（目的は、見せた内容と違うものを通さないこと。偽造の防止ではない）。
+ */
+export function restateKey(workId, from, written) {
+  const body = JSON.stringify(sortKeys({ workId, fromId: from.id, fromSeq: from.seq, from: comparable(from), to: comparable(written) }));
+  return createHash('sha256').update(`form-mesh-restate-v1\n${body}`).digest('hex');
+}
+
+/** 409 に付ける版の要約（公開してよい項目だけ。形の指紋・asset・原本の sha256・token・confirmedAt・面と頂点の数・体積は出さない）。 */
+function restateSummary(v) {
+  return {
+    level: v.check.level, dimensions: [...v.check.dimensions], warnings: [...v.check.warnings], unverified: [...v.check.unverified],
+    selfIntersection: v.check.selfIntersection ? v.check.selfIntersection.status : null,
+    printer: { name: v.printer.name, build: [...v.printer.build] },
+  };
+}
+
+/** 再保存の手がかり（409 の error.details）。違いが shape・check・printer だけのときだけ。other がある・違いが無いときは null（付加情報なし）。 */
+function restateDetails(workId, from, written) {
+  if (typeof workId !== 'string') return null;
+  const d = versionDifference(from, written);
+  if (d.other || d.kinds.length === 0) return null;
+  return {
+    restate: {
+      workId, versionId: from.id, seq: from.seq, savedAt: from.savedAt, differs: d.kinds, checkFields: d.checkFields,
+      saved: restateSummary(from), current: restateSummary(written), key: restateKey(workId, from, written),
+    },
+  };
+}
+
+/** 既存の版（再送の相手）を読む。読めなければ 500 version_broken、中身が違えば 409 version_mismatch（違いが 3 種類だけなら、再保存の手がかりを付ける）。 */
+function checkedExisting(row, written, workId) {
   const existing = readMeshVersion(row);
   if (!existing) throw new AppError(500, 'version_broken', '保存された版を読めません。');
-  if (!sameVersion(existing, written)) throw new AppError(409, 'version_mismatch', '保存済みの版と、いまの形の確認結果が一致しません。');
+  if (!sameVersion(existing, written)) {
+    const details = restateDetails(workId, existing, written);
+    throw new AppError(409, 'version_mismatch', '保存済みの版と、いまの形の確認結果が一致しません。', details ? { details } : {});
+  }
 }
 
 /** 読めない行は 500 version_broken（固定の文。中身は出さない）。 */
@@ -146,13 +205,63 @@ export function assertNoOtherMeshWork(db, assetId, token) {
   if (!same) throw workExists();
 }
 
+const restateStale = (extra = {}) => new AppError(409, 'restate_stale', '確かめたあとに状態が変わりました。もう一度、内容を確かめてください。', extra);
+const broken = () => new AppError(500, 'version_broken', '保存された版を読めません。');
+const conflictAt = () => new AppError(409, 'conflict', '作品が別の画面で更新されています。開き直してください。');
+
 /**
- * 確定版を 1 つ追記する（同期。BEGIN IMMEDIATE から COMMIT までの間に await を入れない。例外は ROLLBACK して投げる）。
+ * 再保存（restate）の事前の断り。読むだけ（BEGIN しない）で、重い組み立ての前に、書き込みの側と同じ判定のうち written に依らないものだけを行う。
+ * 通っても、書いてよいという意味ではない（判定と書き込みは appendMeshVersion のトランザクションの中でやり直す）。
+ */
+export function assertRestateCandidate(db, { assetId, workId, baseSeq, token }) {
+  if (typeof workId !== 'string' || !UUID.test(workId) || !Number.isSafeInteger(baseSeq) || baseSeq < 1) throw new AppError(400, 'invalid_request', '再保存には作品の id と baseSeq が必要です。');
+  const head = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
+  if (!head) throw broken();
+  if (head.asset_id !== assetId) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
+  if (head.seq === baseSeq) {
+    if (!readMeshVersion(head)) throw broken();
+    if (head.token !== token) throw restateStale();
+  } else if (head.seq === baseSeq + 1) {
+    const prev = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? AND seq = ?').get(workId, baseSeq);
+    if (!prev || !readMeshVersion(prev) || !readMeshVersion(head)) throw broken();
+    if (head.token !== token) throw conflictAt();
+  } else throw conflictAt();
+}
+
+/** トランザクションの中の再保存の判定と追記（appendMeshVersion からだけ呼ぶ）。仕様の順序のとおり。書くのは版 1 行と works.updated_at だけ。 */
+function appendRestated({ db, head, workId, baseSeq, token, restate, written, insert, at }) {
+  if (typeof restate !== 'string' || !HEX64.test(restate)) throw new AppError(400, 'invalid_request', 'restate は照合キーです。');
+  if (head.seq === baseSeq) {
+    const existing = readMeshVersion(head);
+    if (!existing) throw broken();
+    if (head.token !== token) throw restateStale();
+    const d = versionDifference(existing, written);
+    if (d.other) throw new AppError(409, 'version_mismatch', '保存済みの版と、いまの形の確認結果が一致しません。');
+    if (d.kinds.length === 0) throw restateStale();
+    if (restateKey(workId, existing, written) !== restate) throw restateStale({ details: restateDetails(workId, existing, written) });
+    const versionId = insert(workId, head.seq + 1);
+    db.prepare('UPDATE works SET updated_at = ? WHERE id = ?').run(at, workId);
+    return { created: true, workId, versionId };
+  }
+  if (head.seq === baseSeq + 1) {
+    // 再送の証明: 最新の版が、この要求の結果として書かれたものであること（3 つがすべて成り立つときだけ。1 つでも外れれば書かない）
+    const prevRow = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? AND seq = ?').get(workId, baseSeq);
+    const prev = prevRow ? readMeshVersion(prevRow) : null;
+    const latest = readMeshVersion(head);
+    if (!prev || !latest) throw broken();
+    if (head.token === token && sameVersion(latest, written) && restateKey(workId, prev, written) === restate) return { created: false, workId, versionId: head.id };
+    throw conflictAt();
+  }
+  throw conflictAt();
+}
+
+/**
+ * 確定版を 1 つ追記する（restate があれば明示の再保存。同期。BEGIN IMMEDIATE から COMMIT までの間に await を入れない。例外は ROLLBACK して投げる）。
  * 呼び出し側が組み立てを待つ間に資産が変わっていないことを、トランザクションの中で 3 つの値（expect）で確かめる。
  * workId が null なら新しい作品（同じ資産・token が最新の版の作品があれば、それを返す＝冪等。その資産の作品が別の token で既にあれば 409 work_exists）、uuid なら既存のメッシュ作品へ追記する。
  * @returns {{created: boolean, workId: string, versionId: string}}
  */
-export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token, shape, originalSha256, snapshotJson, name, at }) {
+export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token, shape, originalSha256, snapshotJson, name, at, restate }) {
   if (workId !== null && (typeof workId !== 'string' || !UUID.test(workId))) throw new AppError(404, 'not_found', '作品が見つかりません。');
   // 書く写しが、列と同じ検証（読む側と同じ）を通ること。通らない版は書かない（読めない版を残さない）
   const written = readMeshVersion({ id: 'x', seq: 1, asset_id: assetId, original_sha256: originalSha256, token, shape, snapshot_json: snapshotJson, created_at: at });
@@ -174,7 +283,7 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
       const same = db.prepare(`SELECT v.* FROM mesh_versions v JOIN works w ON w.id = v.work_id AND w.content = 'mesh'
         WHERE v.asset_id = ? AND v.token = ? AND v.seq = (SELECT MAX(seq) FROM mesh_versions WHERE work_id = v.work_id) ORDER BY w.rowid LIMIT 1`).get(assetId, token);
       if (same) {
-        checkedExisting(same, written);
+        checkedExisting(same, written, same.work_id);
         result = { created: false, workId: same.work_id, versionId: same.id };
       } else if (hasMeshWorkFor(db, assetId)) {
         // 1 資産 = 1 作品。別の token の形は、その作品に版として足す（2 つ目の作品は作らない）
@@ -189,8 +298,11 @@ export function appendMeshVersion(db, { assetId, expect, workId, baseSeq, token,
       const head = db.prepare('SELECT * FROM mesh_versions WHERE work_id = ? ORDER BY seq DESC LIMIT 1').get(workId);
       if (!head) throw new AppError(500, 'version_broken', '保存された版を読めません。');
       if (head.asset_id !== assetId) throw new AppError(409, 'asset_mismatch', 'この作品は、別の資産から作られています。');
-      if (head.token === token) {
-        checkedExisting(head, written);
+      if (restate !== undefined) {
+        // 明示の再保存（restate）。通常の保存とは別の判定（違いを承知の上で、同じ token の上に版を積む）。通常の経路は下の else で変えない
+        result = appendRestated({ db, head, workId, baseSeq, token, restate, written, insert, at });
+      } else if (head.token === token) {
+        checkedExisting(head, written, workId);
         result = { created: false, workId, versionId: head.id };
       } else {
         // 壊れた最新の版の上には積まない（読めない版を土台にした履歴は、どれが正しいか分からなくなる）

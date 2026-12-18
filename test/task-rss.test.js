@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, mkdtempSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
+import { readProcMemory } from '../server/tasks/procmem.js';
 import { loadConfig } from '../server/config.js';
 
 const FIXTURE = new URL('./task-worker.fixture.js', import.meta.url);
@@ -186,7 +187,20 @@ test('読めたら猶予の回数を戻す: 連続 3 回の null → 読める �
   } finally { await pool.close(); }
 });
 
-// 未検証: 「結果の段階（result）で子がすでに終了していれば拒否」は、親が子の終了を処理する順序が非決定的で、プールの内部を差し替えずには決定論的に作れないため、試験が無い。
+test('結果の段階: 子がすでに終了していれば、読み取りを試さず拒否する（終了の判定を差し替えて決定論的に）', async () => {
+  const read = fake(() => mem(20)); // 読めば上限内。終了済みの判定が効かなければ、出力は通ってしまう
+  let checks = 0;
+  const { pool, events } = make(read, { rssUnmeasured: 'reject', rssPollMs: 10000, isExited: () => ++checks >= 2 }); // 1 回目（ready）は生きている、2 回目（result）は終了済み
+  try {
+    const error = await rejection(pool.run('echo', { secret: 'x' }));
+    assert.equal(error.code, 'task_unlimited');
+    assert.equal(error.extra.reason, 'rss_unmeasured');
+    assert.equal(read.pids().length, 1);
+    assert.ok(events.some((e) => e.reason === 'rss_unmeasured' && e.phase === 'result'), JSON.stringify(events));
+    assert.equal(pool.stats().workers, 0);
+  } finally { await pool.close(); }
+});
+
 test('計測不能: 件が子に送られていない（ready の時点で止める）', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-rss-'));
   const mark = path.join(dir, 'touched');
@@ -235,19 +249,65 @@ test('製品のコードに、メモリ計測不能の解除への経路が無�
   assert.throws(() => createTaskPool({ rssUnmeasured: 'allow-dev' }), TypeError);
 });
 
-test('実際の /proc: 数十 MB の Buffer（ヒープ外）の保持を RSS の上限（64MB）で止める。上限内の件は通り、子は回収される', { skip: NO_PROC }, async () => {
+test('実際の /proc: 数十 MB の Buffer（ヒープ外）の保持を RSS の上限（96MB）で止める。上限内の件は通り、子は回収される', { skip: NO_PROC }, async () => {
   const events = [];
-  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, maxRssMb: 64, rssPollMs: 10, rssUnmeasured: 'reject', onEvent: (e) => events.push(e), timeoutMs: 20000 });
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, maxRssMb: 96, rssPollMs: 10, rssUnmeasured: 'reject', onEvent: (e) => events.push(e), timeoutMs: 20000 });
   try {
     const pid = await pool.run('pid', null);
     assert.equal(await pool.run('echo', 1), 1); // 小さな件は上限内
-    const error = await rejection(pool.run('hold', { mb: 120, ms: 1500 }));
+    const error = await rejection(pool.run('hold', { mb: 200, ms: 1500 }));
     assert.equal(error.code, 'task_out_of_memory');
     assert.match(error.extra.reason, /^rss_(poll|peak)$/);
     assert.ok(events.some((e) => /^rss_(poll|peak)$/.test(e.reason)));
     assert.equal(pool.stats().workers, 0);
     assert.equal(await pool.run('echo', 2), 2); // 後続は新しい子で正常に動く
     assert.ok(pid > 0);
+  } finally { await pool.close(); }
+});
+
+test('失敗の段階: 確保してから例外で終わった子は、上限を超えたまま待機に戻さず捨てる。件には元の失敗（task_failed）を返し、次の無関係な件は新しい子で通る（読み取りを差し替えて決定論的に）', async () => {
+  let first = null; // 最初の子だけが、失敗の時点で peak 超過（ready は正常）。次の子は正常
+  const read = fake((pid, nth) => { first ??= pid; return nth === 1 || pid !== first ? mem(20) : mem(20, 180); });
+  const { pool, events } = make(read, { rssPollMs: 10000 });
+  try {
+    const error = await rejection(pool.run('throws', 1));
+    assert.equal(error.code, 'task_failed'); // 原因の取り違えなし（出力も無い）
+    assert.equal(error.extra?.reason, undefined);
+    assert.equal(pool.stats().workers, 0, '上限を超えた子は slot に残らない');
+    assert.ok(events.some((e) => e.reason === 'rss_peak' && e.phase === 'result'), '超過は記録に残る');
+    await waitUntil(() => !alive(first));
+    assert.equal(alive(first), false);
+    assert.equal(await pool.run('echo', 5), 5); // 無関係な次の件は task_out_of_memory にならない
+  } finally { await pool.close(); }
+  // 失敗のあと読めない（reject）ときも、子を捨てて元の失敗を返す
+  const none = make(fake((pid, nth) => (nth === 1 ? mem(20) : null)), { rssUnmeasured: 'reject', rssPollMs: 10000 });
+  try {
+    assert.equal((await rejection(none.pool.run('throws', 1))).code, 'task_failed');
+    assert.equal(none.pool.stats().workers, 0);
+  } finally { await none.pool.close(); }
+  // 上限内なら、子は捨てず再利用する
+  const ok = make(fake(() => mem(20)), { rssPollMs: 10000 });
+  try {
+    const pid = await ok.pool.run('pid', null);
+    assert.equal((await rejection(ok.pool.run('throws', 1))).code, 'task_failed');
+    assert.equal(await ok.pool.run('pid', null), pid);
+  } finally { await ok.pool.close(); }
+});
+
+test('実際の /proc: 200MB を確保して保持したまま例外で終わっても、その子は残らず、次の無関係な件は新しい子で正常に通る', { skip: NO_PROC }, async () => {
+  const pids = new Set();
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, maxRssMb: 96, rssPollMs: 10000, rssUnmeasured: 'reject', onEvent: () => {}, timeoutMs: 20000, readMemory: (pid) => { pids.add(pid); return readProcMemory(pid); } });
+  try {
+    const first = await pool.run('pid', null);
+    const error = await rejection(pool.run('holdThrow', { mb: 200 }));
+    assert.equal(error.code, 'task_failed');
+    assert.equal(pool.stats().workers, 0);
+    await waitUntil(() => !alive(first));
+    assert.equal(alive(first), false, '上限を超えた子は捨てられ、回収されている');
+    const next = await pool.run('pid', null);
+    assert.notEqual(next, first);
+    assert.equal(await pool.run('echo', 2), 2);
+    assert.ok(pids.has(first));
   } finally { await pool.close(); }
 });
 
@@ -362,5 +422,5 @@ test('製品の createTaskPool に readMemory / liveness を渡しても効か�
   } finally { await pool.close(); }
   const src = readFileSync(new URL('../server/tasks/pool.js', import.meta.url), 'utf8');
   const body = /export function createTaskPool\(options = \{\}\) \{[\s\S]*?\n\}/.exec(src)[0];
-  assert.ok(!/liveness|readMemory/.test(body.replace(/\/\/.*$/gm, '').replace(/const \{ size[^}]*\} = options;/, '')), 'createTaskPool は liveness を makePool へ渡さない');
+  assert.ok(!/liveness|readMemory|isExited/.test(body.replace(/\/\/.*$/gm, '').replace(/const \{ size[^}]*\} = options;/, '')), 'createTaskPool は liveness を makePool へ渡さない');
 });

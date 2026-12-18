@@ -140,16 +140,18 @@ test('ルーター: 承認があり、見積もりが上限・予算の内側の
 });
 
 test('ルーター（総当たり）: 有効な承認が無ければ、有料の方式が決定になることは無い', () => {
-  const paidVariants = [paid(), paid({ costUsd: null }), paid({ costUsd: 0 }), paid({ available: false }), paid({ costUsd: 50 })];
+  // 模擬の有料方式（mock・外部へ送らない）も総当たりに含める: 判定は模擬の帳簿の残り（simulatedRemainingUsd）だけで行い、実の残りでは通さない。
+  const sim = (extra = {}) => paid({ mock: true, sendsDataOut: false, ...extra });
+  const paidVariants = [paid(), paid({ costUsd: null }), paid({ costUsd: 0 }), paid({ available: false }), paid({ costUsd: 50 }), sim(), sim({ costUsd: null }), sim({ available: false })];
   const creativeSets = [[], [mock], [local], [mock, local], [defineProvider({ ...base, id: 'down', tier: 'creative', label: '停止中', output: 'mesh', paid: false, costUsd: 0, available: false })]];
   const approvals = [null, undefined, {}, { providerId: 'paid-a' }, { providerId: 'paid-a', maxUsd: 0 }, { providerId: 'paid-a', maxUsd: -1 }, { providerId: 'paid-a', maxUsd: Infinity }, { providerId: 'other', maxUsd: 100 }, { providerId: 'paid-a', maxUsd: 0.5 }, { providerId: 'paid-a', maxUsd: 100 }];
   let checked = 0;
   let paidChosen = 0;
   for (const need of NEEDS) for (const dimensionCritical of [false, true]) for (const quality of QUALITIES) {
     for (const hasImage of [false, true]) for (const preference of [null, ...TIER_IDS]) {
-      for (const variant of paidVariants) for (const creative of creativeSets) for (const remaining of [0, 0.5, 20]) for (const approval of approvals) {
+      for (const variant of paidVariants) for (const creative of creativeSets) for (const remaining of [0, 0.5, 20]) for (const simRemaining of variant.mock ? [undefined, null, 0, 0.5, 20] : [0, 20]) for (const approval of approvals) {
         const providers = [precision, ...creative, variant];
-        const route = routeGeneration({ intent: intent({ need, dimensionCritical, quality }), hasImage, providers, budget: budget(remaining, { 'paid-a': remaining }), approval, preference });
+        const route = routeGeneration({ intent: intent({ need, dimensionCritical, quality }), hasImage, providers, budget: { ...budget(remaining, { 'paid-a': variant.mock ? (simRemaining ?? 0) : remaining }), simulatedRemainingUsd: simRemaining }, approval, preference });
         checked += 1;
         const chosen = providers.find((p) => p.id === route.decision.providerId);
         assert.ok(chosen && chosen.available, '使えない方式は選ばない');
@@ -158,7 +160,8 @@ test('ルーター（総当たり）: 有効な承認が無ければ、有料の
         // 有料の方式が選ばれるのは、次の条件がすべて成り立つときだけ
         assert.equal(approval?.providerId, chosen.id);
         assert.ok(Number.isFinite(approval.maxUsd) && approval.maxUsd > 0);
-        assert.ok(chosen.costUsd !== null && chosen.costUsd <= approval.maxUsd && chosen.costUsd <= remaining);
+        const left = chosen.mock === true ? simRemaining : remaining; // 模擬は模擬の帳簿の残り、実際の方式は実の残りだけで判定する
+        assert.ok(chosen.costUsd !== null && chosen.costUsd <= approval.maxUsd && typeof left === 'number' && chosen.costUsd <= left);
         assert.ok(need === 'freeform' && !dimensionCritical || preference === 'creative' || preference === 'ultra');
         assert.notEqual(preference, 'precision');
       }

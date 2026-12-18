@@ -1,7 +1,7 @@
 // 利用者が取り込むファイルの単位・上の向きの確認（Phase 6.5 の取込契約）。純関数だけを確かめる（保存・API・画面への結線は別の作業）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FORMAT_FRAMES, FRAME_VERSION, READER_UP, UNIT_IDS, UPS, confirmFrame, frameOperations, unitCandidates, validateFrame } from '../shared/mesh/intake-frame.js';
+import { FORMAT_FRAMES, FRAME_VERSION, READER_UP, UNIT_IDS, UNKNOWN_UNIT, UPS, confirmFrame, frameOperations, unitCandidates, validateFrame } from '../shared/mesh/intake-frame.js';
 import { SIZE_RANGE, applyOperations, assetReport, hasSizing, validateOperations } from '../shared/mesh/asset.js';
 import { MESH_FORMATS, parseMesh } from '../shared/mesh/formats.js';
 import { toGlb } from '../shared/geometry/export.js';
@@ -17,9 +17,10 @@ const printer = { name: 'test', build: [256, 256, 260], nozzle: 0.4 };
 
 test('語彙: 形式ごとの単位と上の向きは、読み取れる形式すべてに定義があり、STL・OBJ は不明（null）のまま', () => {
   assert.deepEqual(Object.keys(FORMAT_FRAMES).sort(), [...MESH_FORMATS].sort());
-  assert.deepEqual(FORMAT_FRAMES.glb, { unit: 'm', up: '+y' });
-  assert.deepEqual(FORMAT_FRAMES.stl, { unit: null, up: null });
-  assert.deepEqual(FORMAT_FRAMES.obj, { unit: null, up: null });
+  // up は読み取り後の座標系（orient に渡せる値）、nativeUp はファイルの中の座標系（記録と表示だけ）
+  assert.deepEqual(FORMAT_FRAMES.glb, { unit: 'm', up: '+z', nativeUp: '+y' });
+  assert.deepEqual(FORMAT_FRAMES.stl, { unit: null, up: null, nativeUp: null });
+  assert.deepEqual(FORMAT_FRAMES.obj, { unit: null, up: null, nativeUp: null });
   assert.ok(Object.isFrozen(FORMAT_FRAMES) && Object.isFrozen(FORMAT_FRAMES.glb));
   assert.deepEqual(UNIT_IDS, ['mm', 'cm', 'm', 'in']);
 });
@@ -41,20 +42,24 @@ test('候補: 単位ごとの換算後の mm 寸法を並べ、どれも選択�
     assert.equal(by.m.declaredByFormat, format === 'glb');
     assert.equal(result.candidates.filter((c) => c.declaredByFormat).length, format === 'glb' ? 1 : 0);
     assert.equal(result.formatUnit, format === 'glb' ? 'm' : null);
+    assert.equal(result.formatUp, format === 'glb' ? READER_UP : null);
+    assert.equal(result.formatUpNative, format === 'glb' ? '+y' : null);
+    // 「分からない」の選択肢を必ず示す（単位の候補とは別。大きさの直接指定が要る）
+    assert.deepEqual(result.unknown, { unit: UNKNOWN_UNIT, label: '分からない（大きさを直接指定する）', requiresLongestMm: true, range: { min: SIZE_RANGE.min, max: SIZE_RANGE.max } });
     assert.ok(Object.isFrozen(result) && Object.isFrozen(result.candidates) && Object.isFrozen(result.candidates[0].sizeMm));
   }
 });
 
-test('候補: 造形範囲に収まるかは、置き直し（90° 単位）まで見る。造形範囲を渡さなければ null', () => {
+test('候補: 「置き直せば造形範囲に収まるか」を 90° 単位の置き直しまで見て示す（いまの向きのまま、ではない）。造形範囲を渡さなければ null', () => {
   // 259 × 10 × 10 mm は、長い辺を高さ（260）に立てれば収まる
   const tall = unitCandidates({ format: 'stl', size: [259, 10, 10], build: printer.build }).candidates.find((c) => c.unit === 'mm');
-  assert.equal(tall.fitsBuild, true);
+  assert.equal(tall.fitsBuildReoriented, true);
   const tooLong = unitCandidates({ format: 'stl', size: [261, 10, 10], build: printer.build }).candidates.find((c) => c.unit === 'mm');
-  assert.equal(tooLong.fitsBuild, false);
+  assert.equal(tooLong.fitsBuildReoriented, false);
   // 2 辺が 258 だと、256 × 256 × 260 には収まらない
   const wide = unitCandidates({ format: 'stl', size: [258, 258, 10], build: printer.build }).candidates.find((c) => c.unit === 'mm');
-  assert.equal(wide.fitsBuild, false);
-  assert.equal(unitCandidates({ format: 'stl', size: [10, 10, 10] }).candidates[0].fitsBuild, null);
+  assert.equal(wide.fitsBuildReoriented, false);
+  assert.equal(unitCandidates({ format: 'stl', size: [10, 10, 10] }).candidates[0].fitsBuildReoriented, null);
 });
 
 test('候補: 不正な入力は理由のコードで断る（例外にしない・入力の値を返さない）', () => {
@@ -75,7 +80,7 @@ test('確認: 確認していない・単位が分からない、は拒否し、
     assert.deepEqual(result, { ok: false, code: 'not_confirmed' });
     assert.equal('operations' in result, false);
   }
-  for (const unit of [null, undefined, 'unknown']) {
+  for (const unit of [null, undefined, UNKNOWN_UNIT]) {
     assert.deepEqual(confirmFrame({ ...base, unit, confirmed: true }), { ok: false, code: 'unit_unknown' });
   }
   // GLB でも同じ: 形式上はメートルだが、確認なし・単位の指定なしでは採用しない
@@ -129,7 +134,7 @@ test('確認: 上の向きを変えると orient が先に入り、適用後は�
 test('記録: 形式上の値と利用者が確認した値を別の欄に持ち、誰が決めたかが残る', () => {
   const glb = confirmFrame({ format: 'glb', size: [0.1, 0.05, 0.02], unit: 'm', up: '+z', confirmed: true }).frame;
   assert.deepEqual(glb, {
-    version: FRAME_VERSION, format: 'glb', formatUnit: 'm', formatUp: '+y', unit: 'm', unitSource: 'format', mmPerUnit: 1000,
+    version: FRAME_VERSION, format: 'glb', formatUnit: 'm', formatUp: '+z', formatUpNative: '+y', unit: 'm', unitSource: 'format', mmPerUnit: 1000,
     up: '+z', upSource: 'format', sourceSize: [0.1, 0.05, 0.02], scale: { axis: 'longest', exactMm: 100, to: 100, roundingMm: 0, ratio: 1 },
   });
   // GLB でも、利用者が形式と違う単位・向きを選んだら user と記録する（形式上の値は残す）
@@ -193,42 +198,138 @@ test('通し: アプリの GLB（メートル）を読み取り、メートル�
   sizeOf(out).forEach((value, k) => near(value, [120, 80, 40][k], 1e-3));
 });
 
-test('記録の検査: null（記録なし = 不明）は受け付けて推測しない。正しい記録は通り、操作を作り直せる', () => {
+test('確認: 「分からない」は、最長辺を直接指定したときだけ成立し、単位は不明（null）のまま記録する', () => {
+  const mesh = box([3, 2, 1]);
+  const base = { format: 'stl', size: sizeOf(mesh), up: '+y', confirmed: true };
+  assert.deepEqual(confirmFrame({ ...base, unit: UNKNOWN_UNIT }), { ok: false, code: 'unit_unknown' });
+  for (const longestMm of [NaN, Infinity, '120', null]) assert.deepEqual(confirmFrame({ ...base, unit: UNKNOWN_UNIT, longestMm }), { ok: false, code: 'bad_longest' });
+  assert.deepEqual(confirmFrame({ ...base, unit: UNKNOWN_UNIT, longestMm: 4 }), { ok: false, code: 'out_of_range' });
+  assert.deepEqual(confirmFrame({ ...base, unit: UNKNOWN_UNIT, longestMm: 1001 }), { ok: false, code: 'out_of_range' });
+  // 単位を選んだのに大きさの直接指定もある、は受け付けない（どちらで決めたかが曖昧になる）
+  assert.deepEqual(confirmFrame({ ...base, unit: 'mm', longestMm: 120 }), { ok: false, code: 'conflicting_size' });
+  const result = confirmFrame({ ...base, unit: UNKNOWN_UNIT, longestMm: 120 });
+  assert.equal(result.ok, true);
+  assert.equal(result.frame.unit, null);
+  assert.equal(result.frame.mmPerUnit, null);
+  assert.equal(result.frame.unitSource, 'user');
+  assert.equal(result.frame.up, '+y');
+  assert.equal(result.frame.upSource, 'user');
+  assert.deepEqual(result.frame.scale, { axis: 'longest', exactMm: 120, to: 120, roundingMm: 0, ratio: 1 });
+  assert.deepEqual(result.operations, [{ op: 'orient', up: '+y' }, { op: 'scale', axis: 'longest', to: 120 }]);
+  const { mesh: out } = applyOperations(mesh, validateOperations(result.operations.map((operation) => ({ ...operation }))).operations);
+  sizeOf(out).forEach((value, k) => near(value, [120, 40, 80][k], 1e-9));
+  // 記録の検査と、操作の作り直しも通る
+  const actual = { format: 'stl', size: sizeOf(mesh) };
+  assert.deepEqual(validateFrame(JSON.parse(JSON.stringify(result.frame)), actual), { ok: true, frame: result.frame });
+  assert.deepEqual(frameOperations(JSON.parse(JSON.stringify(result.frame)), actual), { ok: true, operations: result.operations });
+});
+
+test('確認: GLB の形式上の上（ファイルの中では +Y）は、読み取り後の +z として示す。formatUp をそのまま渡しても形は倒れない', () => {
+  const original = box([120, 80, 40]); // 高さ 40
+  const read = parseMesh(new Uint8Array(toGlb(original, { name: 'frame' })));
+  const mesh = read.mesh ?? read;
+  const size = sizeOf(mesh);
+  const candidates = unitCandidates({ format: 'glb', size });
+  const result = confirmFrame({ format: 'glb', size, unit: 'm', up: candidates.formatUp, confirmed: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.operations.some((operation) => operation.op === 'orient'), false);
+  assert.equal(result.frame.upSource, 'format');
+  const { mesh: out } = applyOperations(mesh, validateOperations(result.operations.map((operation) => ({ ...operation }))).operations);
+  near(sizeOf(out)[2], 40, 1e-3); // 高さは 40 のまま
+  // ファイルの中の値（'+y'）を orient に渡すと倒れる。だから formatUp とは別の欄（formatUpNative）に分けてある
+  const wrong = confirmFrame({ format: 'glb', size, unit: 'm', up: candidates.formatUpNative, confirmed: true });
+  assert.equal(wrong.frame.upSource, 'user');
+  const { mesh: tipped } = applyOperations(mesh, validateOperations(wrong.operations.map((operation) => ({ ...operation }))).operations);
+  near(sizeOf(tipped)[2], 80, 1e-3);
+});
+
+test('丸め: 計算の誤差しか無いときは差を 0 と記録する（3 インチ = 76.2 mm）', () => {
+  const { frame } = confirmFrame({ format: 'stl', size: [3, 1, 1], unit: 'in', up: '+z', confirmed: true });
+  assert.equal(frame.scale.to, 76.2);
+  assert.equal(frame.scale.roundingMm, 0);
+  assert.equal(frame.scale.ratio, 1);
+});
+
+test('入力の読み取りは 1 回: 読むたびに値が変わる配列でも、記録の外寸と目標が食い違わない', () => {
+  let reads = 0;
+  const shifting = new Proxy([10, 10, 10], { get: (target, key, receiver) => (key === '0' ? (reads++ === 0 ? 10 : 500) : Reflect.get(target, key, receiver)) });
+  const result = confirmFrame({ format: 'stl', size: shifting, unit: 'mm', up: '+z', confirmed: true });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.frame.sourceSize, [10, 10, 10]);
+  assert.equal(result.frame.scale.to, 10);
+  // 欠けのある配列・余計な長さは拒否
+  // eslint-disable-next-line no-sparse-arrays
+  assert.deepEqual(confirmFrame({ format: 'stl', size: [10, , 10], unit: 'mm', up: '+z', confirmed: true }), { ok: false, code: 'bad_size' });
+  assert.deepEqual(confirmFrame({ format: 'stl', size: [10, 10, 10, 10], unit: 'mm', up: '+z', confirmed: true }), { ok: false, code: 'bad_size' });
+  // -0 は 0 にそろえる（JSON の往復で符号が変わっても、記録の検査が食い違わない）
+  assert.ok(Object.is(confirmFrame({ format: 'stl', size: [10, -0, 10], unit: 'mm', up: '+z', confirmed: true }).frame.sourceSize[1], 0));
+});
+
+test('記録の検査: null（記録なし = 不明）は受け付けて推測しない。正しい記録は実物と照合して通り、操作を作り直せる', () => {
   assert.deepEqual(validateFrame(null), { ok: true, frame: null });
   assert.deepEqual(frameOperations(null), { ok: true, operations: [] });
-  const { frame, operations } = confirmFrame({ format: 'obj', size: [30, 60, 90], unit: 'cm', up: '-y', confirmed: true });
+  const actual = { format: 'obj', size: [30, 60, 90] };
+  const { frame, operations } = confirmFrame({ ...actual, unit: 'cm', up: '-y', confirmed: true });
   const stored = JSON.parse(JSON.stringify(frame));
-  assert.deepEqual(validateFrame(stored), { ok: true, frame });
-  assert.deepEqual(frameOperations(stored), { ok: true, operations });
+  assert.deepEqual(validateFrame(stored, actual), { ok: true, frame });
+  assert.deepEqual(frameOperations(stored, actual), { ok: true, operations });
+});
+
+test('記録の検査: 実物（形式・読み取り後の外寸）が無ければ通さず、実物と違う記録は拒否する（外寸と目標をそろえた書き換え・形式の書き換え）', () => {
+  const actual = { format: 'stl', size: [20, 10, 10] };
+  const good = JSON.parse(JSON.stringify(confirmFrame({ ...actual, unit: 'mm', up: '+z', confirmed: true }).frame));
+  for (const missing of [undefined, null, {}, { format: 'stl' }, { size: [20, 10, 10] }, { format: '3mf', size: [20, 10, 10] }, { format: 'stl', size: [20, 10] }]) {
+    assert.deepEqual(validateFrame(good, missing), { ok: false, code: 'actual_required' });
+    assert.deepEqual(frameOperations(good, missing), { ok: false, code: 'actual_required' });
+  }
+  // 実際は 20 mm の形を、200 mm と記録する（外寸・目標・比をそろえてあり、記録の中だけなら矛盾が無い）
+  const inflated = JSON.parse(JSON.stringify(confirmFrame({ format: 'stl', size: [200, 10, 10], unit: 'mm', up: '+z', confirmed: true }).frame));
+  assert.deepEqual(validateFrame(inflated, { format: 'stl', size: [200, 10, 10] }).ok, true, '記録の中だけなら矛盾は無い');
+  assert.deepEqual(validateFrame(inflated, actual), { ok: false, code: 'mismatch' });
+  assert.deepEqual(frameOperations(inflated, actual), { ok: false, code: 'mismatch' });
+  // 形式の書き換え（STL と OBJ はどちらも形式上の値が null なので、記録の中だけでは見分けられない）
+  const reformatted = { ...good, format: 'obj' };
+  assert.deepEqual(validateFrame(reformatted, { format: 'obj', size: [20, 10, 10] }).ok, true);
+  assert.deepEqual(validateFrame(reformatted, actual), { ok: false, code: 'mismatch' });
 });
 
 test('記録の検査: 未知の版・未知のキー・欠け・型違い・値の食い違い（係数や丸めだけの書き換え）を拒否する', () => {
-  const good = () => JSON.parse(JSON.stringify(confirmFrame({ format: 'glb', size: [0.1, 0.05, 0.02], unit: 'm', up: '+z', confirmed: true }).frame));
+  const actual = { format: 'glb', size: [0.1, 0.05, 0.02] };
+  const good = () => JSON.parse(JSON.stringify(confirmFrame({ ...actual, unit: 'm', up: '+z', confirmed: true }).frame));
+  assert.equal(validateFrame(good(), actual).ok, true);
   const bad = (change, code) => {
     const frame = good();
     change(frame);
-    assert.deepEqual(validateFrame(frame), { ok: false, code });
-    assert.deepEqual(frameOperations(frame), { ok: false, code });
+    assert.deepEqual(validateFrame(frame, actual), { ok: false, code });
+    assert.deepEqual(frameOperations(frame, actual), { ok: false, code });
   };
   bad((f) => { f.version = 2; }, 'unsupported_version');
   bad((f) => { f.version = '1'; }, 'unsupported_version');
   bad((f) => { f.extra = 1; }, 'bad_shape');
   bad((f) => { delete f.up; }, 'bad_shape');
+  bad((f) => { delete f.formatUpNative; }, 'bad_shape');
   bad((f) => { f.scale.extra = 1; }, 'bad_shape');
   bad((f) => { f.scale = null; }, 'bad_shape');
   bad((f) => { f.mmPerUnit = 1; }, 'inconsistent'); // 単位はメートルのまま、係数だけ mm に
   bad((f) => { f.scale.to = 250; }, 'inconsistent'); // 目標だけ書き換え
   bad((f) => { f.scale.ratio = 2; }, 'inconsistent');
+  bad((f) => { f.scale.roundingMm = 0.05; }, 'inconsistent');
   bad((f) => { f.unitSource = 'user'; }, 'inconsistent'); // 形式上の単位をそのまま使ったのに user
   bad((f) => { f.unitSource = 'provider'; }, 'inconsistent');
+  bad((f) => { f.upSource = 'user'; }, 'inconsistent');
   bad((f) => { f.formatUnit = null; }, 'inconsistent');
+  bad((f) => { f.formatUp = '+y'; }, 'inconsistent');
+  bad((f) => { f.formatUpNative = null; }, 'inconsistent');
   bad((f) => { f.unit = 'unknown'; }, 'inconsistent');
-  bad((f) => { f.sourceSize = [0.1, 0.05]; }, 'inconsistent');
-  bad((f) => { f.sourceSize = [2000, 1, 1]; }, 'inconsistent'); // 範囲外になる大きさ
-  bad((f) => { f.format = '3mf'; }, 'inconsistent');
-  for (const value of [undefined, 1, 'frame', [], new Map(), Object.create({ version: 1 })]) assert.deepEqual(validateFrame(value), { ok: false, code: 'bad_shape' });
+  bad((f) => { f.unit = 'mm'; }, 'inconsistent'); // 0.1 mm は範囲外
+  bad((f) => { f.up = 'top'; }, 'inconsistent');
+  bad((f) => { f.unit = null; }, 'inconsistent'); // 直接指定の記録に見せかける（係数・出どころが合わない）
+  bad((f) => { f.sourceSize = [0.1, 0.05]; }, 'mismatch');
+  bad((f) => { f.sourceSize = [2000, 1, 1]; }, 'mismatch');
+  bad((f) => { f.format = 'stl'; }, 'mismatch');
+  for (const value of [undefined, 1, 'frame', [], new Map(), Object.create({ version: 1 })]) assert.deepEqual(validateFrame(value, actual), { ok: false, code: 'bad_shape' });
   // アクセサ（読むたびに値が変わりうる）を持つ記録は読まない
   const accessor = good();
   Object.defineProperty(accessor, 'unit', { get: () => 'm', enumerable: true });
-  assert.deepEqual(validateFrame(accessor), { ok: false, code: 'bad_shape' });
+  assert.deepEqual(validateFrame(accessor, actual), { ok: false, code: 'bad_shape' });
 });

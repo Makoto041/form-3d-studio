@@ -293,6 +293,22 @@ export class GenJobs {
   }
 
   /**
+   * 承認つきの実行の照合（読むだけ）。冪等キーと見積もり ID の両方が一致するジョブだけを返す。無ければ null（その承認での実行は、いまは記録されていない）。
+   * 書き込み・組み立て・検査・タスクは行わない。だから、POST /jobs の成立後に応答を作る処理（再検査・budgetView）が失敗したあとでも、
+   * 記録されたジョブ（費用を含む）をそのまま返せる。見積もりの行は期限切れで消えるので引かない（gen_jobs.quote_id だけで照合する）。
+   * approver: 照合する主体。ジョブの行は主体を持たない（個人用で固定の 'owner'）ので、ここでは形式だけを確かめる。
+   * 認証を入れるときは、ジョブに主体を記録して、ここで比べる（docs/architecture.md）。
+   * @returns {object|null} get(id) と同じ形のジョブ
+   */
+  findApproved({ idempotencyKey, quoteId, approver }) {
+    if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || typeof quoteId !== 'string' || !QUOTE_ID.test(quoteId)) {
+      throw new AppError(400, 'invalid_request', '照合には idempotencyKey（8〜64 文字の英数字・ハイフン・下線）と quoteId（見積もりの ID）が必要です。');
+    }
+    if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
+    return this.#job(this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId));
+  }
+
+  /**
    * ジョブを始めて、終わるまで待つ。
    * @param {{prompt: string, image: object|null, providerId: string, approval: {quoteId: string, providerId: string, maxUsd: number}|null, idempotencyKey: string, approver?: string|null}} input
    *   approver: 承認した主体（見積もりを発行した主体と同じでなければ使えない。省くと、有料の方式は始まらない）

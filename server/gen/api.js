@@ -6,6 +6,8 @@
 //                                        費用は発生せず、外部へも送らない。エラー: 400 invalid_request / 404 unknown_provider / 409 not_paid・provider_unavailable / 403 not_needed / 402 over_budget・over_provider_cap・cost_unknown / 429 daily_limit・too_many_quotes）
 //   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須。承認は { quoteId, providerId, maxUsd }。
 //                                        エラー: 403 approval_required・quote_invalid・quote_expired・quote_mismatch / 409 quote_used / 402 over_budget・over_provider_cap・cost_unknown / 403 over_approved / 429 daily_limit・busy）
+//   GET  /api/gen/jobs?idempotencyKey=K&quoteId=Q  承認つきの実行の照合（読むだけ。書き込み・組み立て・検査をしない）。両方が一致するジョブを { job }（GET /jobs/:id と同じ形）で返す。
+//                                        無ければ 404 no_job（その承認での実行は記録されていない）。クエリはこの 2 つを 1 つずつだけ（未知・重複・形式違いは 400）
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用
 //   GET  /api/gen/assets?limit=N         アセットの一覧（{ assets, more }。limit は 1〜100 の整数で既定 50。更新の新しい順）。読むだけ（組み立て・検査・タスク・書き込みをしない）。読めない行は { id, broken: true }
 //   GET  /api/gen/assets/:id             アセット（来歴・操作・検査結果・version〔確定版か下書きか〕）。いまの状態を読むだけ（画面の自動の同期・
@@ -69,6 +71,17 @@ function readExportToken(searchParams) {
   return values[0];
 }
 
+/** GET /jobs の照合のクエリ。idempotencyKey と quoteId を 1 つずつだけ（未知の名前・重複・欠落は 400。値の形式は jobs.findApproved が確かめる）。 */
+function readLookup(searchParams) {
+  const bad = () => new AppError(400, 'invalid_request', '照合には idempotencyKey と quoteId を 1 つずつ指定します。');
+  const names = searchParams ? [...searchParams.keys()] : [];
+  if (names.some((name) => name !== 'idempotencyKey' && name !== 'quoteId')) throw bad();
+  const keys = searchParams.getAll('idempotencyKey');
+  const quotes = searchParams.getAll('quoteId');
+  if (keys.length !== 1 || quotes.length !== 1) throw bad();
+  return { idempotencyKey: keys[0], quoteId: quotes[0] };
+}
+
 function onlyKeys(body, keys) {
   for (const key of Object.keys(body)) if (!keys.includes(key)) throw new AppError(400, 'invalid_request', `未知の項目です: ${key}`);
 }
@@ -125,8 +138,15 @@ export function createGenApi({ jobs }) {
       onlyKeys(body, ['prompt', 'image', 'providerId', 'approval', 'idempotencyKey']);
       if (typeof body.providerId !== 'string') throw new AppError(400, 'invalid_request', 'providerId を指定してください。');
       const { job, replayed } = await jobs.start({ prompt: body.prompt, image: readImage(body.image), providerId: body.providerId, approval: readJobApproval(body.approval), idempotencyKey: body.idempotencyKey, approver: OWNER });
-      // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す
+      // 生成の実行（同じキーの再送を含む）は利用者の明示的な操作なので、前に失敗した組み立て・検査はやり直す。
+      // ここ（start の成立後）の再検査・budgetView が失敗すると 5xx（task_busy・task_timeout・internal）になるが、ジョブと費用の記録は 1 回のまま。
+      // 画面はこれを「未実行」に分類せず、GET /jobs?idempotencyKey=&quoteId=（読むだけ）で記録された結果を照合する
       return { status: replayed ? 200 : 201, json: { job, replayed, asset: job.assetId ? await jobs.view(job.assetId, { recheck: true }) : null, budget: jobs.budgetView() } };
+    }
+    if (pathname === '/api/gen/jobs' && method === 'GET') {
+      const job = jobs.findApproved({ ...readLookup(searchParams), approver: OWNER });
+      if (!job) throw new AppError(404, 'no_job', 'この承認での実行は記録されていません。');
+      return { status: 200, json: { job } };
     }
     if ((m = new RegExp(`^/api/gen/jobs/${ID}$`).exec(pathname)) && method === 'GET') {
       const job = jobs.get(m[1]);

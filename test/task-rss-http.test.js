@@ -338,7 +338,7 @@ async function post(app, n, extra = {}) {
   if (!issued.has(n)) {
     const q = await app.call('POST', '/api/gen/quotes', { prompt: '猫の置物', providerId: 'fake-paid' });
     assert.equal(q.status, 201, '前提: 見積もりの発行');
-    issued.set(n, q.data.id);
+    issued.set(n, q.data.quote.id);
   }
   return app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: `rss-job-${String(n).padStart(4, '0')}`, approval: { quoteId: issued.get(n), providerId: 'fake-paid', maxUsd: 0.5 }, ...extra });
 }

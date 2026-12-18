@@ -1,8 +1,9 @@
 // テスト用: メモリ上の DB と任意のプロバイダーでアプリを起動する。鍵・外部通信は一切使わない。
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import { loadConfig } from '../server/config.js';
 import { openDb, WorkStore } from '../server/db.js';
-import { Budget } from '../server/budget.js';
+import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { createApp } from '../server/app.js';
 import { createMockProvider } from '../server/providers/mock.js';
 import { createGenProviders } from '../server/gen/registry.js';
@@ -54,9 +55,10 @@ export async function startTestApp({ env = {}, provider = createMockProvider(), 
   const config = loadConfig(env);
   const db = openDb(':memory:');
   const budget = new Budget(db, config.ai, now);
+  const simBudget = new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, now, { table: LEDGER_TABLES.simulated });
   const logs = [];
   // genProviders: 追加の生成方式（有料の方式の規則を確かめるための偽物。実際の通信はしない）。
-  const jobs = new GenJobs({ db, budget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), tasks, now });
+  const jobs = new GenJobs({ db, budget, simBudget, gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, genProviders), tasks, now });
   const handler = await createApp({ config, works: new WorkStore(db, now), budget, provider, providerReason: 'test', genApi: createGenApi({ jobs }), log: (entry) => logs.push(entry) });
   const server = http.createServer(handler);
   // テスト中に同期の重い計算（形状カーネル）を挟むと、既定の 5 秒で閉じられた接続を fetch が再利用して ECONNRESET になる。待機中の接続を閉じない。
@@ -93,7 +95,31 @@ export async function startTestApp({ env = {}, provider = createMockProvider(), 
     }).on('error', reject).end();
   });
   return {
-    base, port, config, db, budget, jobs, logs, call, raw,
+    base, port, config, db, budget, simBudget, jobs, logs, call, raw,
     close: () => new Promise((resolve) => { server.close(() => { db.close(); resolve(); }); server.closeAllConnections(); }),
   };
+}
+
+/** 参考画像の内容の SHA-256（見積もりの発行に渡す識別。画像なしは null）。サーバーの jobs.js と同じ計算。 */
+export const imageSha256Of = (image) => (image ? createHash('sha256').update(Buffer.from(image.data, 'base64')).digest('hex') : null);
+
+/**
+ * 試験用: 有料の方式の見積もりを発行し、その承認（{ quoteId, providerId, maxUsd }）を返す。発行できなければ、発行の応答（{ status, data: { error } }）を返す。
+ * 返り値: { ok: true, quote, approval } か { ok: false, response }。
+ */
+export async function approve(app, { prompt = '猫の置物', providerId, image = null }) {
+  const response = await app.call('POST', '/api/gen/quotes', { prompt, providerId, imageSha256: imageSha256Of(image) });
+  if (response.status !== 201) return { ok: false, response };
+  const { quote } = response.data;
+  return { ok: true, quote, approval: { quoteId: quote.id, providerId, maxUsd: quote.maxUsd } };
+}
+
+/**
+ * 試験用: 見積もりを発行して、その承認つきで POST /api/gen/jobs を呼ぶ（有料の方式の通常の経路）。見積もりが発行できなければ、その応答を返す。
+ * overrides: 本文の上書き（approval など）。
+ */
+export async function runPaid(app, { prompt = '猫の置物', providerId, idempotencyKey, image = null, overrides = {} }) {
+  const approved = await approve(app, { prompt, providerId, image });
+  if (!approved.ok) return approved.response;
+  return app.call('POST', '/api/gen/jobs', { prompt, providerId, idempotencyKey, approval: approved.approval, ...(image ? { image } : {}), ...overrides });
 }

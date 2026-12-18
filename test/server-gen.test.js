@@ -1,7 +1,7 @@
 // 自由造形の API（/api/gen）。模擬のプロバイダーと、有料の方式を模した偽物だけを使う（鍵・外部通信なし）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startTestApp } from './helpers.js';
+import { startTestApp, approve, runPaid } from './helpers.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { parseMesh } from '../shared/mesh/formats.js';
@@ -139,18 +139,20 @@ test('FORM_GEN_CREATIVE=off: 自由造形の方式は無く、依頼は精密設
   } finally { await app.close(); }
 });
 
-test('有料の方式: 承認が無い・形が違う・額が足りないときは、呼ばずに拒否する', async () => {
+test('有料の方式: 承認が無い・形が違う・見積もりと違う額・旧い形のときは、呼ばずに拒否する', async () => {
   const paid = fakePaid();
   const app = await startTestApp({ genProviders: [paid] });
   try {
+    const { approval: ok } = await approve(app, { prompt: '猫の置物', providerId: 'fake-paid' });
     const post = (approval, n) => app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(n), ...(approval === undefined ? {} : { approval }) });
     assert.deepEqual([(await post(undefined, 1)).status, (await post(undefined, 1)).data.error.code], [403, 'approval_required']);
     assert.equal((await post(null, 2)).data.error.code, 'approval_required');
-    assert.equal((await post({ providerId: 'mock-creative', maxUsd: 5 }, 3)).data.error.code, 'approval_required', '別の方式への承認は使えない');
-    assert.deepEqual([(await post({ providerId: 'fake-paid', maxUsd: 0.49 }, 4)).status, (await post({ providerId: 'fake-paid', maxUsd: 0.49 }, 4)).data.error.code], [403, 'over_approved']);
-    assert.equal((await post({ providerId: 'fake-paid', maxUsd: 0 }, 5)).status, 400);
-    assert.equal((await post({ providerId: 'fake-paid', maxUsd: '1' }, 6)).status, 400);
-    assert.equal((await post({ providerId: 'fake-paid', maxUsd: 1, always: true }, 7)).status, 400, '「今後も許可」のような項目は無い');
+    assert.equal((await post({ ...ok, providerId: 'mock-creative' }, 3)).data.error.code, 'approval_required', '別の方式への承認は使えない');
+    assert.deepEqual([(await post({ ...ok, maxUsd: 0.49 }, 4)).status, (await post({ ...ok, maxUsd: 0.49 }, 4)).data.error.code], [403, 'quote_mismatch']);
+    assert.equal((await post({ ...ok, maxUsd: 0 }, 5)).status, 400);
+    assert.equal((await post({ ...ok, maxUsd: '1' }, 6)).status, 400);
+    assert.equal((await post({ ...ok, always: true }, 7)).status, 400, '「今後も許可」のような項目は無い');
+    assert.equal((await post({ providerId: 'fake-paid', maxUsd: 0.5 }, 8)).status, 400, '見積もり ID の無い旧い形は、有料の方式を通さない');
     assert.equal(paid.calls, 0);
     assert.deepEqual(usage(app), []);
     assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n, 0);
@@ -161,7 +163,8 @@ test('有料の方式: 承認つきで 1 回だけ実行し、実費を記録す
   const paid = fakePaid();
   const app = await startTestApp({ genProviders: [paid] });
   try {
-    const body = { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 0.5 } };
+    const { approval } = await approve(app, { prompt: '猫の置物', providerId: 'fake-paid' });
+    const body = { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval };
     const first = await app.call('POST', '/api/gen/jobs', body);
     assert.equal(first.status, 201);
     assert.deepEqual([first.data.job.status, first.data.job.paid, first.data.job.estimatedUsd, first.data.job.costUsd, first.data.job.costEstimated, first.data.replayed], ['succeeded', true, 0.5, 0.2, false, false]);
@@ -219,7 +222,7 @@ test('有料の方式: 月間予算・方式ごとの上限を超える実行は
   const paid = fakePaid({ generate: async () => ({ bytes: goodBytes(), model: 'fake-model-1' }) }); // 実費の報告なし → 見積もり額で記録
   const app = await startTestApp({ env: { FORM_GEN_PROVIDER_MONTHLY_CAP_USD: '1.2' }, genProviders: [paid] });
   try {
-    const post = (n) => app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(n), approval: { providerId: 'fake-paid', maxUsd: 1 } });
+    const post = (n) => runPaid(app, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(n) }); // 3 回目は見積もりの発行の段階で止まる
     const one = await post(1);
     assert.deepEqual([one.status, one.data.job.costUsd, one.data.job.costEstimated], [201, 0.5, true]);
     assert.equal((await post(2)).status, 201);
@@ -235,7 +238,7 @@ test('有料の方式: 月間予算・方式ごとの上限を超える実行は
   const expensive = fakePaid({ costUsd: 3 });
   const tight = await startTestApp({ env: { FORM_AI_MONTHLY_BUDGET_USD: '2' }, genProviders: [expensive] });
   try {
-    const over = await tight.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 10 } });
+    const over = await runPaid(tight, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1) });
     assert.deepEqual([over.status, over.data.error.code], [402, 'over_budget']);
     assert.equal(expensive.calls, 0);
   } finally { await tight.close(); }
@@ -243,7 +246,7 @@ test('有料の方式: 月間予算・方式ごとの上限を超える実行は
   const unknownCost = fakePaid({ costUsd: null });
   const noPrice = await startTestApp({ genProviders: [unknownCost] });
   try {
-    const refused = await noPrice.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 10 } });
+    const refused = await runPaid(noPrice, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1) });
     assert.deepEqual([refused.status, refused.data.error.code], [402, 'cost_unknown']);
     assert.equal(unknownCost.calls, 0);
   } finally { await noPrice.close(); }
@@ -263,7 +266,8 @@ test('有料の方式の失敗: 課金なしと明示されたときだけ 0。�
     const paid = fakePaid({ generate });
     const app = await startTestApp({ genProviders: [paid] });
     try {
-      const body = { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 0.5 } };
+      const { approval } = await approve(app, { prompt: '猫の置物', providerId: 'fake-paid' });
+      const body = { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval };
       const failed = await app.call('POST', '/api/gen/jobs', body);
       assert.equal(failed.status, 201, code);
       assert.deepEqual([failed.data.job.status, failed.data.job.error.code, failed.data.job.costUsd, failed.data.job.costEstimated, failed.data.asset], ['failed', code, cost, estimated === 1, null], code);
@@ -286,7 +290,7 @@ test('時間切れ: 相手側で処理が続いているかもしれないので
   const paid = fakePaid({ generate: ({ signal }) => new Promise(() => { signal.addEventListener('abort', () => { aborted = true; }); }) });
   const app = await startTestApp({ env: { FORM_GEN_TIMEOUT_MS: '1000' }, genProviders: [paid] });
   try {
-    const out = await app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 0.5 } });
+    const out = await runPaid(app, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1) });
     assert.deepEqual([out.data.job.status, out.data.job.error.code, out.data.job.costUsd, out.data.job.costEstimated], ['failed', 'gen_timeout', 0.5, true]);
     assert.equal(aborted, true, 'プロバイダーへ中止を伝える');
     // 終わったあとは、次の生成を受け付ける
@@ -299,7 +303,7 @@ test('同時実行と中断: 生成は 1 つずつ。止まったジョブは、
   const paid = fakePaid({ generate: () => new Promise((resolve) => { release = () => resolve({ bytes: goodBytes(), model: 'm', costUsd: 0.2 }); }) });
   const app = await startTestApp({ genProviders: [paid] });
   try {
-    const approval = { providerId: 'fake-paid', maxUsd: 0.5 };
+    const { approval } = await approve(app, { prompt: '猫の置物', providerId: 'fake-paid' });
     const running = app.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1), approval });
     while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
     // 実行中: 予約（最大の費用）が書き込まれている
@@ -354,7 +358,7 @@ test('書き出し: float32 に丸めると頂点が重なり面が潰れるメ�
   const paid = fakePaid({ generate: () => ({ bytes: new TextEncoder().encode(obj), model: 'fake-model-1', costUsd: 0.2, license: null }) });
   const app = await startTestApp({ genProviders: [paid] });
   try {
-    const created = await app.call('POST', '/api/gen/jobs', { prompt: '箱', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 1 } });
+    const created = await runPaid(app, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1) });
     assert.equal(created.status, 201);
     const id = created.data.job.assetId;
     const sized = await app.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'x', to: 100 }] });
@@ -378,7 +382,7 @@ test('書き出し: float32 に丸めると頂点が重なり面が潰れるメ�
   // 普通のメッシュは、従来どおり書き出せ、読み直しても閉じた立体
   const normal = await startTestApp({ genProviders: [fakePaid()] });
   try {
-    const created = await normal.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-paid', idempotencyKey: key(2), approval: { providerId: 'fake-paid', maxUsd: 1 } });
+    const created = await runPaid(normal, { prompt: '猫', providerId: 'fake-paid', idempotencyKey: key(2) });
     const id = created.data.job.assetId;
     const sized = await normal.call('PUT', `/api/gen/assets/${id}/operations`, { operations: [{ op: 'scale', axis: 'z', to: 80 }] });
     assert.deepEqual([sized.data.asset.report.exportable, sized.data.asset.report.precision.stl.sound, sized.data.asset.report.precision.glb.sound], [true, true, true]);
@@ -533,7 +537,7 @@ function boxStl(a, b, c, { skipTop = false } = {}) {
 async function appWithMesh(bytes) {
   const paid = fakePaid({ costUsd: 0.5, generate: async () => ({ bytes, model: 'fake-model-1', costUsd: 0.1, license: 'test licence' }) });
   const app = await startTestApp({ genProviders: [paid] });
-  const created = await app.call('POST', '/api/gen/jobs', { prompt: '偽の形', providerId: 'fake-paid', idempotencyKey: key(7), approval: { providerId: 'fake-paid', maxUsd: 0.5 } });
+  const created = await runPaid(app, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(7) }); // 実用品に読める指示（'偽の形' など）は、見積もりを出さない規則に当たる
   assert.equal(created.status, 201, JSON.stringify(created.data));
   return { app, id: created.data.job.assetId };
 }

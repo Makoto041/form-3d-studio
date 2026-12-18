@@ -1,4 +1,4 @@
-// gen-mesh-save.test.js と gen-mesh-restate.test.js が共有する補助（試験ではない。名前を *.test.js にしないのは、試験として拾われないため）。
+// gen-mesh-save.test.js・gen-mesh-save-2.test.js・gen-mesh-restate.test.js・gen-mesh-restate-2.test.js が共有する補助（試験ではない。名前を *.test.js にしないのは、試験として拾われないため）。
 // 試験ファイルごとに別のプロセスで走るので、setup() / teardown() もファイルごとに 1 組ずつ立つ。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -255,3 +255,10 @@ export async function reopenFromListAndLeave(page, assetId) {
   await backToDesign(page);
   return toastText(page);
 }
+
+// gen-mesh-restate.test.js と gen-mesh-restate-2.test.js の両方で使う補助・定数（試験ファイルを 2 つに分けたとき、複製せずにここへ移した。中身は元のまま）。
+export const verifyButton = (page) => page.locator('#ops-verify-go');
+export const UNVERIFIED_NOTE = '作品の最新は v3 です。ただし、この再保存による版かどうかは確かめられていません。v2 は残っています。';
+export const LOST3 = /前回の再保存（v3）が作品に入ったかは、確かめられませんでした。/;
+export const bodyBox = (page) => page.evaluate(() => { const r = document.querySelector('#mesh-ops .ops-body').getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; });
+export const inBody = async (page, selector) => { const b = await bodyBox(page); const r = await page.locator(selector).boundingBox(); return r !== null && r.y >= b.top - 1 && r.y + r.height <= b.bottom + 1; };

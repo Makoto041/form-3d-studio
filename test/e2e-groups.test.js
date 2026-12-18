@@ -39,7 +39,7 @@ test('通しテストの組分け: 走らせ方の指定は npm run e2e と同�
 });
 
 test('通しテストの組分け: 知らない組・引数なし・余分な引数は、何も走らせずに失敗で終わる', () => {
-  for (const args of [[], ['c'], ['a', 'b'], ['__proto__'], ['constructor']]) {
+  for (const args of [[], ['d'], ['a', 'b'], ['__proto__'], ['constructor']]) {
     const r = spawnSync(process.execPath, ['scripts/e2e-group.js', ...args], { cwd: root, encoding: 'utf8' });
     assert.equal(r.status, 1, JSON.stringify(args));
     assert.match(r.stderr, /使い方/);

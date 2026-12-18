@@ -681,9 +681,31 @@ dialog.sheet {
 /* 生成の操作（#gen-run）: 塗りのボタンはシートの中で 1 つだけ。待機中は押せない形（破線の枠）にして、色以外でも区別する。 */
 #gen-run { justify-content: center; width: 100%; margin-top: 18px; padding: 0 12px; font-size: 14px; white-space: nowrap; }
 #gen-run[aria-disabled="true"] { background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--ink); cursor: progress; }
+/* 猶予（未実行と確定した直後 1.2 秒の「もう一度実行する」）は、#gen-alt の猶予と同じ見た目（破線・灰色の文字）。待機中（照合・実行）の見た目は上のまま */
+#gen-run[aria-disabled="true"][data-guard] { box-shadow: none; border: 1.5px dashed var(--ink); color: var(--muted); }
 #gen-cancel { display: block; margin-top: 4px; font-size: 13px; }
+/* 未確定の実行を手放す入口: 主操作（受け取り直す）・戻る、より弱い文字のボタン。押すと確認を挟む（ここでは手放さない） */
+#gen-release { display: block; margin-top: 8px; }
 #gen[data-state=busy-ai] #gen-status { padding-left: 0; border-left: 0; }
 #gen-detail-list li { line-height: 1.6; }
+/* 費用の承認（模擬の有料方式）: 入口は控えめな枠のボタン（44px 以上）、主操作は #gen-run のまま 1 つ */
+.gen-ask { display: flex; align-items: center; justify-content: center; min-height: 44px; margin-top: 6px; padding: 0 16px; border: 1.5px solid var(--line-strong); border-radius: 22px; font-size: 13px; }
+.gen-quote h3 { display: flex; align-items: baseline; gap: 10px; }
+.gen-quote h3:focus { outline: none; }
+.gen-quote-method { margin-top: 2px; font-size: 14px; color: var(--ink-soft); overflow-wrap: anywhere; }
+#gen-quote-list li { display: block; }
+#gen-quote-list p { justify-content: space-between; }
+#gen-quote-list p span { text-align: right; font-variant-numeric: tabular-nums; }
+#gen-quote-note { margin-top: 10px; }
+/* 承認した指示（入力欄の指示と違うことがある）: 見出しの直下に、2 行まで */
+.gen-quote-prompt { margin-top: 4px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* 手放す前の確認: 取り消せない「手放す」は、確認を開いた「結果を確かめずに手放す…」の位置から離す（主操作の「手放さない」の上に置き、枠だけの弱いボタンのまま）。押した直後は受け付けない（gen.js の RELEASE_GUARD_MS） */
+#gen[open][data-state=release-confirm] { display: flex; flex-direction: column; }
+#gen[data-state=release-confirm] > * { flex: none; order: 1; }
+#gen[data-state=release-confirm] > .sheet-head, #gen[data-state=release-confirm] > #gen-target, #gen[data-state=release-confirm] > #gen-quote, #gen[data-state=release-confirm] > #gen-status { order: 0; }
+#gen[data-state=release-confirm] > #gen-alt { order: 0; margin-top: 12px; }
+#gen[data-state=release-confirm] > #gen-run { order: 1; margin-top: 12px; } /* 背の低い画面の規則（#gen > #gen-run { order: 0 }）に負けない */
+#gen-alt[aria-disabled="true"] { border-style: dashed; color: var(--muted); cursor: progress; }
 
 /* ---------- 模擬の形の結果（#app[data-gen]）: 同じステージを使い、設計の操作はすべて隠す ---------- */
 .gen-only { display: none; }
@@ -715,7 +737,7 @@ dialog.sheet {
 @media (max-height: 620px) {
   #gen[open] { display: flex; flex-direction: column; }
   #gen > * { flex: none; order: 1; }
-  #gen > .sheet-head, #gen > #gen-target, #gen > #gen-decision, #gen > #gen-status, #gen > #gen-cancel, #gen > #gen-run, #gen > #gen-alt, #gen > #gen-cost { order: 0; }
+  #gen > .sheet-head, #gen > #gen-target, #gen > #gen-decision, #gen > #gen-quote, #gen > #gen-status, #gen > #gen-cancel, #gen > #gen-run, #gen > #gen-alt, #gen > #gen-release, #gen > #gen-cost { order: 0; }
   #gen-run { margin-top: 12px; }
 }
 @media (max-height: 620px) {

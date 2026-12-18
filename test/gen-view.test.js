@@ -220,7 +220,8 @@ test('冪等キーの規則: 同じキー（offline・timeout・busy）/ 新し�
   for (const code of ['offline', 'timeout', 'busy']) { assert.equal(retryKind(code), 'same', code); assert.equal(keyAfterFailure(code, 'g-key12345'), 'g-key12345', `${code}: 同じキーを引き継ぐ`); }
   for (const code of ['gen_timeout', 'gen_failed', 'interrupted']) { assert.equal(retryKind(code), 'new', code); assert.equal(keyAfterFailure(code, 'g-key12345'), null, `${code}: 引き継がない（新しいキー）`); }
   for (const code of ['invalid_output', 'invalid_request', 'unknown_provider', 'idempotency_conflict', 'invalid_preview']) { assert.equal(retryKind(code), 'none', code); assert.equal(keyAfterFailure(code, 'g-key12345'), null); }
-  for (const code of ['provider_unavailable', 'approval_required', 'not_found', 'over_budget', 'over_cap']) assert.equal(retryKind(code), 'unavailable', code);
+  for (const code of ['provider_unavailable', 'approval_required', 'not_found', 'over_cap']) assert.equal(retryKind(code), 'unavailable', code);
+  assert.equal(retryKind('over_budget'), 'stop', 'over_budget は D3 から「停止」（再試行なし。利用不可と同じく、再試行は出さない）');
   assert.equal(retryKind(undefined), 'same');
   assert.equal(retryKind(42), 'same');
   assert.equal(retryKind('なにか'), 'same', '知らない code は同じキー（二重には作られない）');

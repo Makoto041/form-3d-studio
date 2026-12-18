@@ -16,6 +16,17 @@ checkMesh の unverified の「肉厚」、品質レポートの「厳密な実�
 | `backfacing` | なす角が 90° 以上。外から入る面に先に当たった（向きの不一致・内部の面・自己交差・重なり） |
 | `degenerate` | 面積ゼロの面（checkMesh と同じ基準 DEGENERATE_CROSS）。サンプルにも当たる相手にもしない |
 
+**`status: 'measured'` で `thinCount: 0` でも、「薄い所が無い」ではない。** `status` は計算量の上限で止まったかだけを表す。
+測れなかったサンプル（`misses`・`oblique`・`backfacing`）や間引き（`samples < tested`）は `status` に出ない。
+`allMeasured` は、上限で止まらず・間引かず・面積のある面すべてで厚みを数えられたときだけ `true`。
+結線するときは、`allMeasured` が `false` の結果を「薄い所なし」の根拠にしない（関門でも表示でも）。`true` でも保証ではない（下の限界）。
+
+既知の偽陰性（試験に固定）:
+
+- 面がすべて裏返った板（厚さ 0.3 mm）: `measured 0`・`misses 12`・`thinCount 0`・`min null` で `status` は `measured`。
+- 薄い面だけ裏返った形: 薄い厚さが統計から消え、`min` は別の向きの長さになる。
+- 大きな三角形で出来た形（CAD の書き出しなど）の細くなる縁: 重心しか見ないので見逃す（独立レビューの実測: 5 mm から 0.1 mm へ細くなる 12 面の楔で `min 1.733`・`thinCount 0`）。これは `allMeasured` でも区別できない。
+
 `min`・`p05`・`median`・`max` は `measured` の距離の統計（サンプルの数で数える。面積の重みなし。p05・median は nearest-rank）。
 `thinCount` は `threshold` **未満**のサンプルの数、`thinFaces` はその面の番号（昇順、`maxThinFaces` 個まで）。
 `threshold` の既定は `2 × DEFAULT_PRINTER.nozzle = 0.8 mm`（品質レポートの設定肉厚の下限と同じ）。

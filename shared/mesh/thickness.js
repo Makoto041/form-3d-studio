@@ -104,6 +104,8 @@ function readMesh(mesh) {
   if (!Array.isArray(v) || !Array.isArray(f)) return { code: 'shape' };
   const V = v.length;
   const N = f.length;
+  // 長さを偽る Proxy（1.5・NaN など）で、確保した配列と読む回数が食い違わないようにする
+  if (!Number.isSafeInteger(V) || !Number.isSafeInteger(N) || V < 0 || N < 0) return { code: 'shape' };
   if (N > THICKNESS_MAX_TRIANGLES || V > THICKNESS_MAX_VERTICES) return { code: 'size', N };
   const faces = new Int32Array(3 * N);
   const used = new Uint8Array(V);
@@ -180,8 +182,13 @@ const rank = (sorted, q) => sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)
  *   samples: number, measured: number, misses: number, oblique: number, backfacing: number,
  *   min: number | null, p05: number | null, median: number | null, max: number | null,
  *   threshold: number, thinCount: number, thinFaces: number[], thinTruncated: boolean,
- *   maxAngle: number, maxSamples: number, maxThinFaces: number, work: number, workLimit: number, limited: boolean,
+ *   maxAngle: number, maxSamples: number, maxThinFaces: number, work: number, workLimit: number, limited: boolean, allMeasured: boolean,
  * }}
+ *   **status が 'measured' で thinCount が 0 でも、「薄い所が無い」ではない。** status は計算量の上限で止まったかだけを表し、
+ *   測れなかったサンプル（misses・oblique・backfacing）や間引き（samples < tested）を反映しない。面が裏返った形は measured 0・
+ *   thinCount 0 で 'measured' になる。allMeasured = 上限で止まらず、間引かず、面積のある面すべてで厚みを数えられたとき true。
+ *   結線するとき、allMeasured が false の結果を「薄い所なし」の根拠に使ってはいけない。true でも、見ているのは面の重心だけで、
+ *   面が大きい形（CAD の書き出しなど）の薄い縁は見逃す（保証ではない）。前提（閉じている・向きがそろう）は checkMesh で先に確かめる。
  *   status: measured = 選んだ面をすべて調べた（間引いたかどうかは samples と tested で分かる）。limited = 計算量の上限で途中まで
  *   （統計は調べた範囲のもの。'measured' と同じに扱わない）。invalid = 入力が読めない（reason。例外は投げない）。reason.code は
  *   options / shape / size / face / index / vertex / coordinate / read / empty（面が無い）/ degenerate（面積のある面が無い）。
@@ -198,7 +205,7 @@ export function measureThickness(mesh, options = {}) {
     min: null, p05: null, median: null, max: null,
     threshold: THICKNESS_DEFAULT_THRESHOLD, thinCount: 0, thinFaces: [], thinTruncated: false,
     maxAngle: THICKNESS_MAX_ANGLE, maxSamples: THICKNESS_MAX_SAMPLES, maxThinFaces: THICKNESS_MAX_THIN_FACES,
-    work: 0, workLimit: THICKNESS_WORK_LIMIT, limited: false,
+    work: 0, workLimit: THICKNESS_WORK_LIMIT, limited: false, allMeasured: false,
   };
   // 入力（options と mesh）は、ここで 1 度だけ読む。getter・Proxy が例外を投げても外へ出さず invalid
   let read;
@@ -208,12 +215,13 @@ export function measureThickness(mesh, options = {}) {
       threshold = THICKNESS_DEFAULT_THRESHOLD, maxAngle = THICKNESS_MAX_ANGLE, maxSamples = THICKNESS_MAX_SAMPLES,
       workLimit = THICKNESS_WORK_LIMIT, maxThinFaces = THICKNESS_MAX_THIN_FACES,
     } = options;
-    Object.assign(base, { threshold, maxAngle, maxSamples, workLimit, maxThinFaces });
     const okThreshold = typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0;
     const okAngle = typeof maxAngle === 'number' && maxAngle > 0 && maxAngle <= 90;
-    if (!okThreshold || !okAngle || !isCount(maxSamples) || maxSamples < 1 || !isCount(workLimit) || !isCount(maxThinFaces)) {
-      return invalid('options', {}, base);
+    if (!okThreshold || !okAngle || !isCount(maxSamples) || maxSamples < 1 || !Number.isSafeInteger(workLimit) || workLimit < 0 || !isCount(maxThinFaces)) {
+      return invalid('options', {}, base); // 不正な値は結果に写さない（base は既定値のまま）
     }
+    // workLimit は有限の整数だけ（Infinity を許すと、壊れた入力で計算が終わらなくなる）
+    Object.assign(base, { threshold, maxAngle, maxSamples, workLimit, maxThinFaces });
     read = readMesh(mesh);
   } catch {
     return invalid('read', {}, base);
@@ -395,6 +403,7 @@ export function measureThickness(mesh, options = {}) {
     thinTruncated: thin.length > maxThinFaces,
     work: Math.min(work, workLimit),
     limited: exhausted,
+    allMeasured: !exhausted && measured > 0 && measured === samples && samples === base.tested,
   };
 }
 

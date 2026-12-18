@@ -351,6 +351,47 @@ test('開いた形（上の 2 面を外した箱）: 穴から抜ける半直線
   assert.ok(Math.abs(r.min - 10) < 1e-12);
 });
 
+test('allMeasured: 測れなかったサンプルがある・間引いた・上限で止まった結果は false（thinCount 0 を安心材料にしない）', () => {
+  // 閉じた箱: すべての面で厚みを数えられる
+  const solid = measureThickness(box([0, 0, 0], [10, 10, 10]));
+  assert.deepEqual([solid.status, solid.allMeasured, solid.measured, solid.tested], ['measured', true, 12, 12]);
+  // 既知の偽陰性 1: 厚さ 0.3 の板の面をすべて裏返すと、半直線が外へ出て何にも当たらない。thin は 0 だが、何も測れていない
+  const plate = box([0, 0, 0], [20, 20, 0.3]);
+  const flipped = measureThickness({ v: plate.v, f: plate.f.map(([a, b, c]) => [a, c, b]) });
+  assert.deepEqual([flipped.status, flipped.measured, flipped.misses, flipped.thinCount, flipped.min], ['measured', 0, 12, 0, null]);
+  assert.equal(flipped.allMeasured, false);
+  // 既知の偽陰性 2: 薄い面（上）だけ裏返すと、0.3 の厚さが統計から消える（下からの半直線は裏向きの面に当たる）
+  const oneFlipped = measureThickness({ v: plate.v, f: plate.f.map((t, i) => (i === 2 || i === 3 ? [t[0], t[2], t[1]] : t)) });
+  assert.equal(oneFlipped.status, 'measured');
+  assert.equal(oneFlipped.thinCount, 0, '薄い所を見逃している（この関数の限界）');
+  assert.ok(oneFlipped.min > 0.3 + 1, `min ${oneFlipped.min}`);
+  assert.equal(oneFlipped.allMeasured, false);
+  // 開いた形・間引き・上限
+  const closed = box([0, 0, 0], [10, 10, 10]);
+  assert.equal(measureThickness({ v: closed.v, f: closed.f.filter((_, i) => i !== 2 && i !== 3) }).allMeasured, false);
+  const sampled = measureThickness(closed, { maxSamples: 6 });
+  assert.deepEqual([sampled.status, sampled.samples, sampled.allMeasured], ['measured', 6, false]);
+  const cut = measureThickness(closed, { workLimit: 1 });
+  assert.deepEqual([cut.status, cut.allMeasured], ['limited', false]);
+  // invalid のとき
+  assert.equal(measureThickness({ v: [], f: [] }).allMeasured, false);
+});
+
+test('長さを偽る入力と、上限を外す options は invalid（壊れた値のまま measured にしない）', () => {
+  const ok = box([0, 0, 0], [1, 1, 1]);
+  for (const length of [1.5, NaN, -1, 2 ** 60]) {
+    const fake = new Proxy(ok.f.slice(), { get(target, key) { return key === 'length' ? length : Reflect.get(target, key); } });
+    const r = measureThickness({ v: ok.v, f: fake });
+    assert.equal(r.status, 'invalid', `length ${length}`);
+    assert.deepEqual(r.thinFaces, []);
+  }
+  const unlimited = measureThickness(ok, { workLimit: Infinity });
+  assert.deepEqual([unlimited.status, unlimited.reason.code], ['invalid', 'options']);
+  // 不正な options の値を結果に写さない
+  const odd = measureThickness(ok, { threshold: { toString: () => 'x' } });
+  assert.deepEqual([odd.status, typeof odd.threshold], ['invalid', 'number']);
+});
+
 test('面積ゼロの面は飛ばして degenerate に数える', () => {
   const m = box([0, 0, 0], [10, 10, 1]);
   m.v.push([5, 0, 0]); // 辺の上の点（一直線の面を作る）

@@ -19,6 +19,7 @@ import { ASSET_FORMAT, ASSET_VERSION, hasSizing, mergeSelfIntersection, summariz
 import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
+import { Budget } from '../budget.js';
 import { isSimulatedProvider } from './mock.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
@@ -111,11 +112,11 @@ export class GenJobs {
       throw new TypeError('GenJobs にはタスクのプール（run を持つもの）が必要です。重い形状処理を同じプロセスで実行する経路はありません。');
     }
     if (!Number.isInteger(gen?.quoteTtlSec) || gen.quoteTtlSec < 30 || gen.quoteTtlSec > 3600) throw new TypeError('gen.quoteTtlSec（見積もりの有効秒数。30〜3600 の整数）が必要です。');
-    // 帳簿の配線を構築時に照合する（取り違えは fail closed）: 実の帳簿は usage、模擬の帳簿は sim_usage で、別の実体。どちらもこのジョブと同じ DB に書く。
-    if (budget === null || typeof budget !== 'object' || budget.simulated !== false || typeof budget.usesDb !== 'function' || !budget.usesDb(db)) {
+    // 帳簿の配線を構築時に照合する（取り違えは fail closed）。帳簿は Budget の実体だけ（同じ形を持つだけの別物は受け付けない）: 実の帳簿は usage、模擬の帳簿は sim_usage で、別の実体。どちらもこのジョブと同じ DB に書く。
+    if (!(budget instanceof Budget) || budget.simulated !== false || !budget.usesDb(db)) {
       throw new TypeError('GenJobs の budget は、同じ DB の実際の AI 予算の帳簿（usage）でなければなりません。');
     }
-    if (simBudget !== null && (typeof simBudget !== 'object' || simBudget.simulated !== true || typeof simBudget.usesDb !== 'function' || !simBudget.usesDb(db))) {
+    if (simBudget !== null && (!(simBudget instanceof Budget) || simBudget.simulated !== true || !simBudget.usesDb(db))) {
       throw new TypeError('GenJobs の simBudget は、同じ DB の模擬の帳簿（sim_usage）でなければなりません。');
     }
     Object.assign(this, { db, budget, simBudget, gen, printer, providers, tasks, now });

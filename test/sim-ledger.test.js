@@ -517,6 +517,10 @@ test('帳簿の配線の照合: 実と模擬の取り違え・同じ実体・別
       ['帳簿でないもの', { budget: { simulated: false }, simBudget: sim }],
       ['実の帳簿なし', { budget: null, simBudget: sim }],
       ['模擬の帳簿が帳簿でない', { budget, simBudget: { simulated: true } }],
+      // 同じ形（simulated と usesDb）を持つだけの、Budget でないもの。実・模擬のどちらの位置でも拒否する
+      ['実の帳簿と同じ形の別物', { budget: { simulated: false, usesDb: () => true }, simBudget: sim }],
+      ['模擬の帳簿と同じ形の別物', { budget, simBudget: { simulated: true, usesDb: () => true } }],
+      ['実の帳簿を写しただけの別物', { budget: Object.assign(Object.create(null), { simulated: false, usesDb: (d) => d === db, status: () => budget.status() }), simBudget: sim }],
     ];
     for (const [label, ledgers] of wrong) assert.throws(() => new GenJobs({ ...base, ...ledgers }), TypeError, label);
   } finally { await app.close(); await other.close(); }

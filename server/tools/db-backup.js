@@ -7,7 +7,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SCHEMA_VERSION } from '../db.js';
 
 const MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
@@ -19,20 +19,75 @@ export class ToolError extends Error {
     this.kind = kind;
   }
 }
-export const EXIT = { usage: 1, corrupt: 2, not_sqlite: 3, too_new: 4, exists: 5, missing: 6, failed: 7 };
+export const EXIT = { usage: 1, corrupt: 2, not_sqlite: 3, too_new: 4, exists: 5, missing: 6, failed: 7, wal_present: 8, timeout: 9 };
 
-const sha256File = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+/** 全体の時間の上限（ミリ秒）の既定。1 回で写し切る設定では通常ほぼ使わない（書き込みが続いて区切りが何度も来る場合の安全弁）。 */
+export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** ファイルの SHA-256。固定の大きさで読みながら計算する（2GiB を超えても、DB 全体をメモリに載せない）。 */
+export function sha256File(file, chunkBytes = 1 << 20) {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(chunkBytes);
+  const fd = fs.openSync(file, 'r');
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, chunkBytes, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return hash.digest('hex');
+}
 const quoteId = (name) => `"${name.replaceAll('"', '""')}"`;
+
+/** 値を型の印つき・長さつきで直列化してハッシュに足す（区切りの曖昧さが無い）。中身は出力しない。 */
+function feedValue(hash, v) {
+  const head = Buffer.alloc(9);
+  let body = null;
+  if (v === null || v === undefined) head[0] = 0x4e; // N
+  else if (typeof v === 'bigint') { head[0] = 0x49; body = Buffer.from(v.toString(), 'latin1'); } // I
+  else if (typeof v === 'number') { head[0] = 0x52; body = Buffer.alloc(8); body.writeDoubleBE(v); } // R
+  else if (typeof v === 'string') { head[0] = 0x54; body = Buffer.from(v, 'utf8'); } // T
+  else { head[0] = 0x42; body = Buffer.from(v.buffer, v.byteOffset, v.byteLength); } // B
+  head.writeBigUInt64BE(BigInt(body ? body.length : 0), 1);
+  hash.update(head);
+  if (body) hash.update(body);
+}
+
+/**
+ * 表ごとの内容のハッシュ。主キー（無ければ rowid）の順に行を 1 つずつ読み、全列を決まった形で直列化して SHA-256 に足す。
+ * 同じ内容なら（挿入の順や物理配置が違っても）同じ値、1 つでも値が違えば別の値。BLOB を含め 1 行ぶんしかメモリに載せない。
+ * 列名と列の数も含める（表の形が変わったら値が変わる）。
+ */
+export function hashTables(db, names) {
+  const out = {};
+  for (const name of names) {
+    const cols = db.prepare(`PRAGMA table_info(${quoteId(name)})`).all();
+    const pk = cols.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => quoteId(c.name));
+    const order = pk.length ? pk.join(', ') : 'rowid';
+    const stmt = db.prepare(`SELECT * FROM ${quoteId(name)} ORDER BY ${order}`);
+    stmt.setReadBigInts(true);
+    const hash = createHash('sha256');
+    feedValue(hash, name);
+    for (const c of cols) feedValue(hash, c.name);
+    for (const row of stmt.iterate()) for (const c of cols) feedValue(hash, row[c.name]);
+    out[name] = hash.digest('hex');
+  }
+  return out;
+}
 
 /**
  * 写しのファイルを読み取り専用で検査する。元のファイルを変えない（immutable で開くので -wal / -shm も作らない）。
  * 失敗は ToolError（corrupt / not_sqlite / too_new / missing）。
- * 注意: immutable は隣の -wal を読まない。退避の道具が作る写しは単一ファイルなので問題ない。-wal が残っていれば walPresent を報告する。
+ * 注意: immutable は隣の -wal を読まない（古い件数のまま ok になる）。そのため隣に -wal / -shm があれば wal_present で拒否する（動いている DB には使わない）。
  */
 export function verifyDb(file, { allowNewer = false } = {}) {
   let stat;
   try { stat = fs.statSync(file); } catch { throw new ToolError('missing', 'ファイルがありません'); }
   if (!stat.isFile()) throw new ToolError('missing', 'ファイルではありません');
+  for (const suffix of ['-wal', '-shm']) {
+    if (fs.existsSync(`${file}${suffix}`)) throw new ToolError('wal_present', `隣に ${path.basename(file)}${suffix} があります（動いている DB かもしれません。写しに対して使ってください）`);
+  }
   const fd = fs.openSync(file, 'r');
   let head = Buffer.alloc(100);
   let read;
@@ -59,11 +114,11 @@ export function verifyDb(file, { allowNewer = false } = {}) {
     const names = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
     for (const { name } of names) tables[name] = db.prepare(`SELECT COUNT(*) AS n FROM ${quoteId(name)}`).get().n;
     if (userVersion === 0 && names.length === 0) throw new ToolError('not_sqlite', '中身が空の DB です（版 0・表なし）');
+    const tableHashes = hashTables(db, names.map((n) => n.name));
     return {
-      file: abs, ok: true, userVersion, codeSchemaVersion: SCHEMA_VERSION, integrity: 'ok', tables,
+      file: abs, ok: true, userVersion, codeSchemaVersion: SCHEMA_VERSION, integrity: 'ok', tables, tableHashes,
       newerThanCode: userVersion > SCHEMA_VERSION,
       sha256: sha256File(abs), bytes: stat.size,
-      walPresent: fs.existsSync(`${abs}-wal`) && fs.statSync(`${abs}-wal`).size > 0,
     };
   } catch (error) {
     if (error instanceof ToolError) throw error;
@@ -74,25 +129,57 @@ export function verifyDb(file, { allowNewer = false } = {}) {
   }
 }
 
+const activeTmps = new Set();
+const removeTmp = (tmp) => { for (const s of ['', '-wal', '-shm', '-journal']) fs.rmSync(`${tmp}${s}`, { force: true }); };
+
+/**
+ * SIGTERM / SIGINT で止められたとき、作りかけの一時ファイルを消して終了する（128 + シグナル番号）。CLI だけが呼ぶ。
+ * SIGKILL は捕まえられないので、そのときは一時ファイルが残る（docs/phase8-runbook.md 3.1）。
+ * 注意: 写しの 1 区切りは同期処理なので、シグナルはその区切りが終わってから処理される。
+ */
+export function installSignalCleanup() {
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.once(signal, () => {
+      for (const tmp of activeTmps) removeTmp(tmp);
+      process.exit(code);
+    });
+  }
+}
+
 /**
  * 動いている DB（WAL に未チェックポイントの書き込みがあってもよい）から、整合した 1 ファイルの写しを作る。
- * SQLite の online backup（node:sqlite の backup）を使う。元は読み取り専用で開く。
- * 出力先が既にあれば上書きせず失敗（exists）。一時名で書いて検査し、検査に通ったときだけ本名にする。失敗時は一時ファイルも消す。
- * options.rate / options.progress は試験用（1 回に写すページ数と、各区切りで呼ばれる関数）。
+ * SQLite の online backup（node:sqlite の backup）を使う。元は読み取り専用で開く（止まっている WAL の DB では、元の隣に -shm と空の -wal が残ることがある。本体は変わらない）。
+ * 既定は 1 回で写し切る（rate: -1）。区切りを小さくすると、別の接続が書くたびに最初からやり直して終わらなくなる（60MB で 20 秒たっても終わらないことを実測）。
+ * WAL では読み手が書き手を止めないので、1 回の読み取りの間もサーバーは書ける。
+ * 出力先が既にあれば上書きせず失敗（exists）。一時名で書いて検査し、検査に通ったときだけ本名にする。失敗時は一時ファイルも消す（SIGKILL・電源断を除く）。
+ * options.rate / options.progress / options.timeoutMs は試験用・調整用。timeoutMs を超えると、次の区切りで timeout として失敗する。
  */
 export async function backupDb(src, dest, options = {}) {
   const from = path.resolve(src);
   const to = path.resolve(dest);
+  if (dest.endsWith('/')) throw new ToolError('usage', '出力先の末尾が / です（ファイル名まで指定してください）');
   if (from === to) throw new ToolError('usage', '元と出力先が同じです');
+  if (['-wal', '-shm', '-journal'].some((s) => to === `${from}${s}`)) throw new ToolError('usage', '出力先が元の -wal / -shm / -journal と同じ名前です（サーバーが古いジャーナルとして消すため使えません）');
   if (!fs.existsSync(from)) throw new ToolError('missing', '元の DB がありません');
-  if (fs.existsSync(to)) throw new ToolError('exists', '出力先が既にあります（上書きしません）');
+  if (fs.existsSync(to)) {
+    throw new ToolError('exists', fs.statSync(to).isDirectory() ? '出力先はディレクトリです（その下のファイル名まで指定してください）' : '出力先が既にあります（上書きしません）');
+  }
   if (!fs.existsSync(path.dirname(to))) throw new ToolError('missing', '出力先のディレクトリがありません');
   const tmp = `${to}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-  const cleanup = () => { for (const s of ['', '-wal', '-shm', '-journal']) fs.rmSync(`${tmp}${s}`, { force: true }); };
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   let source;
   try {
+    // 私的なデータなので、一時ファイルの段階から本人だけが読める権限（0600）にする。journal は本体の権限を引き継ぐ。
+    activeTmps.add(tmp);
+    fs.closeSync(fs.openSync(tmp, 'wx', 0o600));
     source = new DatabaseSync(from, { readOnly: true, timeout: 5000 });
-    await backup(source, tmp, { rate: options.rate ?? 256, progress: options.progress });
+    await backup(source, tmp, {
+      rate: options.rate ?? -1,
+      progress: (info) => {
+        if (Date.now() > deadline) throw new ToolError('timeout', '退避が時間の上限を超えました（途中の写しは消しました）');
+        options.progress?.(info);
+      },
+    });
     source.close();
     source = null;
     // 写しは WAL を使わない単一ファイルにする（-wal / -shm を伴わない。検査と持ち出しが 1 ファイルで済む）。
@@ -110,7 +197,8 @@ export async function backupDb(src, dest, options = {}) {
     throw new ToolError('failed', `退避に失敗しました（${error.code ?? 'error'}: ${String(error.message).slice(0, 120)}）`);
   } finally {
     try { source?.close(); } catch { /* 無視 */ }
-    cleanup();
+    removeTmp(tmp);
+    activeTmps.delete(tmp);
   }
 }
 
@@ -130,6 +218,12 @@ async function main(argv) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
+// 直接起動されたときだけ動く。空白・日本語を含むパスやシンボリックリンク経由でも一致するよう、実体のパス同士で比べる。
+const isCli = (() => {
+  if (!process.argv[1]) return false;
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+})();
+if (isCli) {
+  installSignalCleanup();
   process.exitCode = await main(process.argv.slice(2));
 }

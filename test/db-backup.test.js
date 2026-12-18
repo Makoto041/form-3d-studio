@@ -1,14 +1,14 @@
 // SQLite の退避・検査の道具（server/tools/db-backup.js）。一時ディレクトリだけを使い、後始末する。鍵・外部通信なし。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { openDb, SCHEMA_VERSION, WorkStore } from '../server/db.js';
-import { backupDb, verifyDb, ToolError, EXIT } from '../server/tools/db-backup.js';
+import { backupDb, verifyDb, hashTables, sha256File, ToolError, EXIT } from '../server/tools/db-backup.js';
 import { defaultSpec } from '../shared/spec.js';
 
 const TOOL = path.resolve('server/tools/db-backup.js');
@@ -92,43 +92,104 @@ test('退避: 元が SQLite でないとき失敗し、不完全な出力（本�
     const bad = path.join(dir, 'bad.sqlite');
     writeFileSync(bad, 'SQLite ではない文字列'.repeat(500));
     const out = path.join(dir, 'o.sqlite');
-    const k = await kind(() => backupDb(bad, out));
-    assert.ok(k === 'failed' || k === 'not_sqlite', k);
+    assert.equal(await kind(() => backupDb(bad, out)), 'failed', '元が SQLite でないときの分類は failed（SQLite の "not a database"）');
     assert.deepEqual(readdirSync(dir).sort(), ['bad.sqlite']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('退避: 写しの最中に別の接続が書き込み続けても、整合した（取引の途中でない）写しになる', async () => {
+test('退避: BEGIN と COMMIT の間に写しを取っても、未コミットの行は写らず、件数は決まった値になる', async () => {
   const dir = tmp();
   const file = path.join(dir, 'live.sqlite');
   const db = openDb(file);
   try {
     db.exec('CREATE TABLE pairs (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER)');
-    // 数ページぶんのデータ。1 回に 1 ページずつ写すので、区切りが何度も来る
+    for (let i = 0; i < 300; i++) db.prepare('INSERT INTO pairs (n) VALUES (?)').run(i);
+    const writer = new DatabaseSync(file);
+    writer.exec('PRAGMA busy_timeout = 2000');
+    writer.exec('BEGIN IMMEDIATE');
+    writer.exec('INSERT INTO pairs (n) VALUES (-1)');
+    writer.exec('INSERT INTO pairs (n) VALUES (-2)');
+    const during = await backupDb(file, path.join(dir, 'during.sqlite'));
+    assert.equal(during.tables.pairs, 300, '未コミットの 2 行は写らない');
+    writer.exec('COMMIT');
+    const after = await backupDb(file, path.join(dir, 'after.sqlite'));
+    assert.equal(after.tables.pairs, 302, 'コミット後は 2 行が写る');
+    const copy = new DatabaseSync(path.join(dir, 'during.sqlite'), { readOnly: true });
+    assert.equal(copy.prepare('SELECT COUNT(*) AS n FROM pairs WHERE n < 0').get().n, 0);
+    assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    copy.close();
+    writer.close();
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('退避: 区切りを小さく（rate: 1）して複数回に分けても、取引の途中の状態は写らない', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'live.sqlite');
+  const db = openDb(file);
+  try {
+    db.exec('CREATE TABLE pairs (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER)');
     for (let i = 0; i < 300; i++) db.prepare('INSERT INTO pairs (n) VALUES (?)').run(i);
     db.exec("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('" + 'c'.repeat(64) + "', 'stl', zeroblob(300000), 't')");
     const writer = new DatabaseSync(file);
     writer.exec('PRAGMA busy_timeout = 2000');
     let steps = 0;
-    const out = path.join(dir, 'copy.sqlite');
-    const r = await backupDb(file, out, {
+    const r = await backupDb(file, path.join(dir, 'copy.sqlite'), {
       rate: 1,
       progress: () => {
         steps += 1;
-        if (steps <= 5) { // 写しの最中に、2 行を 1 つの取引で足す（行数は常に偶数が増える）
-          writer.exec('BEGIN IMMEDIATE'); writer.exec('INSERT INTO pairs (n) VALUES (-1)'); writer.exec('INSERT INTO pairs (n) VALUES (-2)'); writer.exec('COMMIT');
-        }
+        if (steps <= 5) { writer.exec('BEGIN IMMEDIATE'); writer.exec('INSERT INTO pairs (n) VALUES (-1)'); writer.exec('INSERT INTO pairs (n) VALUES (-2)'); writer.exec('COMMIT'); }
       },
     });
     writer.close();
     assert.ok(steps > 5, `区切りが複数回あること（${steps}）`);
-    assert.equal(r.ok, true);
     assert.equal(r.tables.pairs % 2, 0, '取引の途中の状態が写されていない');
     assert.ok(r.tables.pairs >= 300 && r.tables.pairs <= 310);
-    const copy = new DatabaseSync(out, { readOnly: true });
-    assert.equal(copy.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-    assert.equal(copy.prepare('SELECT COUNT(*) AS n FROM pairs').get().n, r.tables.pairs);
-    copy.close();
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+const WRITER = `
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[2]);
+db.exec('PRAGMA busy_timeout = 2000');
+console.log('ready');
+for (;;) { db.prepare('INSERT INTO big (b) VALUES (?)').run(Buffer.alloc(500)); await new Promise((r) => setTimeout(r, 5)); }
+`;
+
+test('退避: 別のプロセスが 5ms ごとにコミットし続けていても、既定の設定で一定時間内に終わり、一時ファイルを残さない', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'live.sqlite');
+  const db = openDb(file);
+  let child;
+  try {
+    db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY AUTOINCREMENT, b BLOB)');
+    db.exec('BEGIN');
+    for (let i = 0; i < 20; i++) db.prepare('INSERT INTO big (b) VALUES (?)').run(Buffer.alloc(1_000_000, i));
+    db.exec('COMMIT');
+    const script = path.join(dir, 'writer.mjs');
+    writeFileSync(script, WRITER);
+    child = spawn(process.execPath, ['--no-warnings', script, file], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', reject); });
+    const t0 = Date.now();
+    const r = await backupDb(file, path.join(dir, 'copy.sqlite'));
+    const ms = Date.now() - t0;
+    assert.ok(r.tables.big >= 20);
+    // 実測は 100ms 前後。区切りを 256 ページにすると、同じ条件で終わらない（書き込みのたびに最初からやり直す）。余裕を大きく取る。
+    assert.ok(ms < 15000, `書き込みが続いても終わること（${ms}ms）`);
+    assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
+  } finally { child?.kill('SIGKILL'); db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('退避: 全体の時間の上限を超えると timeout で失敗し、一時ファイルも本名も残さない', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'live.sqlite');
+  const db = openDb(file);
+  try {
+    db.exec('CREATE TABLE pairs (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER)');
+    for (let i = 0; i < 2000; i++) db.prepare('INSERT INTO pairs (n) VALUES (?)').run(i);
+    const out = path.join(dir, 'copy.sqlite');
+    assert.equal(await kind(() => backupDb(file, out, { rate: 1, timeoutMs: -1 })), 'timeout');
+    assert.equal(existsSync(out), false);
+    assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -141,7 +202,6 @@ test('検査: 正常な写しは版・件数・SHA-256・大きさを返し、�
     const before = { sha: sha(out), mtime: statSync(out).mtimeMs, names: readdirSync(dir).sort() };
     const r = verifyDb(out);
     assert.equal(r.ok, true);
-    assert.equal(r.walPresent, false);
     assert.equal(r.userVersion, SCHEMA_VERSION);
     assert.equal(sha(out), before.sha);
     assert.equal(statSync(out).mtimeMs, before.mtime);
@@ -251,5 +311,234 @@ test('CLI: backup / verify の標準出力に DB の中身（指示文・作品�
     writeFileSync(cut, readFileSync(out));
     truncateSync(cut, 5000);
     assert.equal(run('verify', cut).status, EXIT.corrupt);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('CLI: 空白・日本語を含むパスと、シンボリックリンク経由の起動でも動き、未知のコマンドは非 0 で終わる', async () => {
+  const dir = tmp();
+  try {
+    // ツール一式を、空白と日本語を含むディレクトリへ写す（../db.js と ../../shared を相対で読むので、server と shared ごと）
+    const root = path.join(dir, '空白 と 日本語');
+    mkdirSync(root, { recursive: true });
+    const cp = spawnSync('cp', ['-r', path.resolve('server'), path.resolve('shared'), root]);
+    assert.equal(cp.status, 0);
+    const tool = path.join(root, 'server', 'tools', 'db-backup.js');
+    const link = path.join(dir, 'link to tool.js');
+    symlinkSync(tool, link);
+    const dirLink = path.join(dir, 'dirlink');
+    symlinkSync(path.join(root, 'server', 'tools'), dirLink);
+
+    const db = openDb(path.join(dir, 'a.sqlite'));
+    db.close();
+    for (const entry of [tool, link, path.join(dirLink, 'db-backup.js')]) {
+      const run = (...args) => spawnSync(process.execPath, ['--no-warnings', entry, ...args], { encoding: 'utf8' });
+      assert.equal(run('bogus').status, EXIT.usage, `未知のコマンドは非 0（${entry}）`);
+      assert.equal(run().status, EXIT.usage);
+      const v = run('verify', path.join(dir, 'a.sqlite'));
+      assert.equal(v.status, 0, v.stderr);
+      assert.equal(JSON.parse(v.stdout).ok, true);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('検査: 隣に -wal / -shm があれば、大きさによらず wal_present で拒否する（古い件数の ok を返さない）', async () => {
+  const dir = tmp();
+  const { file, db } = liveDb(dir);
+  try {
+    assert.ok(statSync(`${file}-wal`).size > 0);
+    assert.equal(await kind(() => verifyDb(file)), 'wal_present', '動いている DB（-wal が残る）');
+    const empty = path.join(dir, 'e.sqlite');
+    const copy = path.join(dir, 'c.sqlite');
+    await backupDb(file, copy);
+    writeFileSync(`${copy}-wal`, ''); // 空の -wal でも拒否
+    assert.equal(await kind(() => verifyDb(copy)), 'wal_present');
+    rmSync(`${copy}-wal`);
+    writeFileSync(`${copy}-shm`, '');
+    assert.equal(await kind(() => verifyDb(copy)), 'wal_present');
+    rmSync(`${copy}-shm`);
+    assert.equal(verifyDb(copy).ok, true);
+    const cli = spawnSync(process.execPath, ['--no-warnings', TOOL, 'verify', file], { encoding: 'utf8' });
+    assert.equal(cli.status, EXIT.wal_present);
+    assert.equal(existsSync(empty), false);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('SHA-256: 固定の大きさで読んで計算する（区切りの大きさによらず同じ値。2GiB 超の疎ファイルでも失敗せず、メモリに全部載せない）', () => {
+  const dir = tmp();
+  try {
+    const small = path.join(dir, 's.bin');
+    writeFileSync(small, Buffer.from('あいうえお'.repeat(1000)));
+    const expected = sha(small);
+    for (const chunk of [1, 7, 4096, 1 << 20]) assert.equal(sha256File(small, chunk), expected);
+
+    // 2GiB + 1 バイトの疎ファイル（ディスクはほぼ使わない。readFileSync だと ERR_FS_FILE_TOO_LARGE になる大きさ。数秒かかる）
+    const big = path.join(dir, 'big.bin');
+    const fd = openSync(big, 'w');
+    ftruncateSync(fd, 2 ** 31 + 1);
+    closeSync(fd);
+    const st = statSync(big);
+    assert.equal(st.size, 2 ** 31 + 1);
+    if (st.blocks * 512 > 64 * 1024 * 1024) return; // 疎ファイルにならないファイルシステムでは、ディスクを食うので省く
+    const hash = createHash('sha256');
+    const zeros = Buffer.alloc(1 << 20);
+    for (let i = 0; i < 2048; i++) hash.update(zeros);
+    hash.update(Buffer.alloc(1));
+    const before = process.memoryUsage().rss;
+    assert.equal(sha256File(big), hash.digest('hex'));
+    assert.ok(process.memoryUsage().rss - before < 512 * 1024 * 1024, 'ファイル全体をメモリに載せない');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+function tableDb(rows) {
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, note TEXT)');
+  for (const r of rows) db.prepare('INSERT INTO t VALUES (?, ?, ?, ?, ?)').run(...r);
+  return db;
+}
+const ROWS = [
+  [1, '指示文A', 1.5, Buffer.from([0, 1, 2]), null],
+  [2, 'b', -0.25, Buffer.alloc(0), 'メモ'],
+  [3, 'c', 3, Buffer.from('xyz'), ''],
+  [9007199254740993n, 'big-int', 0, Buffer.from([255]), null],
+];
+
+test('表のハッシュ: 同じ内容なら同じ値、1 つの値を変えると変わる、挿入の順が違っても主キーが同じなら変わらない', () => {
+  const a = tableDb(ROWS);
+  const b = tableDb(ROWS);
+  const reversed = tableDb([...ROWS].reverse());
+  const hA = hashTables(a, ['t']).t;
+  assert.match(hA, /^[0-9a-f]{64}$/);
+  assert.equal(hashTables(b, ['t']).t, hA, '同じ内容は同じ値');
+  assert.equal(hashTables(reversed, ['t']).t, hA, '行の入れ替え（挿入順だけが違う）では変わらない');
+  const edits = [
+    ["UPDATE t SET name = 'B' WHERE id = 2"],
+    ['UPDATE t SET score = 3.0000001 WHERE id = 3'],
+    ["UPDATE t SET data = x'ff' WHERE id = 1"],
+    ["UPDATE t SET note = NULL WHERE id = 3"], // '' から NULL
+    ['UPDATE t SET note = NULL, name = NULL WHERE id = 2'],
+    ['UPDATE t SET id = 9007199254740992 WHERE id = 9007199254740993'], // 2^53 を超える整数も丸めない
+    ['DELETE FROM t WHERE id = 1'],
+  ];
+  for (const [sql] of edits) {
+    const c = tableDb(ROWS);
+    c.exec(sql);
+    assert.notEqual(hashTables(c, ['t']).t, hA, sql);
+    c.close();
+  }
+  // 値の境界の曖昧さ（'ab','c' と 'a','bc'）で同じにならない
+  const x = new DatabaseSync(':memory:'); x.exec("CREATE TABLE t (a TEXT, b TEXT); INSERT INTO t VALUES ('ab', 'c')");
+  const y = new DatabaseSync(':memory:'); y.exec("CREATE TABLE t (a TEXT, b TEXT); INSERT INTO t VALUES ('a', 'bc')");
+  assert.notEqual(hashTables(x, ['t']).t, hashTables(y, ['t']).t);
+  // 主キーが rowid と別（TEXT）の表: 挿入順（= rowid の順）が違っても、主キー順で同じ値になる
+  const mk = (keys) => { const d = new DatabaseSync(':memory:'); d.exec('CREATE TABLE k (id TEXT PRIMARY KEY, v INTEGER)'); for (const k of keys) d.prepare('INSERT INTO k VALUES (?, ?)').run(k, k.charCodeAt(0)); return d; };
+  const k1 = mk(['b', 'c', 'a']);
+  const k2 = mk(['a', 'b', 'c']);
+  assert.equal(hashTables(k1, ['k']).k, hashTables(k2, ['k']).k);
+  for (const d of [a, b, reversed, x, y, k1, k2]) d.close();
+});
+
+test('表のハッシュ: backup と verify の結果に表ごとに入り、確定版の表が変わらなければ、別の表に行が足されても変わらない', async () => {
+  const dir = tmp();
+  const { file, db, store } = liveDb(dir);
+  try {
+    const one = await backupDb(file, path.join(dir, 'one.sqlite'));
+    assert.deepEqual(Object.keys(one.tableHashes), Object.keys(one.tables));
+    for (const n of ['works', 'versions', 'mesh_originals', 'usage', 'gen_jobs']) assert.match(one.tableHashes[n], /^[0-9a-f]{64}$/, n);
+    assert.deepEqual(verifyDb(path.join(dir, 'one.sqlite')).tableHashes, one.tableHashes);
+    // 異常系で usage に行が足される場面: ファイル全体の SHA-256 は変わるが、確定版の表のハッシュは変わらない
+    db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, status) VALUES ('t', 'mock', 'm', 1, 1, 0, 'ok')").run();
+    const two = await backupDb(file, path.join(dir, 'two.sqlite'));
+    assert.notEqual(two.sha256, one.sha256);
+    assert.notEqual(two.tableHashes.usage, one.tableHashes.usage);
+    for (const n of ['works', 'versions', 'mesh_originals', 'mesh_versions']) assert.equal(two.tableHashes[n], one.tableHashes[n], n);
+    // 確定版の表の 1 行を書き換えると、件数は同じでもハッシュが変わる
+    db.prepare("UPDATE mesh_originals SET data = x'01' WHERE format = 'stl'").run();
+    const three = await backupDb(file, path.join(dir, 'three.sqlite'));
+    assert.equal(three.tables.mesh_originals, one.tables.mesh_originals);
+    assert.notEqual(three.tableHashes.mesh_originals, one.tableHashes.mesh_originals);
+    void store;
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('退避: 出力先の検査（末尾が / ・ディレクトリ・元の -wal / -shm / -journal の名前は拒否。何も作らない）', async () => {
+  const dir = tmp();
+  const { file, db } = liveDb(dir);
+  try {
+    const before = readdirSync(dir).sort();
+    assert.equal(await kind(() => backupDb(file, path.join(dir, 'newname/'))), 'usage');
+    assert.equal(await kind(() => backupDb(file, `${file}-wal`)), 'usage');
+    assert.equal(await kind(() => backupDb(file, `${file}-shm`)), 'usage');
+    assert.equal(await kind(() => backupDb(file, `${file}-journal`)), 'usage');
+    const sub = path.join(dir, 'sub');
+    mkdirSync(sub);
+    const e = await backupDb(file, sub).catch((x) => x);
+    assert.equal(e.kind, 'exists');
+    assert.match(e.message, /ディレクトリ/);
+    const f = path.join(dir, 'plain');
+    writeFileSync(f, 'x');
+    const e2 = await backupDb(file, f).catch((x) => x);
+    assert.doesNotMatch(e2.message, /ディレクトリ/);
+    rmSync(f);
+    rmSync(sub, { recursive: true });
+    assert.deepEqual(readdirSync(dir).sort(), before);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('退避: 写しの権限は 0600（途中の一時ファイルも）', async () => {
+  const dir = tmp();
+  const { file, db } = liveDb(dir);
+  try {
+    const out = path.join(dir, 'copy.sqlite');
+    let midMode = null;
+    const r = await backupDb(file, out, {
+      rate: 1,
+      progress: () => {
+        const tmpName = readdirSync(dir).find((n) => /\.tmp-\d+-[0-9a-f]+$/.test(n));
+        if (tmpName && midMode === null) midMode = statSync(path.join(dir, tmpName)).mode & 0o777;
+      },
+    });
+    assert.equal(r.ok, true);
+    assert.equal(midMode, 0o600, '一時ファイルの段階から 0600');
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('退避: SIGTERM / SIGINT で止めると、一時ファイル（-journal を含む）を消して 128+n で終わる。SIGKILL では残る', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'big.sqlite');
+  const db = openDb(file);
+  try {
+    db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, b BLOB)');
+    db.exec('BEGIN');
+    for (let i = 0; i < 20; i++) db.prepare('INSERT INTO big (b) VALUES (?)').run(Buffer.alloc(1_000_000, i));
+    db.exec('COMMIT');
+    const script = path.join(dir, 'slow.mjs');
+    // rate 1 + 区切りごとの待ちで、止めるまでの間、写しの途中が続く。CLI と同じ後始末（installSignalCleanup）を使う
+    writeFileSync(script, `
+      import { backupDb, installSignalCleanup } from ${JSON.stringify(path.resolve('server/tools/db-backup.js'))};
+      installSignalCleanup();
+      let said = false;
+      await backupDb(process.argv[2], process.argv[3], { rate: 1, timeoutMs: 600000, progress: () => { if (!said) { said = true; console.log('started'); } Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2); } });
+    `);
+    const run = async (signal, name) => {
+      const out = path.join(dir, name);
+      const child = spawn(process.execPath, ['--no-warnings', script, file, out], { stdio: ['ignore', 'pipe', 'pipe'] });
+      await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('exit', () => reject(new Error('先に終わった'))); });
+      assert.ok(readdirSync(dir).some((n) => n.startsWith(`${name}.tmp-`)), '写しの途中は一時ファイルがある');
+      const exited = new Promise((resolve) => child.once('exit', (code, sig) => resolve({ code, sig })));
+      child.kill(signal);
+      return { ...(await exited), left: readdirSync(dir).filter((n) => n.startsWith(`${name}.tmp-`)) };
+    };
+    const term = await run('SIGTERM', 'o1.sqlite');
+    assert.equal(term.code, 143);
+    assert.deepEqual(term.left, []);
+    const int = await run('SIGINT', 'o2.sqlite');
+    assert.equal(int.code, 130);
+    assert.deepEqual(int.left, []);
+    const kill = await run('SIGKILL', 'o3.sqlite');
+    assert.equal(kill.sig, 'SIGKILL');
+    assert.ok(kill.left.length >= 1, 'SIGKILL では一時ファイルが残る（文書に見分け方と消し方を書いた）');
+    assert.ok(kill.left.every((n) => /^o3\.sqlite\.tmp-\d+-[0-9a-f]{8}(-journal)?$/.test(n)), kill.left.join(','));
+    assert.equal(existsSync(path.join(dir, 'o3.sqlite')), false, '本名は作られない');
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

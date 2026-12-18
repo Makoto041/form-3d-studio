@@ -454,15 +454,26 @@ export class GenJobs {
         return { job: this.get(id), replayed: false };
       };
       const settle = (entry) => {
+        if (reservation === null) {
+          // 無料のジョブ（予約なし）: 帳簿への記録の失敗は従来どおりそのまま投げる（精算失敗の扱いは有料のときだけ）。
+          this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+          return;
+        }
         try {
-          if (reservation !== null) ledger.settle(reservation, { ...entry, ref: id });
-          else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+          ledger.settle(reservation, { ...entry, ref: id });
         } catch (error) {
-          // 精算できなかった（帳簿には未精算の印が立っている。予約は予約額のまま残る）。ジョブを running のまま残さず、予約額・推定の印つきで failed として閉じる。
+          // 精算できなかった（帳簿には未精算の印が立っている。帳簿の行は予約額のまま残る）。ジョブを running のまま残さず failed として閉じる。
+          // ジョブの費用は「予約額と、有効な報告額（有限・非負。推定でないもの）の大きいほう」。報告額が予約額を超えたら、報告された額・note に痕跡を残す。
           // 閉じる書き込みも失敗したら、握りつぶさず元の例外を投げる。呼び出し元へは、内部の情報を含まない 503 を返す。
-          const failure = settleFailure();
+          const failure = settleFailure({ job: true });
+          const reportedUsd = !entry.estimated && typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd) && entry.costUsd >= 0 ? entry.costUsd : null;
+          const exceeded = reportedUsd !== null && reportedUsd > estimate;
           try {
-            ledger.withBusyRetry(() => finish({ status: 'failed', cost_usd: estimate, cost_estimated: descriptor.paid ? 1 : 0, error_code: failure.code, error_message: failure.message }));
+            ledger.withBusyRetry(() => finish({
+              status: 'failed', cost_usd: exceeded ? reportedUsd : estimate, cost_estimated: exceeded ? 0 : 1,
+              note: exceeded ? '報告された費用が予約額を超えていました。帳簿の記録は確定していません。' : null,
+              error_code: failure.code, error_message: failure.message,
+            }));
           } catch { throw error; } // 閉じられなければ、起動時に「中断」として閉じられる
           throw failure;
         }
@@ -501,7 +512,6 @@ export class GenJobs {
       // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
       // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。
       try {
-        if (reservation !== null) ledger.setModel(reservation, model);
         // プロバイダーの出力は信頼しない: 形式・大きさ・数値を検証してから保存する。壊れていれば、ジョブは失敗（費用は発生済み）。
         let parsed;
         try {

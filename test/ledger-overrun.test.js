@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, runPaid } from './helpers.js';
@@ -265,15 +266,15 @@ const withFile = async (fn) => {
 test('精算が busy のまま失敗: 未精算の印が立ち、次の見積もり・予約が budget_unsettled で拒否される。予約も呼び出しも増えず、ジョブは running で残らず、応答に SQLite の文が出ない', async () => {
   await withFile(async (file) => {
     let held;
-    const p = fakeSim({ costUsd: 0.5, actual: 0.9, before: async () => { held = await holdLock(file, 300); } }); // 精算の再試行（200ms）より長く、閉じる書き込みの再試行（さらに 200ms）の中で放す
-    const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 200, intervalMs: 10 } });
+    const p = fakeSim({ costUsd: 0.5, actual: 0.9, before: async () => { held = await holdLock(file, 1500); } }); // 精算の再試行（1000ms）より長く、閉じる書き込みの再試行（さらに 1000ms）の中で放す（余裕を広げて、遅い環境でも順序が崩れないように）
+    const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 1000, intervalMs: 10 } });
     try {
       const r = await run(app, 1);
       assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed']);
       assert.doesNotMatch(JSON.stringify(r.data), RAW_SQLITE);
       await held.exited;
       assert.deepEqual(all(app.db, 'SELECT cost_usd, status FROM sim_usage'), [{ cost_usd: 0.5, status: 'reserved' }], '予約は予約額のまま（過小に書かない）');
-      assert.deepEqual(all(app.db, 'SELECT status, cost_usd, cost_estimated, error_code FROM gen_jobs'), [{ status: 'failed', cost_usd: 0.5, cost_estimated: 1, error_code: 'settle_failed' }], 'ジョブは running で残らない');
+      assert.deepEqual(all(app.db, 'SELECT status, cost_usd, cost_estimated, error_code FROM gen_jobs'), [{ status: 'failed', cost_usd: 0.9, cost_estimated: 0, error_code: 'settle_failed' }], 'ジョブは running で残らず、分かっている報告額（予約額 0.5 を超える 0.9）で閉じる');
       assert.deepEqual([app.simBudget.unsettled, app.budget.unsettled, counts(app.db)], [true, false, { overruns: 0, halts: 0 }]);
       // 次の見積もり・予約は専用の code で拒否される（実の帳簿は止まらない）
       const q = await app.call('POST', '/api/gen/quotes', { prompt: '犬', providerId: 'fake-sim' });
@@ -433,4 +434,98 @@ test('budgetView: 実の帳簿が停止すると halted: true（模擬は simula
     assert.deepEqual([view.halted, view.simulatedHalted], [true, undefined]);
     assert.equal((await app.call('GET', '/api/gen/providers')).data.budget.halted, true);
   } finally { await app.close(); }
+});
+
+test('精算に失敗したジョブの費用（P2-A）: 予約額と有効な報告額の大きいほう。報告額が予約額を超えたら報告された額・痕跡の note。それ以外（以下・報告なし・不正）は予約額・推定。応答に内部の文が出ない', async () => {
+  const cases = [
+    ['報告額が予約額を超える', { actual: 0.9 }, { cost_usd: 0.9, cost_estimated: 0, trace: true }],
+    ['報告額が予約額以下', { actual: 0.3 }, { cost_usd: 0.5, cost_estimated: 1, trace: false }],
+    ['報告額が予約額と同額', { actual: 0.5 }, { cost_usd: 0.5, cost_estimated: 1, trace: false }],
+    ['報告なし', {}, { cost_usd: 0.5, cost_estimated: 1, trace: false }],
+    ['報告が不正（文字列）', { actual: '9.9' }, { cost_usd: 0.5, cost_estimated: 1, trace: false }],
+  ];
+  for (const [label, opts, want] of cases) {
+    await withFile(async (file) => {
+      let held;
+      const p = fakeSim({ costUsd: 0.5, ...opts, before: async () => { held = await holdLock(file, 600); } }); // 精算の再試行（400ms）より長く、閉じる書き込みの再試行（さらに 400ms）の中で放す
+      const app = await startTestApp({ dbFile: file, genProviders: [p], settleRetry: { maxMs: 400, intervalMs: 10 } });
+      try {
+        const r = await run(app, 1);
+        assert.deepEqual([r.status, r.data.error.code], [503, 'settle_failed'], label);
+        assert.doesNotMatch(JSON.stringify(r.data), RAW_SQLITE, label);
+        assert.match(r.data.error.message, /帳簿の行は、予約した最大額のまま残っています.*ジョブには、分かっている額を記録しました.*費用の記録は確定していません/, label);
+        assert.doesNotMatch(r.data.error.message, /最大額のまま記録されています/, label);
+        await held.exited;
+        const job = app.db.prepare('SELECT status, cost_usd, cost_estimated, note, error_code, error_message FROM gen_jobs').get();
+        assert.deepEqual([job.status, job.cost_usd, job.cost_estimated, job.error_code], ['failed', want.cost_usd, want.cost_estimated, 'settle_failed'], label);
+        assert.equal(job.note !== null, want.trace, `${label}: 痕跡`);
+        if (want.trace) assert.doesNotMatch(job.note, RAW_SQLITE);
+        assert.doesNotMatch(job.error_message, RAW_SQLITE, label);
+        assert.deepEqual(all(app.db, 'SELECT cost_usd, status FROM sim_usage'), [{ cost_usd: 0.5, status: 'reserved' }], `${label}: 帳簿の行は予約額のまま`);
+      } finally { await app.close(); }
+    });
+  }
+});
+
+test('無料のジョブの帳簿への記録が失敗しても、精算失敗の扱い（settle_failed・有料の文言・未精算の印）には入らない', async () => {
+  const p = {
+    calls: 0,
+    descriptor: defineProvider({ id: 'fake-free', tier: 'creative', label: '無料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: false, costUsd: 0, available: true, mock: true, sendsDataOut: false }),
+    async generate() { p.calls += 1; return { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'free-1' }; },
+  };
+  const app = await startTestApp({ genProviders: [p] });
+  try {
+    app.db.exec("CREATE TRIGGER boom BEFORE INSERT ON usage BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const r = await app.call('POST', '/api/gen/jobs', { prompt: '猫', providerId: 'fake-free', idempotencyKey: key(1) });
+    // 変更前（f1708e4）と同じ: 例外はそのまま上がり（500 internal）、ジョブの行は閉じない（再試行・有料の文言・精算失敗の 503 を使わない）
+    assert.deepEqual([r.status, r.data.error.code], [500, 'internal']);
+    assert.deepEqual(all(app.db, 'SELECT status, error_code FROM gen_jobs'), [{ status: 'running', error_code: null }]);
+    assert.doesNotMatch(JSON.stringify(r.data), /有料の AI 生成|確定できませんでした/);
+    assert.equal(app.budget.unsettled, false);
+    assert.equal(app.simBudget.unsettled, false);
+  } finally { await app.close(); }
+});
+
+test('精算の UPDATE にモデル名も含まれる: 停止の印の書き込みが失敗すれば、モデル名も戻る（setModel の別書き込みに頼らない）', () => {
+  const { db, real } = pair();
+  const id = real.reserve({ provider: 'p', model: 'pending', worstCaseUsd: 0.5 });
+  db.exec("CREATE TRIGGER boom BEFORE INSERT ON ledger_halts BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  assert.throws(() => real.settle(id, { costUsd: 0.9, status: 'ok', model: 'm-real' }), /boom/);
+  assert.deepEqual(all(db, 'SELECT model, status FROM usage'), [{ model: 'pending', status: 'reserved' }]);
+  db.exec('DROP TRIGGER boom');
+  real.settle(id, { costUsd: 0.9, status: 'ok', model: 'm-real' });
+  assert.deepEqual(all(db, 'SELECT model, cost_usd, status FROM usage'), [{ model: 'm-real', cost_usd: 0.9, status: 'ok' }]);
+});
+
+test('停止の印の書き込みは ON CONFLICT(ledger) DO NOTHING: 一意制約だけを無視し、CHECK 違反は例外になる（INSERT OR IGNORE を使わない）', () => {
+  const src = readFileSync(new URL('../server/budget.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /INSERT OR IGNORE INTO ledger_halts/);
+  assert.equal((src.match(/INSERT INTO ledger_halts[^`"]*ON CONFLICT\(ledger\) DO NOTHING/g) ?? []).length, 2);
+  const { db, real } = pair();
+  const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+  real.settle(id, { costUsd: 0.9, status: 'ok' });
+  const insert = (reason) => db.prepare('INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, NULL, ?, ?) ON CONFLICT(ledger) DO NOTHING').run('usage', reason, 'x');
+  assert.doesNotThrow(() => insert('invalid_cost'), '同じ帳簿の 2 つ目は無視');
+  assert.throws(() => insert('bogus'), /CHECK|constraint/i, 'CHECK 違反は無視されない');
+  assert.equal(counts(db).halts, 1);
+});
+
+test('Budget.settle の ROLLBACK の保護: ROLLBACK 自体が失敗しても、元の例外が出る', () => {
+  const db = openDb(':memory:');
+  const wrapped = { prepare: (sql) => db.prepare(sql), exec: (sql) => { if (sql === 'ROLLBACK') throw new Error('rollback-failed'); return db.exec(sql); } };
+  const real = new Budget(wrapped, AI);
+  const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 }); // 予約の ROLLBACK 経路は通らない
+  db.exec("CREATE TRIGGER boom BEFORE UPDATE ON usage BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  assert.throws(() => real.settle(id, { costUsd: 0.4, status: 'ok' }), /boom/);
+  assert.equal(real.unsettled, true);
+  db.exec('ROLLBACK');
+});
+
+test('画面（web/js/main.js）の AI_STOP と NEXT_STEP に budget_unsettled と budget_halted がある', () => {
+  const src = readFileSync(new URL('../web/js/main.js', import.meta.url), 'utf8');
+  for (const name of ['NEXT_STEP', 'AI_STOP']) {
+    const m = src.match(new RegExp(`const ${name} = \\{([\\s\\S]*?)\\n\\};`));
+    assert.ok(m, `${name} が読める`);
+    for (const code of ['budget_unsettled', 'budget_halted']) assert.match(m[1], new RegExp(`^  ${code}:`, 'm'), `${name}.${code}`);
+  }
 });

@@ -21,8 +21,8 @@ const isBusy = (error) => !(error instanceof AppError) && /database is (locked|b
 const sleepSync = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 
 /** 精算できなかったことを、呼び出し元（HTTP 応答になる）へ返す例外。SQLite の文などの内部の情報は含めない。 */
-export function settleFailure() {
-  return new AppError(503, 'settle_failed', '費用の記録を確定できませんでした。この生成の費用は、予約した最大額のまま記録されています。しばらく有料の AI 生成は使えません。');
+export function settleFailure({ job = false } = {}) {
+  return new AppError(503, 'settle_failed', `費用の記録を確定できませんでした。帳簿の行は、予約した最大額のまま残っています。${job ? 'ジョブには、分かっている額を記録しました。' : ''}費用の記録は確定していません。しばらく有料の AI 生成は使えません。`);
 }
 
 /** 精算済みの行に、違う値で精算しようとした（精算の取り違え）。未精算の印は立てない（記録はすでに確定している）。 */
@@ -178,6 +178,7 @@ export class Budget {
    * 実費は決して切り詰めない（予約額・承認額・上限を超えていても、そのまま書く）。実費が予約額を超えたら（わずかでも）、
    * 精算の書き込みと同じトランザクションで、超過の記録と永続的な停止の印を書く（どちらかが失敗すれば全部戻る）。
    * 実費が数でない・負・NaN・無限（報告が読めない）なら、予約額のまま（推定）で記録し、同じトランザクションで帳簿を永続的に止める（reason 'invalid_cost'。超過の記録は書かない）。
+   * entry.model があれば、同じ UPDATE（同じトランザクション）でモデル名も書く（精算の直後の別書き込みが失敗して成功した生成が失われるのを避ける）。
    * 「報告なし」は呼び出し側が予約額・estimated: true で渡す（止めない）。
    * 精算の書き込みが busy なら、上限つきで短く再試行する。それでも失敗したら、未精算の印（unsettled）を立てて元の例外を投げる（check が budget_unsettled で拒否する）。
    * 精算済みの行への再精算は、同じ値なら何もしない・違う値なら 500 ledger_invalid。
@@ -208,7 +209,7 @@ export class Budget {
     }
   }
 
-  #settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status, ref = null }) {
+  #settle(id, { inputTokens = 0, outputTokens = 0, costUsd: cost = 0, estimated = false, status, ref = null, model = null }) {
     this.withBusyRetry(() => this.#db.exec('BEGIN IMMEDIATE'));
     try {
       const row = this.#db.prepare(`SELECT provider, cost_usd, status, input_tokens, output_tokens, estimated FROM ${this.#table} WHERE id = ?`).get(id);
@@ -229,15 +230,15 @@ export class Budget {
         this.#db.exec('COMMIT');
         return;
       }
-      this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ? WHERE id = ?`)
-        .run(inputTokens, outputTokens, actual, isEstimate ? 1 : 0, status, id);
+      this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ?, model = COALESCE(?, model) WHERE id = ?`)
+        .run(inputTokens, outputTokens, actual, isEstimate ? 1 : 0, status, typeof model === 'string' && model ? model : null, id);
       const at = this.#now().toISOString();
       if (invalidCost) {
-        this.#db.prepare("INSERT OR IGNORE INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, NULL, 'invalid_cost', ?)").run(this.#table, at);
+        this.#db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, NULL, 'invalid_cost', ?) ON CONFLICT(ledger) DO NOTHING").run(this.#table, at);
       } else if (actual > reserved) {
         const { lastInsertRowid } = this.#db.prepare('INSERT INTO ledger_overruns (ledger, usage_id, ref, provider, reserved_usd, actual_usd, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .run(this.#table, id, ref, row.provider, reserved, actual, at);
-        this.#db.prepare("INSERT OR IGNORE INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, ?, 'overrun', ?)").run(this.#table, Number(lastInsertRowid), at);
+        this.#db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, ?, 'overrun', ?) ON CONFLICT(ledger) DO NOTHING").run(this.#table, Number(lastInsertRowid), at);
       }
       this.#db.exec('COMMIT');
     } catch (error) {

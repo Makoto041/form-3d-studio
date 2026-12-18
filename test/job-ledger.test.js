@@ -105,7 +105,7 @@ for (const [id, flipTo, own, other] of [['fake-sim', 'usage', 'sim_usage', 'usag
   }
 }
 
-test('照合の読み取りの失敗（busy を模す）: 不一致と同じく、帳簿に書かず・未精算の印・ジョブは failed/ledger_invalid', async () => {
+test('照合の読み取りの失敗（busy を模す）: 不一致と同じく、帳簿に書かず・未精算の印・ジョブは failed/settle_failed', async () => {
   let app; let n = 0;
   const gen = () => {
     n += 1;

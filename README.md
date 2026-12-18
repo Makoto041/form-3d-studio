@@ -40,6 +40,8 @@ npm run shots           # UI レビュー用のスクリーンショット (dist
 
 `npm start` と `npm test` と `npm run build` と `npm run build:static` は依存パッケージなしで動く。`npm ci` が必要なのは、通しテスト（Playwright）と実 API（公式 SDK）を使うときだけ。
 
+macOS で直接 `npm start` した場合、設計画面は動くが、自由造形の重い処理（取り込み・組み立て・書き出し。模擬の生成の取り込みを含む）は 503 になる。メモリを計測できる Linux（Docker を含む）で動かす。
+
 初めて通しテストを動かす環境では `npx playwright install chromium` を一度実行する。
 
 ## 構成

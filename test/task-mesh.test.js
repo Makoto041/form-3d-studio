@@ -4,7 +4,8 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
+import { createTaskPoolForTest } from '../server/tasks/pool.js';
+import { createDevTaskPool as createTaskPool } from './task-dev-pool.js';
 import { BROKEN_ORIGINAL, TaskInputError, findTask } from '../shared/tasks.js';
 import { packMesh, unpackMesh } from '../shared/mesh/pack.js';
 import { buildAsset, encodeAssetMesh, exportRefusal, ingestMesh } from '../shared/mesh/pipeline.js';

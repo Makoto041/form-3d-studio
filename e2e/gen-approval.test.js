@@ -1453,3 +1453,42 @@ test('31. 未実行と確定した直後 1.2 秒の「もう一度実行する�
     assert.equal(jobsOf(reqs).length, 1, '自動では送らない');
   } finally { await context.close(); }
 });
+
+test('32. 提案の取得が終わる前に「結果を受け取り直す」を押し、照合が記録なし（no_job）・通信断のどちらでも、「提案に戻る」で提案が出て無料の生成の主操作が押せる。提案は 1 回だけ取り直す（読むだけ。費用の出る要求は送らない）', async () => {
+  for (const [label, cut] of [['no_job', false], ['通信断', true]]) {
+    const server = await serveFile(ULTRA);
+    const { context, page, reqs, problems } = await openApp(server.url);
+    try {
+      await page.evaluate(([key, value]) => sessionStorage.setItem(key, value), [PENDING, JSON.stringify({ ...OTHER_PENDING, prompt: PROMPT, savedAt: Date.now() })]);
+      let planCalls = 0;
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      await page.route('**/api/gen/plan', async (route) => {
+        planCalls += 1;
+        if (planCalls === 1) { await gate; await route.continue().catch(() => {}); return; } // 最初の取得は、照合が終わるまで届かない
+        await route.continue();
+      });
+      if (cut) await page.route('**/api/gen/jobs?*', (route) => route.abort('connectionreset'));
+      await page.fill('#prompt', PROMPT);
+      await page.locator('#open-menu').tap();
+      await page.locator('#menu-gen').tap();
+      await waitState(page, 'unreceived'); // 提案はまだ届いていない
+      await page.locator('#gen-run').tap(); // 結果を受け取り直す（提案の取得を捨てる）
+      await page.waitForFunction(() => document.getElementById('gen').dataset.state !== 'unreceived' && document.getElementById('gen-alt').textContent === '提案に戻る');
+      assert.equal(lookupsOf(reqs).length, 1, `${label}: 照合は 1 回`);
+      await page.locator('#gen-alt').tap(); // 提案に戻る
+      await waitState(page, 'mock'); // 読み込み中のまま止まらない
+      assert.equal(await sheetText(page, '#gen-run'), '模擬の形を表示', `${label}: 無料の生成の主操作`);
+      assert.equal(await page.locator('#gen-run').getAttribute('aria-disabled'), null, `${label}: 押せる`);
+      release();
+      await page.waitForTimeout(300);
+      assert.equal(await stateOf(page), 'mock', `${label}: 遅れて届いた古い応答で画面は変わらない`);
+      assert.equal(only(reqs, '/api/gen/plan').length, 2, `${label}: 提案の要求は最初の 1 回と取り直しの 1 回だけ`);
+      assert.deepEqual([quotesOf(reqs).length, jobsOf(reqs).length], [0, 0], `${label}: 費用の出る要求は送らない`);
+      assert.deepEqual(ledger(server), { jobs: 0, sim: 0 });
+      if (cut) assert.notEqual(await pendingOf(page), null, `${label}: 結果が分からないので未確定は残る`);
+      else assert.equal(await pendingOf(page), null, `${label}: 未実行と確定したので覚えは消える`);
+      assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
+    } finally { await context.close(); }
+  }
+});

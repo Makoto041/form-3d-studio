@@ -648,6 +648,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   let held = null; // 「提案に戻る」で画面から外した、実行されていないと確定した承認（flow と同じ形。同じ承認・同じキーで送り直せる）。同じ指示で開き直したときだけ flow に戻す
   let flow = null; // { prompt, providerId, label, quote, key, phase, failure, source, approved, releasing }（approved: 承認のボタンを押した。以後は承認時の残額・期限を見せない / releasing: 手放す前の確認中）
   let pendingSaved = true; // 承認のボタンを押した時点で、未受信の承認を sessionStorage に書けたか（書けなければ、実行中のカードに注意を 1 行出す）
+  let planLoadId = null; // 提案の取得（load）の要求の番号。照合・見積もりなど別の操作が番号を進めると、この取得は捨てられる（showBase で取り直す）
   let planFailure = null; // 提案の取得の失敗（未確定の表示から「提案に戻る」ときに描く）
   let stopped = null; // { plan, line }: 上限・回数で停止した。同じ plan のあいだは入口を出さない（plan を取り直せばサーバーの判定に従う）
   let cardTimer = 0; // 承認のカードの期限の表示を描き直すタイマー（表示だけ。通信はしない）
@@ -687,7 +688,11 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
   function showBase() {
     if (plan && view) { show(); return; }
     if (planFailure) { paint({ state: planFailure.state, notice: planFailure }); return; }
-    if (target) { paint({ state: 'loading' }); return; }
+    if (target) {
+      if (planLoadId === null || !requests.isLatest(planLoadId)) { load(); return; } // 提案の取得が、別の操作（照合など）の要求で捨てられていた: 取り直す（読むだけ）
+      paint({ state: 'loading' });
+      return;
+    }
     paint({ state: 'empty', notice: { badge: null, text: '作りたいものを入力欄に書いてから開いてください。', action: { kind: 'input', label: '入力欄へ' } } });
   }
 
@@ -1055,6 +1060,7 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
 
   async function load() {
     const id = requests.begin();
+    planLoadId = id;
     abort?.abort();
     abort = new AbortController();
     plan = null;

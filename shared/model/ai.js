@@ -17,6 +17,7 @@ export function planVocabulary() {
     ...FORM_FIELDS.map((field) => line('<部品>.form', field)),
     `  - <部品>.profile.<番号>.scale: 高さ方向の輪郭の太さ（制御点ごとの相対値 ${PROFILE_FIELDS[1].min}〜${PROFILE_FIELDS[1].max}）`,
     '幅・奥行きは、最も太い断面の実寸です（模様は内側へ彫るだけで、この寸法を超えません。ひねり・傾きを加えると、占める範囲はそのぶん広がります）。輪郭は相対値で、最も太い制御点の位置が幅・奥行きになります。',
+    '内寸（内側の寸法・内径）を指定されたら外寸に直して set してください: 幅・奥行き = 内寸 + (肉厚 + 模様の深さ) × 2、高さ = 内側の深さ + 底厚。',
     '輪郭の一部だけを太く・細くして最も太い位置が変わるときは、指示されていない高さの太さが変わらないよう、幅・奥行きも同じ比率で set してください。',
     ...SURFACE_FIELDS.map((field) => line('<部品>.surface', field)),
     ...FEATURE_KINDS.flatMap((kind) => FEATURES[kind].fields.map((field) => line(`<部品>.features.${kind}`, field))),

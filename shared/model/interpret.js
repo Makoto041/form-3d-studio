@@ -4,7 +4,7 @@
 import { COLORS, MATERIAL_IDS } from '../spec.js';
 import { kindOf } from './describe.js';
 import { SURFACE_PRESETS } from './edit.js';
-import { FEATURES, PROFILE_MAX_POINTS, defaultPart } from './schema.js';
+import { FEATURES, FORM_FIELDS, PROFILE_MAX_POINTS, defaultPart } from './schema.js';
 import { profileCurve } from './shape.js';
 import { upgradeSpec } from './upgrade.js';
 
@@ -21,10 +21,12 @@ const OBJECTS = [
   ['vase', /花瓶|一輪挿し|フラワーベース|vase/],
   ['organizer', /収納|オーガナイザー|ペン立て|小物入れ|organizer/],
   ['tray', /(?<!ス)トレー(?!ト)|トレイ|ペン皿|tray/],
+  // 蓋なしの箱。
+  ['case', /ケース|ボックス|(?<![a-z])(?:case|box)(?![a-z])/],
   ['pot', /植木鉢/],
   ['planter', /鉢カバー|プランター|planter/],
 ];
-const FAMILY = { planter: 'vessel', pot: 'vessel', 'pot-set': 'vessel', vase: 'vase', tray: 'tray', organizer: 'organizer' };
+const FAMILY = { planter: 'vessel', pot: 'vessel', 'pot-set': 'vessel', vase: 'vase', tray: 'tray', organizer: 'organizer', case: 'case' };
 const CREATE = /作って|作成|つくって|作りたい|ほしい|欲しい|デザインして|新しく|新規/;
 
 const PATTERNS = [
@@ -47,6 +49,11 @@ const UNSUPPORTED = [
   [/輪の取っ手|リング状の取っ手|マグカップ|持ち手を輪/, '輪になった取っ手（縁の切り欠きのみ対応）'],
   [/写真|画像から|スキャン/, '画像からの形状の再現（参考画像は実 AI の接続後に対応）'],
 ];
+
+// 内寸の指定。幅・奥行き・高さ（深さ）の数値を、外寸ではなく内側の寸法として読む。
+// 内寸は「中に入れる物が通る寸法」なので、模様の溝のぶんも差し引く（旧形式の「内径」と同じ考え方）。外寸と同時に書かれたときは読み替えない。
+const INNER = /内寸|内径|内のり|内法|内側の寸法/;
+const OUTER = /外寸|外径/;
 
 // 加工の名前がついた寸法の行き先。[加工, 呼び名, [[寸法の言葉, 項目, 表示名, 単位]]]
 const FEATURE_DIMENSIONS = [
@@ -283,6 +290,8 @@ export function planFromPrompt(prompt, current, archetypes) {
   const saucerAfter = partChange ? (partChange.enabled ? saucer() ?? defaultPart('saucer') : null) : saucer();
   const partAt = (id) => (saucerAfter && id === saucerAfter.id ? saucerAfter : model.parts.find((part) => part.id === id));
   const valueAt = (path) => path.split('.').slice(1).reduce((value, key) => value?.[key], partAt(path.split('.')[0]));
+  const inner = INNER.test(text) && !OUTER.test(text);
+  const innerSets = []; // 内寸として受けた幅・奥行き・高さの set（肉厚・底厚・模様が決まった後で外寸に直す）
   for (const clause of rest.split(CLAUSE_BREAK)) {
     const aboutSaucer = /受け皿|ソーサー/.test(clause);
     // 受け皿が無い（この指示で削除する）のに「受け皿の高さ」などと指定された節は、本体へ回さずに適用しない。
@@ -339,6 +348,11 @@ export function planFromPrompt(prompt, current, archetypes) {
         const value = m[2] === '倍' ? before * Number(m[1])
           : percent ? before * (1 + (direction || 1) * Number(m[1]) / 100) : direction ? before + direction * toMm(Number(m[1]), m[2]) : toMm(Number(m[1]), m[2]);
         set(path, round(value));
+        // 内寸の数値（絶対値）だけを読み替える。差分（「10mm 大きく」）は内外で同じ量、割合・倍率は外寸に掛ける。
+        const key = path.split('.').at(-1);
+        if (inner && target === main.id && path === `${main.id}.form.${key}` && ['width', 'depth', 'height'].includes(key) && !percent && m[2] !== '倍' && !direction) {
+          innerSets.push({ change: changes.at(-1), key });
+        }
       }
     }
     // 数値のない形容詞（「もう少し高く」）
@@ -358,6 +372,26 @@ export function planFromPrompt(prompt, current, archetypes) {
         if (/小さく|小さめ/.test(remaining) && !changes.some((c) => c.op === 'scale')) changes.push({ op: 'scale', factor: round(1 - step) });
       }
     }
+  }
+
+  // 9b. 内寸 → 外寸。幅・奥行きは肉厚と模様の溝の深さを両側に、高さは底厚を足す（この指示で変えた値を使う）。
+  if (innerSets.length) {
+    const latest = (path, fallback) => changes.findLast((change) => change.op === 'set' && change.path === path)?.value ?? fallback;
+    // 肉厚・底厚は、範囲外の指定が適用時に丸められた後の値で足す（「肉厚 10mm」は上限 6mm になる）。
+    const bounded = (key) => { const field = FORM_FIELDS.find((candidate) => candidate.key === key); return Math.min(field.max, Math.max(field.min, latest(`${main.id}.form.${key}`, main.form[key]))); };
+    const wall = bounded('wall');
+    const base = bounded('base');
+    const kind = latest(`${main.id}.surface.kind`, main.surface.kind);
+    const carved = kind === 'none' ? 0 : latest(`${main.id}.surface.depth`, preset.depth);
+    // 刻み（1mm）へは切り上げる。最も近い値に丸めると、内寸が指定より狭くなることがある（肉厚 2.2mm で 84.4 → 84mm など）。
+    for (const { change, key } of innerSets) {
+      const { step } = FORM_FIELDS.find((field) => field.key === key);
+      change.value = round(Math.ceil((change.value + (key === 'height' ? base : 2 * (wall + carved))) / step - 1e-9) * step);
+    }
+    const vertical = profile.every((point) => point.scale === profile[0].scale);
+    assumptions.push(`内寸として読み、外寸の幅・奥行きは内寸 + ${carved ? `(肉厚 ${wall}mm + 模様の深さ ${carved}mm)` : `肉厚 ${wall}mm`} × 2、高さは内側の深さ + 底厚 ${base}mm にしました`
+      + `（${FORM_FIELDS.find((field) => field.key === 'width').step}mm 単位に切り上げ）`
+      + (vertical ? '。' : '。壁が垂直でない形では、内側の最も広い高さでの寸法です。'));
   }
 
   // 10. 素材・色

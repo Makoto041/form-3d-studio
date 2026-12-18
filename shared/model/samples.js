@@ -106,5 +106,11 @@ export const ARCHETYPES = [
       defaultPart('saucer'),
     ]),
   },
+  {
+    // 蓋なしの箱。壁を垂直（輪郭の太さが一定）・角ばり最大にして、内寸 = 外寸 − 肉厚 × 2、内側の深さ = 高さ − 底厚 が成り立つ形にする。
+    // 蓋・ねじ・嵌合する蓋は作らない（語彙に無い）。
+    id: 'case', label: 'ケース', description: '蓋なしの箱形ケース。壁は垂直で、内寸を指定できる。',
+    model: work('ケース', '#b9b4a8', [body({ width: 104, depth: 74, height: 52, wall: 2, base: 2, squareness: 1, squarenessTop: 1, chamfer: 0.5 }, [{ at: 0, scale: 1 }, { at: 1, scale: 1 }])]),
+  },
 ];
 export const getArchetype = (id) => ARCHETYPES.find((archetype) => archetype.id === id) ?? null;

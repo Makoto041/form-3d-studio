@@ -16,6 +16,14 @@ export function describeModel(model) {
   return `${model.name}（${size}、肉厚${form.wall}mm${traits.length ? `、${traits.join('・')}` : ''}）`;
 }
 
+/**
+ * 蓋なしの箱（ケース）か。角ばりが上下とも 0.9 以上、輪郭の太さが一定（壁が垂直）、ゆらぎ・傾き・ひねりなし（模様は問わない）。
+ * 条件を狭くしているのは、既存の作品の種類名を変えないため（サンプル・原型・旧形式からの変換はどれも該当しない）。
+ */
+const isCase = (body) => body.form.squareness >= 0.9 && body.form.squarenessTop >= 0.9
+  && body.profile.every((point) => point.scale === body.profile[0].scale)
+  && body.form.organic === 0 && body.form.leanX === 0 && body.form.leanY === 0 && body.form.twist === 0;
+
 /** いまの設計が何に近いか（字幕の種類名と、新しく作り直すべきかの判断に使う）。 */
 export function kindOf(model) {
   const body = mainPart(model);
@@ -23,10 +31,11 @@ export function kindOf(model) {
   if (body.features.dividers) return 'organizer';
   if (body.form.height < 0.4 * Math.min(body.form.width, body.form.depth)) return 'tray';
   if (body.features.drain) return 'pot';
+  if (isCase(body)) return 'case';
   if (body.form.height > 1.4 * Math.max(body.form.width, body.form.depth)) return 'vase';
   return 'planter';
 }
 
-const KIND_LABELS = { planter: '鉢カバー', pot: '植木鉢', vase: '花瓶', tray: 'トレー', organizer: 'デスク収納', 'pot-set': '鉢と受け皿' };
+const KIND_LABELS = { planter: '鉢カバー', pot: '植木鉢', vase: '花瓶', tray: 'トレー', organizer: 'デスク収納', 'pot-set': '鉢と受け皿', case: 'ケース' };
 /** 一覧や字幕に出す種類名。 */
 export const modelKindLabel = (model) => KIND_LABELS[kindOf(model)];

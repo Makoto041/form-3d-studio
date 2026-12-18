@@ -1,0 +1,110 @@
+// ローカル生成ランナー（自宅の GPU などで動かす形状生成）を模した、決定論的な偽プロバイダーの工場。試験専用。
+// GPU・モデル・外部通信・実際の生成は一切使わない。実際のランナーの失敗の仕方（時間切れ・中止・異常終了・メモリ不足・
+// 未対応環境・壊れた出力・上限超過の出力）を、鍵も実時間の待ちも無しで再現し、生成 → 取り込み → 検査 → 資産化の経路の
+// 失敗側を回帰試験で固定するためのもの。既定では登録しない（registry.js・config.js は変えない）。
+// 試験が createGenProviders の extra（startTestApp の genProviders）に渡して差し込む。
+// 契約は既存のプロバイダーと同じ: { descriptor, generate({ prompt, image, signal }) } → { bytes, model, license, note }。
+import { createHash } from 'node:crypto';
+import { toGlb } from '../../shared/geometry/export.js';
+import { MESH_LIMITS } from '../../shared/mesh/formats.js';
+import { defineProvider } from '../../shared/gen/providers.js';
+import { blobMesh } from './mock.js';
+
+export const LOCAL_SIM_MODEL = 'local-sim-v1';
+export const LOCAL_SIM_NOTE = '模擬のローカル生成ランナーです。実際の生成モデル・GPU は使っていません（決まった作り方の形を返し、指示や画像の内容は形の種にだけ使います）。';
+
+/** 振る舞いの一覧（setMode で切り替える）。 */
+export const LOCAL_SIM_MODES = Object.freeze([
+  'success', // 指示文と画像のバイト列から決まる種の形を返す
+  'hang', // 中止されるまで待つ。中止されたら速やかに打ち切る（aborted で観測）
+  'ignore-abort', // 中止を無視して待ち続け、release() の後に正常な結果を返す（時間切れのあとに届く結果）
+  'crash', // ランナーの異常終了（例外）
+  'oom', // メモリ不足を模した失敗（例外）
+  'corrupt', // GLB として読めない出力
+  'too-many-faces', // 面数が取り込みの上限（MESH_LIMITS.maxTriangles）を超える出力
+  'extreme-size', // 無次元でなく極端な大きさ（座標の絶対値の上限を超える）
+]);
+
+function seedOf(prompt, image) {
+  const hash = createHash('sha256').update(String(prompt)).update('\u0000');
+  if (image?.data) hash.update(Buffer.from(image.data, 'base64'));
+  return hash.digest().readUInt32BE(0);
+}
+
+const glbOf = (mesh, scale = 1000) => new Uint8Array(toGlb({ v: mesh.v.map((p) => p.map((x) => x * scale)), f: mesh.f }, { name: 'local-sim' }));
+
+function tooManyFaces() {
+  // 頂点 3 つの面を上限 +1 枚並べる（面の数だけを超えさせる。形としての意味は無い）。
+  const f = Array.from({ length: MESH_LIMITS.maxTriangles + 1 }, () => [0, 1, 2]);
+  return glbOf({ v: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], f }, 10);
+}
+
+/**
+ * @param {object} [options]
+ * @param {string} [options.id]
+ * @param {string} [options.mode]  LOCAL_SIM_MODES のいずれか（後から setMode で変えられる）
+ * @param {string|null} [options.unavailableReason]  文字列なら「未対応環境」（available: false とその理由）。例: 'GPU が見つかりません。' 'VRAM が足りません（必要 24GB、実際 8GB）。'
+ * @param {string} [options.salt]  種に足す文字列（試験ごとに形を変えたいとき）
+ */
+export function createLocalSimProvider({ id = 'local-sim', mode = 'success', unavailableReason = null, salt = '' } = {}) {
+  const check = (m) => { if (!LOCAL_SIM_MODES.includes(m)) throw new Error(`未知の振る舞いです: ${String(m)}`); };
+  check(mode);
+  if (unavailableReason !== null && (typeof unavailableReason !== 'string' || !unavailableReason.trim())) throw new Error('unavailableReason は空でない文字列か null です。');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const provider = {
+    mode,
+    calls: 0,
+    /** 中止の信号を受け取って打ち切った回数（hang）／受け取ったが無視した回数（ignore-abort）。 */
+    aborted: 0,
+    ignoredAbort: 0,
+    /** 返した出力の記録（試験の突き合わせ用）。 */
+    returned: [],
+    descriptor: defineProvider({
+      id,
+      tier: 'creative',
+      label: 'ローカル生成（模擬）',
+      output: 'mesh',
+      accepts: { text: true, image: true },
+      paid: false,
+      costUsd: 0,
+      available: unavailableReason === null,
+      unavailableReason: unavailableReason ?? undefined,
+      mock: true,
+      sendsDataOut: false,
+    }),
+    setMode(next) { check(next); provider.mode = next; },
+    /** ignore-abort の保留を解く（時間切れのあとに結果を届ける）。 */
+    release() { release(); },
+    async generate({ prompt, image, signal }) {
+      provider.calls += 1;
+      const done = (bytes) => { provider.returned.push(bytes); return { bytes, model: LOCAL_SIM_MODEL, license: null, note: LOCAL_SIM_NOTE }; };
+      switch (provider.mode) {
+        case 'success':
+          return done(glbOf(blobMesh(seedOf(`${salt}${prompt}`, image))));
+        case 'hang':
+          return new Promise((_, reject) => {
+            const stop = () => { provider.aborted += 1; reject(new Error('中止されました。')); };
+            if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true });
+          });
+        case 'ignore-abort':
+          signal?.addEventListener('abort', () => { provider.ignoredAbort += 1; }, { once: true });
+          await gate;
+          return done(glbOf(blobMesh(seedOf(`${salt}${prompt}`, image))));
+        case 'crash':
+          throw new Error('ランナーが異常終了しました（終了コード 139）。/secret/runner/path');
+        case 'oom':
+          throw new Error('CUDA out of memory（模擬）。/secret/runner/path');
+        case 'corrupt':
+          return done(new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff])); // 'glTF' の頭だけ
+        case 'too-many-faces':
+          return done(tooManyFaces());
+        case 'extreme-size':
+          return done(glbOf(blobMesh(seedOf(`${salt}${prompt}`, image)), 1e12));
+        default:
+          throw new Error('未知の振る舞いです。');
+      }
+    },
+  };
+  return provider;
+}

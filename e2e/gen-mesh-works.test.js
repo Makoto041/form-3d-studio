@@ -1243,6 +1243,12 @@ async function makeDesign() {
   return design.work.id;
 }
 const designRow = (page, index) => page.locator('#work-list .work button.open').nth(index);
+/** 一覧の先頭 count 行（無ければある分）の縮小表示が描き終わるまで待つ。縮小表示は、行を押すときと同じ GET /api/works/:id を、直列の待ち行列で
+ *  通信のない間（WASM の準備・描画）を挟んで後から送るので、networkidle だけでは終わりを保証できない。待たせる GET を arm する前に、これで縮小表示の GET を済ませる。 */
+const thumbsDrawn = (page, count) => page.waitForFunction((n) => {
+  const rows = [...document.querySelectorAll('#work-list .work')].slice(0, n);
+  return rows.length > 0 && rows.every((row) => row.querySelector('.thumb img'));
+}, count);
 const stillEdited = async (page, label) => {
   assert.match(await page.locator('#work-name').innerText(), /Edited 01/, `${label}: 編集した名前のまま`);
   const state = await formState(page);
@@ -1260,6 +1266,7 @@ test('35. 設計の作品 D の GET の待ち中に、一覧を閉じて編集�
     await openCollection(page);
     await page.waitForSelector('#work-list .work button.open');
     await settle(page); // 縮小表示の読み込みが終わってから、待たせる
+    await thumbsDrawn(page, 2); // 縮小表示の GET が済んでから、待たせる
     gD.arm();
     await designRow(page, 0).tap(); // 最後に作った D が先頭
     await reach(page, gD);
@@ -1287,6 +1294,7 @@ test('36. D の GET の待ち中に、別の設計の作品 E を開く。E が�
     await openCollection(page);
     await page.waitForSelector('#work-list .work button.open');
     await settle(page);
+    await thumbsDrawn(page, 2); // 縮小表示の GET が済んでから、待たせる
     gD.arm();
     await designRow(page, 1).tap(); // 先頭は E、次が D
     await reach(page, gD);
@@ -1313,6 +1321,7 @@ test('37. 同じ D を二度押す。古い 1 回目は捨て、2 回目で開�
     await openCollection(page);
     await page.waitForSelector('#work-list .work button.open');
     await settle(page);
+    await thumbsDrawn(page, 2); // 縮小表示の GET が済んでから、待たせる
     gD.arm();
     await designRow(page, 0).tap();
     await reach(page, gD);
@@ -1341,6 +1350,7 @@ test('38. メッシュを開かない経路: D の GET の待ち中に、生成�
     await openCollection(page);
     await page.waitForSelector('#work-list .work button.open');
     await settle(page);
+    await thumbsDrawn(page, 2); // 縮小表示の GET が済んでから、待たせる
     gD.arm();
     await designRow(page, 0).tap();
     await reach(page, gD);

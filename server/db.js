@@ -98,6 +98,40 @@ const MIGRATIONS = [
      UNIQUE (work_id, seq)
    );
    CREATE INDEX mesh_versions_asset ON mesh_versions(asset_id, token);`,
+  // 模擬の有料方式（mock-ultra）専用の帳簿。列は usage と同じだが、別の表で、実際の AI 予算・日次回数・停止の判定には入らない
+  // （server/budget.js の Budget は表を取り違えない。ここの金額は仮想で、実際の支出ではない）。既存の表・行は変えない。
+  `CREATE TABLE sim_usage (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     at TEXT NOT NULL,
+     provider TEXT NOT NULL,
+     model TEXT NOT NULL,
+     input_tokens INTEGER NOT NULL,
+     output_tokens INTEGER NOT NULL,
+     cost_usd REAL NOT NULL,
+     estimated INTEGER NOT NULL DEFAULT 0,
+     status TEXT NOT NULL
+   );
+   CREATE INDEX sim_usage_at ON sim_usage(at);`,
+  // 有料の生成の見積もり（サーバーが発行する、期限つき・一回限りの承認の根拠）。承認（POST /api/gen/jobs の approval）は、この表の id に結び付く。
+  // 見積もりは、指示と参考画像の識別（SHA-256。本文・画像は保存しない）・方式・上限額・承認した主体・期限に結び付く。
+  // 「使用済み」は gen_jobs.quote_id の UNIQUE 索引（部分索引）が保証する: 予約（usage / sim_usage）と gen_jobs の行は同じトランザクションで書くので、
+  // 予約だけ・使用済みの印だけが残ることはない。期限切れの行は発行のたびに消す（溜まり続けない）。既存の行は変えない（quote_id は NULL）。
+  `ALTER TABLE gen_jobs ADD COLUMN quote_id TEXT;
+   CREATE UNIQUE INDEX gen_jobs_quote ON gen_jobs(quote_id) WHERE quote_id IS NOT NULL;
+   CREATE TABLE gen_quotes (
+     id TEXT PRIMARY KEY CHECK (length(id) = 46),
+     provider TEXT NOT NULL,
+     approver TEXT NOT NULL,
+     prompt_sha256 TEXT NOT NULL CHECK (length(prompt_sha256) = 64),
+     image_sha256 TEXT CHECK (image_sha256 IS NULL OR length(image_sha256) = 64),
+     estimated_usd REAL NOT NULL CHECK (estimated_usd > 0),
+     max_usd REAL NOT NULL CHECK (max_usd >= estimated_usd),
+     simulated INTEGER NOT NULL CHECK (simulated IN (0, 1)),
+     sends_data_out INTEGER NOT NULL CHECK (sends_data_out IN (0, 1)),
+     created_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL
+   );
+   CREATE INDEX gen_quotes_expires ON gen_quotes(expires_at);`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import { startTestApp } from './helpers.js';
+import { startTestApp, runPaid } from './helpers.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { parseMesh } from '../shared/mesh/formats.js';
@@ -37,7 +37,7 @@ function fakePaid(bytes) {
 }
 async function appWith(bytes, options = {}) {
   const app = await startTestApp({ genProviders: [fakePaid(bytes)], ...options });
-  const created = await app.call('POST', '/api/gen/jobs', { prompt: '偽の形', providerId: 'fake-paid', idempotencyKey: key(1), approval: { providerId: 'fake-paid', maxUsd: 0.5 } });
+  const created = await runPaid(app, { prompt: '猫の置物', providerId: 'fake-paid', idempotencyKey: key(1) }); // 実用品に読める指示（'偽の形' など）は、見積もりを出さない規則に当たる
   assert.equal(created.status, 201, JSON.stringify(created.data));
   assert.equal(created.data.job.status, 'succeeded');
   return { app, id: created.data.job.assetId, created };

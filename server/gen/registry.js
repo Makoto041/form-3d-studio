@@ -4,7 +4,7 @@
 // - ultra（有料 API）のアダプタは、この段階では 1 つも同梱していない（契約・実 API の検証・本人の承認の前に、呼べるコードを置かない）。
 //   テストは、同じ契約を満たす偽のプロバイダーを注入して、承認・予算・冪等性・失敗時の課金の扱いを確かめる。
 import { defineProvider } from '../../shared/gen/providers.js';
-import { createMockMeshProvider } from './mock.js';
+import { createMockMeshProvider, createMockPaidProvider } from './mock.js';
 
 export const PRECISION = defineProvider({
   id: 'precision',
@@ -25,6 +25,8 @@ export const PRECISION = defineProvider({
 export function createGenProviders(gen, extra = []) {
   const list = [{ descriptor: PRECISION }];
   if (gen.creative === 'mock') list.push(createMockMeshProvider());
+  // 模擬の有料方式は、明示的に FORM_GEN_ULTRA=mock にしたときだけ（既定は登録しない）。実際の有料方式ではない。
+  if (gen.ultra === 'mock') list.push(createMockPaidProvider({ costUsd: gen.ultraMockCostUsd }));
   for (const provider of extra) {
     if (list.some((entry) => entry.descriptor.id === provider.descriptor.id)) throw new Error(`生成方式の id が重複しています: ${provider.descriptor.id}`);
     list.push(provider);

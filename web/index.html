@@ -143,7 +143,7 @@
       <h2 class="label">Preview</h2>
       <button class="link" id="gen-detail" type="button" aria-haspopup="dialog">詳細</button>
     </div>
-    <p class="note-text" id="gen-note" role="status"><span class="badge mock">模擬</span>決まった形を返す模擬です。指示は形に反映されません。</p>
+    <p class="note-text" id="gen-note" role="status"><span class="badge mock">模擬</span><span id="gen-note-text">決まった形を返す模擬です。指示は形に反映されません。</span><span id="gen-note-cost" hidden></span></p>
     <button class="primary wide" id="gen-back" type="button">設計に戻る</button>
     <!-- 最下行: 状態の文と、大きさ・加工への入口（塗りのボタンは「設計に戻る」の 1 つだけ） -->
     <div class="gen-foot">
@@ -411,10 +411,20 @@
     <h3>この形について</h3>
     <ul class="gen-list" id="gen-detail-list"></ul>
   </section>
+  <!-- 費用の承認（模擬の有料方式だけ。見積もりを取ったあと）。既定は未承認で、上限額は固定。主操作は下の #gen-run -->
+  <section class="gen-section gen-quote" id="gen-quote" hidden>
+    <h3 id="gen-quote-title" tabindex="-1"><span id="gen-quote-heading">費用の承認</span><span class="badge mock">模擬</span></h3>
+    <p class="fine" id="gen-quote-sim"></p>
+    <p class="gen-quote-prompt" id="gen-quote-prompt" hidden></p>
+    <p class="gen-quote-method" id="gen-quote-method"></p>
+    <ul class="gen-list" id="gen-quote-list"></ul>
+    <p class="fine" id="gen-quote-note"></p>
+  </section>
   <p class="sheet-result" id="gen-status" role="status" tabindex="-1" hidden></p>
   <button class="link" id="gen-cancel" type="button" hidden>待つのをやめる</button>
   <button class="primary wide" id="gen-run" type="button" hidden></button>
   <button class="quiet wide" id="gen-alt" type="button" hidden></button>
+  <button class="link minor" id="gen-release" type="button" hidden>結果を確かめずに手放す…</button>
   <p class="fine" id="gen-cost" hidden></p>
   <section class="gen-section" id="gen-offers" hidden>
     <h3>有料の方式</h3>

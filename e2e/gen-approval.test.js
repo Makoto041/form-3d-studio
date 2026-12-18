@@ -878,7 +878,6 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
       await waitState(page, 'quote');
       await approveButton(page).tap();
       await page.waitForSelector('#gen[data-state=paid-running]');
-      await page.evaluate(() => { document.getElementById('gen').scrollTop = 9999; }); // 下へスクロールしたまま閉じる
       await closeSheet(page);
       await page.waitForFunction(async () => (await (await fetch('/api/gen/assets')).json()).assets.length === 1); // サーバーは実行・記録した
       await page.fill('#prompt', '犬の置物を作って');
@@ -886,6 +885,18 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
       await page.locator('#menu-gen').tap();
       await waitState(page, 'unreceived');
       assert.equal(await page.evaluate(() => document.getElementById('gen').scrollTop), 0, '開いたら一番上から（承認した指示が画面外に出ない）');
+      if (viewport) {
+        // 実行中の画面は中身があふれず scrollTop は動かない。あふれる未受信の画面（320×568）で下へスクロールして閉じ、開き直したら 0 に戻る
+        const dims = await page.evaluate(() => { const g = document.getElementById('gen'); return { sh: g.scrollHeight, ch: g.clientHeight }; });
+        assert.ok(dims.sh > dims.ch, `未受信の画面は 320×568 であふれる（scrollHeight ${dims.sh} > clientHeight ${dims.ch}）`);
+        await page.evaluate(() => { document.getElementById('gen').scrollTop = 9999; });
+        assert.ok(await page.evaluate(() => document.getElementById('gen').scrollTop) > 0, '下へスクロールできた（検査が空振りしない）');
+        await closeSheet(page);
+        await page.locator('#open-menu').tap();
+        await page.locator('#menu-gen').tap();
+        await waitState(page, 'unreceived');
+        assert.equal(await page.evaluate(() => document.getElementById('gen').scrollTop), 0, '下へスクロールして閉じても、開き直したら一番上から');
+      }
       const status = await sheetText(page, '#gen-status');
       assert.match(status, /承認した実行の結果をまだ受け取っていません。/);
       assert.match(status, PENDING_LINE);
@@ -929,7 +940,7 @@ test('17. 実行中に閉じたあと、別の指示で開いても未確定は�
       await waitResult(page);
       assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length, quotesOf(reqs).length], [1, 1, 1]);
       assert.deepEqual(ledger(server), { jobs: 1, sim: 1 });
-      assert.equal(only(reqs, '/api/gen/plan').length, 2);
+      assert.equal(only(reqs, '/api/gen/plan').length, viewport ? 3 : 2, '開くたびに提案を 1 回取る（320 は、スクロールの検査で 1 回多く開き直す）');
       assert.deepEqual(problems.filter((p) => !/Failed to load resource|ERR_/.test(p)), []);
     } finally { await context.close(); }
   }
@@ -1392,6 +1403,8 @@ test('29. 別のタブなどで未確定が書かれたあとに、古い入口�
     await ask(page).first().tap(); // 画面はまだ「費用を確かめる」の入口を出している
     await waitState(page, 'unreceived');
     assert.match(await sheetText(page, '#gen-status'), /承認 \d{1,2}:\d{2}/);
+    assert.equal(await page.locator('#gen-quote-prompt').innerText(), '承認した指示「別の指示<b>x</b>」', '承認の対象の指示が見える');
+    assert.equal(await page.locator('#gen-quote-prompt *').count(), 0, 'textContent で入れる（子要素 0 個・文字がそのまま出る）');
     assert.equal(quotesOf(reqs).length, 0, '新しい見積もりは取らない');
     assert.deepEqual([jobsOf(reqs).length, lookupsOf(reqs).length], [0, 0]);
     assert.notEqual(await pendingOf(page), null);

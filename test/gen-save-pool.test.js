@@ -320,3 +320,78 @@ test('4 保存が呼ぶタスクと課金・生成: 子を通すとき asset.bui
     assert.equal(dump(app), before);
   });
 });
+
+// ---- 明示の再保存（restate）を、実際の子プロセスに通す（仕様と状態の網羅は gen-save-restate.test.js）----
+const PRINTER_B = { name: '別のプリンター B', build: [200, 200, 200] };
+/** 確定版を 1 つ保存し（子を通す）、プリンターを替えて 409 の再保存の手がかりを受け取る。 */
+async function stagedRestate(app, n) {
+  const id = await made(app, n);
+  assert.equal((await put(app, id, scale(90))).status, 200);
+  const token = await tokenOf(app, id);
+  forceChild(app);
+  const first = await save(app, id, { token, workId: null });
+  assert.equal(first.status, 201, JSON.stringify(first.data).slice(0, 300));
+  const body = { token, workId: first.data.work.id, baseSeq: 1 };
+  app.jobs.printer = PRINTER_B;
+  forceChild(app);
+  const offered = await save(app, id, body);
+  err(offered, 409, 'version_mismatch');
+  return { id, body, first, key: offered.data.error.details.restate.key };
+}
+
+test('5 restate（子を通す）: 201・seq 2、同じ要求の再送は 200・created:false で版は増えない。asset.build・検査を 1 回ずつ', { timeout: 120_000 }, async () => {
+  // 守るもの: 子プロセスの経路でも、再保存と再送の証明が模擬タスクと同じ結果になる
+  await withApp({}, async (app, pool) => {
+    const { id, body, first, key } = await stagedRestate(app, 9);
+    forceChild(app);
+    pool.calls.length = 0;
+    const r = await save(app, id, { ...body, restate: key });
+    assert.equal(r.status, 201, JSON.stringify(r.data).slice(0, 300));
+    assert.deepEqual([r.data.created, r.data.version.seq, r.data.work.versionCount], [true, 2, 2]);
+    assert.deepEqual(pool.calls, ['asset.build', 'mesh.selfIntersections']);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM mesh_versions WHERE id = ?').get(first.data.version.id).n, 1);
+    forceChild(app);
+    const before = dump(app);
+    const again = await save(app, id, { ...body, restate: key });
+    assert.deepEqual([again.status, again.data.created, again.data.version.id], [200, false, r.data.version.id]);
+    assert.equal(dump(app), before);
+  });
+});
+
+test('6 restate: 組み立ての時間切れ・検査の時間切れ・子の SIGKILL で、全テーブルが変わらない。条件が解ければ同じキーで 201', { timeout: 180_000 }, async () => {
+  // 守るもの: 子の失敗で何も書かず、失敗を記憶せず、同じキーでやり直せる
+  for (const [label, arm, disarm, status, code] of [
+    ['組み立ての時間切れ', (pool) => { pool.buildTimeout = true; }, (pool) => { pool.buildTimeout = false; }, 504, 'task_timeout'],
+    ['検査の時間切れ', (pool) => { pool.fault = 'timeout'; }, (pool) => { pool.fault = null; }, 422, 'not_exportable'],
+    ['子の SIGKILL', (pool) => { pool.fault = 'selfkill'; }, (pool) => { pool.fault = null; }, 422, 'not_exportable'],
+  ]) {
+    await withApp({ fault: true }, async (app, pool) => {
+      const { id, body, key } = await stagedRestate(app, 10);
+      forceChild(app);
+      arm(pool);
+      const before = dump(app);
+      const r = await save(app, id, { ...body, restate: key });
+      assert.deepEqual([label, r.status, r.data.error?.code], [label, status, code], JSON.stringify(r.data).slice(0, 300));
+      assert.equal(dump(app), before, label);
+      assert.equal(count(app, 'mesh_versions'), 1, label);
+      disarm(pool);
+      forceChild(app);
+      const ok = await save(app, id, { ...body, restate: key });
+      assert.deepEqual([label, ok.status, ok.data.version?.seq], [label, 201, 2], JSON.stringify(ok.data).slice(0, 300));
+    });
+  }
+});
+
+test('7 同じキーの restate を 2 本、size 2 の子で並行: 201 と 200 が 1 つずつ・版は N+1 の 1 件・組み立ては 1 回に合流', { timeout: 120_000 }, async () => {
+  // 守るもの: 並行する再保存でも版を二重に積まない
+  await withApp({}, async (app, pool) => {
+    const { id, body, key } = await stagedRestate(app, 11);
+    forceChild(app);
+    pool.calls.length = 0;
+    const rs = await Promise.all([save(app, id, { ...body, restate: key }), save(app, id, { ...body, restate: key })]);
+    assert.deepEqual(rs.map((r) => r.status).sort(), [200, 201], rs.map((r) => JSON.stringify(r.data).slice(0, 200)).join());
+    assert.equal(rs[0].data.version.id, rs[1].data.version.id);
+    assert.deepEqual(app.db.prepare('SELECT seq FROM mesh_versions ORDER BY seq').all().map((r) => r.seq), [1, 2]);
+    assert.equal(countOf(pool, 'asset.build'), 1);
+  });
+});

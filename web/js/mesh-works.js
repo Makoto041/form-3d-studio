@@ -562,6 +562,21 @@ export const RESTATE_TEXT = Object.freeze({
   movedNote: (seq) => `作品または形が、別の画面で変わりました。v${seq} がこの再保存の版かは確かめられません。v${seq - 1} は残っています。`,
   movedResendAdvanced: (seq, latest) => `作品または形が、別の画面で変わりました。作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送の 409 で、読み直した作品が v(N) のままではない（進んでいる）。409 は処理中の競合も同じなので、時期は言わない
   resendAdvanced: (seq, latest) => `作品の最新は v${latest} です。この再保存の版かは確かめられません。v${seq} は残っています。`, // 再送が通信断・5xx で終わり、読み直した作品が進んでいた。いつ変わったかの証拠はないので、理由は言わない
+  // foreign のあと、利用者が明示で押す「いまの確認結果と同じか確かめる」（通常の保存を 1 回送る。同じなら 200 created:false で何も増えない／違えば 409 の違いの案内）
+  sameCheck: 'いまの確認結果と同じか確かめる',
+  sameCheckLabel: '記録された内容の確認',
+  sameCheckHint: (seq) => `v${seq} の記録と、いまの確認結果を照らし合わせます。押しただけでは版は増えません。`,
+  sameChecking: '確かめています…',
+  sameFound: (seq) => `v${seq} に記録された内容は、いまの確認結果と同じでした。新しい版は作っていません。`, // 200 created:false で、応答の版が v(N+1) の id・番号・token・作品・資産と合うときだけ
+  sameMoved: (seq) => `作品または形が、別の画面で変わりました。v${seq} がいまの確認結果と同じかは確かめられていません。`, // 409 conflict: 資産の token の変化・組み立て中の資産の変化・最新が進んだ、のどれか（どれも変化。押す前か後かは言わない）
+  sameUnsure: '同じかは確かめられていません。', // 通信断・時間切れ・5xx・応答が証拠にならない: あとに、読み直せた事実だけを足す
+  sameLatest: (seq, same) => (same ? `作品の最新は v${seq} のままです。` : `作品の最新は v${seq} です。`), // same: 読み直した最新の版の id が v(N+1) と同じ
+  sameUnread: '作品を読み直せませんでした。',
+  sameCut: '通信が途切れました。',
+  sameTimeout: 'サーバーの応答が時間内に届きませんでした。',
+  sameOdd: '応答が想定と違いました。', // 2xx だが、v(N+1) について同じ内容と言える応答ではない
+  sameClosed: '確かめている途中で閉じました。結果は分かりません。この形を開いて、作品の状態を確かめてください。', // 開けば作品を読み直す（出る操作は約束しない: 作品が進む・形が変わるとボタンは出ない）
+  sameLeft: '「いまの確認結果と同じか」の確認は途中でした。結果は分かりません。この形を開くと、作品の状態を確かめられます。', // 確かめている途中で設計に戻った（開けば作品を読み直す。出る操作は約束しない）
   movedResend: (seq) => `作品または形が、別の画面で変わったため、この再保存は行われませんでした。v${seq} は残っています。`,
 });
 
@@ -685,6 +700,38 @@ export function restateVerifiable(mark, work) {
 export function restatePending(mark, work) {
   if (!isObject(mark) || typeof mark.key !== 'string' || !HEX64.test(mark.key) || !isObject(work) || !isSeq(mark.seq) || typeof mark.token !== 'string') return false;
   return work.id === mark.workId && work.seq === mark.seq && typeof mark.versionId === 'string' && work.headId === mark.versionId && work.token === mark.token;
+}
+
+/**
+ * foreign（「この再保存の版かは確かめられなかった」と分かった v(N+1)）のあとの「いまの確認結果と同じか確かめる」で送る要求。再保存ではない通常の保存（restate なし）。
+ * 同じ token の最新の版は、同じ中身なら 200 created:false、違えば 409 version_mismatch（違いの案内つき）。サーバーはどちらでも何も書かない（ただし最新が v(N+1) でなくなっていれば、その版について答える。下の foreignCheckResult が版の id・番号で弾く）。
+ */
+export const foreignCheckSend = (f, token) => ({ token, workId: f.workId, baseSeq: f.seq });
+
+/**
+ * 設計に戻る通知で、どの話を先に言うか（純粋）。「保存できたか分からない」（unsure）→「保存先を読めていない」（unread）→「同じか確かめている途中だった」（same）→ 通常（plain）。
+ * 確かめる操作は版を作らないので、保存の不確かさ（より重い）を隠さない。
+ */
+export const leaveNoticeKind = ({ unsure = null, unread = false, checkingSame = false } = {}) => (unsure ? 'unsure' : unread ? 'unread' : checkingSame ? 'same' : 'plain');
+
+/**
+ * 「いまの確認結果と同じか確かめる」の対象にしてよいか（純粋）。foreign の印（f）があり、作品の最新の版の token が、いまの形の token と同じときだけ f を返す（無ければ null）。
+ * token が違うと、サーバーは通常の保存として版を足しうるので、この要求は出さない（通常の保存のボタンの側に任せる）。
+ */
+export const foreignCheckTarget = (f, work, token) => (isObject(f) && f.foreign === true && isObject(work) && typeof token === 'string' && work.token === token ? f : null);
+
+/**
+ * foreignCheckSend の 2xx 応答の読み方。「v(N+1) に記録された内容がいまと同じ」と言える（same）のは、200 で created:false、かつ応答の作品・資産・token・版の番号・版の id が、
+ * foreign と分かった v(N+1)（f: { workId, seq, versionId, token }）と一致するときだけ。それ以外の 2xx（別の版についての 200・201・形の違い）は証拠にならない（unsure）。
+ * 「この再保存の版だった」とは言わない（同じ内容だと分かっただけ）。
+ */
+export function foreignCheckResult(f, raw, assetId = null) {
+  const unsure = { kind: 'unsure' };
+  const saved = readSaved(raw);
+  const versionId = isObject(raw) && isObject(raw.version) && isUuid(raw.version.id) ? raw.version.id : null;
+  if (!isObject(f) || !saved || saved.created !== false || versionId === null || versionId !== f.versionId) return unsure;
+  if (saved.workId !== f.workId || saved.seq !== f.seq || saved.token !== f.token || (assetId !== null && saved.assetId !== assetId)) return unsure;
+  return { kind: 'same', text: RESTATE_TEXT.sameFound(f.seq) };
 }
 
 /** 「確かめる」「再送」で送る要求（失われた要求と同じ内容: 同じ restate キー・baseSeq・workId・token）。 */

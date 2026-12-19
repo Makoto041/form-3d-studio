@@ -796,6 +796,22 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 
 限界: `stopped` と `exited` が保証するのは**直接の子だけ**（子孫プロセス・GPU メモリ・その他の資源の解放は保証しない）。`retained` は「子が生きていて次の件に使われる」で、件の間に資源を持ち越さないことは保証しない（持ち越すランナーを結線するときは、件ごとに子を終了させる設計にして `exited` を待つ）。占有（`server/gen/occupancy.js`。別の枝）との結線、子孫の扱い（プロセスグループごと止めるか）、実機・実 GPU での確認は未着手。
 
+取り消し（`run` の `signal`。**実装・実物の子で試験済み・製品は未結線**）:
+
+占有側（Phase 7B）が、利用者の「やめる」で子を止め、止まったことを確かめるための口。いまの製品の呼び出し元は `signal` を渡さない（挙動は従来どおり。listener も付けない）。
+
+- 形: `run(task, input, { timeoutMs, onDispatch, onDisposition, signal })`。`signal` は `AbortSignal`。`AbortSignal` でない値（`null` を含む。`undefined` は「渡さない」）は事前の拒否（`task_bad_input`、通知は `not_started`）。取り消しは新しいエラー `task_cancelled`（HTTP 状態は 499。まだ HTTP の応答には結線していない）。
+- 取り消しの時点ごとの扱い（時間切れと同じ止め方・同じ通知の経路）:
+  - 呼ぶ前にすでに abort 済み: 子へ送らず、件の番号も振らず（`id: null`）に拒否。通知は `not_started`（child `none`）。listener は付けない。
+  - 待ち行列にいる間: 行列から外して拒否。通知は `not_started`（child `none`、`dispatched: false`）。ほかの件の順番・子には影響しない。
+  - 子に割り当て済み（起動中・実行中）: その子を `kill` して取り替え（`discard`）、`'exit'` を確かめて `exited`（`exitConfirmMs` を過ぎたら `unconfirmed`・`stopped: false`）を 1 回。run の Promise は `task_cancelled` で拒否。入力を送る前（ready 待ち）なら `dispatched: false`、送った後なら `dispatched: true`。どちらも「その件のために起動した／入力を送った子」の終了を確かめる。
+- 競合: 件の決着（成功・失敗・時間切れ・close・取り消し）は先に確定したほうが勝つ。決着の時点で listener を外すので、あとから来た abort は何もしない（子は止めず、通知も増えない）。通知は件ごとに 1 回（`report` の旗）。
+- listener: `{ once: true }` で付け、件が決着したら（どの経路でも）`removeEventListener`。同じ `signal` を複数の件で共有できる。
+- `close()` との併用: 既存の保証のまま（各件ちょうど 1 回の通知、配り終えてから戻る）。close が先に拒否した件への abort は何もしない。
+- `onEvent`: `{ event: 'task_cancel', reason: 'cancelled', phase: 'queued' | 'starting' | 'running', id }`（通知の関数の有無に関わらず、取り消しが効いたときだけ）。
+- 保証しないこと: 止めるのは**直接の子だけ**（子孫プロセス・GPU メモリの解放は保証しない）。取り消しは子の SIGKILL なので、タスクの途中の副作用（書きかけの外部の資源）の後始末は無い。**自動の再実行はしない**（取り消した件を別の子で実行し直すことはない）。`retained` の件（結果が届いたあと）は取り消せない。
+- 未結線・未検証: 製品（`server/gen/` など）は `signal` を渡さない。占有側が期待する意味（8.5〜8.7）との突き合わせ・実際の GPU の生成での確認・HTTP 応答での `task_cancelled` の扱い（499 を実際に返す経路）は未着手。試験: `test/task-cancel.test.js` 12 件。
+
 未対応・結線の前に決めること:
 
 - `'exit'` と `'close'` の違い（子孫が標準エラーの pipe を持つ子で、`'exit'` は先に来て `'close'` は遅れる）を固定する試験は未整備。

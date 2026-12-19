@@ -25,6 +25,7 @@ const ERRORS = {
   unlimited: () => fail(503, 'task_unlimited', '処理のメモリ上限を設定できないため、実行しません。'),
   unmeasured: () => new AppError(503, 'task_unlimited', '処理のメモリ上限を設定できないため、実行しません。', { reason: 'rss_unmeasured' }),
   badInput: () => fail(400, 'task_bad_input', 'タスクの入力が不正です。'),
+  cancelled: () => fail(499, 'task_cancelled', '処理は取り消されました。'),
 };
 
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout の上限
@@ -396,6 +397,28 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     }
   }
 
+  // ---- 取り消し（run の signal）。docs/architecture.md「取り消し（signal）」----
+  // 待ち行列にいる件は外して拒否（not_started）。子に割り当て済みの件は discard（時間切れと同じ止め方。送った後なら exited / unconfirmed）。
+  // すでに決着した件（listener は決着のときに外れている）や、行列にも slot にもいない件には何もしない。止めるのは直接の子だけ。
+  function cancel(job) {
+    const at = queue.indexOf(job);
+    if (at >= 0) {
+      queue.splice(at, 1);
+      cancelEvent(job, 'queued');
+      job.reject(ERRORS.cancelled());
+      notStarted(job);
+      return;
+    }
+    const slot = slots.find((s) => s.job === job);
+    if (!slot) return;
+    cancelEvent(job, job.dispatched ? 'running' : 'starting');
+    discard(slot, ERRORS.cancelled());
+  }
+
+  function cancelEvent(job, phase) {
+    try { onEvent({ event: 'task_cancel', reason: 'cancelled', phase, id: job.id }); } catch { /* 記録の失敗で処理を止めない */ }
+  }
+
   function kill(worker) {
     try { killChild(worker); } catch { /* すでに終了 */ }
   }
@@ -461,13 +484,14 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     /**
      * @param {string} task shared/tasks.js の名前
      * @param {*} input 構造化複製（advanced シリアライズ）できるデータ
-     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
+     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function, signal?: AbortSignal}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
      *   onDispatch({ id, pid }): 入力を子へ渡した直後に最大 1 回。
      *   onDisposition({ id, kind, outcome, reason, dispatched, pid, child, exit, stopped }): run を 1 回呼ぶごとにちょうど 1 回。
      *   kind は not_started | retained | exited | unconfirmed。stopped は「この件の処理が直接の子の中でこれ以上進まない」で、子孫・GPU メモリの解放は保証しない。
+     *   signal: abort で件を取り消す（task_cancelled）。渡す前に abort 済みなら子へ送らず拒否。行列にいれば外して not_started。子に割り当て済みならその子を kill し、'exit' を確かめて通知（時間切れと同じ止め方）。止めるのは直接の子だけ。AbortSignal でない値は task_bad_input。
      *   どちらもマイクロタスクで呼び、例外は onEvent（task_notify / callback_threw）に残すだけ。run の決着との前後は約束しない。
      */
-    run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition } = {}) {
+    run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition, signal } = {}) {
       const notify = typeof onDispatch === 'function' || typeof onDisposition === 'function'
         ? { onDispatch: typeof onDispatch === 'function' ? onDispatch : undefined, onDisposition: typeof onDisposition === 'function' ? onDisposition : undefined }
         : null;
@@ -479,12 +503,22 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       if (unlimited) return early(ERRORS.unlimited());
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMER_MS) return early(ERRORS.badInput());
       if ((onDispatch !== undefined && typeof onDispatch !== 'function') || (onDisposition !== undefined && typeof onDisposition !== 'function')) return early(ERRORS.badInput());
+      if (signal !== undefined && !(signal instanceof AbortSignal)) return early(ERRORS.badInput());
       if (!custom && !findTask(task)) return early(ERRORS.unknown());
+      if (signal?.aborted) return early(ERRORS.cancelled()); // 子へは送らない
       // 空いている子があれば待たずに始まるので、待ちに数えない（maxQueue: 0 は「待たせない」）。
       const idle = slots.filter((s) => !s.job).length;
       if (queue.length - idle >= maxQueue) return early(ERRORS.busy());
       return new Promise((resolve, reject) => {
         const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null };
+        if (signal) {
+          // 件が決着したら（成功・失敗・時間切れ・close のどれでも）listener を外す。signal を渡さない件には何も足さない。
+          const onAbort = () => cancel(job);
+          const settle = { resolve: job.resolve, reject: job.reject };
+          job.resolve = (value) => { signal.removeEventListener('abort', onAbort); settle.resolve(value); };
+          job.reject = (error) => { signal.removeEventListener('abort', onAbort); settle.reject(error); };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
         if (notify) attachNotify(job, notify);
         queue.push(job);
         pump();

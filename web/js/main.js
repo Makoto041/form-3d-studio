@@ -1457,6 +1457,7 @@ const latestSeq = () => state.work.versions[0]?.seq ?? null;
 /** いま表示している形が、どの版に当たるか（保存・書き出しの対象の説明に使う）。 */
 function versionText() {
   const seq = latestSeq();
+  if (saveUnsure()) return '保存の結果を未確認';
   if (!state.work.id) return '下書き（未保存）';
   if (isDirty()) return seq ? `v${seq} から変更あり（未保存）` : '未保存の変更あり';
   return seq ? `v${seq}（保存済み）` : '保存済み';
@@ -1464,7 +1465,9 @@ function versionText() {
 const noteNodes = (note) => (note.kind ? [badge(note.kind), note.text] : [note.text]);
 
 function renderOutput() {
-  const dirty = !state.work.id || isDirty();
+  // 結果を確かめていない保存があるあいだは、未保存とも版の番号とも言い切らない（サーバーには書かれている場合がある）
+  const unsure = saveUnsure();
+  const dirty = !state.work.id || isDirty() || unsure;
   const seq = latestSeq();
   const busy = state.saving || Boolean(state.exporting);
   // 対象: 作品名 / いまの状態 / 寸法。保存も書き出しも、ここに出ている形に対して行う。
@@ -1472,15 +1475,16 @@ function renderOutput() {
 
   const status = $('output-status');
   status.replaceChildren(...(saveNote ? noteNodes(saveNote)
-    : [!state.work.id ? 'まだ保存していません。保存すると、この形が最初の版（v1）として履歴に残ります。'
-      : !dirty ? `いまの形は${seq ? ` v${seq} として` : ''}保存済みです。`
-        : seq ? `保存すると、いまの形が v${seq + 1} として履歴に残ります（v${seq} も残ります）。` : '保存すると、いまの形が新しい版として履歴に残ります。']));
-  status.setAttribute('role', saveNote?.kind === 'error' ? 'alert' : 'status');
+    : [unsure ? '前回の保存の結果はまだ確かめていません。保存を押すと、先に確かめます。'
+      : !state.work.id ? 'まだ保存していません。保存すると、この形が最初の版（v1）として履歴に残ります。'
+        : !dirty ? `いまの形は${seq ? ` v${seq} として` : ''}保存済みです。`
+          : seq ? `保存すると、いまの形が v${seq + 1} として履歴に残ります（v${seq} も残ります）。` : '保存すると、いまの形が新しい版として履歴に残ります。']));
+  status.setAttribute('role', saveNote?.kind === 'error' || saveNote?.alert ? 'alert' : 'status');
   // 塗りのボタンは「いま必要な操作」のときだけ出す。保存済みなら書き出しの 2 行だけが残る。
   const save = $('save');
   save.hidden = !dirty;
   save.disabled = busy;
-  save.textContent = state.saving ? '保存中…' : !state.work.id ? '最初の版（v1）として保存' : seq ? `v${seq + 1} として保存` : '新しい版として保存';
+  save.textContent = state.saving ? '保存中…' : unsure ? '確かめて保存' : !state.work.id ? '最初の版（v1）として保存' : seq ? `v${seq + 1} として保存` : '新しい版として保存';
 
   const report = currentReport();
   const { text } = report ? issueSummary(report) : { text: '' };
@@ -1514,6 +1518,10 @@ function openOutput() {
 // 成功とも失敗とも言い切らず、作品を読み直して、送った内容と同じ版があれば「保存された」と確定する（自動の再送はしない）。
 const saveOutcomeUnknown = (error) => error instanceof ApiError && (error.code === 'offline' || error.code === 'timeout' || error.status >= 500);
 let unsureSave = null; // 結果が分からないままの保存 { work, workId, isNew, tries: [{ versionId, spec, json }] }。作品の入れ物（work）が替われば無効（再読み込みでは消える）
+/** いまの作品に、結果を確かめていない保存があるか（あいだは「未保存」「v◯ として保存」と言い切らない）。 */
+function saveUnsure() { return unsureSave !== null && unsureSave.work === state.work; }
+/** トーストに入れる作品名は 16 文字で切る（狭い画面でトーストが 3D の表示をふさがないように）。 */
+function toastName(name) { const chars = [...name]; return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : name; }
 /** 自分が決めた版の id で読み直す。{ work, hit }（書かれていた）/ { absent }（作品が無い、または自分の版が無い）/ { unknown, error }（読み直せなかった） */
 async function lookupSaved(workId, tries) {
   try {
@@ -1524,11 +1532,11 @@ async function lookupSaved(workId, tries) {
     return error instanceof ApiError && error.code === 'not_found' ? { absent: true } : { unknown: true, error };
   }
 }
-const unsureText = (error) => `${error.code === 'conflict_unverified' ? '' : `${error.message}\n`}保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、書かれていたかを確かめてから保存します。`;
+const unsureText = (error) => `${error.code === 'conflict_unverified' ? '' : `${error.message}\n`}保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、保存されていたかを確かめてから保存します。`;
 
 async function save() {
   if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
-  if (state.work.id && !isDirty()) { renderOutput(); return; }
+  if (state.work.id && !isDirty() && !saveUnsure()) { renderOutput(); return; }
   state.saving = true;
   savingWork = state.work;
   saveNote = null;
@@ -1537,6 +1545,7 @@ async function save() {
   const startSpec = state.spec;
   const startWork = state.work;
   const startPending = state.pendingAi;
+  let focusSave = false; // 結果不明のとき、保存ボタンへフォーカスを戻す
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
     const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
@@ -1614,7 +1623,9 @@ async function save() {
     // 保存した版の情報は、保存を始めた作品の入れ物（履歴のスナップショットも共有する）へ書く。savedJson は保存した内容。
     Object.assign(startWork, { id: work.id, versions: work.versions, savedJson: saved.json });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
-    const message = `「${work.name}」を v${work.versions[0].seq} として保存しました。`;
+    const seqSaved = work.versions[0].seq;
+    // 前の試行が届いていたと分かってから今回を保存したときは、版の番号が予告より進んだ理由を添える
+    const message = earlierSeq && saved.sent ? `前回の保存（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
     if (state.work === startWork) {
       // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
       if (state.spec === startSpec && saved.sent) {
@@ -1630,7 +1641,7 @@ async function save() {
       // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
       // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧と savedJson（最新の版の内容）を新しくする（設計には触れない。内容が違えば「変更あり」になる）。
       if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson: saved.json });
-      toast(message);
+      toast(`「${toastName(work.name)}」を v${seqSaved} として保存しました。`);
     }
     reachable();
     render();
@@ -1647,8 +1658,9 @@ async function save() {
     } else if (error?.unsure) {
       // 書かれたかどうか分からない: 失敗とも成功とも言わない。下書きは残し、送り直す前に読み直して確かめる
       if (error.code === 'offline') { state.online = false; renderHeader(); }
-      if (sameWork) saveNote = { kind: 'error', text: unsureText(error) };
-      else toast(`「${displayTitle(startSpec)}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'error');
+      // 札は「注意」（操作の結果不明と同じ種類）。結果が分からないことは急ぎで伝えたいので、読み上げは alert のまま
+      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: unsureText(error) }; focusSave = true; }
+      else toast(`「${toastName(displayTitle(startSpec))}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'error');
       if (error.reflected) render(); // 前の版を作品に反映した（版の一覧・保存済みの内容が変わった）
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
@@ -1664,8 +1676,9 @@ async function save() {
     state.saving = false;
     savingWork = null;
     renderOutput();
-    // 保存ボタンが消えたときは、フォーカスをシート内に残す。
+    // 保存ボタンが消えたときは、フォーカスをシート内に残す。結果不明のときは、次の操作（確かめて保存）の保存ボタンへ戻す。
     if ($('output').open && $('save').hidden) $('close-output').focus({ preventScroll: true });
+    else if ($('output').open && focusSave) $('save').focus({ preventScroll: true });
   }
 }
 

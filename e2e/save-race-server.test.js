@@ -721,7 +721,7 @@ for (const secondLost of [false, true]) {
       await page.waitForFunction(() => /v\d+ として保存しました/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
       const status = await page.locator('#output-status').innerText();
       assert.equal((await formState(page)).dirty, false, '現在の内容は保存済み');
-      assert.doesNotMatch(status, /その後の編集は、まだ保存していません/);
+      assert.equal(status, '前回の保存（v2）は届いていました。いまの形を v3 として保存しました。', '版の番号が進んだ理由を言う（レビュー B2）');
       const names = (await serverWork(id)).versions.map((v) => v.spec.name);
       assert.deepEqual(names, ['I9 v3', 'I9 v2', 'I9 v1'], '版は二重にならない');
     } finally { await context.close(); }
@@ -864,5 +864,69 @@ test('i12. 結果不明が 2 回続いたあと、読み直しで古い試行だ
     assert.equal(posts, 3);
     assert.equal(versionIds[2], versionIds[1], '新しい試行（v3）を捨てず、同じ版の id で送り直す');
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I12 v3', 'I12 v2', 'I12 v1'], '版は二重にならない');
+  } finally { await context.close(); }
+});
+
+test('i13. 保存が結果不明のあと、シートを閉じて開き直しても「まだ保存していません」「v◯ として保存」と言い切らない。札は「注意」で読み上げは alert、フォーカスは保存ボタン（レビュー B1・B5・B6・B7）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    let first = true;
+    await page.route(SAVE_URL, (route) => (route.request().method() === 'POST' && first ? ((first = false), route.fulfill({ status: 502, body: 'Bad Gateway' })) : route.continue()));
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback())); // 読み直しも通じない
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    const status = page.locator('#output-status');
+    assert.equal(await status.getAttribute('role'), 'alert', '結果不明は急ぎで伝える');
+    assert.equal(await status.locator('.badge').innerText(), '注意', '札は「エラー」ではなく「注意」');
+    assert.match(await status.innerText(), /保存されていたかを確かめてから保存します/);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'save', 'フォーカスは保存ボタン');
+    assert.equal(await page.locator('#save').innerText(), '確かめて保存', 'ボタンは版の番号を言わない');
+    assert.match(await page.locator('#output-target').innerText(), /保存の結果を未確認/);
+    // 閉じて開き直す
+    await page.locator('#close-output').tap();
+    await page.locator('#open-output').tap();
+    const reopened = await status.innerText();
+    assert.equal(reopened, '前回の保存の結果はまだ確かめていません。保存を押すと、先に確かめます。');
+    assert.doesNotMatch(reopened, /まだ保存していません|v\d/, '未保存・版の番号を言い切らない');
+    assert.equal(await page.locator('#save').innerText(), '確かめて保存');
+    assert.equal(await page.locator('#save').isVisible(), true);
+    const target = await page.locator('#output-target').innerText();
+    assert.match(target, /保存の結果を未確認/);
+    assert.doesNotMatch(target, /下書き（未保存）/);
+    // 確かめて保存すると、言い切りの表示に戻る（届いていなかったので 1 件だけできる）
+    await page.unroute('**/api/works/*');
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    assert.match(await status.innerText(), /v1 として保存しました/);
+    assert.equal((await listWorks()).length, 1);
+  } finally { await context.close(); }
+});
+
+test('i14. 別の作品へ移ったあとに出るトーストでは、長い作品名を 16 文字で切って「…」を付ける（レビュー B4）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    const name = 'とても長い名前の作品です鉢カバー大きめの試作その二の改';
+    await rename(page, name);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let reached;
+    const held = new Promise((resolve) => { reached = resolve; });
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      reached();
+      await gate;
+      return route.fulfill({ status: 502, body: 'Bad Gateway' });
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await startSave(page, { held, release });
+    await startNewWork(page, name);
+    release();
+    await waitToast(page, /保存の結果を確認できませんでした/);
+    const text = await toastText(page);
+    assert.ok(text.includes(`「${[...name].slice(0, 16).join('')}…」の保存の結果を確認できませんでした。`), text);
+    assert.ok(!text.includes(name), '作品名を全部は入れない');
   } finally { await context.close(); }
 });

@@ -490,9 +490,10 @@ test('エラーと復旧: サーバーに届かなくても端末内で解釈を
     await page.locator('#open-output').tap();
     assert.equal(await page.locator('#save').innerText(), '最初の版（v1）として保存'); // 何が起きるかをボタンが言う
     await page.locator('#save').tap();
-    // 失敗の理由と次の手は、消えない場所（保存ボタンのすぐ上）に出る。色だけでなく「エラー」の札でも示す
+    // 理由と次の手は、消えない場所（保存ボタンのすぐ上）に出る。結果が分からないので「エラー」ではなく「注意」の札で示し、読み上げは alert
     await page.waitForSelector('#output-status[role=alert]');
-    assert.match(await page.locator('#output-status').innerText(), /エラー[\s\S]*接続できません[\s\S]*結果を確認できませんでした[\s\S]*下書き[\s\S]*もう一度保存/);
+    assert.match(await page.locator('#output-status').innerText(), /^注意[\s\S]*接続できません[\s\S]*結果を確認できませんでした[\s\S]*下書き[\s\S]*もう一度保存/);
+    assert.equal(await page.locator('#output-status .badge').innerText(), '注意');
     assert.equal((await formState(page)).workId, null);
     assert.equal(await page.locator('#save').isEnabled(), true);
 

@@ -75,6 +75,8 @@ const design = (page) => page.evaluate(() => ({ state: window.__form.state(), dr
 const json = (status, body) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
 const opsState = (page) => page.locator('#mesh-ops').getAttribute('data-state');
 const ready = (page) => page.waitForSelector('#mesh-ops[data-state=ready]');
+/** 開き直すと、「作品なし」と読んだ保存先を捨てて読み直す（その間は「保存先を確かめています…」で、#ops-save は「作品に保存」を出さない）。読み終えてから判定する。 */
+const workResolved = (page) => page.waitForFunction(() => !/保存先を確かめています/.test(document.getElementById('ops-work-text').innerText));
 const serverAsset = async (id) => (await (await fetch(`${server.url}/api/gen/assets/${id}`)).json()).asset;
 const DIMS = /^[\d.]+ × [\d.]+ × [\d.]+ mm$/;
 
@@ -1820,6 +1822,7 @@ test('37. 形の表示を取り直せないとき（previewStale）: パネル�
     await page.unroute('**/api/gen/assets/*/preview');
     await page.locator('#gen-ops').tap();
     await ready(page);
+    await workResolved(page);
     assert.equal(await page.locator('#ops-save').innerText(), '作品に保存・STL / GLB の書き出しができます');
     assert.deepEqual((await exportButtons(page)).map((b) => b.visible), [true, true]);
     assert.equal(await page.locator('#ops-export-retry').isVisible(), false);

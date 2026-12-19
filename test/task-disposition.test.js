@@ -4,6 +4,8 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createTaskPool, createTaskPoolForTest } from '../server/tasks/pool.js';
 
 const FIXTURE = new URL('./task-worker.fixture.js', import.meta.url);
@@ -479,3 +481,21 @@ test('通知 18: 関数を渡さない run では、通知のためのマイク�
   assert.ok(withFns.microtasks > 0 && withFns.exitListeners === 1, `計測が効いている: ${JSON.stringify(withFns)}`);
   assert.equal(without.timeouts, withFns.timeouts - 1, `確認のタイマーは通知の関数を持つ件の分だけ: ${JSON.stringify({ without, withFns })}`);
 });
+
+// 通知の関数が async で拒否しても、親が落ちない（未処理の拒否で終了コード 1 にならない）。別プロセスで確かめる。
+const ASYNC_NOTIFY = fileURLToPath(new URL('./task-asyncnotify.fixture.js', import.meta.url));
+for (const mode of ['reject', 'thenGetter', 'thenThrows', 'unclassified']) {
+  test(`通知: async の通知が拒否しても親は落ちない・件の結果と回数は変わらない（${mode}）`, T, () => {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ASYNC_NOTIFY, mode], { encoding: 'utf8', timeout: 25000 });
+    assert.equal(r.status, 0, `status=${r.status} stderr=${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /unhandled|UnhandledPromiseRejection|secret-token/i);
+    const out = JSON.parse(r.stdout);
+    assert.deepEqual(out.first, { ok: 1 });
+    assert.deepEqual(out.second, { ok: 2 }); // 次の件も正常
+    assert.equal(out.calls.disposition, 1);
+    assert.equal(out.calls.dispatch, 1);
+    // 記録: 通知の関数ごとに 1 回（dispatch と disposition で計 2 回）。中身（秘密）は出さない。
+    assert.deepEqual(out.events, [{ event: 'task_notify', reason: 'callback_threw' }, { event: 'task_notify', reason: 'callback_threw' }]);
+    assert.doesNotMatch(r.stdout, /secret-token/);
+  });
+}

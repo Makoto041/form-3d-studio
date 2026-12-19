@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { kindLabel } from '../shared/design.js';
+import { AppError } from './errors.js';
 
 const MIGRATIONS = [
   `CREATE TABLE works (
@@ -273,32 +274,42 @@ export class WorkStore {
     return row ? versionRow(row) : null;
   }
 
-  create({ spec, source, prompt = null, reply = null }) {
-    const id = randomUUID();
+  // クライアントが決めた id は、既にあれば（作品・版のどちらでも。別の作品の版でも）上書きせず 409 にする。判定は挿入と同じトランザクションの中。
+  #requireFreeId(table, id, what) {
+    if (id !== undefined && this.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(id)) {
+      throw new AppError(409, 'already_exists', `指定された${what}の id は、すでに使われています。`);
+    }
+  }
+
+  create({ spec, source, prompt = null, reply = null, id: wanted, versionId }) {
+    const id = wanted ?? randomUUID();
     const at = this.now().toISOString();
     this.#transaction(() => {
+      this.#requireFreeId('works', wanted, '作品');
+      this.#requireFreeId('versions', versionId, '版');
       this.db.prepare("INSERT INTO works (id, name, created_at, updated_at, content) VALUES (?, ?, ?, ?, 'design')").run(id, spec.name, at, at);
-      this.#insertVersion(id, 1, { spec, source, prompt, reply }, at);
+      this.#insertVersion(id, 1, { spec, source, prompt, reply, versionId }, at);
     });
     return this.get(id);
   }
 
-  addVersion(id, { spec, source, prompt = null, reply = null }) {
+  addVersion(id, { spec, source, prompt = null, reply = null, versionId }) {
     const at = this.now().toISOString();
     const done = this.#transaction(() => {
       const work = this.db.prepare("SELECT id FROM works WHERE id = ? AND content = 'design'").get(id);
       if (!work) return false;
+      this.#requireFreeId('versions', versionId, '版');
       const seq = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM versions WHERE work_id = ?').get(id).next;
-      this.#insertVersion(id, seq, { spec, source, prompt, reply }, at);
+      this.#insertVersion(id, seq, { spec, source, prompt, reply, versionId }, at);
       this.db.prepare('UPDATE works SET name = ?, updated_at = ? WHERE id = ?').run(spec.name, at, id);
       return true;
     });
     return done ? this.get(id) : null;
   }
 
-  #insertVersion(workId, seq, { spec, source, prompt, reply }, at) {
+  #insertVersion(workId, seq, { spec, source, prompt, reply, versionId }, at) {
     this.db.prepare('INSERT INTO versions (id, work_id, seq, spec_json, source, prompt, reply, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(randomUUID(), workId, seq, JSON.stringify(spec), source, prompt, reply, at);
+      .run(versionId ?? randomUUID(), workId, seq, JSON.stringify(spec), source, prompt, reply, at);
   }
 
   rename(id, name) {

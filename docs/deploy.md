@@ -346,7 +346,7 @@ docker rm form-memtest-alloc
 $C down -v   # 試験用のプロジェクトのボリューム（form-memtest_memtest-data）だけを消す。-p を必ず付ける。実運用の form-data は構成に無い
 ```
 
-- 期待: `survived` が出ずに強制終了（終了コード 137 = SIGKILL）。`survived` が出たら上限が効いていない → 7.4 で戻して、ゲート不合格。
+- 期待: `survived` が出ずに強制終了（終了コード 137 = SIGKILL）。`survived` が出たら上限が効いていない → 7.4 の「試験用の構成」の手順で片付けて、ゲート不合格。
 - **証跡の扱い**: 終了コード 137 だけでは、cgroup の OOM で止められたことの証明にしない（SIGKILL は別の理由でも起きる）。隔離した試験用の構成の OOM の記録（その cgroup の `memory.events` の `oom_kill` の増加、または `dmesg` の該当する `oom` の行。読める場合）を合わせて記録する。OOM の記録（`OOMKilled` が `true`、または上の `memory.events` / `dmesg`）が得られなければ、「上限の強制は未確認」として扱い、ゲートは通さない。`docker inspect` は上の `--format` の 1 行だけを記録し、全文は記録しない。
 - ホストの空きが期待より減る・遅くなるなど中止の条件に当たったら、`docker kill` で止める（`docker ps` で自分が起動したコンテナだけを対象にする）。
 - **限界**: これは「別コンテナが上限で止まる」ことだけを示す。**親と子が同じ cgroup のとき、親が落ちるか・子だけが落ちるか**は示さない。次の D は、設計の独立レビューと PM の承認の後に決める。
@@ -357,12 +357,24 @@ PM の条件では、ホスト/親の生存、確定版の不変、後続の正�
 
 ### 7.4 元に戻す
 
+戻し方は、どの構成を動かしたかで分ける。**試験用の構成（手順 C、`-p form-memtest`）の中止・後片付けで、実運用のプロジェクトに `down` を実行しない**（`-p` を付けない `docker compose down` は、試験用ではなく実運用のプロジェクトを止める）。
+
+**試験用の構成（手順 C と、試験用の構成でやり直した A4・B）**: 同じ `-p form-memtest` と 3 つの `-f` だけで片付ける。実運用の `studio` には触れない。
+
+```bash
+C="docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml"
+docker rm -f form-memtest-alloc 2>/dev/null   # 手順 C の使い捨てコンテナが残っていれば消す
+$C down -v                                    # 試験用のプロジェクトとそのボリュームだけを消す。-p を必ず付ける
+```
+
+**通常の構成（手順 B を実運用のプロジェクトに対して行った場合だけ）**: 実運用のサービスへの操作なので、本人の承認の範囲で行う。
+
 ```bash
 docker compose down                      # 上限つきの構成を止める（volume は消さない。`-v` は付けない）
 docker compose up -d                     # 従来の構成（compose.yaml だけ）へ。上限なしに戻るので、7.3 のゲートは未達のまま
 ```
 
-使い捨てコンテナ（手順 C）は、手順内の `docker rm` と `down -v`（`-p form-memtest` のとき）で消す。ゲートが未達の間は、外部の実入力・実生成の出力を処理しない状態を維持する。
+ゲートが未達の間は、外部の実入力・実生成の出力を処理しない状態を維持する。
 
 ### 7.5 実環境でしか確かめられないこと（すべて未検証）
 

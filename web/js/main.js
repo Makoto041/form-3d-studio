@@ -1527,7 +1527,7 @@ async function lookupSaved(workId, tries) {
   try {
     const { work } = await api.getWork(workId);
     const hit = [...tries].reverse().find((t) => work.versions.some((v) => v.id === t.versionId));
-    return hit ? { work, hit } : { absent: true };
+    return hit ? { work, hit } : { absent: true, current: work }; // current: 作品はあるが、自分の版は無かった
   } catch (error) {
     return error instanceof ApiError && error.code === 'not_found' ? { absent: true } : { unknown: true, error };
   }
@@ -1572,6 +1572,9 @@ async function save() {
     let adoptedEarlier = false;
     let confirmed = null; // 書かれていたと確かめた試行（同じ id では送り直さない）
     let earlierSeq = null; // 前の試行が届いていたときの、その版の番号（結果の文に添える）
+    let earlierWord = '前回の保存'; // 見つかったのが直前の試行でなければ「以前の保存」（直前の試行は確かめられていない）
+    let laterLeft = false; // 見つかった試行より後に、まだ確かめられていない試行が残る
+    let settled = null; // 読み直しで確かめた結果、送らずに済んだときの文
     if (earlier) {
       const found = await lookupSaved(workId, tries);
       if (found.work) {
@@ -1583,9 +1586,23 @@ async function save() {
           if (!later.length) unsureSave = null;
           confirmed = found.hit;
           adoptedEarlier = true;
+          laterLeft = later.length > 0;
+          earlierWord = laterLeft ? '以前の保存' : '前回の保存';
           earlierSeq = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq ?? null;
+          // いまの形が、届いていた版と同じ: 送らない（同じ内容の版を増やさない）。後の試行が残れば、覚えたまま
+          if (json === startWork.savedJson) settled = `${earlierWord}（v${earlierSeq}）は届いていました。いまの形は v${earlierSeq} として保存済みです。${laterLeft ? '\nその後の保存の結果は、まだ確かめていません。' : ''}`;
         }
+      } else if (found.absent && found.current && startWork.id && json === startWork.savedJson) {
+        // どの試行も届いていなかった（読み直しは通じた）。いまの形は保存済みの版と同じなので、送らない
+        unsureSave = null;
+        settled = `いまの形は${startWork.versions[0]?.seq ? ` v${startWork.versions[0].seq} として` : ''}保存済みです。${tries.length > 1 ? '確かめていなかった保存は、どれも届いていませんでした。' : '前回の保存は届いていませんでした。'}`;
       }
+    }
+    if (settled !== null) {
+      if (state.work === startWork) { saveNote = { text: settled }; exportNote = null; }
+      reachable();
+      render();
+      return;
     }
     if (!work) {
       // 同じ内容なら同じ id のまま送り直す（遅れて書かれていれば 409 になり、読み直して採用する）。内容が変わっていれば新しい版の id。
@@ -1625,7 +1642,7 @@ async function save() {
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
     const seqSaved = work.versions[0].seq;
     // 前の試行が届いていたと分かってから今回を保存したときは、版の番号が予告より進んだ理由を添える
-    const message = earlierSeq && saved.sent ? `前回の保存（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
+    const message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
     if (state.work === startWork) {
       // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
       if (state.spec === startSpec && saved.sent) {

@@ -777,7 +777,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     $('ops-save').textContent = showSave ? blockedText(sizing, { stale: shownOf()?.previewStale === true, save: standing(view) }) : '';
     const keepForm = !$('ops-result-near').hidden;
     if (!near && (result.length || state === 'applying' || state === 'checking' || state === 'unavailable')) $('mesh-ops').querySelector('.ops-body').scrollTop = 0; // 結果・理由は、押した操作の位置から見えなくならないよう、上（状態の行）に戻す
-    $('ops-retry').hidden = pending || !(((state === 'checking' || state === 'unavailable') && failure?.retry) || (state === 'ready' && (shownOf()?.previewStale === true || note?.recheck === true)));
+    $('ops-retry').hidden = pending || !(((state === 'checking' || state === 'unavailable') && failure?.retry) || (state === 'ready' && (shownOf()?.previewStale === true || note?.opUnsure === true)));
     setBusy($('close-ops'), state === 'applying'); // 本文を出さない状態（開けません）でも必ず戻す。残すと、タップでは閉じられなくなる
     const showBody = Boolean(view) && state !== 'unavailable' && state !== 'loading';
     for (const id of ['ops-list-box', 'ops-undo-box', 'ops-add-box', 'ops-issues-box', 'ops-unverified-box']) $(id).hidden = !showBody;
@@ -1199,7 +1199,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           : expected.reason ? { text: `${expected.reason}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' }
             // 通信が途切れた場合: 要求がサーバーの順番待ちで遅れて書かれることがある。読み直した時点の結果としてだけ言い、未適用とは言い切らない。
             // 押し直しを勧めない（遅れて反映されていると、押し直しは別の画面の変更として断られる）。「もう一度確かめる」で一覧を読み直せる
-            : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', recheck: true };
+            : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', opUnsure: true };
       } else {
         note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;

@@ -863,6 +863,7 @@ test('i12. 結果不明が 2 回続いたあと、読み直しで古い試行だ
     assert.equal(wrote, true);
     assert.equal(posts, 3);
     assert.equal(versionIds[2], versionIds[1], '新しい試行（v3）を捨てず、同じ版の id で送り直す');
+    assert.equal(await page.locator('#output-status').innerText(), '以前の保存（v2）は届いていました。いまの形を v3 として保存しました。', '見つかったのは直前の試行ではないので「前回」とは言わない（レビュー C5）');
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I12 v3', 'I12 v2', 'I12 v1'], '版は二重にならない');
   } finally { await context.close(); }
 });
@@ -928,5 +929,191 @@ test('i14. 別の作品へ移ったあとに出るトーストでは、長い作
     const text = await toastText(page);
     assert.ok(text.includes(`「${[...name].slice(0, 16).join('')}…」の保存の結果を確認できませんでした。`), text);
     assert.ok(!text.includes(name), '作品名を全部は入れない');
+  } finally { await context.close(); }
+});
+
+test('i15. 版の保存が結果不明（届いていない）のあと、保存済みの内容へ戻して「確かめて保存」。送らずに事実だけを言い、同じ内容の版を増やさない（レビュー C1・S4）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I15 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    let posts = 0;
+    await page.route(SAVE_URL, (route) => (route.request().method() === 'POST' && ++posts === 1 ? route.fulfill({ status: 502, body: 'Bad Gateway' }) : route.continue()));
+    await page.locator('#close-output').tap();
+    await rename(page, 'I15 v2');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    await page.locator('#close-output').tap();
+    await rename(page, 'I15 v1');
+    await page.locator('#open-output').tap();
+    assert.equal(await page.locator('#save').innerText(), '確かめて保存', '結果不明のあいだは、内容が保存済みと同じでも確かめられる');
+    await page.locator('#save').tap();
+    await idle(page);
+    await page.waitForFunction(() => /保存済みです/.test(document.getElementById('output-status').textContent));
+    assert.equal(await page.locator('#output-status').innerText(), 'いまの形は v1 として保存済みです。前回の保存は届いていませんでした。');
+    assert.equal(posts, 1, '送らない');
+    assert.equal((await serverWork(id)).versions.length, 1, '同じ内容の版を増やさない');
+    assert.equal(await page.locator('#save').isVisible(), false, '確かめ終わったので、保存ボタンは出さない');
+    assert.equal((await formState(page)).dirty, false);
+  } finally { await context.close(); }
+});
+
+/** v1 保存 → v2（書かれる・応答だけ落ちる・読み直し不可）→ v3（前の試行を反映、今回は届かず結果不明）。c2 は v3 の要求。 */
+async function twoUnsure(page, tag) {
+  await rename(page, `${tag} v1`);
+  await pressSave(page);
+  await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+  const id = (await formState(page)).workId;
+  const ctl = { posts: 0, block: true, c2: null };
+  await page.route(SAVE_URL, async (route) => {
+    if (route.request().method() === 'POST') {
+      ctl.posts += 1;
+      if (ctl.posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+      if (ctl.posts === 2) { ctl.c2 = { url: route.request().url(), body: route.request().postData() }; return route.fulfill({ status: 502, body: 'Bad Gateway' }); }
+    }
+    return route.continue();
+  });
+  await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && ctl.block ? route.abort('connectionreset') : route.fallback()));
+  await page.locator('#close-output').tap();
+  await rename(page, `${tag} v2`);
+  await pressSave(page);
+  await unsureShown(page);
+  ctl.block = false;
+  await page.locator('#close-output').tap();
+  await rename(page, `${tag} v3`);
+  await pressSave(page);
+  await unsureShown(page);
+  await idle(page);
+  return { id, ctl };
+}
+
+test('i16. 試行が 2 つ未確認のあと、届いていた前の試行と同じ内容へ戻して保存。送らずに確かめたことだけを言い、後の試行は覚えたまま（レビュー C1・S2）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    const { id, ctl } = await twoUnsure(page, 'I16');
+    await page.locator('#close-output').tap();
+    await rename(page, 'I16 v2');
+    await pressSave(page);
+    await page.waitForFunction(() => /保存済みです/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
+    assert.equal(await page.locator('#output-status').innerText(), '以前の保存（v2）は届いていました。いまの形は v2 として保存済みです。\nその後の保存の結果は、まだ確かめていません。');
+    assert.equal(ctl.posts, 2, '送らない');
+    assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I16 v2', 'I16 v1'], '同じ内容の版を増やさない');
+    assert.equal(await page.locator('#save').innerText(), '確かめて保存', '後の試行（v3）は未確認のまま覚えている');
+    // 後の試行（v3）が遅れて書かれていた: もう一度確かめると見つけて採用する（v3 の内容を、いまの形 v2 の版として送り直す）
+    assert.equal((await fetch(ctl.c2.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: ctl.c2.body })).status, 201);
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && !window.__form.state().dirty && /として保存しました/.test(document.getElementById('output-status').textContent));
+    assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I16 v2', 'I16 v3', 'I16 v2', 'I16 v1'], 'v3 を見つけたうえで、いまの形 v2 を最新にする');
+  } finally { await context.close(); }
+});
+
+test('i17. 新規の作品: 前の試行が遅れて書かれ、今回の応答は失われた（前の試行を反映）。次の保存は、読み直せなくても新しい作品ではなく版として送る（レビュー C4 M6）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I17 a');
+    let posts = 0;
+    let c1 = null;
+    let block = false;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') {
+        posts += 1;
+        if (posts === 1) { c1 = { url: route.request().url(), body: route.request().postData() }; return route.fulfill({ status: 502, body: 'Bad Gateway' }); }
+        if (posts === 2) { await fetch(c1.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: c1.body }); return route.fulfill({ status: 502, body: 'Bad Gateway' }); }
+      }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    assert.equal((await listWorks()).length, 0, '届いていない');
+    await page.locator('#close-output').tap();
+    await rename(page, 'I17 b');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    const st = await formState(page);
+    assert.notEqual(st.workId, null, '届いていた前の試行（作品）を反映した');
+    assert.equal(st.versions, 1);
+    block = true; // 次は読み直せない
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && !window.__form.state().dirty);
+    assert.equal(posts, 3);
+    const works = await listWorks();
+    assert.equal(works.length, 1, '作品は 1 件');
+    assert.deepEqual((await serverWork(works[0].id)).versions.map((v) => v.spec.name), ['I17 b', 'I17 a']);
+  } finally { await context.close(); }
+});
+
+test('i18. 前の試行を反映して送った版が、はっきり断られた（400）。前の試行は確かめ済みなので、結果不明の表示に戻さない（レビュー C4 M11）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I18 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    let posts = 0;
+    let block = true;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') {
+        posts += 1;
+        if (posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+        if (posts === 2) return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'invalid_request', message: '保存できない内容です。' } }) });
+      }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback()));
+    await page.locator('#close-output').tap();
+    await rename(page, 'I18 v2');
+    await pressSave(page);
+    await unsureShown(page);
+    block = false;
+    await page.locator('#close-output').tap();
+    await rename(page, 'I18 v3');
+    await pressSave(page);
+    await page.waitForFunction(() => /保存できない内容です/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
+    assert.equal(await page.locator('#save').innerText(), 'v3 として保存', '前の試行（v2）は確かめ済み。今回ははっきり断られたので、結果不明ではない');
+    assert.doesNotMatch(await page.locator('#output-target').innerText(), /未確認/);
+  } finally { await context.close(); }
+});
+
+test('i19. 前の試行を反映して結果不明になったとき（応答は 500、接続は保たれる）、見出しの版の表示も反映した版に描き直す（レビュー C4 M12）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I19 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const internal = (route) => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'サーバー内部でエラーが発生しました。' } }) });
+    let posts = 0;
+    let block = true;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') {
+        posts += 1;
+        if (posts === 1) { await route.fetch(); return internal(route); } // 書かれる。応答は 500
+        if (posts === 2) return internal(route); // 届かない
+      }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback()));
+    await page.locator('#close-output').tap();
+    await rename(page, 'I19 v2');
+    await pressSave(page);
+    await unsureShown(page);
+    block = false;
+    await page.locator('#close-output').tap();
+    await rename(page, 'I19 v3');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    assert.equal((await formState(page)).online, true, '前提: 接続は保たれている');
+    assert.equal((await formState(page)).versions, 2);
+    assert.match(await page.locator('#version-mark').innerText(), /^V\.02/, '反映した版（v2）を見出しにも出す');
   } finally { await context.close(); }
 });

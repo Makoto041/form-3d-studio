@@ -302,8 +302,9 @@ test('取り消し 11: kill しても終わらない子（killChild の差し替
 });
 
 test('取り消し 12: 通知の関数なしでも abort で止まる（task_cancelled・子は止まる）', T, async () => {
-  const { pool } = make();
+  const { pool, events } = make();
   try {
+    await pool.run('pid', null); // 子を温めておく（件は割り当ての時点で送られる）
     const ac = new AbortController();
     const p = pool.run('spin', null, { signal: ac.signal }).catch((e) => e.code);
     await waitUntil(() => pool.stats().busy === 1, '割り当て');
@@ -311,5 +312,35 @@ test('取り消し 12: 通知の関数なしでも abort で止まる（task_can
     assert.equal(await p, 'task_cancelled');
     assert.equal(listeners(ac.signal), 0);
     assert.equal(typeof await pool.run('pid', null), 'number');
+    assert.deepEqual(events.filter((e) => e.event === 'task_cancel').map((e) => e.phase), ['running'], '通知の関数なしでも、送信済みなら running');
+  } finally { await pool.close(); }
+});
+
+test('取り消し 13: 同じ signal を共有した実行中 1 件＋行列 5 件を abort すると、行列の件は子を起動せず not_started（phase: queued）、実行中の件だけ exited', T, async () => {
+  const { pool, events } = make({ size: 1, maxQueue: 10 });
+  const ac = new AbortController();
+  const recs = [];
+  const ps = [];
+  for (let i = 0; i < 6; i++) {
+    const rec = recorder();
+    recs.push(rec);
+    ps.push(rec.track(pool.run(i === 0 ? 'spin' : 'echo', i, { signal: ac.signal, ...rec.opts })));
+  }
+  try {
+    await recs[0].dispatched;
+    ac.abort();
+    const codes = (await Promise.all(ps)).map((r) => r.error.code);
+    assert.deepEqual(codes, Array(6).fill('task_cancelled'));
+    const ds = await Promise.all(recs.map((r) => r.disposition));
+    await turns();
+    recs.forEach((r) => once(r));
+    assert.deepEqual([ds[0].kind, ds[0].dispatched, ds[0].child], ['exited', true, 'exited']);
+    for (const d of ds.slice(1)) {
+      assert.deepEqual([d.kind, d.child, d.dispatched, d.pid, d.outcome], ['not_started', 'none', false, null, 'task_cancelled']);
+    }
+    assert.ok(!recs.slice(1).some((r) => r.log.includes('dispatch')), '行列の件は送られていない');
+    assert.deepEqual(events.filter((e) => e.event === 'task_cancel').map((e) => [e.id, e.phase]).sort(), [[1, 'running'], [2, 'queued'], [3, 'queued'], [4, 'queued'], [5, 'queued'], [6, 'queued']]);
+    assert.equal(pool.stats().workers, 0, '余分な子は起動していない');
+    assert.equal(listeners(ac.signal), 0);
   } finally { await pool.close(); }
 });

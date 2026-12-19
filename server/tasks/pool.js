@@ -388,6 +388,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       pump();
       return;
     }
+    job.sent = true; // 通知の有無に関わらず、送信済みかの印（取り消しの phase の判定用）
     // send が同期の例外なく戻った = 入力を子へ渡した。以後、この件の終了の確認はこの子で行う（replace で捨てた古い子ではない）。
     if (job.notify && slot.job === job && !job.dispatched && !job.disposed && !job.waitingExit) {
       job.dispatched = true;
@@ -411,7 +412,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     }
     const slot = slots.find((s) => s.job === job);
     if (!slot) return;
-    cancelEvent(job, job.dispatched ? 'running' : 'starting');
+    cancelEvent(job, job.sent ? 'running' : 'starting');
     discard(slot, ERRORS.cancelled());
   }
 
@@ -462,6 +463,13 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     for (const slot of slots) {
       if (slot.job || queue.length === 0) continue;
       const job = queue.shift();
+      // 同じ signal の件が行列に残っていて、先に abort の listener が回った件の discard から pump が呼ばれた場合。子を起動せずに断る。
+      if (job.signal?.aborted) {
+        cancelEvent(job, 'queued');
+        job.reject(ERRORS.cancelled());
+        notStarted(job);
+        continue;
+      }
       try {
         if (!slot.worker) spawn(slot);
       } catch {
@@ -510,7 +518,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       const idle = slots.filter((s) => !s.job).length;
       if (queue.length - idle >= maxQueue) return early(ERRORS.busy());
       return new Promise((resolve, reject) => {
-        const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null };
+        const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null, signal, sent: false };
         if (signal) {
           // 件が決着したら（成功・失敗・時間切れ・close のどれでも）listener を外す。signal を渡さない件には何も足さない。
           const onAbort = () => cancel(job);

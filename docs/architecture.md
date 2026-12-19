@@ -806,16 +806,17 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
   - 待ち行列にいる間: 行列から外して拒否。通知は `not_started`（child `none`、`dispatched: false`）。ほかの件の順番・子には影響しない。
   - 子に割り当て済み（起動中・実行中）: その子を `kill` して取り替え（`discard`）、`'exit'` を確かめて `exited`（`exitConfirmMs` を過ぎたら `unconfirmed`・`stopped: false`）を 1 回。run の Promise は `task_cancelled` で拒否。入力を送る前（ready 待ち）なら `dispatched: false`、送った後なら `dispatched: true`。どちらも「その件のために起動した／入力を送った子」の終了を確かめる。
 - 競合: 件の決着（成功・失敗・時間切れ・close・取り消し）は先に確定したほうが勝つ。決着の時点で listener を外すので、あとから来た abort は何もしない（子は止めず、通知も増えない）。通知は件ごとに 1 回（`report` の旗）。
-- listener: `{ once: true }` で付け、件が決着したら（どの経路でも）`removeEventListener`。同じ `signal` を複数の件で共有できる。
+- listener: `{ once: true }` で付け、件が決着したら（どの経路でも）`removeEventListener`。同じ `signal` を複数の件で共有できる（実行中の件の取り消しで `pump` が、同じ signal で abort 済みの行列の件を取り出したときは、子を起動せず `not_started`〔phase `queued`〕で断る）。
 - `close()` との併用: 既存の保証のまま（各件ちょうど 1 回の通知、配り終えてから戻る）。close が先に拒否した件への abort は何もしない。
 - `onEvent`: `{ event: 'task_cancel', reason: 'cancelled', phase: 'queued' | 'starting' | 'running', id }`（通知の関数の有無に関わらず、取り消しが効いたときだけ）。
 - 保証しないこと: 止めるのは**直接の子だけ**（子孫プロセス・GPU メモリの解放は保証しない）。取り消しは子の SIGKILL なので、タスクの途中の副作用（書きかけの外部の資源）の後始末は無い。**自動の再実行はしない**（取り消した件を別の子で実行し直すことはない）。`retained` の件（結果が届いたあと）は取り消せない。
-- 未結線・未検証: 製品（`server/gen/` など）は `signal` を渡さない。占有側が期待する意味（8.5〜8.7）との突き合わせ・実際の GPU の生成での確認・HTTP 応答での `task_cancelled` の扱い（499 を実際に返す経路）は未着手。試験: `test/task-cancel.test.js` 12 件。
+- 未結線・未検証: 製品（`server/gen/` など）は `signal` を渡さない。占有側が期待する意味（8.5〜8.7）との突き合わせ・実際の GPU の生成での確認・HTTP 応答での `task_cancelled` の扱い（499 を実際に返す経路）は未着手。試験: `test/task-cancel.test.js` 13 件。
 
 未対応・結線の前に決めること:
 
 - `'exit'` と `'close'` の違い（子孫が標準エラーの pipe を持つ子で、`'exit'` は先に来て `'close'` は遅れる）を固定する試験は未整備。
 - `retained` は、タスクが同期である前提（件が決着した時点で子の中の処理が終わっている）。Promise を返すタスクは未対応。結線の前に、`serve.js` で thenable を拒否するか、契約に明記する。
+- 取り消しの結線の前に: `server/gen/tasks.js` の TABLE に `task_cancelled` が無く、いま結線すると 500 / `task_failed` に化ける。結線するときに追加する（499 の扱いとあわせて決める）。
 - 占有側との結線で決めること: `unconfirmed` の明示的な扱い／`exitConfirmMs` と `stopConfirmMs` の関係（確認の上限を過ぎてから来た終了〔`exit_late`〕を占有へどう伝えるか）／`onDispatch` の時点（`send` が戻った直後で、子が入力を読んだ時点ではない）／1 件ごとに子を終了させる設定は未実装。
 
 メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:

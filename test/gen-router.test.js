@@ -143,7 +143,7 @@ test('ルーター: 承認があり、見積もりが上限・予算の内側の
 test('ルーター（総当たり）: 有効な承認が無ければ、有料の方式が決定になることは無い', () => {
   // 模擬の有料方式（mock・外部へ送らない）も総当たりに含める: 判定は模擬の帳簿の残り（simulatedRemainingUsd）だけで行い、実の残りでは通さない。
   const sim = (extra = {}) => paid({ mock: true, sendsDataOut: false, ...extra });
-  // 費用 0 の有料は宣言の段階で拒否されるが、ルーター自身の守り（宣言をすり抜けた形でも通さない）も残して確かめる
+  // 費用 0 の有料は宣言の段階で拒否される（守りはそこ）。ここでは宣言を通さない形で作り、費用 0 でも承認なしでは決定にならないことを引き続き確かめる
   const zeroCost = Object.freeze({ ...paid(), costUsd: 0 });
   const paidVariants = [paid(), paid({ costUsd: null }), zeroCost, paid({ available: false }), paid({ costUsd: 50 }), sim(), sim({ costUsd: null }), sim({ available: false })];
   const creativeSets = [[], [mock], [local], [mock, local], [defineProvider({ ...base, id: 'down', tier: 'creative', label: '停止中', output: 'mesh', paid: false, costUsd: 0, available: false })]];

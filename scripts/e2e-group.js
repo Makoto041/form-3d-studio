@@ -1,4 +1,4 @@
-// 通しテスト（e2e）を 3 つの組に分けて走らせる。CI は組ごとに別のジョブで実行する（1 つのジョブでは 10 分の上限に収まらないため）。
+// 通しテスト（e2e）を 4 つの組に分けて走らせる。CI は組ごとに別のジョブで実行する（1 つのジョブでは 10 分の上限に収まらないため）。
 // 組は、ファイルの数ではなく所要時間が近くなるように分けてある。node --test（22 系で確認）は、引数の順ではなくパスの昇順にファイルへ取りかかり、
 // 4 コアのランナーでは同時に 3 本まで走らせる。だから組の中の並べ順は所要に効かない（下の並びは読みやすさのためだけ）。
 // 実測（2026-12-16、CI の 1 回の実行。同時に走らせたときのファイル別の合計秒）:
@@ -15,6 +15,11 @@
 //   c が最大なのは、残りのファイルの所要（1 本 170〜234 秒）では 3 本の積み方に端数が出るため（簡易シミュレーションで探した最小。長い順に積んでも 307 秒）。
 // 2 組のときの実測は a 442 秒 / b 456 秒（試験の合計）で、遅い回は 1.2〜1.57 倍（10 分上限で取り消された回がある）。
 // 組の増減には必須チェックの名前の変更（ブランチ保護）が要るため本人の判断（Issue #13）。承認済みの変更 FORM-CI-3GROUPS-01。
+// 【4 組への組み替え案（準備の枝。PM の判断待ち・本人の操作待ち）】3 組（a 301 / b 372 / c 313 秒。手元の全組実行の記録から、ファイルごとに試験の所要を足して求め、同時 3 本・パスの昇順の積み方で組の所要を再現した値。
+//   記録の save-race-server は 12 件多く、その分 約 45 秒を含む）を、4 組に組み替えた。ファイルごとの所要（秒）: gen-mesh-restate-2 243 / gen-ops 226 / save-race-server 203 / flow 170 / gen-mesh-save-2 169 / gen-mesh-restate 156 / gen-approval-2 153 /
+//   gen-mesh-works 153 / gen-approval 146 / gen-ops-conflict 142 / gen-mesh-save 140 / gen 114 / gen-mesh-restate-3 107 / model 70 / gen-restore-conflict 55 / save-race 49 / compare 38 / static 34 / gen-assets-list 29 / open-race 27 / gen-provenance 27 / discard-race 18 / gen-accept 9。
+//   新しい組の推定（試験の所要の合計 → 同時 3 本の積み方）: a 625 → 235 秒 / b 633 → 243 秒 / c 628 → 225 秒 / d 592 → 216 秒。最長は 372 → 243 秒（35% 短い）。ファイルの集合・件数・判定・10 分の上限は変えない。
+//   組を分けるときに同じ組へ置く必要のある資源（ポート・DB）は無い（どのファイルも一時ポート・メモリ上の DB）。ジョブ名 `e2e (d)` の必須チェックへの追加は本人の操作（未実施）。
 // 準備のやり直し（scripts/ci-browser-deps.sh。準備全体の上限は約 7 分 10 秒、内訳はスクリプトの冒頭）は、この見込みに含まない。
 // e2e/ にテストのファイルを足したら、ここのどれかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。
 // gen-provenance（来歴の再表示。4 件）は CI での実測がまだなく、手元で単独 69 秒（実測、1 回）。3 組にした直後の CI の実測（1 回。試験の段の秒: a 266 / b 411 / c 377）で最小だった a に入れた（a は 127 件。足したあとの CI の所要は未計測）。
@@ -24,9 +29,10 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-approval-2.test.js', 'e2e/save-race.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/discard-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/gen-mesh-restate-3.test.js']),
-  b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-save-2.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-assets-list.test.js', 'e2e/gen-accept.test.js']),
-  c: Object.freeze(['e2e/gen-approval.test.js', 'e2e/gen-mesh-restate-2.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/open-race.test.js']),
+  a: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/gen-mesh-restate-3.test.js', 'e2e/open-race.test.js', 'e2e/gen-accept.test.js']),
+  b: Object.freeze(['e2e/gen-mesh-restate-2.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-approval-2.test.js', 'e2e/static.test.js']),
+  c: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/discard-race.test.js']),
+  d: Object.freeze(['e2e/gen-mesh-save-2.test.js', 'e2e/gen-approval.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/model.test.js', 'e2e/compare.test.js', 'e2e/gen-assets-list.test.js']),
 });
 
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる

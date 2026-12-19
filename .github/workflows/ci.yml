@@ -29,12 +29,12 @@ jobs:
   e2e:
     # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。
     # サーバー版（e2e/flow.test.js）と、プレビュー版の静的な配信物（e2e/static.test.js）の両方を通す。
-    # 1 つのジョブでは 10 分の上限に収まらないため、所要時間が近い 3 つの組に分けて別々に走らせる（組は scripts/e2e-group.js）。
+    # 1 つのジョブでは 10 分の上限に収まらないため、所要時間が近い 4 つの組に分けて別々に走らせる（組は scripts/e2e-group.js）。
     # テストの内容と件数は変えない。組の抜け・重複は test/e2e-groups.test.js が確かめる。どれかが落ちても、残りは最後まで走らせる。
     strategy:
       fail-fast: false
       matrix:
-        group: [a, b, c]
+        group: [a, b, c, d]
     # ubuntu-latest は 2026-12 に 26.04 へ切り替わった。試験の判定（320px 幅の折り返し・重なり）はフォントの組に左右されるため、
     # 合格を確かめた版（26.04）に固定し、latest の次の切り替わりで判定が変わらないようにする。
     runs-on: ubuntu-26.04

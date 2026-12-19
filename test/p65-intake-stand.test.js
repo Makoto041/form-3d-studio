@@ -24,7 +24,7 @@ import { validatePreview, sizeLine } from '../web/js/gen.js';
 import { readAssetView, sizeText, unitlessDimensions } from '../web/js/mesh-ops.js';
 import { startTestApp } from './helpers.js';
 import { read3mf } from './zip.js';
-import { BROKEN, FORMATS, PROFILE, STAND, binaryStl, finerStand, standMesh, toYUp } from './p65-intake-stand.fixture.js';
+import { BROKEN, FORMATS, PROFILE, STAND, binaryStl, finerStand, glbBytes, joinMeshes, objText, prism, standMesh, toYUp } from './p65-intake-stand.fixture.js';
 
 before(() => loadKernel());
 
@@ -773,4 +773,56 @@ test('サーバーの経路: 取込上限と表示上限の間（154,688 面）�
     assert.equal(shown.status, 200);
     assert.equal(shown.data.counts.triangles, flat.data.asset.report.metrics.triangles);
   } finally { await app.close(); }
+});
+
+// ---------------------------------------------------------------- 8. 意図しない浮遊部品（PM 決定 FORM-P65-INTAKE-EDGE-01 の 4）
+// 採用された設計: 離れた殻は一律に拒否しない（正当な複数部品がある）。つながっていない塊の注意（warn の components）を保つ。
+// 明確な形の安全ゲート（開いた形・自己交差）は維持する。元の形は勝手に直さない（小さい殻を消さない・つながない）。
+// この注意は印刷できることの保証ではない。未実装: 取込確認で「意図した形か」を利用者が確かめる段（取込 API・画面がまだ無い）。
+
+/** スタンドの上の空中に浮く、小さな直方体（1 辺 1。スタンドの外接直方体の外に置く）。 */
+const floater = (y0 = 20, z0 = 30) => prism([[y0, z0], [y0 + 1, z0], [y0 + 1, z0 + 1], [y0, z0 + 1]], 0, 1);
+const withFloater = () => joinMeshes(standMesh(), floater());
+const FLOATING_FORMATS = [
+  ['バイナリ STL', (mesh) => binaryStl(mesh)],
+  ['OBJ', (mesh) => objText(mesh)],
+  ['GLB（Y 上）', (mesh) => glbBytes(mesh)],
+];
+
+for (const [label, encode] of FLOATING_FORMATS) {
+  test(`浮遊部品 ${label}: 本体から離れた小さな殻は、拒否せず components の注意を付ける。形は直さない（小さい殻を消さない・つながない）`, async () => {
+    const source = withFloater();
+    const result = await run(encode(source), [SCALE_120]);
+    const { report, ingested } = result;
+    // 読み取りは殻を落とさない: 面 28 + 12、頂点 16 + 8
+    assert.deepEqual([ingested.triangles, ingested.vertices], [40, 24]);
+    assert.deepEqual([report.check.watertight, report.check.shells, report.check.components, result.self.status], [true, 2, 2, 'clear']);
+    // 拒否しない（warn）。注意は components だけで、書き出しを止める理由は無い
+    assert.deepEqual([report.exportable, report.level, report.blocking, result.refusal], [true, 'warn', [], null]);
+    assert.deepEqual(report.issues.map((issue) => [issue.id, issue.level]), [['components', 'warn']]);
+    assert.match(report.issues[0].text, /つながっていない塊が 2 個/);
+    // 注意の文は、印刷できることを言わない
+    for (const word of ['印刷できます', '問題ありません', '正常']) assert.ok(!report.issues[0].text.includes(word), report.issues[0].text);
+    // 元の形は直さない: 面の数はそのまま、体積は本体 + 浮いた殻（消していない）。倍率は最長辺 31 → 120
+    assert.equal(result.built.mesh.f.length, 40);
+    const k = 120 / 31;
+    near(report.check.volume, (580 + 1) * k ** 3, 1e-6 * 581 * k ** 3, '体積 = (本体 580 + 浮いた殻 1) × 倍率³');
+    assert.equal(result.originalCopy, JSON.stringify(ingested.mesh), '読み取った形を書き換えていない');
+    assert.ok(result.files, '書き出しは止めない（確認の段は未実装）');
+  });
+}
+
+test('浮遊部品: 浮いた殻が開いている・本体に食い込んでいるときは、既存の安全ゲート（open・inverted_shells）が止める（注意だけで通さない）', async () => {
+  // 開いた浮遊部品: 浮いた殻の面を 1 つ落とす
+  const loose = floater();
+  const opened = joinMeshes(standMesh(), { v: loose.v, f: loose.f.slice(1) });
+  const open = await run(binaryStl(opened), [SCALE_120]);
+  assert.deepEqual([open.report.exportable, open.report.blocking], [false, ['open']]);
+  assert.ok(open.refusal && open.files === null);
+  // 本体に食い込む部品: 底板の上面（z = 2）をまたぐ位置へ置く
+  const sunk = joinMeshes(standMesh(), floater(5, 1.5));
+  const cut = await run(binaryStl(sunk), [SCALE_120]);
+  // 実測: 一部が本体の中に入る殻は、自己交差の検査より前に「入れ子と面の向きが合わない」（inverted_shells）で止まる。どちらの名前でも、書き出しは通らない
+  assert.deepEqual([cut.report.exportable, cut.report.blocking, cut.report.check.invertedShells], [false, ['inverted_shells'], 1]);
+  assert.ok(cut.refusal && cut.files === null);
 });

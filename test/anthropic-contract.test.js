@@ -294,7 +294,8 @@ test('秘匿: 画像つきの失敗（タイムアウト・429・500・不正な
   };
   const expectedCodes = { timeout: 'ai_timeout', rate_limit: 'ai_rate_limited', server_error: 'ai_error', invalid_output: 'ai_invalid_output', unknown_error: 'ai_error' };
   for (const [kind, respond] of Object.entries(kinds)) {
-    const { app, client, provider, ai } = await boot(respond);
+    // この試験は 1 回の試行の記録を確かめる（再試行は別の試験）。再試行を 0 にして 1 試行で終わらせる。
+    const { app, client, provider, ai } = await boot(respond, { env: { ...REAL, FORM_AI_MAX_RETRIES: '0' } });
     try {
       const response = await generate(app, { prompt, image: IMAGE });
       assert.equal(client.calls.length, 1, kind);
@@ -578,7 +579,7 @@ test('予算: 失敗も 1 回として日次の回数に数え、上限に達し
     () => { throw new FakeRateLimit('429'); },
     () => okResponse({}, { content: [{ type: 'text', text: 'not json' }] }),
   ];
-  const { app, client } = await boot((params, n) => sequence[n - 1](params), { env: { ...REAL, FORM_AI_DAILY_REQUEST_LIMIT: '3' } });
+  const { app, client } = await boot((params, n) => sequence[n - 1](params), { env: { ...REAL, FORM_AI_DAILY_REQUEST_LIMIT: '3', FORM_AI_MAX_RETRIES: '0' } });
   try {
     assert.equal((await generate(app, { prompt: 'a' })).data.error.code, 'ai_timeout');
     assert.equal((await generate(app, { prompt: 'b' })).data.error.code, 'ai_rate_limited');
@@ -607,7 +608,7 @@ test('予算: 日次の上限が 0 なら最初の呼び出しから止まる。
   } finally { await zero.app.close(); }
 
   let now = new Date('2026-12-10T23:59:00Z');
-  const { app, client } = await boot(() => { throw new FakeConnection('timeout'); }, { env: { ...REAL, FORM_AI_DAILY_REQUEST_LIMIT: '1' }, now: () => now });
+  const { app, client } = await boot(() => { throw new FakeConnection('timeout'); }, { env: { ...REAL, FORM_AI_DAILY_REQUEST_LIMIT: '1', FORM_AI_MAX_RETRIES: '0' }, now: () => now });
   try {
     assert.equal((await generate(app, { prompt: 'a' })).status, 504);
     assert.equal((await generate(app, { prompt: 'b' })).status, 429);
@@ -886,4 +887,124 @@ test('現状: 余分な最上位の項目は黙って無視する（プランに
   }
   await rejectsWith(direct(() => okResponse({ reply: undefined }), { prompt: 'a', spec: null }), 'ai_invalid_output');
   await rejectsWith(direct(() => okResponse({ reply: ['x'] }), { prompt: 'a', spec: null }), 'ai_invalid_output');
+});
+
+// ================================================================ 再試行の帳簿（アダプタが試行を数える。SDK の再試行は 0）
+// 時間切れ・接続断の試行は、課金されたか分からないので 1 回の最大額で数える（推定）。使用量が読めた試行は実費。429 は課金なし。
+
+/** 再試行の待ちを記録だけして飛ばす偽の sleep を差したアプリ。 */
+async function bootRetry(respond, env = REAL) {
+  const ai = loadConfig(env).ai;
+  const client = fakeClient(respond);
+  const sleeps = [];
+  const provider = await createAnthropicProvider(ai, { client, errors, sleep: async (ms) => { sleeps.push(ms); } });
+  const app = await startTestApp({ env, provider });
+  return { ai, client, provider, app, sleeps, one: provider.worstCaseUsd(null) / (ai.maxRetries + 1) };
+}
+const FakeStatus = (status) => Object.assign(new FakeApiError(`status ${status}`), { status });
+
+test('再試行の帳簿: 1 回目が時間切れ・2 回目が成功なら、最大額 + 2 回目の実費で estimated。待ちは 1 回', async () => {
+  const { app, client, ai, one, sleeps } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); return okResponse(); });
+  try {
+    const r = await generate(app, { prompt: 'a' });
+    assert.equal(r.status, 200);
+    assert.equal(client.calls.length, 2);
+    assert.equal(sleeps.length, 1);
+    assert.deepEqual(usageRows(app), [{ status: 'ok', input: 787, output: 123, cost: one + costUsd(USAGE_BOOKED, ai.price), estimated: 1 }]);
+    assert.equal(app.budget.status().spentUsd, one + costUsd(USAGE_BOOKED, ai.price));
+  } finally { await app.close(); }
+});
+
+test('再試行の帳簿: 5xx・408・409 の 1 回目も最大額で数える。429 は課金なしなので実費だけ（estimated なし）', async () => {
+  for (const [name, make, billedFirst] of [['500', () => FakeStatus(500), true], ['408', () => FakeStatus(408), true], ['409', () => FakeStatus(409), true], ['429', () => new FakeRateLimit('429'), false]]) {
+    const { app, client, ai, one } = await bootRetry((params, n) => { if (n === 1) throw make(); return okResponse(); });
+    try {
+      assert.equal((await generate(app, { prompt: 'a' })).status, 200, name);
+      assert.equal(client.calls.length, 2, name);
+      const actual = costUsd(USAGE_BOOKED, ai.price);
+      assert.deepEqual(usageRows(app), [{ status: 'ok', input: 787, output: 123, cost: billedFirst ? one + actual : actual, estimated: billedFirst ? 1 : 0 }], name);
+    } finally { await app.close(); }
+  }
+});
+
+test('再試行の帳簿: 再試行しない失敗（400 系・認証・拒否・状態なしの一般エラー）は 1 回だけ呼び、従来どおりの記録', async () => {
+  const cases = [
+    ['bad_request', () => { throw new errors.BadRequest('400'); }, 'ai_bad_request', 0, 0],
+    ['status_400', () => { throw FakeStatus(400); }, 'ai_error', 'worst', 1],
+    ['status_404', () => { throw FakeStatus(404); }, 'ai_error', 'worst', 1],
+    ['auth', () => { throw new FakeAuthError('401'); }, 'ai_auth', 0, 0],
+    ['generic', () => { throw new Error('boom'); }, 'ai_error', 'worst', 1],
+  ];
+  for (const [name, respond, code, cost, estimated] of cases) {
+    const { app, client, provider, sleeps } = await bootRetry(respond);
+    try {
+      assert.equal((await generate(app, { prompt: 'a' })).data.error.code, code, name);
+      assert.equal(client.calls.length, 1, name);
+      assert.equal(sleeps.length, 0, name);
+      assert.deepEqual(usageRows(app), [{ status: code, input: 0, output: 0, cost: cost === 'worst' ? provider.worstCaseUsd(null) : cost, estimated }], name);
+    } finally { await app.close(); }
+  }
+});
+
+test('再試行の帳簿: 1 回目が時間切れ・2 回目が 400 なら、最大額（1 回目）だけを estimated で記録する', async () => {
+  const { app, client, one } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); throw new errors.BadRequest('400'); });
+  try {
+    assert.equal((await generate(app, { prompt: 'a' })).data.error.code, 'ai_bad_request');
+    assert.equal(client.calls.length, 2);
+    assert.deepEqual(usageRows(app), [{ status: 'ai_bad_request', input: 0, output: 0, cost: one, estimated: 1 }]);
+  } finally { await app.close(); }
+});
+
+test('再試行の帳簿: 全試行が時間切れなら最大額 × 試行数。再試行の回数は設定（FORM_AI_MAX_RETRIES）のまま', async () => {
+  for (const retries of [0, 1, 3]) {
+    const { app, client, one, sleeps } = await bootRetry(() => { throw new FakeConnection('timeout'); }, { ...REAL, FORM_AI_MAX_RETRIES: String(retries) });
+    try {
+      assert.equal((await generate(app, { prompt: 'a' })).data.error.code, 'ai_timeout');
+      assert.equal(client.calls.length, retries + 1);
+      assert.equal(sleeps.length, retries);
+      const [row] = usageRows(app);
+      assert.equal(row.cost, one * (retries + 1));
+      assert.equal(row.estimated, 1);
+      assert.equal(app.budget.halted(), null, '予約額の範囲内なので止まらない');
+    } finally { await app.close(); }
+  }
+});
+
+test('再試行の帳簿: 1 回目が時間切れ・2 回目が使用量つきの拒否・不正な出力でも、最大額 + 実費で記録する', async () => {
+  const { app, ai, one } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); return okResponse({}, { content: [{ type: 'text', text: 'not json' }] }); });
+  try {
+    assert.equal((await generate(app, { prompt: 'a' })).data.error.code, 'ai_invalid_output');
+    assert.deepEqual(usageRows(app), [{ status: 'ai_invalid_output', input: 787, output: 123, cost: one + costUsd(USAGE_BOOKED, ai.price), estimated: 1 }]);
+  } finally { await app.close(); }
+});
+
+test('再試行の帳簿: 再試行なしの成功は従来と同額（実費だけ・estimated なし）', async () => {
+  const { app, client, ai, sleeps } = await bootRetry(() => okResponse());
+  try {
+    assert.equal((await generate(app, { prompt: 'a' })).status, 200);
+    assert.equal(client.calls.length, 1);
+    assert.equal(sleeps.length, 0);
+    assert.deepEqual(usageRows(app), [{ status: 'ok', input: 787, output: 123, cost: costUsd(USAGE_BOOKED, ai.price), estimated: 0 }]);
+  } finally { await app.close(); }
+});
+
+test('再試行の帳簿: 最大額 + 実費が予約額を超えたら、既存の超過の扱い（超過の記録と停止）になり、超えた額も切り詰めない', async () => {
+  // 実費が 1 回の最大額の 1.5 倍（予約 = 最大額 × 2 の範囲内）でも、1 回目の最大額を足すと予約を超える。
+  const probe = await bootRetry(() => okResponse());
+  const { ai, one } = probe;
+  await probe.app.close();
+  const outputTokens = Math.ceil((one * 1.5 / ai.price.output) * 1e6);
+  const big = { ...USAGE, input_tokens: 10, cache_creation_input_tokens: 0, output_tokens: outputTokens };
+  const actual = costUsd({ inputTokens: 10, outputTokens }, ai.price);
+  assert.ok(actual > one && actual < one * 2, '前提: 実費は 1 回の最大額と予約額の間');
+  const { app } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); return okResponse({}, { usage: big }); });
+  try {
+    assert.equal((await generate(app, { prompt: 'a' })).status, 200);
+    const [row] = usageRows(app);
+    assert.equal(row.cost, one + actual);
+    assert.equal(row.estimated, 1);
+    assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM ledger_overruns').get().n, 1);
+    assert.equal(app.db.prepare("SELECT reason FROM ledger_halts").get().reason, 'overrun');
+    assert.equal((await generate(app, { prompt: 'b' })).status >= 400, true, '停止後の有料の呼び出しは拒否される');
+  } finally { await app.close(); }
 });

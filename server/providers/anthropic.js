@@ -73,11 +73,14 @@ export async function createAnthropicProvider(ai, deps = {}) {
   let { client, errors } = deps;
   if (!client) {
     const { default: Anthropic } = await import('@anthropic-ai/sdk');
-    // 再試行とタイムアウトは SDK に任せ、回数と時間だけを設定で絞る。
-    client = new Anthropic({ timeout: ai.timeoutMs, maxRetries: ai.maxRetries });
+    // タイムアウトは SDK に任せる（1 試行ごと）。再試行は SDK に任せず、下の generate が数える（帳簿が過小にならないよう、各試行の課金を数える必要があるため）。
+    client = new Anthropic({ timeout: ai.timeoutMs, maxRetries: 0 });
     errors = defaultErrors(Anthropic);
   }
   errors ??= {};
+  // 再試行の間隔は短い固定（試験では deps.sleep を差し替える）。全体の待ち時間は server/index.js の requestTimeout が「1 試行の時間 ×（再試行 + 1）+ 余白」で見込んでいる。
+  const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const RETRY_DELAY_MS = 500;
   const is = (error, name) => Boolean(errors[name]) && error instanceof errors[name];
   const system = buildSystemPrompt();
   const schema = planSchema();
@@ -110,30 +113,51 @@ export async function createAnthropicProvider(ai, deps = {}) {
       const content = image
         ? [{ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } }, { type: 'text', text: payload }]
         : payload;
+      const request = {
+        model: ai.model,
+        max_tokens: ai.maxOutputTokens,
+        system,
+        output_config: { effort: ai.effort, format: { type: 'json_schema', schema } },
+        messages: [{ role: 'user', content }],
+      };
+      // 再試行した場合、失敗した試行のうち「課金されたか分からない」もの（時間切れ・接続断・5xx など）は 1 回の最大額で数える（推定）。
+      // その合計 priorUsd を、結果・エラーの両方に載せる（app.js が最終の試行の費用に足して精算する。予約額で切らない）。
+      const one = costUsd(worstCaseUsage(spec, image), ai.price);
+      if (one === null) throw new Error('worst-case cost is not computable');
+      let priorUsd = 0;
+      const withPrior = (extra) => (priorUsd > 0 ? { ...extra, priorUsd } : extra);
       let response;
-      try {
-        response = await client.messages.create({
-          model: ai.model,
-          max_tokens: ai.maxOutputTokens,
-          system,
-          output_config: { effort: ai.effort, format: { type: 'json_schema', schema } },
-          messages: [{ role: 'user', content }],
-        });
-      } catch (error) {
+      let failed = false;
+      let failure;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          response = await client.messages.create(request);
+          break;
+        } catch (error) {
+          // 再試行するのは、接続エラー・時間切れ・429・408・409・5xx だけ（SDK の既定より広げない）。400 系・認証の失敗は再試行しない。
+          const status = error?.status;
+          const retryable = is(error, 'Connection') || is(error, 'RateLimit') || status === 408 || status === 409 || status === 429 || (Number.isInteger(status) && status >= 500);
+          if (!retryable || attempt >= ai.maxRetries) { failed = true; failure = error; break; }
+          if (!is(error, 'RateLimit') && status !== 429) priorUsd += one; // 429 は処理前に断られたので課金なし。それ以外は課金されたものとして数える
+          await sleep(RETRY_DELAY_MS);
+        }
+      }
+      if (failed) {
+        const error = failure;
         // 利用量が分からない失敗（タイムアウト・接続断・5xx）は、最大コストを使ったものとして記録させる。
         if (is(error, 'Authentication') || is(error, 'PermissionDenied')) {
-          throw new AppError(502, 'ai_auth', 'AI の認証に失敗しました。サーバーの API キー設定を確認してください。', { billed: 'none' });
+          throw new AppError(502, 'ai_auth', 'AI の認証に失敗しました。サーバーの API キー設定を確認してください。', withPrior({ billed: 'none' }));
         }
         if (is(error, 'BadRequest')) {
-          throw new AppError(502, 'ai_bad_request', 'AI へのリクエストが受け付けられませんでした。モデル名などの設定を確認してください。', { billed: 'none' });
+          throw new AppError(502, 'ai_bad_request', 'AI へのリクエストが受け付けられませんでした。モデル名などの設定を確認してください。', withPrior({ billed: 'none' }));
         }
         if (is(error, 'RateLimit')) {
-          throw new AppError(503, 'ai_rate_limited', 'AI が混み合っています。少し待ってからもう一度試してください。', { billed: 'none' });
+          throw new AppError(503, 'ai_rate_limited', 'AI が混み合っています。少し待ってからもう一度試してください。', withPrior({ billed: 'none' }));
         }
         if (is(error, 'Connection')) {
-          throw new AppError(504, 'ai_timeout', 'AI の応答がタイムアウトしました。もう一度試すか、寸法スライダーで編集してください。', { billed: 'unknown' });
+          throw new AppError(504, 'ai_timeout', 'AI の応答がタイムアウトしました。もう一度試すか、寸法スライダーで編集してください。', withPrior({ billed: 'unknown' }));
         }
-        throw new AppError(502, 'ai_error', 'AI の呼び出しに失敗しました。もう一度試してください。', { billed: 'unknown' });
+        throw new AppError(502, 'ai_error', 'AI の呼び出しに失敗しました。もう一度試してください。', withPrior({ billed: 'unknown' }));
       }
 
       // 利用量は信用しない。読めなければ null（不明）にして、精算側が最大額を estimated で記録する（過小計上しない）。
@@ -144,7 +168,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
       // 「報告なし」（usage が無い・null）と「報告はあるが読めない」を分けて伝える。後者は usageInvalid（値そのものは渡さない・ログに出さない）。
       // 前者は最大額・estimated で記録するだけ、後者は同じ記録に加えて帳簿を止める（app.js → Budget.settle の invalid_cost）。
       const usageInvalid = usage === null && rawUsage !== undefined && rawUsage !== null;
-      const unknownUsage = usage === null ? { billed: 'unknown', ...(usageInvalid ? { usageInvalid: true } : {}) } : { usage };
+      const unknownUsage = withPrior(usage === null ? { billed: 'unknown', ...(usageInvalid ? { usageInvalid: true } : {}) } : { usage });
       // stop_reason を確認してから content を読む（拒否や打ち切りではスキーマどおりとは限らない）。
       if (response.stop_reason === 'refusal') {
         throw new AppError(422, 'ai_refused', 'AI がこの指示への対応を見送りました。表現を変えて試してください。', unknownUsage);
@@ -173,6 +197,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
         // 画像を送っていないのに「読み取った特徴」が返っても採用しない。
         image: image ? { received: true, analyzed: true, observations: observations.slice(0, 8).map((o) => ({ feature: o.feature.slice(0, 60), value: o.value.slice(0, 200), certainty: o.certainty })) } : null,
         usage, // 不明のときは null（アプリが最大額で精算する）
+        ...(priorUsd > 0 ? { priorUsd } : {}), // 失敗した前の試行の推定費用（アプリが足して精算する）
         ...(usageInvalid ? { usageInvalid: true } : {}), // 報告はあるが読めなかった（アプリが帳簿を止める）
       };
     },

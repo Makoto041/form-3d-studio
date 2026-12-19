@@ -486,12 +486,13 @@ function objOfSize(size) {
 }
 
 for (const [label, bytes, accepted] of [
-  ['受信量 32 MiB ちょうど', () => objOfSize(MIB32), true],
-  ['受信量 32 MiB + 1 バイト', () => objOfSize(MIB32 + 1), false],
+  ['受信量 32 MiB ちょうど（空白で埋めた軽いデータ。子へ送って取り込む）', () => objOfSize(MIB32), true],
+  ['受信量 32 MiB + 1 バイト（親が子へ送る前に断る。子は使わない）', () => objOfSize(MIB32 + 1), false],
   ['面 40 万ちょうど', () => stlWithTriangles(0), true],
   ['面 40 万 + 1', () => stlWithTriangles(1), false],
 ]) {
-  test(`取り込み上限の境界（HTTP・実際の子）: ${label}は${accepted ? '受理（succeeded・資産が 1 件）' : '固定の invalid_output で拒否（資産・元ファイル・版は増えない・出力なし）'}`, { timeout: 120_000 }, async () => {
+  const viaChild = !label.includes('子へ送る前に断る'); // 32 MiB + 1 は親（server/gen/jobs.js の #ingest）で断るので、子を通らない
+  test(`取り込み上限の境界（HTTP${viaChild ? '・実際の子' : '・親で断る'}）: ${label}は${accepted ? '受理（succeeded・資産が 1 件）' : '固定の invalid_output で拒否（資産・元ファイル・版は増えない・出力なし）'}`, { timeout: 120_000 }, async () => {
     const input = bytes();
     if (label.includes('受信量')) assert.equal(input.byteLength, accepted ? MIB32 : MIB32 + 1);
     else assert.equal((input.byteLength - 84) / 50, accepted ? MAX_TRIANGLES : MAX_TRIANGLES + 1);

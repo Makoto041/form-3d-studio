@@ -673,7 +673,8 @@ test('FS22. 確かめている途中は、設計に戻るボタンがパネル�
     const held = await holdSaveResponse(page);
     await sameButton(page).tap();
     await held.reached;
-    await assert.rejects(page.locator('#gen-back').tap({ timeout: 2000 }), 'パネルが開いている間は押せない');
+    assert.equal(await page.locator('#gen-back').count(), 1, '「設計へ戻る」は画面にある（無いから押せない、ではない）');
+    await assert.rejects(page.locator('#gen-back').tap({ timeout: 2000 }), /intercepts pointer events|not visible|Timeout/, 'パネルが開いている間は押せない');
     held.release();
     await settled(page);
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);

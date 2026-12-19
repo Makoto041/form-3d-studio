@@ -455,3 +455,31 @@ test('プールのエラーの対応: 状態コードと固定の文（入力・
   const other = new Error('x');
   assert.equal(taskHttpError(other), other, 'プールのエラーでないものはそのまま');
 });
+
+test('プールのエラーの対応: task_cancelled は 409・固定の文で、内部の文を出さない', async () => {
+  const { taskHttpError } = await import('../server/gen/tasks.js');
+  const mapped = taskHttpError(new AppError(499, 'task_cancelled', '/etc/passwd 秘密'));
+  assert.equal(mapped.status, 409);
+  assert.equal(mapped.code, 'task_cancelled');
+  assert.equal(mapped.message, '生成は取り消されました。');
+});
+
+test('プールのエラーの対応: プールの ERRORS にあるコードは、すべて対応表に載る（既定の task_failed に落とすのは明記したものだけ）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { taskHttpError } = await import('../server/gen/tasks.js');
+  const src = readFileSync(new URL('../server/tasks/pool.js', import.meta.url), 'utf8');
+  const block = src.slice(src.indexOf('const ERRORS = {'), src.indexOf('\n};', src.indexOf('const ERRORS = {')));
+  const codes = new Set([...block.matchAll(/'((?:task_[a-z_]+|unknown_task))'/g)].map((m) => m[1]));
+  assert.ok(codes.size >= 10, `ERRORS のコードを読み取れた: ${[...codes]}`);
+  // 意図して既定（500 task_failed）に落とすコード。ここに足すときは理由を書く。
+  const toDefault = new Set(['task_failed', 'unknown_task', 'task_bad_input']);
+  for (const code of codes) {
+    const mapped = taskHttpError(new AppError(400, code, '内部の文'));
+    if (toDefault.has(code)) {
+      assert.equal(mapped.code, 'task_failed', `${code} は既定に落ちる`);
+    } else {
+      assert.equal(mapped.code, code, `${code} は対応表に載っている（既定の task_failed に落ちていない）`);
+    }
+    assert.ok(!mapped.message.includes('内部の文'), code);
+  }
+});

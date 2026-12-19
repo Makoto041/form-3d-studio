@@ -815,7 +815,7 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 
 占有側（Phase 7B）が、利用者の「やめる」で子を止め、止まったことを確かめるための口。いまの製品の呼び出し元は `signal` を渡さない（挙動は従来どおり。listener も付けない）。
 
-- 形: `run(task, input, { timeoutMs, onDispatch, onDisposition, signal })`。`signal` は `AbortSignal`。`AbortSignal` でない値（`null` を含む。`undefined` は「渡さない」）は事前の拒否（`task_bad_input`、通知は `not_started`）。取り消しは新しいエラー `task_cancelled`（HTTP 状態は 499。まだ HTTP の応答には結線していない）。
+- 形: `run(task, input, { timeoutMs, onDispatch, onDisposition, signal })`。`signal` は `AbortSignal`。`AbortSignal` でない値（`null` を含む。`undefined` は「渡さない」）は事前の拒否（`task_bad_input`、通知は `not_started`）。取り消しは新しいエラー `task_cancelled`（プール内の HTTP 状態は 499。HTTP の対応表 `server/gen/tasks.js` の TABLE には 409・固定の文「生成は取り消されました。」で載せた。499 は標準外で、画面が自動で再送しない 4xx として 409 を選んだ。**製品にはまだ結線していない**）。
 - 取り消しの時点ごとの扱い（時間切れと同じ止め方・同じ通知の経路）:
   - 呼ぶ前にすでに abort 済み: 子へ送らず、件の番号も振らず（`id: null`）に拒否。通知は `not_started`（child `none`）。listener は付けない。
   - 待ち行列にいる間: 行列から外して拒否。通知は `not_started`（child `none`、`dispatched: false`）。ほかの件の順番・子には影響しない。
@@ -850,7 +850,7 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 
 - `'exit'` と `'close'` の違い（子孫が標準エラーの pipe を持つ子で、`'exit'` は先に来て `'close'` は遅れる）を固定する試験は未整備。
 - `retained` は、タスクが同期である前提（件が決着した時点で子の中の処理が終わっている）。Promise を返すタスクは未対応。結線の前に、`serve.js` で thenable を拒否するか、契約に明記する。
-- 取り消しの結線の前に: `server/gen/tasks.js` の TABLE に `task_cancelled` が無く、いま結線すると 500 / `task_failed` に化ける。結線するときに追加する（499 の扱いとあわせて決める）。
+- 取り消しの結線の前に: `server/gen/tasks.js` の TABLE に `task_cancelled`（409）を追加済み（試験あり。pool の ERRORS の網羅検査つき）。結線自体は未実施。
 - 占有側との結線で決めること: `unconfirmed` の明示的な扱い／`exitConfirmMs` と `stopConfirmMs` の関係（確認の上限を過ぎてから来た終了〔`exit_late`〕を占有へどう伝えるか）／`onDispatch` の時点（`send` が戻った直後で、子が入力を読んだ時点ではない）／1 件ごとに子を終了させる設定は `retain: false` で実装済み（結線は未着手）。
 
 メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:

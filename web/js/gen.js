@@ -399,6 +399,27 @@ export function readJobCost(raw) {
 
 const costText = (cost) => `費用（模擬）: ${usdUp(cost.usd)}（${cost.estimated ? '見積もり額で記録' : '報告された額で記録'}）`;
 
+// 一覧・作品から開き直したときの来歴（資産の source。応答の値は不信な値として扱い、内部の識別子は画面に出さない）。
+// 表示名は、生成直後の方式の名前（server/gen/mock.js のラベル）と同じ。表を持つ方式だけ（層と方式の組が合うときだけ）。知らないものは「不明」。
+const PROVENANCE_LABELS = Object.freeze({ 'mock-creative': { tier: 'creative', label: '自由造形（模擬）' }, 'mock-ultra': { tier: 'ultra', label: '自由造形（有料・模擬）' } });
+const UNKNOWN = '不明';
+/**
+ * 資産の source から、詳細に出す方式の名前と費用の行を作る（純粋な関数。値は 1 行ごとに確かめ、読めなければ「不明」）。
+ * 費用: 無料の模擬（層が creative で 0）は、生成直後と同じく行を出さない（無料や $0 とは書かない）。値が正なら「記録された額」として出す
+ * （見積もり額か報告額かは source に無いので言わない）。欠損・不正・負・文字列・有料なのに 0 は「不明」。
+ * @returns {{method: string, costLine: string|null}}
+ */
+export function provenanceView(source) {
+  const src = isObject(source) ? source : null;
+  const entry = src && src.mock === true && typeof src.provider === 'string' && Object.hasOwn(PROVENANCE_LABELS, src.provider) && PROVENANCE_LABELS[src.provider].tier === src.tier ? PROVENANCE_LABELS[src.provider] : null;
+  const method = entry ? entry.label : UNKNOWN;
+  const unknownCost = `費用（模擬）: ${UNKNOWN}（請求なし）`; // 実際の支払いと読めないよう「請求なし」を添える（模擬の帳簿に仮想の値を記録しただけ）
+  const usd = src && src.mock === true ? src.costUsd : undefined; // 模擬と確かめられない source の額は、模擬の費用として出さない
+  if (!money(usd)) return { method, costLine: unknownCost };
+  if (usd === 0) return { method, costLine: src.tier === 'creative' ? null : unknownCost };
+  return { method, costLine: `費用（模擬）: ${usdUp(usd)}（請求なし）` }; // 「記録された額・請求なし」は 320 幅で 2 行に折り返すため「請求なし」だけ。見積もりか報告かは source に無いので言わない
+}
+
 /** 結果の画面の 1 行。承認つきの実行の結果（応答に記録額があるとき）だけ。無料の形・一覧から開いた形では null。 */
 export function resultCostLine(job) {
   return job?.cost ? `模擬の費用 ${usdUp(job.cost.usd)} を記録しました。指示は形に反映されません。` : null;
@@ -574,7 +595,7 @@ export function blockingText(codes) {
 }
 
 /** 詳細（#gen の result の状態）に出す行。 */
-export function resultDetail({ method, note, preview, job, sizing = null, stale = false }) {
+export function resultDetail({ method, note, preview, job, sizing = null, stale = false, costLine = null }) {
   // 大きさ・書き出せるかは、サーバーの最新の状態（sizing）を優先する。表示が古い（stale）ときは、書き出せるとは言わない
   const sized = sizing ? sizing.sized : preview.sized;
   const exportable = sizing ? sizing.exportable : preview.exportable;
@@ -586,7 +607,7 @@ export function resultDetail({ method, note, preview, job, sizing = null, stale 
     `大きさ: ${sized ? '指定済み（mm）' : '未指定（単位なし）'}`,
     `書き出し: ${stale ? 'できません（形の表示を更新できていません）' : exportable ? (sized ? (sizing?.confirmed === true ? '「大きさ・加工」から作品への保存と STL / GLB の書き出しができます' : '「大きさ・加工」から STL / GLB を書き出せます') : 'この画面からは行いません') : `できません${blocked}`}`,
     preview.report.unverified.length ? `未検証: ${preview.report.unverified.join('・')}` : null,
-    job?.cost ? costText(job.cost) : null,
+    job?.cost ? costText(job.cost) : costLine,
     `三角形 ${preview.counts.triangles.toLocaleString('en-US')} 個${Number.isInteger(job?.components) ? ` · 部品 ${job.components} 個` : ''}`,
     '検査は基本的なもので、印刷できることを保証しません。',
   ].filter(Boolean);
@@ -1175,7 +1196,9 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       const checked = validatePreview(await api.genPreview(assetId, abort.signal));
       if (!requests.isLatest(id) || !isCurrent()) return { ok: false, message: '' };
       if (!checked.ok || checked.preview.id !== assetId || checked.preview.mock !== true) return { ok: false, message: '形のデータが想定と違うため、開けません。' };
-      shown = { prompt: '', providerId: null, source: null, method: '生成したメッシュ', note: null, preview: checked.preview, job: null, opener: null, work };
+      // 来歴は、いま読んだ資産の source（既存の GET の応答）から。メモ・モデル名・ライセンスは出さない（実 API の前の関門）
+      const { method, costLine } = provenanceView(read.asset.asset?.source);
+      shown = { prompt: '', providerId: null, source: null, method, costLine, note: null, preview: checked.preview, job: null, opener: null, work };
       showResult(shown);
       return { ok: true };
     } catch (error) {
@@ -1215,8 +1238,8 @@ export function createGenSheet({ api, isDevice, toInput, isBusy = () => false, s
       if (!shown) return;
       target = { prompt: shown.prompt, source: shown.source, hasImage: false };
       fromNote = false;
-      paint({ state: 'result', view: { method: shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true }), action: { kind: 'back', label: '設計に戻る' } });
-      if (!root.open) root.showModal();
+      paint({ state: 'result', view: { method: shown.method === UNKNOWN ? '方式は不明' : shown.method, mock: true, desc: '', reasons: [], cost: null, offers: [], methods: [], foot: null, next: null, degraded: null }, detail: resultDetail({ method: shown.method, note: shown.note, preview: shown.preview, job: shown.job, sizing: shown.sizing ?? null, stale: shown.previewStale === true, costLine: shown.costLine ?? null }), action: { kind: 'back', label: '設計に戻る' } });
+      if (!root.open) { root.showModal(); root.scrollTop = 0; } // 前に閉じた位置が残ると、固定の見出しが方式名を覆う
       $('gen-title').focus({ preventScroll: true });
       return;
     }

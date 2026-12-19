@@ -1035,7 +1035,11 @@ test('28. A を押して待つ間に、設計の作品 D を開く（D の GET �
     await idle(page);
     await noResult(page, seenA, 'D の応答の前');
     assert.equal(await page.locator('#mesh-work-list [aria-busy]').count(), 0, 'A の行に「開いています…」は残らない');
+    const doneD = requestDone(page, new RegExp(`/api/works/${a.designId}$`));
     gD.release();
+    await doneD;
+    // networkidle は一度達していればすぐ返る。D の応答を画面が処理して作品を開くまで、状態の変化そのものを待ってから判定する
+    await page.waitForFunction((id) => window.__form.state().workId === id, a.designId, { timeout: 10000 });
     await settle(page);
     await noResult(page, seenA, 'D の応答のあと');
     assert.equal((await formState(page)).workId, a.designId, '開いたのは設計の作品 D');

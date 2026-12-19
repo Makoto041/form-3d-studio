@@ -16,7 +16,7 @@ import { GenJobs, MAX_OPEN_QUOTES, QUOTE_ID } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';
-import { blobMesh } from '../server/gen/mock.js';
+import { asSimulatedProvider, blobMesh } from '../server/gen/mock.js';
 import { createGenProviders } from '../server/gen/registry.js';
 
 const key = (n) => `quote-key-${String(n).padStart(4, '0')}`;
@@ -40,7 +40,7 @@ function fake({ id = 'fake-sim', mock = true, costUsd = 0.5, generate, ...extra 
     descriptor: defineProvider({ id, tier: 'ultra', label: '有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd, available: true, mock, sendsDataOut: !mock, ...extra }),
     async generate(input) { p.calls += 1; return generate ? generate(input) : { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-1' }; },
   };
-  return p;
+  return mock ? asSimulatedProvider(p) : p; // 模擬の帳簿へ入れるには、旗ではなく登録口を通す
 }
 
 // 生成が一度も呼ばれない退行で無限に待たないよう、待ちに上限をつける。

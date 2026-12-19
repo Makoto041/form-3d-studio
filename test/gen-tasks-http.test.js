@@ -455,3 +455,68 @@ test('プールのエラーの対応: 状態コードと固定の文（入力・
   const other = new Error('x');
   assert.equal(taskHttpError(other), other, 'プールのエラーでないものはそのまま');
 });
+
+// ---------------------------------------------------------------- 取り込み上限の境界（異常入力。HTTP → 実際の子）
+// 上限は shared/mesh/formats.js の MESH_LIMITS（受信量 32 MiB・面 40 万）。プロバイダーの出力が上限ちょうどなら次の検査へ進み（成功）、
+// 1 つ超えたら固定の invalid_output で拒否する。拒否では資産・元ファイル・作品の版が 1 件も増えず、書き出せるものも無い。
+
+const MIB32 = 32 * 1024 * 1024;
+const MAX_TRIANGLES = 400_000;
+const countsOf = (app) => Object.fromEntries(['mesh_originals', 'mesh_assets', 'mesh_versions', 'versions', 'works'].map((t) => [t, app.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
+
+/** 面がちょうど 40 万の閉じた直方体 STL（4 × (100×100 + 100×450 + 100×450) = 400,000）。extra で面を足すと、ヘッダーの数もファイルの大きさも合ったまま上限を超える。 */
+function stlWithTriangles(extra = 0) {
+  const base = boxStl(100, 100, 450);
+  const n = (base.byteLength - 84) / 50 + extra;
+  const out = new Uint8Array(84 + 50 * n);
+  out.set(base);
+  const view = new DataView(out.buffer);
+  view.setUint32(80, n, true);
+  for (let i = 0; i < extra; i++) [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((c, j) => view.setFloat32(84 + (n - extra + i) * 50 + 12 + j * 4, c + i * 2, true)); // 退化しない小さな三角形
+  return out;
+}
+/** ちょうど size バイトの OBJ（閉じた立方体 + 末尾の空白で埋める）。 */
+function objOfSize(size) {
+  const cube = 'v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n'
+    + 'f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n';
+  const out = new Uint8Array(size).fill(0x20);
+  out.set(new TextEncoder().encode(cube));
+  out[size - 1] = 0x0a;
+  return out;
+}
+
+for (const [label, bytes, accepted] of [
+  ['受信量 32 MiB ちょうど', () => objOfSize(MIB32), true],
+  ['受信量 32 MiB + 1 バイト', () => objOfSize(MIB32 + 1), false],
+  ['面 40 万ちょうど', () => stlWithTriangles(0), true],
+  ['面 40 万 + 1', () => stlWithTriangles(1), false],
+]) {
+  test(`取り込み上限の境界（HTTP・実際の子）: ${label}は${accepted ? '受理（succeeded・資産が 1 件）' : '固定の invalid_output で拒否（資産・元ファイル・版は増えない・出力なし）'}`, { timeout: 120_000 }, async () => {
+    const input = bytes();
+    if (label.includes('受信量')) assert.equal(input.byteLength, accepted ? MIB32 : MIB32 + 1);
+    else assert.equal((input.byteLength - 84) / 50, accepted ? MAX_TRIANGLES : MAX_TRIANGLES + 1);
+    const pool = createTaskPool();
+    const app = await startTestApp({ tasks: pool, genProviders: [fakeFree(input)] });
+    try {
+      const before = countsOf(app);
+      // 所要時間は判定しない（40 万面の取り込みは手元で約 10 秒。遅い環境での上限は製品のタスクの時間切れが決め、そのときは下の判定で落ちる）
+      const r = await create(app, { provider: 'fake-free' });
+      assert.equal(r.status, 201);
+      const after = countsOf(app);
+      if (accepted) {
+        assert.deepEqual([r.data.job.status, r.data.job.error, typeof r.data.job.assetId], ['succeeded', null, 'string']);
+        assert.equal(after.mesh_assets, before.mesh_assets + 1);
+      } else {
+        assert.equal(r.data.job.status, 'failed');
+        assert.equal(r.data.job.error.code, 'invalid_output');
+        assert.ok(!r.data.job.assetId);
+        assert.match(r.data.job.error.message, label.includes('受信量') ? /^生成結果を読み込めませんでした（データが大きすぎます（上限 32MB）/ : /^生成結果を読み込めませんでした（三角形が多すぎます（上限 400,000）/);
+        assert.deepEqual(after, before, 'DB の資産・元ファイル・作品・版は不変');
+        assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs WHERE status = ?').get('succeeded').n, 0);
+        const list = await app.call('GET', '/api/gen/assets');
+        assert.equal(list.status, 200);
+        assert.deepEqual(list.data.assets, [], '一覧にも出ない');
+      }
+    } finally { await app.close(); await pool.close(); }
+  });
+}

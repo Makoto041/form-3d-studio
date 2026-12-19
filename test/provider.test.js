@@ -62,6 +62,10 @@ test('プロバイダー選択: 条件が 1 つでも欠ければモックに倒
   assert.equal(pick(P('1', '5')).use, 'anthropic');
   assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: -1, output: 5 } }).use, 'mock');
   assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: NaN, output: 5 } }).use, 'mock');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: 1, output: Infinity } }).use, 'mock');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: '1', output: 5 } }).use, 'mock');
+  // 既定の単価表にあるモデルは、単価を明示しなくても有効になる
+  for (const m of ['claude-sonnet-5-5', 'claude-haiku-5-5']) assert.equal(pick({ ...REAL, FORM_AI_MODEL: m }).use, 'anthropic');
   assert.equal(pick({ ...REAL, FORM_AI_MODEL: 'some-future-model', FORM_AI_PRICE_INPUT_PER_MTOK: '1', FORM_AI_PRICE_OUTPUT_PER_MTOK: '5' }).use, 'anthropic');
   for (const env of [{}, { ...REAL, CI: 'true' }]) assert.match(pick(env).reason, /./);
 });

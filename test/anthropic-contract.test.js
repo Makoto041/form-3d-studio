@@ -742,6 +742,7 @@ test('利用量: 出力 0 は本文の無い拒否なら実費どおり、本文
   try {
     assert.equal((await generate(empty.app, { prompt: 'x' })).status, 422);
     assert.deepEqual(usageRows(empty.app), [{ status: 'ai_refused', input: 100, output: 0, cost: costUsd({ inputTokens: 100, outputTokens: 0 }, empty.ai.price), estimated: 0 }]);
+    assert.equal(empty.app.budget.halted(), null, '本文の無い拒否（出力 0）は帳簿を止めない');
   } finally { await empty.app.close(); }
   for (const stop of ['end_turn', 'max_tokens', 'refusal']) {
     const b = await boot(() => ({ stop_reason: stop, usage, content: [{ type: 'text', text: JSON.stringify(aiPlan()) }] }));
@@ -750,6 +751,7 @@ test('利用量: 出力 0 は本文の無い拒否なら実費どおり、本文
       await generate(b.app, { prompt: 'x' });
       const [row] = usageRows(b.app);
       assert.deepEqual({ cost: row.cost, estimated: row.estimated }, { cost: worst, estimated: 1 }, stop);
+      assert.equal(b.app.budget.halted()?.reason, 'invalid_cost', `${stop}: 本文があるのに出力 0 は読めない報告として帳簿を止める`);
     } finally { await b.app.close(); }
   }
   // 本文が配列でない壊れた応答でも、出力 0 を実費として認めない。

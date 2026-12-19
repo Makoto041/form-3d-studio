@@ -235,12 +235,20 @@ test('費用は読めるがトークン数だけが不正（P3-1）: 報告さ�
     assert.deepEqual(all(over.db, 'SELECT usage_id, reserved_usd, actual_usd FROM ledger_overruns'), [{ usage_id: id, reserved_usd: 0.5, actual_usd: 0.9 }], label);
     assert.equal(over.real.halted()?.reason, 'overrun', label);
     assert.throws(() => over.real.check(0), (e) => e.code === 'budget_halted', label);
+    // 同じ値での再精算は冪等（例外なし・行・超過・停止は変わらない）
+    const snap = (x) => JSON.stringify([all(x.db, 'SELECT * FROM usage'), all(x.db, 'SELECT * FROM ledger_overruns'), all(x.db, 'SELECT * FROM ledger_halts')]);
+    const beforeOver = snap(over);
+    over.real.settle(id, { ...tokens, costUsd: 0.9, status: 'ok' });
+    assert.equal(snap(over), beforeOver, `${label}: 予約額超の再精算`);
 
     const under = pair();
     const id2 = under.real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
     under.real.settle(id2, { ...tokens, costUsd: 0.3, status: 'ok' });
     assert.deepEqual(all(under.db, 'SELECT input_tokens, output_tokens, cost_usd, estimated FROM usage'), [{ input_tokens: 0, output_tokens: 0, cost_usd: 0.5, estimated: 1 }], label);
     assert.deepEqual([under.real.halted()?.reason, counts(under.db)], ['invalid_cost', { overruns: 0, halts: 1 }], label);
+    const beforeUnder = JSON.stringify([all(under.db, 'SELECT * FROM usage'), all(under.db, 'SELECT * FROM ledger_overruns'), all(under.db, 'SELECT * FROM ledger_halts')]);
+    under.real.settle(id2, { ...tokens, costUsd: 0.3, status: 'ok' });
+    assert.equal(JSON.stringify([all(under.db, 'SELECT * FROM usage'), all(under.db, 'SELECT * FROM ledger_overruns'), all(under.db, 'SELECT * FROM ledger_halts')]), beforeUnder, `${label}: 予約額以下の再精算`);
   }
 });
 

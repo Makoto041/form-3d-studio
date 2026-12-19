@@ -320,6 +320,7 @@ export class Budget {
       }
       if (reserved === null) {
         // 精算済みの行: 同じ値なら何もしない（冪等）。違う値は取り違えとして拒否する（書き換えない）。
+        // 比べるのは補正後の値（トークン数が不正なら記録額との大きいほう）。記録より小さい費用での再精算は同じとみなされ、何もしない（過少には記録しない）。記録より大きい費用など、補正後も違うときだけ ledger_invalid。
         const same = row.input_tokens === inputTokens && row.output_tokens === outputTokens && row.cost_usd === actual && row.estimated === (isEstimate ? 1 : 0) && row.status === status;
         if (!same) throw new SettledMismatch(500, 'ledger_invalid', '精算済みの記録を、違う値で精算することはできません。');
         this.#db.exec('COMMIT');

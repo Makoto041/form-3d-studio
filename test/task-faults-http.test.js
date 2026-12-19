@@ -381,9 +381,9 @@ test('子の回収（Linux）: 異常終了した子は、親が拒否を返し�
 
 // ---------------------------------------------------------------- ヒープ外の割り当て（現状の記録）
 //
-// V8 のヒープの上限（--max-old-space-size）は、Buffer・ArrayBuffer・WASM のメモリには効かない。子プロセスに分けても RSS の上限は無い
-// （server/tasks/pool.js の注記。設計は PM に確認中）。ここでは、上限内の小さな量（数十 MB）で正常に終わることだけを確かめる
-// （将来の上限が正常な処理を誤って止めないための基準）。大きな量で止まることは、上限が無いので「合格」として固定しない。
+// V8 のヒープの上限（--max-old-space-size）は、Buffer・ArrayBuffer・WASM のメモリには効かない。ヒープ外は、親が子の RSS を
+// /proc で読む監視（補助。OS による強制ではない）で止める。その試験は test/task-rss.test.js。ここでは、上限内の小さな量
+// （数十 MB）で正常に終わることだけを確かめる（監視が正常な処理を誤って止めないための基準）。
 
 test('ヒープ外の割り当て（現状の記録）: Buffer・ArrayBuffer・WASM のメモリを 32MB 確保して全体に書き込んでも、正常に終わり、子はそのまま使える', { timeout: 60_000 }, async () => {
   const pool = createTaskPoolForTest({ workerFile: FAULT_CHILD, size: 1, maxOldGenerationSizeMb: 64, timeoutMs: 30_000 });
@@ -404,4 +404,4 @@ test('ヒープ外の割り当て（現状の記録）: Buffer・ArrayBuffer・W
   } finally { await pool.close(); }
 });
 
-test.todo('ヒープ外（Buffer・ArrayBuffer・WASM のメモリ）の上限: 大きな確保が親に影響せず、決まったコードで止まること。未実装（Phase 6、設計確認中）。上限が入ったら、ここを本物の試験にする');
+test.todo('ヒープ外（Buffer・ArrayBuffer・WASM のメモリ）の、OS による強制の上限（cgroup など）: 大きな確保が親に影響せず、決まったコードで止まること。RSS の監視（補助）は test/task-rss.test.js で確認済み。OS の強制は未実装・実環境で未検証');

@@ -96,16 +96,16 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
- * exitConfirmMs は 1 以上（製品は 1000 以上）。killChild は子を止める操作（worker → void）の差し替え（kill しても終了しない子を決定論的に作り、終了を確かめられない場合の通知を試すため）。
+ * exitConfirmMs は 1 以上（製品は 1000 以上）。killChild は子を止める操作（worker → void）の差し替え（kill しても終了しない子を決定論的に作り、終了を確かめられない場合の通知を試すため）。classify は件の分類（awaitExit / retained / notStarted）を行うかの判定（job → boolean）の差し替え（false を返すと分類の経路を通らない件を作り、安全網の unconfirmed / unclassified を試すため。createTaskPool からは渡せない）。
  * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。isExited は子がすでに終了しているかの判定（worker → boolean。結果の段階の「終了済みなら拒否」を、処理順に頼らず決定論的に試すため）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, classify, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, exitConfirmMin: 1 });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, classify, exitConfirmMin: 1 });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = (w) => w.kill('SIGKILL') }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = (w) => w.kill('SIGKILL'), classify = () => true }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -259,18 +259,18 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
   }
 
   function notStarted(job, { child = 'none', pid = null, reason } = {}) {
-    if (!job.notify) return;
+    if (!job.notify || !classify(job)) return;
     report(job, 'not_started', { child, pid, reason: reason ?? job.reason });
   }
 
   function retained(job, worker) {
-    if (!job.notify) return;
+    if (!job.notify || !classify(job)) return;
     report(job, 'retained', { child: 'alive', pid: worker?.pid ?? null });
   }
 
   /** その件の子（入力を送った子、または送る前にその件のために捨てた子）の 'exit' を見てから exited。exitConfirmMs を過ぎたら unconfirmed。 */
   function awaitExit(job, worker) {
-    if (!job.notify || job.disposed || job.waitingExit) return;
+    if (!job.notify || job.disposed || job.waitingExit || !classify(job)) return;
     if (!worker || worker.pid === undefined) {
       if (job.dispatched) report(job, 'unconfirmed', { child: 'unconfirmed', pid: job.pid, reason: 'unclassified' }); // 送った件で子が分からないことは無いはず（fail closed）
       else notStarted(job, { reason: 'spawn_failed' });
@@ -490,7 +490,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
         pump();
       });
     },
-    /** 全ての子を止め（kill し、終了を待つ）、待ちと実行中の件を拒否する。通知の関数を渡した件があれば、その通知を配り終えてから戻る（各件 exitConfirmMs が上限）。 */
+    /** 全ての子を止め（kill し、終了を待つ）、待ちと実行中の件を拒否する。通知の関数を渡した件があれば、その通知を配り終えてから戻る（通知の確認は exitConfirmMs が上限。close() 自体は子の 'close' を上限なしで待つ）。 */
     async close() {
       if (closed) return;
       closed = true;

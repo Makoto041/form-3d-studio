@@ -770,13 +770,13 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 |---|---|---|---|---|
 | 事前の拒否（closed・unlimited・不正な timeoutMs・不正な通知の関数・unknown・busy） | 拒否 | not_started | none | false |
 | 待ち行列のまま終わる（`close()`・unlimited に転じたときの待ちの一掃） | 拒否 | not_started | none | false |
-| 子の起動の同期の例外（`pump`） | `task_crashed` | not_started（`spawn_failed`） | none | false |
+| 子の起動の同期の例外（`pump`） | `task_crashed` | not_started（`spawn_failed`） | pid があれば alive（その子は捨てずに slot に残る）、なければ none | false |
 | 子の起動の失敗（pid の無い子の `'error'`） | `task_crashed` | not_started（`spawn_failed`） | none | false |
 | 取り替え（`replace`）の後の起動の例外 | `task_crashed` | not_started（`spawn_failed`。捨てた古い子はこの件の子ではない） | none | false |
 | 入力を複製できない（`send` の同期の例外、子は接続中） | `task_bad_input` | not_started | alive | false |
 | `finish`（成功・task_failed・unknown_task で子を使い回す） | 解決／拒否 | retained | alive | true |
 | `discard`: 件の時間切れ・RSS 超過（poll / peak）・計測不能・結果/失敗の段階で子を捨てる・送信のコールバックのエラー・`send` の例外で切断・pid のある子の `'error'` | 拒否 → kill | exited（`'exit'` の後）／unconfirmed | exited／unconfirmed | 送った後なら true |
-| `discard`: 子が自分で落ちた（`'close'` の処理。ヒープ超過・終了コード・シグナル） | 拒否 | exited（すでに終了しているので即時） | exited | true |
+| `discard`: 子が自分で落ちた（`'close'` の処理。ヒープ超過・終了コード・シグナル） | 拒否 | exited（すでに終了しているので即時） | exited | 送った後なら true（準備に失敗した子〔入力を送る前に落ちた〕は false） |
 | `discard`: 起動の時間切れ・ヒープ上限が効かない・ready の時点の計測不能・送信直前の計測不能（入力は送っていないが、その件のために子を kill した） | 拒否 → kill | exited／unconfirmed | exited／unconfirmed | false |
 | `replace`（送信直前に待機中の子が上限超過。件は新しい子へ移る） | まだ決着しない | （古い子の終了では通知しない。新しい子の結果で上のどれか） | — | — |
 | `close()` の実行中の件 | `task_closed` → kill | exited／unconfirmed | exited／unconfirmed | 送った後なら true |
@@ -791,9 +791,16 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 - 通知は `queueMicrotask` で配り、例外はプールの状態に影響させず `onEvent({ event: 'task_notify', reason: 'callback_threw' })` に残すだけ（通知は門ではない。例外で送信を止めない）。
 - 失敗の code から子の扱いを推測しない（`task_failed` は、結果の段階のメモリの確認で子を捨てる場合も、使い回す場合もある）。実際に捨てたかで決める。
 - 影響ゼロ: 2 つの関数をどちらも渡さない件には、マイクロタスク・`'exit'` の listener・タイマーを一切足さない（分岐は件に通知の関数があるかだけ）。確認のタイマーは unref（プロセスの終了を妨げない）。そのため、ほかに何もイベントループを保持していないプロセスでは、通知が届く前にプロセスが終わりうる（サーバーでは HTTP の待ち受けが保持する）。
-- `close()` は、通知の関数を渡した件の通知（実行中の件は各 `exitConfirmMs` が上限）を配り終えてから戻る。渡した件が無ければ従来と同じ。
+- `close()` は、通知の関数を渡した件の通知を配り終えてから戻る。通知の確認は `exitConfirmMs` が上限。ただし `close()` 自体は従来どおり子の `'close'` を上限なしで待つので、終わらない子や、標準エラーの pipe を持ち続ける子孫がいると戻らない（この通知の追加の範囲外の既存の挙動）。渡した件が無ければ従来と同じ。
+- 安全網（`unclassified`）は、試験用の `createTaskPoolForTest` だけが受け付ける `classify`（分類の経路を無効にする差し替え）で試す。製品の工場関数は渡さない。
 
 限界: `stopped` と `exited` が保証するのは**直接の子だけ**（子孫プロセス・GPU メモリ・その他の資源の解放は保証しない）。`retained` は「子が生きていて次の件に使われる」で、件の間に資源を持ち越さないことは保証しない（持ち越すランナーを結線するときは、件ごとに子を終了させる設計にして `exited` を待つ）。占有（`server/gen/occupancy.js`。別の枝）との結線、子孫の扱い（プロセスグループごと止めるか）、実機・実 GPU での確認は未着手。
+
+未対応・結線の前に決めること:
+
+- `'exit'` と `'close'` の違い（子孫が標準エラーの pipe を持つ子で、`'exit'` は先に来て `'close'` は遅れる）を固定する試験は未整備。
+- `retained` は、タスクが同期である前提（件が決着した時点で子の中の処理が終わっている）。Promise を返すタスクは未対応。結線の前に、`serve.js` で thenable を拒否するか、契約に明記する。
+- 占有側との結線で決めること: `unconfirmed` の明示的な扱い／`exitConfirmMs` と `stopConfirmMs` の関係（確認の上限を過ぎてから来た終了〔`exit_late`〕を占有へどう伝えるか）／`onDispatch` の時点（`send` が戻った直後で、子が入力を読んだ時点ではない）／1 件ごとに子を終了させる設定は未実装。
 
 メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:
 

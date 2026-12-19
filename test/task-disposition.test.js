@@ -357,17 +357,38 @@ test('通知 14: 送信の直前の取り替え（replace）では、onDispatch 
 test('通知 15: 子の終了を確かめられない（kill しても終わらない子・exitConfirmMs: 1）は unconfirmed・stopped:false。あとの exit は exit_late だけで通知は 1 回のまま', T, async () => {
   const { pool, events } = make({ exitConfirmMs: 1, killChild: () => {} });
   const rec = recorder();
+  let childPid = null;
   try {
-    const { error } = await rec.track(pool.run('spin', null, { timeoutMs: 200, ...rec.opts }));
+    const { error } = await rec.track(pool.run('spin', null, { timeoutMs: 200, ...rec.opts, onDispatch: (a) => { childPid = a.pid; rec.opts.onDispatch(a); } }));
     assert.equal(error.code, 'task_timeout');
     const d = await rec.disposition;
     assert.deepEqual([d.kind, d.outcome, d.reason, d.dispatched, d.child, d.exit, d.stopped], ['unconfirmed', 'task_timeout', 'exit_unconfirmed', true, 'unconfirmed', null, false]);
     assert.equal(alive(d.pid), true, '子は動き続けている（終了を確かめられないので stopped:false）');
     process.kill(d.pid, 'SIGKILL');
     await waitUntil(() => events.some((e) => e.event === 'task_notify' && e.reason === 'exit_late' && e.pid === d.pid), 'exit_late の記録');
-  } finally { await pool.close(); }
+  } finally {
+    // 断言が先に落ちても、kill しても終わらない子を残して close() が戻らなくならないようにする。
+    if (childPid !== null) { try { process.kill(childPid, 'SIGKILL'); } catch { /* すでに終了 */ } }
+    await pool.close();
+  }
   await turns();
   checkOnce(rec);
+});
+
+test('通知 15（安全網）: 分類の経路を通らない件は、unconfirmed・unclassified・stopped:false がちょうど 1 回。製品の工場関数は classify を渡さない', T, async () => {
+  const { pool } = make({ classify: () => false });
+  try {
+    for (const [task, input, extra] of [['echo', 1, {}], ['spin', null, { timeoutMs: 100 }]]) {
+      const rec = recorder();
+      await rec.track(pool.run(task, input, { ...extra, ...rec.opts }));
+      const d = await rec.disposition;
+      await turns();
+      assert.deepEqual([d.kind, d.reason, d.child, d.stopped, d.dispatched], ['unconfirmed', 'unclassified', 'unconfirmed', false, true], task);
+      checkOnce(rec);
+    }
+  } finally { await pool.close(); }
+  const src = readFileSync(new URL('../server/tasks/pool.js', import.meta.url), 'utf8');
+  assert.ok(!/classify/.test(/export function createTaskPool\(options = \{\}\) \{[\s\S]*?\n\}/.exec(src)[0]), 'createTaskPool は classify を渡さない');
 });
 
 test('通知 16: 通知の関数が例外を投げてもプールは続き、onEvent に callback_threw を残す', T, async () => {

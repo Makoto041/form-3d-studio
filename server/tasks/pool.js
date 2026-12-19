@@ -96,8 +96,9 @@ function integer(name, value, min, max) {
  * 子のメモリを読めないとき（/proc が無いなど）は、常に実行しない（task_unlimited）。製品には解除が無い。
  * 子は自分のプロセスグループの先頭として起動し（POSIX。win32 は従来どおり直接の子だけ）、止めるときはグループ全体に SIGKILL を送り、
  * 件ごとの通知の確認は「子の 'exit' ＋ グループに生きているプロセスが残っていない」まで広げる（docs/architecture.md「子孫の停止」）。
- * 限界: 件が終わっても子が使い回される（retained）経路で、その件が起こした子孫が残っていても検出しない。子が自分で異常終了したあとに残った子孫は止めない
- * （終了後に -pid へ送ると pid の再利用で無関係のグループを撃つ危険があるため。確認は unconfirmed になる）。
+ * 限界: 件が終わっても子が使い回される（retained）経路で、その件が起こした子孫が残っていても検出しない。子が先に終わった（自己終了・外部の kill など）あとに残った子孫は、子ごとの 'exit' の
+ * listener が、存在確認（kill(-pid, 0)）に成功したときだけ SIGKILL を送って止める（回収後の -pid への送信。pid 再利用の窓は理論上のみ・未実測）。
+ * 止まらなければ unconfirmed（group_unconfirmed）。グループ停止が使えない環境（win32）の通知は unconfirmed（group_unsupported）。
  * 不正な値は TypeError / RangeError。
  */
 export function createTaskPool(options = {}) {
@@ -249,7 +250,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
   // 通知は門ではない: 呼び出し先の例外はプールの状態に影響させず、onEvent に残すだけ。
   // stopped: true の意味: その件の入力を受け取った子と、その子のプロセスグループ（pgid = 子の pid）の全員が、この件のためにもう動かないとプールが確かめた。
   // 確かめられないときは stopped: false（unconfirmed）。保証しないもの: setsid などでグループから出た子孫、GPU・ドライバの資源、外部への副作用。
-  // retained（子を使い回す）は孫を確かめていない（既知の制約。生成の経路は件ごとに子を捨てる設定を前提にする。次の段で対応）。
+  // 例外: retained（子を使い回す）は孫を確かめていない（解放の判断に使うときは件ごとに子を捨てる設定が前提。既知の制約。生成の経路は件ごとに子を捨てる設定を前提にする。次の段で対応）。
 
   function note(event) {
     try { onEvent({ event: 'task_notify', ...event }); } catch { /* 記録の失敗で処理を止めない */ }
@@ -585,7 +586,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
      * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function, signal?: AbortSignal}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
      *   onDispatch({ id, pid }): 入力を子へ渡した直後に最大 1 回。
      *   onDisposition({ id, kind, outcome, reason, dispatched, pid, child, exit, stopped }): run を 1 回呼ぶごとにちょうど 1 回。
-     *   kind は not_started | retained | exited | unconfirmed。stopped: true は「入力を受け取った子と、その子のプロセスグループの全員が、この件のためにもう動かないと確かめた」で、グループから出た子孫・GPU メモリの解放・外部への副作用は保証しない。
+     *   kind は not_started | retained | exited | unconfirmed。stopped: true は「入力を受け取った子と、その子のプロセスグループの全員が、この件のためにもう動かないと確かめた」。例外: retained は「結果を受け取り子が生きている」という意味だけで孫は確かめていない（解放の判断に使うときは件ごとに子を捨てる設定が前提。次の段）。保証しないもの: グループから出た子孫・GPU メモリの解放・外部への副作用は保証しない。
      *   signal: abort で件を取り消す（task_cancelled）。渡す前に abort 済みなら子へ送らず拒否。行列にいれば外して not_started。子に割り当て済みならその子を kill し、'exit' を確かめて通知（時間切れと同じ止め方）。止めるのは子とそのプロセスグループ（使えない環境では直接の子だけで、通知は unconfirmed）。AbortSignal でない値は task_bad_input。
      *   どちらもマイクロタスクで呼び、例外は onEvent（task_notify / callback_threw）に残すだけ。run の決着との前後は約束しない。
      */

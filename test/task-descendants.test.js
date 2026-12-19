@@ -10,6 +10,8 @@ import { createTaskPool, createTaskPoolForTest, usesProcessGroup } from '../serv
 
 const FIXTURE = new URL('./task-descendants.fixture.js', import.meta.url);
 const T = { timeout: 30000 };
+// 時間切れで止める試験の上限。子が孫を起こす前に時間切れになると孫の pid が書かれず試験が落ちる（負荷の高い実行機で 300ms では 1 回起きた）ので、余裕を持たせる。
+const HANG_MS = 1500;
 const dir = mkdtempSync(join(tmpdir(), 'desc-'));
 let seq = 0;
 const pidFile = () => join(dir, `g${seq++}`);
@@ -71,7 +73,7 @@ test('子孫 2: 時間切れで孫まで止まる。子はグループの先頭�
   const path = pidFile();
   const rec = recorder();
   try {
-    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 400, ...rec.opts }));
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     assert.equal(error.code, 'task_timeout');
     const g = await readPid(path);
     const d = await rec.disposition;
@@ -144,7 +146,7 @@ test('子孫 6: killGroup: false（win32 相当）だと子は止まるが孫は
   const path = pidFile();
   const rec = recorder();
   try {
-    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 400, ...rec.opts }));
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     assert.equal(error.code, 'task_timeout');
     const g = await readPid(path);
     const d = await rec.disposition;
@@ -166,7 +168,7 @@ test('子孫 7: グループに残っているときは unconfirmed（reason: gr
   const path = pidFile();
   const rec = recorder();
   try {
-    await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     await readPid(path);
     const d = await rec.disposition;
     assert.deepEqual([d.kind, d.child, d.stopped, d.reason], ['unconfirmed', 'unconfirmed', false, 'group_unconfirmed']);
@@ -181,7 +183,7 @@ test('子孫 8: 子の終了が確かめられないときは従来どおり exi
   const path = pidFile();
   const rec = recorder();
   try {
-    await settled(pool.run('hang', { path }, { timeoutMs: 200, ...rec.opts }));
+    await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     const g = await readPid(path);
     const d = await rec.disposition;
     assert.deepEqual([d.kind, d.stopped, d.reason], ['unconfirmed', false, 'exit_unconfirmed']);
@@ -204,7 +206,7 @@ test('子孫 9: グループへの送信が失敗したら直接の子へ SIGKIL
   const path = pidFile();
   const rec = recorder();
   try {
-    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     assert.equal(error.code, 'task_timeout');
     const g = await readPid(path);
     const d = await rec.disposition;
@@ -320,7 +322,7 @@ test('子孫 12: グループの存在確認が EPERM のときは「いない�
   const path = pidFile();
   const rec = recorder();
   try {
-    await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    await settled(pool.run('hang', { path }, { timeoutMs: HANG_MS, ...rec.opts }));
     await readPid(path);
     const d = await rec.disposition;
     assert.deepEqual([d.kind, d.child, d.stopped, d.reason], ['unconfirmed', 'unconfirmed', false, 'group_unconfirmed']);

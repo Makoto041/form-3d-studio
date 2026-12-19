@@ -451,15 +451,17 @@ test('通知 18: 関数を渡さない run は、件ごとには通知のため�
   const realQueueMicrotask = globalThis.queueMicrotask;
   const realOn = Object.getOwnPropertyDescriptor(ChildProcess.prototype, 'on');
   const count = { timeouts: 0, microtasks: 0, exitListeners: 0, spawns: 0 };
+  const workers = []; // 起動した子（listenerCount で、addListener・prependListener 経由の登録も見る）
   globalThis.setTimeout = function (...args) { if (fromPool()) count.timeouts++; return realSetTimeout.apply(this, args); };
   globalThis.queueMicrotask = function (...args) { if (fromPool()) count.microtasks++; return realQueueMicrotask.apply(this, args); };
   ChildProcess.prototype.on = function (event, ...rest) {
     if (event === 'exit' && fromPool()) count.exitListeners++;
-    if (event === 'error' && fromPool()) count.spawns++; // spawn が子ごとに必ず 1 回付ける 'error' で、起動した子の数を数える
+    if (event === 'error' && fromPool()) { count.spawns++; workers.push(this); } // spawn が子ごとに必ず 1 回付ける 'error' で、起動した子の数を数える
     return Object.getPrototypeOf(ChildProcess.prototype).on.call(this, event, ...rest);
   };
   const scenario = async (withNotify, options = {}) => {
     for (const k of Object.keys(count)) count[k] = 0;
+    workers.length = 0;
     const { pool } = make({ size: 1, ...options });
     const rec = recorder();
     const opts = withNotify ? rec.opts : {};
@@ -467,7 +469,10 @@ test('通知 18: 関数を渡さない run は、件ごとには通知のため�
     const first = { ...count };
     const before2 = { ...count };
     assert.equal(await pool.run('echo', 2, opts), 2); // 待機中の子を使い回す（子の起動なし）
-    const reuse = { exit: count.exitListeners - before2.exitListeners, spawns: count.spawns - before2.spawns };
+    const held = workers[0].listenerCount('exit');
+    for (let i = 0; i < 3; i++) assert.equal(await pool.run('echo', 10 + i, opts), 10 + i); // 使い回しを重ねる
+    const heldAfter = workers[0].listenerCount('exit'); // 件ごとに増えない（どの登録経路でも）
+    const reuse = { held, heldAfter, exit: count.exitListeners - before2.exitListeners, spawns: count.spawns - before2.spawns };
     assert.equal((await pool.run('spin', null, { timeoutMs: 100, ...opts }).catch((e) => e)).code, 'task_timeout'); // 子を捨てる
     assert.equal((await pool.run('echo', { fn() {} }, opts).catch((e) => e)).code, 'task_bad_input');
     assert.equal(await pool.run('echo', 3, opts), 3); // 新しい子を起動する
@@ -493,9 +498,28 @@ test('通知 18: 関数を渡さない run は、件ごとには通知のため�
   assert.equal(without.microtasks, 0, info);
   assert.equal(without.spawns, 2, `計測が効いている（子を 2 体起動）: ${info}`);
   assert.deepEqual([without.reuse.spawns, without.reuse.exit], [0, 0], `子の起動を伴わない run は listener を足さない（件ごとの登録は 0）: ${info}`);
+  assert.equal(without.reuse.heldAfter, without.reuse.held, `使い回す子の exit の listener は件ごとに増えない: ${info}`);
   assert.equal(without.first.exitListeners, 1, `子 1 体につき登録はちょうど 1: ${info}`);
   assert.equal(without.exitListeners, without.spawns, `登録の総数は起動した子の数と等しい: ${info}`);
   assert.ok(withFns.microtasks > 0 && withFns.exitListeners === withFns.spawns + 1, `計測が効いている（通知の件の分だけ増える）: ${info}`);
   assert.equal(without.timeouts, withFns.timeouts - 1, `確認のタイマーは通知の関数を持つ件の分だけ: ${info}`);
   assert.equal(noGroup.exitListeners, 0, `グループ停止が無効なら listener を付けない: ${info}`);
 });
+
+// 通知の関数が async で拒否しても、親が落ちない（未処理の拒否で終了コード 1 にならない）。別プロセスで確かめる。
+const ASYNC_NOTIFY = fileURLToPath(new URL('./task-asyncnotify.fixture.js', import.meta.url));
+for (const mode of ['reject', 'thenGetter', 'thenThrows', 'unclassified']) {
+  test(`通知: async の通知が拒否しても親は落ちない・件の結果と回数は変わらない（${mode}）`, T, () => {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ASYNC_NOTIFY, mode], { encoding: 'utf8', timeout: 25000 });
+    assert.equal(r.status, 0, `status=${r.status} stderr=${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /unhandled|UnhandledPromiseRejection|secret-token/i);
+    const out = JSON.parse(r.stdout);
+    assert.deepEqual(out.first, { ok: 1 });
+    assert.deepEqual(out.second, { ok: 2 }); // 次の件も正常
+    assert.equal(out.calls.disposition, 1);
+    assert.equal(out.calls.dispatch, 1);
+    // 記録: 通知の関数ごとに 1 回（dispatch と disposition で計 2 回）。中身（秘密）は出さない。
+    assert.deepEqual(out.events, [{ event: 'task_notify', reason: 'callback_threw' }, { event: 'task_notify', reason: 'callback_threw' }]);
+    assert.doesNotMatch(r.stdout, /secret-token/);
+  });
+}

@@ -219,7 +219,11 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
 
   function deliver(fn, arg, done) {
     queueMicrotask(() => {
-      try { if (fn) fn(arg); } catch { note({ reason: 'callback_threw' }); }
+      try {
+        const r = fn ? fn(arg) : undefined;
+        // async の通知の拒否も同じ形で記録する（未処理の拒否で親を落とさない）。完了は待たない。
+        if (typeof r?.then === 'function') r.then(undefined, () => note({ reason: 'callback_threw' }));
+      } catch { note({ reason: 'callback_threw' }); } // then の取得・呼び出しが投げる値もここ
       if (done) done();
     });
   }

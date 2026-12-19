@@ -54,11 +54,16 @@ function deepFreeze(value) {
  * 表示の上限で止めるかを決める。入力は一度だけ読み、例外は投げない（読めない入力は bad_input で止める。通す側に倒さない）。
  *
  * 返り値の欄:
+ *   - ok: 「件数の条件では続けてよい」。display_limit_user でも false（intakeSummary の ok は「要約を作れた」で、意味が違う）。
  *   - action: proceed（続ける）/ reject（受け付けない）/ hold（原本を残して保留。表示不可・未確認）/ revert（加工結果を捨て、直前の確定版に戻す）
+ *     / invalid（bad_input。判定できなかった。**破棄の指示ではない**: 呼び出し側の誤りとして止め、受け取り済みの原本・費用記録・確定版に触れない。
+ *     出どころが読めても件数が壊れていれば invalid で、reject にしない。生成出力を「受け付けない＝捨てる」と読まれないため）
  *   - blocks: 止める操作。proceed 以外では必ず DISPLAY_BLOCKS 全部（止める側に倒す）
  *   - keepOriginal: true は「表示できなくても、受け取った原本（と費用記録）を残す」。false は「この判定からは残す指示が無い」で、
  *     削除の指示ではない（利用者の取込を拒否したときに生ファイルを永続保存しないのは、既存の取込経路の役目）。
  *   - keepConfirmed: true は「この結果で確定版を置き換えない（直前の確定版を使い続ける）」。止めるときは常に true。
+ *     within_limit の false は「この判定からは止めない」だけで、確定版を置き換えてよいという意味ではない（形の検査の門と確定保存は別に要る）。
+ *   - 入力の欄は自身のプロパティだけを読む（継承された値は読まない）。件数だけの判定なので 0 件も上限内として通す（形にならない入力を拒むのは読み取りと検査の役目で、この関数ではない）。
  *
  * @param {{triangles: number, vertices: number, origin: 'user'|'generated', stage: 'intake'|'processed'}} input
  * @returns {Readonly<{ok: boolean, code: string, withinLimit: boolean, action: string, blocks: readonly string[], keepOriginal: boolean, keepConfirmed: boolean, text: string}>}
@@ -70,6 +75,7 @@ export function displayGate(input) {
   let stage;
   try {
     if (input === null || typeof input !== 'object') return badGate();
+    if (!GATE_KEYS.every((key) => Object.hasOwn(input, key))) return badGate();
     ({ triangles, vertices, origin, stage } = input);
   } catch {
     return badGate();
@@ -107,9 +113,11 @@ export function displayGate(input) {
   });
 }
 
+const GATE_KEYS = Object.freeze(['triangles', 'vertices', 'origin', 'stage']);
+const SUMMARY_KEYS = Object.freeze(['format', 'triangles', 'vertices', 'components', 'bounds']);
 const gate = (result) => Object.freeze({ ...result, blocks: Object.freeze([...result.blocks]) });
 const badGate = () => gate({
-  ok: false, code: 'bad_input', withinLimit: false, action: 'reject', blocks: DISPLAY_BLOCKS, keepOriginal: false, keepConfirmed: true,
+  ok: false, code: 'bad_input', withinLimit: false, action: 'invalid', blocks: DISPLAY_BLOCKS, keepOriginal: true, keepConfirmed: true,
   text: '件数などの情報が読み取れないため、進められません。',
 });
 
@@ -208,6 +216,14 @@ const unitLabel = (id) => UNITS.find((unit) => unit.id === id)?.label ?? null;
  * mm と読める形で出さない）。unitAllowsExport は「単位（または大きさ）の条件が満たされているか」だけで、
  * 検査（閉じているか・自己交差など）の合否は含まない。書き出せるかは既存の検査が決める。
  *
+ * この関数は displayGate を呼ばない。表示の上限を超えた件数でも ok: true の要約を返す（ok は「要約を作れた」で、「取り込める」ではない）。
+ * 件数の判定は、呼び出し側が displayGate で別に行う。必須の欄は自身のプロパティだけを読む。
+ *
+ * warnings は検査せずに notices の後ろへ並べる。**呼び出し側が責任を持つ固定の文（parseMesh の notes）に限る**。利用者・ファイルの中身・API 由来の
+ * 文字列を入れない（単位が未確認でも mm の数字や安心材料に読める語が出てしまう）。画面では lines・notices を textContent で入れ、innerHTML を使わない。
+ *
+ * confirmFrame は単位をまだ選んでいないだけでも unit_unknown を返すので、その場合も「不明」と表示される（止める側。文言の区別は結線時に決める）。
+ *
  * @param {object} input
  * @param {'glb'|'stl'|'obj'} input.format   読み取った形式（parseMesh の format。ASCII STL も 'stl'）
  * @param {number} input.triangles           面の数
@@ -228,7 +244,10 @@ export function intakeSummary(input) {
 
 function summarize(input) {
   if (input === null || typeof input !== 'object') return refuse('bad_input');
-  const { format, triangles, vertices, components, bounds, frame, warnings: rawWarnings } = input;
+  if (!SUMMARY_KEYS.every((key) => Object.hasOwn(input, key))) return refuse('bad_input');
+  const frame = Object.hasOwn(input, 'frame') ? input.frame : undefined;
+  const rawWarnings = Object.hasOwn(input, 'warnings') ? input.warnings : undefined;
+  const { format, triangles, vertices, components, bounds } = input;
   if (typeof format !== 'string' || !MESH_FORMATS.includes(format) || !Object.hasOwn(FORMAT_FRAMES, format)) return refuse('bad_input');
   if (!isCount(triangles) || !isCount(vertices) || !isCount(components)) return refuse('bad_input');
   // 読み取りは面が 1 つも無いファイルを拒否する。面があれば塊は 1 つ以上、面の数を超えない。

@@ -176,19 +176,29 @@ test('表示上限: 読めない入力は bad_input で止める（通す側に�
     const result = displayGate(input);
     assert.equal(result.ok, false);
     assert.equal(result.code, 'bad_input');
-    assert.equal(result.action, 'reject');
+    // 判定できなかっただけで、破棄の指示ではない（reject にしない。原本・費用記録を残す側）
+    assert.equal(result.action, 'invalid');
+    assert.equal(result.keepOriginal, true);
     assert.equal(result.withinLimit, false);
     assert.deepEqual(result.blocks, ['edit', 'confirm_save', 'export']);
     assert.equal(result.keepConfirmed, true);
     assert.ok(Object.isFrozen(result) && Object.isFrozen(result.blocks));
   }
+  // 出どころ・段階が読めても、件数が壊れていれば invalid（生成出力を reject = 捨てる、と読ませない）
+  for (const origin of DISPLAY_ORIGINS) for (const stage of DISPLAY_STAGES) {
+    const result = displayGate({ triangles: NaN, vertices: 1, origin, stage });
+    assert.deepEqual([result.code, result.action, result.keepOriginal, result.keepConfirmed], ['bad_input', 'invalid', true, true], `${origin}/${stage}`);
+  }
+  // 継承された値は読まない（Object.prototype の汚染で通る経路を作らない）
+  assert.equal(displayGate(Object.create(ok)).code, 'bad_input');
+  assert.equal(displayGate(Object.assign(Object.create({ triangles: 10 }), { vertices: 10, origin: 'user', stage: 'intake' })).code, 'bad_input');
   // -0 は 0 と同じ（非負の安全な整数）
   assert.equal(displayGate({ ...ok, triangles: -0 }).code, 'within_limit');
 });
 
 test('表示上限: 入力は一度だけ読む（読むたびに値が変わる入力で、検査した値と判定に使う値が食い違わない）', () => {
   let reads = 0;
-  const shifty = new Proxy({ origin: 'user', stage: 'intake' }, {
+  const shifty = new Proxy({ triangles: 0, vertices: 0, origin: 'user', stage: 'intake' }, {
     get(target, key) {
       if (key === 'triangles') {
         reads += 1;
@@ -435,4 +445,17 @@ test('統合: 表示上限の判定は、読み取った件数をそのまま渡
     const result = displayGate({ triangles: check.triangles, vertices: check.vertices, origin, stage: 'intake' });
     assert.equal(result.action, 'proceed');
   }
+});
+
+test('要約: 継承された欄は読まない（必須の欄も frame も、自身のプロパティだけ）', () => {
+  const own = { format: 'stl', triangles: 12, vertices: 8, components: 1, bounds: { min: [0, 0, 0], max: [10, 20, 30] } };
+  assert.equal(intakeSummary(own).code, 'unit_unconfirmed');
+  assert.deepEqual(intakeSummary(Object.create(own)), { ok: false, code: 'bad_input' });
+  // frame だけ継承させても、確認済みにならない
+  const confirmed = confirmFrame({ format: 'stl', size: [10, 20, 30], unit: 'mm', up: '+z', confirmed: true });
+  assert.equal(confirmed.ok, true);
+  assert.equal(intakeSummary({ ...own, frame: confirmed }).unitAllowsExport, true);
+  const inherited = Object.assign(Object.create({ frame: confirmed }), own);
+  const result = intakeSummary(inherited);
+  assert.deepEqual([result.code, result.unitAllowsExport, result.size], ['unit_unconfirmed', false, null]);
 });

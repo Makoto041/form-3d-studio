@@ -41,6 +41,7 @@ curl http://127.0.0.1:8787/api/health
 - `compose.yaml` はホストの `127.0.0.1:8787` にだけ公開する。`0.0.0.0` に変えない。
 - データは名前付きボリューム `form-data`（コンテナ内 `/data`）。
 - 更新は `git pull && docker compose up -d --build`。
+- `compose.yaml` は `init: true`（Docker 同梱の init = tini を PID 1 にする）を持つ。理由と限界は [7.6](#76-init-の理由と限界)。`docker run` で直接動かすときは `--init` を付ける。
 - コンテナ全体のメモリ上限の案（`compose.memlimit.example.yaml`、暫定・未適用）と実環境の確認手順は [7 章](#7-メモリの-os-上限phase-6-の実環境ゲート案手順のみ実環境は未検証)。
 
 ## 3. Tailscale Serve（tailnet 内だけに HTTPS で出す）
@@ -277,7 +278,8 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 | 子 1 体の RSS | 768MB・100ms ごとに /proc を読む（暫定値） | `FORM_TASK_RSS_MB` / `FORM_TASK_RSS_POLL_MS` | 実装済み・合成試験と HTTP 回帰あり。間隔のあいだのピークと子孫の合算は保証しない（VmHWM も同様） |
 | メモリを読めない環境 | 重い処理は実行しない（`task_unlimited`） | `server/tasks/pool.js` | 実装済み（Linux 以外では 503） |
 | コンテナ全体のメモリ・swap | **無い** | `compose.yaml` | 案: `compose.memlimit.example.yaml`（未適用） |
-| pids の上限・init | **無い** | 同上 | 案（同上） |
+| pids の上限 | **無い** | 同上 | 案（同上） |
+| init（PID 1 の孤児・ゾンビの回収） | `init: true` | `compose.yaml` | 設定のみ。実際の Docker での動作は未検証（7.6） |
 | 再起動の方針 | `unless-stopped` | `compose.yaml` | あり。OOM で親が落ちても再起動する |
 | 特権の削減 | `cap_drop: ALL`・`no-new-privileges`・`read_only`・非 root | `compose.yaml`・`Dockerfile` | あり（この案も特権を足さない） |
 | 子の oom_score_adj / 本番必須フラグ | **無い** | - | 未実装（実装する場合も、親の生存は保証されない） |
@@ -292,7 +294,7 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 - **この上限が意味しないこと**: 個々の子の強制上限ではない（コンテナ全体の合計）。親と子は同じ cgroup なので、上限に達すると OOM killer が**親を選んで落とす可能性がある**（`oom_score_adj` で子を先に選ばれやすくしても保証にならない）。落ちると、処理中の要求は失われ、`restart` で再起動する。確定済みの版は SQLite にあるので不変のはずだが、**これは 7.3 で実測する**。
 - **再起動の方針**: 現状の `unless-stopped` のまま。`on-failure:N` で再起動を打ち切る案は、落ち続けても気づきにくい面と、サーバーが止まったままになる面があり、実測前には決めない。
 - **未採用（追加の権限・構成が要る。本人の承認なしには足さない）**: privileged / `cap_add`、ホストの cgroup の書き込みマウント・委譲による子ごとの cgroup、子を別コンテナに分ける構成（親の生存には最も強いが構成が大きく変わる。実測後に比較）、`ulimit` の `as` / `data`。
-- **この環境で確かめたこと**（開発用のクラウド環境。2026-12-19）: 設定の合成だけ。`docker compose -f compose.yaml -f compose.memlimit.example.yaml config` が成功し、`mem_limit: "2684354560"`・`memswap_limit: "2684354560"`・`pids_limit: 256`・`init: true` の 4 項目が出ること、`compose.yaml` だけのときはこの項目が出ないこと（既定の挙動は変わらない）。**コンテナは起動していない**。
+- **この環境で確かめたこと**（開発用のクラウド環境。2026-12-19）: 設定の合成だけ。`docker compose -f compose.yaml -f compose.memlimit.example.yaml config` が成功し、`mem_limit: "2684354560"`・`memswap_limit: "2684354560"`・`pids_limit: 256`・`init: true` の 4 項目が出ること、`compose.yaml` だけのときは `init` 以外の 3 項目が出ないこと（上限の既定の挙動は変わらない。`init: true` は 7.6 で `compose.yaml` に入れた。`compose.yaml` 単体の合成でも `init: true` が出ることを 2026-12-19 に確認）。**コンテナは起動していない**。
 - **確かめていないこと**: 実環境（自宅サーバー）での起動、cgroup に上限が設定されること、上限が強制されること（7.3 の手順 A〜C はすべて未実施）。上の合成の確認は、構文とキーの名前の確認であって、上限が効くことの証拠ではない。実環境では、手順 A4 で同じ合成の確認をやり直す。
 
 ### 7.3 実環境の確認手順（Debian + Docker Compose。本人または後日の作業者）
@@ -380,8 +382,18 @@ docker compose up -d                     # 従来の構成（compose.yaml だけ
 
 - [ ] cgroup v2・swap・Docker の警告の有無（A1〜A3）
 - [ ] `mem_limit` / `memswap_limit` / `pids_limit` / `init` が実際に効く（B2〜B4）
+- [ ] `compose.yaml` の `init: true` で PID 1 が init になりゾンビが残らない（7.6。実 Docker・Tailscale Serve 構成とも未検証）
 - [ ] 上限を超える確保で OOM kill が起き、ホストに影響しない（C）
 - [ ] 親（サーバー本体）の実メモリ（512MB は仮定）と、子 1 体の実際の峰。数値の確定（実測と独立した安全レビューが先）
 - [ ] 親と子が同じ cgroup のときの OOM の挙動、親の生存、再起動後の復旧、確定版の不変、失敗時の出力拒否（D。手順は未設計）
 - [ ] `pids_limit: 256` で通常の処理が止まらない（スレッドを数えるため）
 - [ ] `oom_score_adj` の効き方（実装も未）、別コンテナ・委譲 cgroup 案との比較
+
+### 7.6 init の理由と限界
+
+- **なぜ要るか**: コンテナでは `Dockerfile` の `CMD ["node", …]` により Node が PID 1 になる。Node は自分が起こした子しか `wait` しない。子プロセスのプール（`server/tasks/`）の子が孫を残して終わると、孫は PID 1 に付け替えられ、親がいないのでゾンビのまま残り、「グループが空になった」ことを確かめられない（PID 名前空間 `unshare --pid --fork --mount-proc` での実測。実際の Docker では未検証）。`init: true` は Docker 同梱の init（tini）を PID 1 にして孤児・ゾンビを回収させる。
+- **限界**: init は回収だけで、**孫の停止そのものは保証しない**。止めるのはプールのグループ停止であり、init を入れてもそれは変わらない（いまの worker は子孫を作らない）。
+- **`docker run` で直接動かすとき**: `--init` を付ける（Compose を使わない場合は `init: true` が効かない）。
+- **確かめる手順（実環境・本人または後日の作業者。隔離した構成で）**: コンテナ内で `ps -o pid,ppid,stat,comm`（イメージに `ps` が無ければ `docker compose top studio`、または 7.3 手順 B4 の `cat /proc/1/comm`）。期待: PID 1 が init（`docker-init`）で、node がその子、`Z`（ゾンビ）の行が無い。
+- **この環境で確かめたこと**（2026-12-19）: `docker compose -f compose.yaml config` の合成が成功し `init: true` が出る。`test/compose-init.test.js` が `compose.yaml` の `init: true` を固定する（Docker 不要のテキスト検査）。コンテナは起動していない（この環境には Docker のデーモンが無く、起動はできない）。
+- **未検証**: 実際の Docker・Compose でのコンテナ内の PID 1 とゾンビの有無、Tailscale Serve を前段にした構成での動作。孫が残る状況での回収の実動作。

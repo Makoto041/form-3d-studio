@@ -4,6 +4,7 @@ services:
   studio:
     build: .
     restart: unless-stopped
+    init: true              # Docker 同梱の init（tini）を PID 1 にする。孤児・ゾンビの回収だけ（孫の停止は保証しない。docs/deploy.md 7.6）
     ports:
       - "127.0.0.1:8787:8787"
     env_file:

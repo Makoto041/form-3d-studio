@@ -210,8 +210,9 @@ export function meshSilhouette(mesh, options) {
   };
 
   // 画素の座標へ: X は左から、Y は上から（画素 (col, row) の中心は (col + 0.5, row + 0.5)）。格子は外接枠の中心に合わせる。
-  const uc = (umin + umax) / 2;
-  const vc = (vmin + vmax) / 2;
+  // 和ではなく差で求める（非常に大きい座標で umin + umax があふれ、誤った輪郭を ok で返さないため）
+  const uc = umin + (umax - umin) / 2;
+  const vc = vmin + (vmax - vmin) / 2;
   const X = new Float64Array(V);
   const Y = new Float64Array(V);
   for (let i = 0; i < V; i++) {
@@ -283,7 +284,7 @@ export function maskOutline(mask, width, height) {
   const okSize = (n) => Number.isInteger(n) && n >= 1 && n <= SILHOUETTE_LIMITS.maxResolution;
   if (!okSize(width) || !okSize(height)) return fail('size');
   if (!(mask instanceof Uint8Array) || mask.length !== width * height) return fail('shape');
-  const src = Uint8Array.from(mask); // 写してから読む（読む途中で呼び出し側が書き換えても、確かめた値と使う値が同じ）
+  const src = new Uint8Array(mask); // 型付き配列どうしの写し（入力の反復子を通さない）。 写してから読む（読む途中で呼び出し側が書き換えても、確かめた値と使う値が同じ）
   for (let i = 0; i < src.length; i++) if (src[i] > 1) return fail('values');
   const out = new Uint8Array(width * height);
   for (let r = 0; r < height; r++) {
@@ -299,21 +300,25 @@ export function maskOutline(mask, width, height) {
 /** comparisonFrame が受け取る画像の寸法の上限（画素。縮小画像の想定より十分大きい）。 */
 export const COMPARISON_IMAGE_MAX = 16384;
 
+/** same_scale で描く輪郭の大きさの上限（画像の辺の何倍までか。仮の値）。 */
+const DRAW_MAX_RATIO = 4;
+
 /** どの mode でも付ける一文（web/js/compare.js の「この画面は、画像と形が合っているかを判定しません。」とそろえる）。 */
 export const COMPARISON_DISCLAIMER = 'この表示は、画像と形が合っているかを判定しません。';
 
 /** mode ごとの短い説明（日本語）。 */
 export const COMPARISON_NOTES = Object.freeze({
   same_scale: '申告された縮尺で大きさをそろえています。位置は中央に置いただけです。写真には遠近があるため、輪郭はずれて見えます。',
-  fit_only: '大きさは合わせてあります。寸法の比較はできません。',
+  fit_only: '輪郭を画像の枠に収まる大きさにしています。写っている物の大きさには合わせていません。寸法の比較はできません。',
   side_by_side_unknown: '画像の向きが分からないため、重ねずに並べています。',
   side_by_side_differs: '画像の向きと輪郭の向きが違うため、重ねずに並べています。',
   unavailable: '形の輪郭を用意できないため、比べる表示を出せません。',
 });
 
-const frameResult = (mode, scale, offset, note, reasons) => Object.freeze({
+const frameResult = (mode, scale, offset, note, reasons, draw = null) => Object.freeze({
   mode,
   scale,
+  draw: draw ? Object.freeze(draw) : null,
   offset: offset ? Object.freeze(offset) : null,
   note,
   disclaimer: COMPARISON_DISCLAIMER,
@@ -323,12 +328,13 @@ const unavailable = (code) => frameResult('unavailable', null, null, COMPARISON_
 
 /** 輪郭（meshSilhouette の ok の結果）として使えるか。写した値を返す。 */
 function readSilhouette(s) {
-  if (s === null || typeof s !== 'object' || s.status !== 'ok' || !isView(s.view)) return null;
-  const { width, height, mask, pixelSize } = s;
+  if (s === null || typeof s !== 'object') return null;
+  const { status, view, width, height, mask, pixelSize } = s; // 各欄は一度だけ読む（確かめた値と使う値を同じにする）
+  if (status !== 'ok' || !isView(view)) return null;
   const okSize = (n) => Number.isInteger(n) && n >= 1 && n <= SILHOUETTE_LIMITS.maxResolution;
   if (!okSize(width) || !okSize(height) || !(mask instanceof Uint8Array) || mask.length !== width * height) return null;
   if (typeof pixelSize !== 'number' || !Number.isFinite(pixelSize) || !(pixelSize > 0)) return null;
-  return { view: s.view, width, height, pixelSize };
+  return { view, width, height, pixelSize };
 }
 
 /**
@@ -341,9 +347,12 @@ function readSilhouette(s) {
  * }} input sized: メッシュの大きさが確定しているか（読み込んだメッシュで単位が不明なら false）。unit: メッシュの単位（'mm' のときだけ縮尺を使う）。
  * @returns {Readonly<{
  *   mode: 'same_scale'|'fit_only'|'side_by_side'|'unavailable',
- *   scale: number|null, offset: {x: number, y: number}|null, note: string, disclaimer: string, reasons: {code: string}[],
+ *   scale: number|null, draw: {width: number, height: number}|null, offset: {x: number, y: number}|null, note: string, disclaimer: string, reasons: {code: string}[],
  * }>}
  *   scale は「画像の 1 画素あたりの輪郭の画素数」（same_scale は mmPerPixel / pixelSize、fit_only は輪郭の格子を画像に収める値）。
+ *   **描くときは draw を使う**: draw は輪郭の格子を画像の上に描く大きさ（画像の画素。width = 輪郭の width ÷ scale）。scale は割る向きなので、
+ *   `輪郭の幅 × scale` と書くと大きさが scale² 倍ずれる。same_scale は、描く大きさが 1 画素以上かつ画像の辺の DRAW_MAX_RATIO 倍以内のときだけ
+ *   （外れる申告は scale_invalid で fit_only に倒す）。
  *   offset は輪郭の格子の左上を置く画像の画素の位置（中央に置く。画像の中の物の位置は見ていない）。side_by_side・unavailable では
  *   どちらも null（重ねない）。どの mode でも、重なりの割合などの数値の評価は返さない。
  *   reasons の code: silhouette / image / read（unavailable の理由）、view_unknown / view_differs（side_by_side）、
@@ -379,7 +388,8 @@ export function comparisonFrame(input) {
   if (!isView(imageView)) return frameResult('side_by_side', null, null, COMPARISON_NOTES.side_by_side_unknown, ['view_unknown']);
   if (imageView !== sil.view) return frameResult('side_by_side', null, null, COMPARISON_NOTES.side_by_side_differs, ['view_differs']);
 
-  const centered = (scale) => ({ x: (iw - sil.width / scale) / 2, y: (ih - sil.height / scale) / 2 });
+  const drawn = (scale) => ({ width: sil.width / scale, height: sil.height / scale });
+  const centered = (draw) => ({ x: (iw - draw.width) / 2, y: (ih - draw.height) / 2 });
   // 縮尺: 大きさが確定（sized === true かつ unit === 'mm'）で、申告の mmPerPixel が有限の正の数のときだけ。
   const reasons = [];
   if (sized !== true) reasons.push('not_sized');
@@ -388,13 +398,15 @@ export function comparisonFrame(input) {
   else if (typeof mmPerPixel !== 'number' || !Number.isFinite(mmPerPixel) || !(mmPerPixel > 0)) reasons.push('scale_invalid');
   if (reasons.length === 0) {
     const scale = mmPerPixel / sil.pixelSize;
-    const offset = centered(scale);
-    if (Number.isFinite(scale) && scale > 0 && Number.isFinite(offset.x) && Number.isFinite(offset.y)) {
-      return frameResult('same_scale', scale, offset, COMPARISON_NOTES.same_scale, []);
+    const draw = drawn(scale);
+    const plausible = (n, side) => Number.isFinite(n) && n >= 1 && n <= side * DRAW_MAX_RATIO;
+    if (Number.isFinite(scale) && scale > 0 && plausible(draw.width, iw) && plausible(draw.height, ih)) {
+      return frameResult('same_scale', scale, centered(draw), COMPARISON_NOTES.same_scale, [], draw);
     }
-    reasons.push('scale_invalid'); // 極端な値で表示の位置が有限にならない
+    reasons.push('scale_invalid'); // 申告の縮尺では、輪郭が 1 画素未満か、画像よりはるかに大きくなる
   }
   // 外接枠（輪郭の格子）を画像に収める（縦横比を保つ）。
   const scale = Math.max(sil.width / iw, sil.height / ih);
-  return frameResult('fit_only', scale, centered(scale), COMPARISON_NOTES.fit_only, reasons);
+  const draw = drawn(scale);
+  return frameResult('fit_only', scale, centered(draw), COMPARISON_NOTES.fit_only, reasons, draw);
 }

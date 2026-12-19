@@ -548,7 +548,7 @@ test('comparisonFrame: mode の表（sized × unit × mmPerPixel × view）', ()
   assert.equal(comparisonFrame({ silhouette: s, image: { width: 4, height: 4, view: 'top' }, sized: true, unit: 'mm' }).note, COMPARISON_NOTES.side_by_side_differs);
   assert.equal(comparisonFrame({ silhouette: s, image: { width: 4, height: 4 }, sized: true, unit: 'mm' }).note, COMPARISON_NOTES.side_by_side_unknown);
   // 輪郭の向きに合わせて判定する（top の輪郭と top の画像は重ねる）
-  assert.equal(comparisonFrame({ silhouette: sil('top'), image: { width: 4, height: 4, mmPerPixel: 1, view: 'top' }, sized: true, unit: 'mm' }).mode, 'same_scale');
+  assert.equal(comparisonFrame({ silhouette: sil('top'), image: { width: 40, height: 40, mmPerPixel: 1, view: 'top' }, sized: true, unit: 'mm' }).mode, 'same_scale');
 });
 
 test('comparisonFrame: 輪郭や画像が使えないときは unavailable', () => {
@@ -583,7 +583,7 @@ test('comparisonFrame: 輪郭や画像が使えないときは unavailable', () 
 });
 
 test('禁止語: 返り値のキー・文、公開 export の名前に、重なり・類似などの評価の語を含まない', () => {
-  const FORBIDDEN = /score|similarity|iou|overlap|match|一致|類似/i;
+  const FORBIDDEN = /score|similarity|iou|overlap|match|ratio|percent|coverage|confidence|pass|一致|類似|合格/i;
   const NOTE_FORBIDDEN = /一致|合っています|類似|ok/i;
   const seen = new Set();
   function walk(value, path) {
@@ -621,10 +621,44 @@ test('禁止語: 返り値のキー・文、公開 export の名前に、重な�
   assert.deepEqual([...modes].sort(), ['fit_only', 'same_scale', 'side_by_side', 'unavailable']);
   for (const note of Object.values(COMPARISON_NOTES)) assert.ok(!NOTE_FORBIDDEN.test(note) && !FORBIDDEN.test(note), note);
   // 数値の評価のキーを持たない（mode の結果のキーは決まった 6 つだけ）
-  for (const r of results) if ('mode' in r) assert.deepEqual(Object.keys(r).sort(), ['disclaimer', 'mode', 'note', 'offset', 'reasons', 'scale']);
+  for (const r of results) if ('mode' in r) assert.deepEqual(Object.keys(r).sort(), ['disclaimer', 'draw', 'mode', 'note', 'offset', 'reasons', 'scale']);
   for (const r of results) if ('extent' in r) assert.deepEqual(Object.keys(r).sort(), ['extent', 'height', 'mask', 'pixelSize', 'reasons', 'status', 'view', 'width']);
   // 既存の比べる画面（web/js/compare.js）と同じ言い方の断り書き
   const compare = fs.readFileSync(new URL('../web/js/compare.js', import.meta.url), 'utf8');
   assert.ok(compare.includes('画像と形が合っているかを判定しません。'));
   assert.ok(COMPARISON_DISCLAIMER.endsWith('画像と形が合っているかを判定しません。'));
+});
+
+test('レビューの回帰: 描く大きさ（draw）・極端な縮尺・非常に大きい座標・偽の輪郭', () => {
+  const box = { v: [[0, 0, 0], [80, 0, 0], [80, 10, 0], [0, 10, 0], [0, 0, 20], [80, 0, 20], [80, 10, 20], [0, 10, 20]], f: [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]] };
+  const s = meshSilhouette(box, { view: 'front', resolution: 128 });
+  assert.deepEqual([s.status, s.width, s.height, s.pixelSize], ['ok', 128, 32, 0.625]);
+  const at = (mmPerPixel) => comparisonFrame({ silhouette: s, image: { width: 400, height: 300, mmPerPixel, view: 'front' }, sized: true, unit: 'mm' });
+  // draw は画像の画素での大きさ: 80 mm ÷ 1.25 mm/画素 = 64 画素、20 mm → 16 画素。scale は割る向き
+  const r = at(1.25);
+  assert.deepEqual([r.mode, r.scale, r.draw, r.offset], ['same_scale', 2, { width: 64, height: 16 }, { x: 168, y: 142 }]);
+  assert.ok(Object.isFrozen(r.draw));
+  // 画像の辺の 4 倍まで（80 mm が 1600 画素 = 0.05 mm/画素）。それを超える・1 画素未満になる申告は fit_only
+  assert.equal(at(0.05).mode, 'same_scale');
+  for (const bad of [0.049, 1e-300, 21, 1e300]) {
+    const x = at(bad);
+    assert.deepEqual([x.mode, x.reasons], ['fit_only', [{ code: 'scale_invalid' }]], String(bad));
+    assert.ok(x.draw.width <= 400 + 1e-9 && x.draw.height <= 300 + 1e-9);
+  }
+  assert.equal(at(20).mode, 'same_scale'); // 高さ 20 mm がちょうど 1 画素
+  const fit = comparisonFrame({ silhouette: s, image: { width: 400, height: 300, view: 'front' }, sized: true, unit: 'mm' });
+  assert.deepEqual([fit.draw, fit.offset], [{ width: 400, height: 100 }, { x: 0, y: 100 }]);
+  assert.match(fit.note, /画像の枠に収まる/);
+  assert.equal(comparisonFrame({ silhouette: s, image: { width: 400, height: 300, view: 'top' }, sized: true, unit: 'mm' }).draw, null);
+  // 読むたびに向きが変わる偽の輪郭で、違う向きの画像と重ねない
+  let reads = 0;
+  const fake = { status: 'ok', width: s.width, height: s.height, mask: s.mask, pixelSize: s.pixelSize, get view() { reads += 1; return reads === 1 ? 'front' : 'top'; } };
+  assert.equal(comparisonFrame({ silhouette: fake, image: { width: 400, height: 300, mmPerPixel: 1.25, view: 'top' }, sized: true, unit: 'mm' }).mode, 'side_by_side');
+  assert.equal(reads, 1);
+  // 和があふれる座標で、誤った輪郭を ok で返さない
+  assert.equal(meshSilhouette({ v: [[1e308, 0, 0], [1.5e308, 0, 0], [1.2e308, 0, 1]], f: [[0, 1, 2]] }, { view: 'front' }).status, 'invalid');
+  // 反復子を差し替えたマスクでも、中身どおりの線を返す
+  const mask = new Uint8Array(9).fill(1);
+  mask[Symbol.iterator] = function* () { for (let i = 0; i < 9; i++) yield 0; };
+  assert.deepEqual([...maskOutline(mask, 3, 3).mask], [1, 1, 1, 1, 0, 1, 1, 1, 1]);
 });

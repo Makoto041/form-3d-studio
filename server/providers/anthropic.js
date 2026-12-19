@@ -85,7 +85,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
     errors = defaultErrors(Anthropic);
   }
   errors ??= {};
-  // 再試行の間隔は短い固定（試験では deps.sleep を差し替える）。全体の待ち時間は server/index.js の requestTimeout が「1 試行の時間 ×（再試行 + 1）+ 余白」で見込んでいる。
+  // 再試行の間隔は短い固定（試験では deps.sleep を差し替える）。1 回の生成の待ちは「1 試行の時間切れ ×（再試行 + 1）+ 間隔 × 再試行」で止まる（server/index.js の requestTimeout は要求を受け取りきるまでの上限で、AI を待つ時間は縛らない）。
   const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const RETRY_DELAY_MS = 500;
   const is = (error, name) => Boolean(errors[name]) && error instanceof errors[name];

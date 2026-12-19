@@ -883,6 +883,7 @@ dialog.view {
 .work-list > p { color: var(--muted); padding-top: 16px; border-top: 1px solid var(--line); }
 .draft-row { display: block; width: 100%; min-height: 56px; padding: 10px 0; border-top: 1px solid var(--line); text-align: left; font-size: 14px; }
 .draft-row .label { display: block; }
+.draft-row .fine { display: block; margin-top: 2px; }
 .empty-state { padding-top: 20px; border-top: 1px solid var(--line); }
 .empty-state .fine { margin-top: 4px; }
 .empty-state .primary { margin-top: 20px; }

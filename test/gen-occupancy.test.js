@@ -5,7 +5,28 @@ import { createOccupancy, DEFAULT_LIMITS } from '../server/gen/occupancy.js';
 import { createLocalSimProvider } from './local-sim.fixture.js';
 
 const clock = (t = 1000) => { const c = { t, now: () => c.t, tick(ms) { c.t += ms; } }; return c; };
-const make = (limits, t) => { const c = clock(t); return { c, occ: createOccupancy({ now: c.now, limits }) }; };
+// 既存の試験を読みやすく保つための薄い包み: acquire で得た lease を (方式, ジョブ) ごとに覚え、以後の操作に自動で渡す。
+// 未知のジョブには、どの取得にも一致しない lease を渡す。lease そのものの試験は raw（素のモジュール）を直接使う。
+function lenient(raw) {
+  const leases = new Map();
+  const key = (p, j) => `${p}\u0000${j}`;
+  const lease = (p, j) => leases.get(key(p, j)) ?? 999_999;
+  return {
+    raw,
+    acquire(p, j, o) { const r = raw.acquire(p, j, o); if (r.ok) leases.set(key(p, j), r.lease); return r; },
+    release: (p, j, outcome) => raw.release(p, j, lease(p, j), outcome),
+    markTimedOut: (p, j, o) => raw.markTimedOut(p, j, lease(p, j), o),
+    confirmStopped: (p, j, e) => raw.confirmStopped(p, j, lease(p, j), e),
+    recover: (p, i) => raw.recover(p, i),
+    state: (p) => raw.state(p),
+    history: (p) => raw.history(p),
+    snapshot: () => raw.snapshot(),
+    restore: (x) => raw.restore(x),
+    size: () => raw.size(),
+  };
+}
+const make = (limits, t) => { const c = clock(t); const raw = createOccupancy({ now: c.now, limits }); return { c, raw, occ: lenient(raw) }; };
+const IN_PROC = { settlesAfterExit: true }; // 決着が終了の後にしか来ない同一プロセス内の呼び出し（模擬の hang・ignore-abort）の宣言
 const P = 'local-sim';
 const codes = (r) => [r.ok, r.code];
 
@@ -50,15 +71,38 @@ test('時間切れ: stopping の間は拒否。確認で解放。確認後は次
   assert.equal(occ.acquire(P, 'j2').ok, true);
 });
 
-test('stopping 中の同じジョブの release は終了の確認（Promise の決着）として free にする', () => {
-  const { occ } = make();
+test('stopping 中の release は free にしない（既定）。履歴に settled_unconfirmed を残し、期限は延びない。確認（exit）だけが free にする', () => {
+  const { c, occ } = make();
   occ.acquire(P, 'j1');
   occ.markTimedOut(P, 'j1', { reason: 'cancel' });
-  assert.equal(occ.release(P, 'j1', 'failed').ok, true);
-  assert.equal(occ.state(P).state, 'free');
+  c.tick(10);
+  assert.deepEqual(codes(occ.release(P, 'j1', 'failed')), [false, 'stopping']);
+  assert.deepEqual([occ.state(P).state, occ.state(P).stopDeadline], ['stopping', 1000 + DEFAULT_LIMITS.stopConfirmMs], '状態は stopping のまま・期限は延びない');
+  assert.deepEqual(codes(occ.acquire(P, 'j2')), [false, 'stopping']);
+  assert.deepEqual(codes(occ.confirmStopped(P, 'j1', { kind: 'settled' })), [false, 'bad_input'], '宣言の無い方式は settled を証拠にできない');
+  assert.equal(occ.state(P).state, 'stopping');
+  assert.equal(occ.confirmStopped(P, 'j1', { kind: 'exit' }).ok, true);
   const h = occ.history(P);
+  assert.deepEqual(h.map((e) => e.event), ['acquired', 'stop_requested', 'settled_unconfirmed', 'stopped']);
+  assert.deepEqual([h[1].reason, h[2].outcome, h[3].evidence], ['cancel', 'failed', 'exit']);
+});
+
+test('settlesAfterExit を宣言した方式: stopping 中の release と settled の確認で free になる（決着 = 終了）', () => {
+  const a = make();
+  a.occ.acquire(P, 'j1', IN_PROC); a.occ.markTimedOut(P, 'j1', { reason: 'cancel' });
+  assert.equal(a.occ.release(P, 'j1', 'failed').ok, true);
+  assert.equal(a.occ.state(P).state, 'free');
+  const h = a.occ.history(P);
   assert.deepEqual(h.map((e) => e.event), ['acquired', 'stop_requested', 'stopped']);
   assert.deepEqual([h[1].reason, h[2].evidence], ['cancel', 'settled']);
+  const b = make();
+  b.occ.acquire(P, 'j1', IN_PROC); b.occ.markTimedOut(P, 'j1');
+  assert.equal(b.occ.confirmStopped(P, 'j1', { kind: 'settled' }).ok, true);
+  assert.equal(b.occ.acquire(P, 'j2').ok, true);
+  // 宣言は取得ごと: 次の取得では既定（false）に戻る
+  b.occ.markTimedOut(P, 'j2');
+  assert.deepEqual(codes(b.occ.release(P, 'j2', 'failed')), [false, 'stopping']);
+  for (const bad of [null, [], { settlesAfterExit: 1 }, { settlesAfterExit: 'true' }, { x: true }]) assert.deepEqual(codes(make().occ.acquire(P, 'j1', bad)), [false, 'bad_input'], JSON.stringify(bad));
 });
 
 test('確認が来ない: 期限で stuck。後続を拒否し続け、時間が経っても自動では free に戻らない。release・confirm でも戻らない', () => {
@@ -146,6 +190,12 @@ test('不正な入力は bad_input で、例外を投げず状態を変えない
     assert.deepEqual(codes(occ.confirmStopped(P, 'j1', e)), [false, 'bad_input'], JSON.stringify(e));
   }
   assert.equal(occ.state(P).state, 'stopping');
+  for (const l of [undefined, null, 0, -1, 1.5, '1', Number.NaN, 2 ** 60]) {
+    assert.deepEqual(codes(occ.raw.release(P, 'j1', l, 'succeeded')), [false, 'bad_input'], `lease ${String(l)}`);
+    assert.deepEqual(codes(occ.raw.markTimedOut(P, 'j1', l)), [false, 'bad_input']);
+    assert.deepEqual(codes(occ.raw.confirmStopped(P, 'j1', l, { kind: 'exit' })), [false, 'bad_input']);
+  }
+  assert.equal(occ.state(P).state, 'stopping');
 });
 
 test('不正な時計（NaN・例外）は bad_input で拒否し、状態を変えない', () => {
@@ -194,10 +244,11 @@ test('snapshot / restore: JSON を経由して復元でき、free はそのま�
   assert.equal(b.occ.acquire('run', 'n2').ok, true);
 });
 
-test('restore: 不正な写しは拒否し、既存の状態を変えない（未知のキー・型違い・不整合・上限超過）', () => {
+test('restore: 不正な写しは拒否し、何も変えない（空のままで、あとから正しい写しを入れられる）（未知のキー・型違い・不整合・上限超過）', () => {
+  const src = make();
+  src.occ.acquire(P, 'j1');
+  const good = src.occ.snapshot();
   const { occ } = make();
-  occ.acquire(P, 'j1');
-  const good = occ.snapshot();
   const clone = () => JSON.parse(JSON.stringify(good));
   const bads = [
     undefined, null, [], 'x', {}, { version: 2, providers: {} }, { version: 1 }, { version: 1, providers: [], extra: 1 },
@@ -217,11 +268,124 @@ test('restore: 不正な写しは拒否し、既存の状態を変えない（�
   ];
   for (const [i, bad] of bads.entries()) {
     assert.deepEqual(occ.restore(bad), { ok: false, code: 'bad_input' }, `bad ${i}`);
-    assert.deepEqual([occ.state(P).state, occ.state(P).jobId], ['running', 'j1'], `bad ${i}: 状態は変わらない`);
+    assert.deepEqual([occ.size(), occ.state(P).state], [0, 'free'], `bad ${i}: 何も入らない`);
   }
+  assert.deepEqual(occ.restore(clone()), { ok: true }, '失敗のあとでも、空のままなので正しい写しを入れられる');
+  assert.equal(occ.state(P).state, 'stuck');
   const small = createOccupancy({ now: () => 0, limits: { maxProviders: 1 } });
   const two = { version: 1, providers: { a: { state: 'free', jobId: null, since: 0, stopDeadline: null, stuckReason: null, history: [] }, b: { state: 'free', jobId: null, since: 0, stopDeadline: null, stuckReason: null, history: [] } } };
   assert.deepEqual(small.restore(two), { ok: false, code: 'limit' });
+  // 件数の上限は、各記録を解析する前に確かめる（中身が不正でも limit。解析の費用を払わない）
+  const junk = { version: 1, providers: { a: 1, b: 2, c: 3 } };
+  assert.deepEqual(small.restore(junk), { ok: false, code: 'limit' });
+  assert.equal(small.size(), 0);
+});
+
+test('restore は記録が空（一度も操作していない）のときだけ。running・stopping・stuck・free（履歴あり）では not_empty で何も変えない', () => {
+  const empty = { version: 1, providers: {} };
+  const freeSnap = { version: 1, providers: { [P]: { state: 'free', jobId: null, since: 0, stopDeadline: null, stuckReason: null, history: [] } } };
+  const cases = {
+    running: (x) => x.occ.acquire(P, 'j1'),
+    stopping: (x) => { x.occ.acquire(P, 'j1'); x.occ.markTimedOut(P, 'j1'); },
+    stuck: (x) => { x.occ.acquire(P, 'j1'); x.occ.markTimedOut(P, 'j1'); x.c.tick(DEFAULT_LIMITS.stopConfirmMs); },
+    '履歴あり（free）': (x) => { x.occ.acquire(P, 'j1'); x.occ.release(P, 'j1', 'succeeded'); },
+  };
+  for (const [name, setup] of Object.entries(cases)) {
+    for (const snap of [empty, freeSnap]) {
+      const x = make();
+      setup(x);
+      const before = JSON.stringify([x.occ.snapshot(), x.occ.state(P)]);
+      assert.deepEqual(x.occ.restore(snap), { ok: false, code: 'not_empty' }, name);
+      assert.equal(JSON.stringify([x.occ.snapshot(), x.occ.state(P)]), before, `${name}: 何も変わらない`);
+    }
+  }
+  const s = make();
+  s.occ.acquire(P, 'j1'); s.occ.markTimedOut(P, 'j1'); s.c.tick(DEFAULT_LIMITS.stopConfirmMs);
+  s.occ.restore(freeSnap);
+  assert.deepEqual(codes(s.occ.acquire(P, 'j2')), [false, 'stuck'], 'free の写しで stuck は消えない（recover だけが解く）');
+  // 2 回目の restore（空の写しを入れたあとでも、操作が 1 回でもあれば不可）
+  const t = make();
+  assert.deepEqual(t.occ.restore(empty), { ok: true });
+  t.occ.acquire(P, 'j1');
+  assert.deepEqual(t.occ.restore(freeSnap), { ok: false, code: 'not_empty' });
+  assert.equal(t.occ.state(P).state, 'running');
+});
+
+test('入力の getter: 各値は 1 回だけ読む（検査と使用の間に変えられない）。getter が例外を投げても外へ出ず bad_input で、状態は変わらない', () => {
+  const flip = (obj, key, first, later) => { let n = 0; Object.defineProperty(obj, key, { enumerable: true, get() { n += 1; return n === 1 ? first : later; } }); return () => n; };
+  const boom = (obj, key) => Object.defineProperty(obj, key, { enumerable: true, get() { throw new Error('boom'); } });
+
+  const a = make();
+  a.occ.acquire(P, 'j1'); a.occ.markTimedOut(P, 'j1');
+  const ev = { kind: 'exit' };
+  const reads = flip(ev, 'detail', 'ok', `${'x'.repeat(100_000)}\u0000`);
+  assert.equal(a.occ.confirmStopped(P, 'j1', ev).ok, true);
+  assert.equal(reads(), 1, 'detail は 1 回だけ読む');
+  assert.deepEqual(a.occ.history(P).at(-1).detail, 'ok', '履歴に入るのは検査した値');
+
+  const b = make();
+  b.occ.acquire(P, 'j1'); b.occ.markTimedOut(P, 'j1');
+  const bad = {}; boom(bad, 'kind');
+  assert.deepEqual(codes(b.occ.confirmStopped(P, 'j1', bad)), [false, 'bad_input']);
+  const bad2 = { kind: 'exit' }; boom(bad2, 'detail');
+  assert.deepEqual(codes(b.occ.confirmStopped(P, 'j1', bad2)), [false, 'bad_input']);
+  assert.equal(b.occ.state(P).state, 'stopping');
+  const r1 = {}; boom(r1, 'reason');
+  assert.deepEqual(codes(b.occ.markTimedOut(P, 'j1', r1)), [false, 'bad_input']);
+  const r2 = {}; boom(r2, 'settlesAfterExit');
+  assert.deepEqual(codes(b.occ.acquire('other', 'j9', r2)), [false, 'bad_input']);
+  assert.equal(b.occ.size(), 1, '失敗で記録が増えない');
+  const rv = {}; boom(rv, 'basis'); rv.confirmedBy = 'o';
+  assert.deepEqual(codes(b.occ.recover(P, rv)), [false, 'bad_input']);
+  assert.equal(b.occ.state(P).state, 'stopping');
+  const proxy = new Proxy({}, { getPrototypeOf() { throw new Error('boom'); } });
+  assert.deepEqual(codes(b.occ.confirmStopped(P, 'j1', proxy)), [false, 'bad_input']);
+
+  // restore: 写しの getter（state が 1 回目と 2 回目以降で違う）。複製を 1 回読むだけなので、不整合な記録は入らない
+  const c = make();
+  const rec = { jobId: 'j', since: 0, stopDeadline: null, stuckReason: 'restart', history: [] };
+  const n = flip(rec, 'state', 'stuck', 'free');
+  assert.deepEqual(c.occ.restore({ version: 1, providers: { [P]: rec } }), { ok: true });
+  assert.equal(n(), 1);
+  assert.deepEqual([c.occ.state(P).state, c.occ.state(P).jobId], ['stuck', 'j'], '検査した値のまま復元される');
+  const d = make();
+  const rec2 = { state: 'free', jobId: null, since: 0, stopDeadline: null, stuckReason: null }; boom(rec2, 'history');
+  assert.deepEqual(d.occ.restore({ version: 1, providers: { [P]: rec2 } }), { ok: false, code: 'bad_input' });
+  assert.equal(d.occ.size(), 0);
+});
+
+test('lease: 取得ごとに増え、遅れて届いた操作は同じ jobId を使い直した後のジョブに効かない', () => {
+  const { c, raw } = make();
+  const a = raw.acquire(P, 'J');
+  assert.deepEqual([a.ok, a.lease], [true, 1]);
+  raw.release(P, 'J', a.lease, 'succeeded');
+  const b = raw.acquire(P, 'J');
+  assert.equal(b.lease, 2, '同じ jobId でも別の lease');
+  assert.deepEqual(codes(raw.release(P, 'J', a.lease, 'succeeded')), [false, 'unknown_job'], '古い lease の release は無視される');
+  assert.deepEqual(codes(raw.markTimedOut(P, 'J', a.lease)), [false, 'unknown_job']);
+  assert.deepEqual(codes(raw.confirmStopped(P, 'J', a.lease, { kind: 'exit' })), [false, 'unknown_job']);
+  assert.deepEqual([raw.state(P).state, raw.state(P).jobId], ['running', 'J'], '後のジョブは占有したまま');
+  assert.equal(raw.release(P, 'J', b.lease, 'succeeded').ok, true);
+  // stuck → recover のあとの再利用
+  const d = raw.acquire(P, 'J');
+  raw.markTimedOut(P, 'J', d.lease); c.tick(DEFAULT_LIMITS.stopConfirmMs);
+  raw.recover(P, { confirmedBy: 'owner', basis: '確認した' });
+  const e = raw.acquire(P, 'J');
+  assert.deepEqual(codes(raw.release(P, 'J', d.lease, 'succeeded')), [false, 'unknown_job'], '復旧前の決着が、復旧後のジョブを解放しない');
+  assert.equal(raw.state(P).state, 'running');
+  assert.equal(e.lease > d.lease, true);
+  assert.equal(raw.acquire('other', 'k').lease > e.lease, true, 'lease は方式をまたいで増える');
+});
+
+test('生成を呼ぶ前の失敗（予約の拒否・見積もり使用済み・DB 失敗など）: acquire のあと release("failed") で free に戻り、次が通る。release を忘れると running が残る', () => {
+  const { occ } = make();
+  assert.equal(occ.acquire(P, 'j1').ok, true);
+  // 生成を呼ばずに失敗した呼び出し側が release する
+  assert.equal(occ.release(P, 'j1', 'failed').ok, true);
+  assert.equal(occ.state(P).state, 'free');
+  assert.equal(occ.acquire(P, 'j2').ok, true, '次が通る');
+  // 呼び出し側が release を忘れた場合は running のまま（モジュールは勝手に解かない。結線の手順 8.5 の 1・2 で防ぐ）
+  assert.deepEqual(codes(occ.acquire(P, 'j3')), [false, 'busy']);
 });
 
 test('資源の回収: 履歴は輪（上限つき）。方式の数に上限があり、解放のくり返しで記録が増えない', () => {
@@ -259,7 +423,12 @@ const enter = {
 };
 const E = { kind: 'exit' };
 const R = { confirmedBy: 'owner', basis: '確認した' };
+const OLD = 99; // どの取得にも一致しない古い lease
 const ops = {
+  'release(古い lease)': (o) => o.raw.release(P, J, OLD, 'succeeded'),
+  'markTimedOut(古い lease)': (o) => o.raw.markTimedOut(P, J, OLD),
+  'confirmStopped(古い lease)': (o) => o.raw.confirmStopped(P, J, OLD, E),
+  'confirmStopped(J, settled)': (o) => o.confirmStopped(P, J, { kind: 'settled' }),
   'acquire(別)': (o) => o.acquire(P, O),
   'acquire(同じ)': (o) => o.acquire(P, J),
   'release(J)': (o) => o.release(P, J, 'succeeded'),
@@ -278,6 +447,8 @@ const TABLE = {
     'markTimedOut(J)': ['unknown_job', 'free'], 'markTimedOut(O)': ['unknown_job', 'free'],
     'confirmStopped(J)': ['unknown_job', 'free'], 'confirmStopped(O)': ['unknown_job', 'free'],
     recover: ['not_stuck', 'free'],
+    'release(古い lease)': ['unknown_job', 'free'], 'markTimedOut(古い lease)': ['unknown_job', 'free'], 'confirmStopped(古い lease)': ['unknown_job', 'free'],
+    'confirmStopped(J, settled)': ['unknown_job', 'free'],
   },
   running: {
     'acquire(別)': ['busy', 'running'], 'acquire(同じ)': ['busy', 'running'],
@@ -285,13 +456,17 @@ const TABLE = {
     'markTimedOut(J)': [null, 'stopping'], 'markTimedOut(O)': ['unknown_job', 'running'],
     'confirmStopped(J)': ['not_stopping', 'running'], 'confirmStopped(O)': ['unknown_job', 'running'],
     recover: ['not_stuck', 'running'],
+    'release(古い lease)': ['unknown_job', 'running'], 'markTimedOut(古い lease)': ['unknown_job', 'running'], 'confirmStopped(古い lease)': ['unknown_job', 'running'],
+    'confirmStopped(J, settled)': ['not_stopping', 'running'],
   },
   stopping: {
     'acquire(別)': ['stopping', 'stopping'], 'acquire(同じ)': ['stopping', 'stopping'],
-    'release(J)': [null, 'free'], 'release(O)': ['unknown_job', 'stopping'],
+    'release(J)': ['stopping', 'stopping'], 'release(O)': ['unknown_job', 'stopping'],
     'markTimedOut(J)': [null, 'stopping'], 'markTimedOut(O)': ['unknown_job', 'stopping'],
     'confirmStopped(J)': [null, 'free'], 'confirmStopped(O)': ['unknown_job', 'stopping'],
     recover: ['not_stuck', 'stopping'],
+    'release(古い lease)': ['unknown_job', 'stopping'], 'markTimedOut(古い lease)': ['unknown_job', 'stopping'], 'confirmStopped(古い lease)': ['unknown_job', 'stopping'],
+    'confirmStopped(J, settled)': ['bad_input', 'stopping'],
   },
   stuck: {
     'acquire(別)': ['stuck', 'stuck'], 'acquire(同じ)': ['stuck', 'stuck'],
@@ -299,10 +474,12 @@ const TABLE = {
     'markTimedOut(J)': ['stuck', 'stuck'], 'markTimedOut(O)': ['unknown_job', 'stuck'],
     'confirmStopped(J)': ['stuck', 'stuck'], 'confirmStopped(O)': ['unknown_job', 'stuck'],
     recover: [null, 'free'],
+    'release(古い lease)': ['unknown_job', 'stuck'], 'markTimedOut(古い lease)': ['unknown_job', 'stuck'], 'confirmStopped(古い lease)': ['unknown_job', 'stuck'],
+    'confirmStopped(J, settled)': ['stuck', 'stuck'],
   },
 };
 
-test('状態 × 操作の全組（4 × 9）が表のとおり', () => {
+test('状態 × 操作の全組（4 × 13）が表のとおり', () => {
   let n = 0;
   for (const [from, row] of Object.entries(TABLE)) {
     assert.deepEqual(Object.keys(row).sort(), Object.keys(ops).sort(), `${from}: 表が全操作を含む`);
@@ -315,7 +492,7 @@ test('状態 × 操作の全組（4 × 9）が表のとおり', () => {
       n += 1;
     }
   }
-  assert.equal(n, 36);
+  assert.equal(n, 52);
 });
 
 // ---------------------------------------------------------------- 模擬ランナーとの組み合わせ
@@ -323,77 +500,159 @@ test('状態 × 操作の全組（4 × 9）が表のとおり', () => {
 const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
 // GenJobs 相当の薄い呼び出し側（試験用）。acquire → generate → 決着で release。時間切れは呼び出し側が起こす（偽の時計なので実時間を待たない）。
-function guarded(occ, sim, jobId) {
-  const a = occ.acquire(sim.descriptor.id, jobId);
+// raw: 素のモジュール（lease を明示で渡す）。opts は acquire への宣言（settlesAfterExit）。done は release の結果で解決する。
+function guarded(raw, sim, jobId, opts) {
+  const id = sim.descriptor.id;
+  const a = raw.acquire(id, jobId, opts);
   if (!a.ok) return { rejected: a.code };
   const ctl = new AbortController();
   const done = sim.generate({ prompt: '猫', image: null, signal: ctl.signal })
-    .then(() => occ.release(sim.descriptor.id, jobId, 'succeeded'), () => occ.release(sim.descriptor.id, jobId, 'failed'));
-  return { done, timeout() { ctl.abort(); return occ.markTimedOut(sim.descriptor.id, jobId); } };
+    .then(() => raw.release(id, jobId, a.lease, 'succeeded'), () => raw.release(id, jobId, a.lease, 'failed'));
+  return { done, lease: a.lease, timeout() { ctl.abort(); return raw.markTimedOut(id, jobId, a.lease); } };
 }
 
+test('模擬ランナー（early-settle: 中止で Promise は即拒否、終了は後）+ 占有: release だけでは次が通らず、同時に動くのは最大 1。exit の確認のあとに通る', async () => {
+  const { raw } = make();
+  const sim = createLocalSimProvider({ mode: 'early-settle' });
+  const id = sim.descriptor.id;
+  const first = guarded(raw, sim, 'j1'); // 宣言なし（既定）
+  await settle();
+  assert.equal(sim.active, 1);
+  first.timeout();
+  const released = await first.done; // Promise は拒否で決着し、呼び出し側の finally が release する
+  assert.equal(sim.aborted, 1);
+  assert.equal(sim.active, 1, 'Promise は決着したが、ランナーはまだ動いている');
+  assert.deepEqual(codes(released), [false, 'stopping'], 'release では free にならない');
+  assert.equal(raw.state(id).state, 'stopping');
+  assert.deepEqual(guarded(raw, sim, 'j2'), { rejected: 'stopping' }, '終了前は次を受け付けない');
+  assert.equal(sim.maxActive, 1);
+  sim.exit(); // プロセスが終了する
+  assert.equal(sim.active, 0);
+  assert.equal(raw.state(id).state, 'stopping', '終了しても、確認が来るまで free にならない');
+  assert.equal(raw.confirmStopped(id, 'j1', first.lease, { kind: 'exit', detail: '模擬: プロセスの終了' }).ok, true);
+  sim.setMode('success');
+  const second = guarded(raw, sim, 'j2');
+  assert.ok(second.done, '確認のあとは次が始まる');
+  assert.equal((await second.done).ok, true);
+  assert.equal(sim.maxActive, 1, '同時に動いたのは最大 1');
+  assert.equal(raw.state(id).state, 'free');
+});
+
+test('模擬ランナー（early-settle）+ 占有: 終了の確認が来なければ stuck。release が来ても、exit が起きても自動では解けない。recover のあとだけ再開', async () => {
+  const { c, raw } = make();
+  const sim = createLocalSimProvider({ mode: 'early-settle' });
+  const id = sim.descriptor.id;
+  const first = guarded(raw, sim, 'j1');
+  await settle();
+  first.timeout();
+  await first.done;
+  c.tick(DEFAULT_LIMITS.stopConfirmMs);
+  for (const j of ['j2', 'j3']) assert.deepEqual(guarded(raw, sim, j), { rejected: 'stuck' });
+  assert.deepEqual(codes(raw.release(id, 'j1', first.lease, 'failed')), [false, 'stuck']);
+  sim.exit(); // プロセスは終了したが、確認が期限内に来なかった
+  assert.equal(raw.state(id).state, 'stuck');
+  assert.deepEqual(codes(raw.confirmStopped(id, 'j1', first.lease, { kind: 'exit' })), [false, 'stuck'], '期限後の確認でも自動では解かない');
+  assert.equal(sim.maxActive, 1);
+  assert.equal(raw.recover(id, { confirmedBy: 'owner', basis: '模擬: プロセスが無いことを確認' }).ok, true);
+  sim.setMode('success');
+  assert.equal((await guarded(raw, sim, 'j4').done).ok, true);
+  assert.equal(sim.maxActive, 1);
+});
+
+test('模擬ランナー（early-settle）に settlesAfterExit を誤って宣言すると、終了前に free になる（宣言の責任は呼び出し側。既定 false が安全側であることの対）', async () => {
+  const { raw } = make();
+  const sim = createLocalSimProvider({ mode: 'early-settle' });
+  const first = guarded(raw, sim, 'j1', IN_PROC);
+  await settle();
+  first.timeout();
+  assert.equal((await first.done).ok, true);
+  assert.equal(sim.active, 1);
+  const second = guarded(raw, sim, 'j2', IN_PROC);
+  assert.ok(second.done, '誤った宣言では、動いたまま次が始まる');
+  await settle();
+  assert.equal(sim.maxActive, 2);
+  second.timeout(); sim.exit(); await second.done;
+});
+
 test('模擬ランナー（ignore-abort）+ 占有: 時間切れのあとも終了まで次を拒否し、同時に動くのは最大 1。現状固定の試験（2 つ動きうる）の対', async () => {
-  const { occ } = make();
+  const { raw } = make();
   const sim = createLocalSimProvider({ mode: 'ignore-abort' });
-  const first = guarded(occ, sim, 'j1');
+  const first = guarded(raw, sim, 'j1', IN_PROC);
   await settle();
   assert.equal(sim.active, 1);
   first.timeout();
   assert.equal(sim.ignoredAbort, 1, 'ランナーは中止を受け取ったが無視した');
   assert.equal(sim.active, 1, '時間切れのあともランナーは動いたまま');
-  assert.deepEqual(guarded(occ, sim, 'j2'), { rejected: 'stopping' }, '動いたままなので次は始まらない');
+  assert.deepEqual(guarded(raw, sim, 'j2', IN_PROC), { rejected: 'stopping' }, '動いたままなので次は始まらない');
   assert.equal(sim.maxActive, 1);
   sim.release(); // ランナーが決着する
   await first.done;
   assert.equal(sim.active, 0);
   sim.setMode('success');
-  const second = guarded(occ, sim, 'j2');
+  const second = guarded(raw, sim, 'j2', IN_PROC);
   assert.ok(second.done, '終了の確認のあとは次が始まる');
   await second.done;
   assert.equal(sim.maxActive, 1);
-  assert.equal(occ.state(sim.descriptor.id).state, 'free');
+  assert.equal(raw.state(sim.descriptor.id).state, 'free');
 });
 
 test('模擬ランナー + 占有: 決着が来ない（終了不能）と stuck になり、ランナーが動いたままでも後続を拒否し続ける。recover のあとだけ再開', async () => {
-  const { c, occ } = make();
+  const { c, raw } = make();
   const sim = createLocalSimProvider({ mode: 'ignore-abort' });
-  const first = guarded(occ, sim, 'j1');
+  const first = guarded(raw, sim, 'j1', IN_PROC);
   await settle();
   first.timeout();
   c.tick(DEFAULT_LIMITS.stopConfirmMs + 1);
-  for (let i = 2; i < 6; i += 1) assert.deepEqual(guarded(occ, sim, `j${i}`), { rejected: 'stuck' });
+  for (let i = 2; i < 6; i += 1) assert.deepEqual(guarded(raw, sim, `j${i}`, IN_PROC), { rejected: 'stuck' });
   assert.equal(sim.active, 1);
   assert.equal(sim.maxActive, 1, '拒否し続けるので同時には動かない');
   assert.equal(sim.calls, 1, '拒否されたジョブはランナーを呼ばない');
   sim.release(); await first.done; // 遅れた決着。自動では解放しない
-  assert.equal(occ.state(sim.descriptor.id).state, 'stuck');
-  assert.deepEqual(guarded(occ, sim, 'j9'), { rejected: 'stuck' });
-  occ.recover(sim.descriptor.id, { confirmedBy: 'owner', basis: '模擬: ランナーが終了したことを確認' });
+  assert.equal(raw.state(sim.descriptor.id).state, 'stuck');
+  assert.deepEqual(guarded(raw, sim, 'j9', IN_PROC), { rejected: 'stuck' });
+  raw.recover(sim.descriptor.id, { confirmedBy: 'owner', basis: '模擬: ランナーが終了したことを確認' });
   sim.setMode('success');
-  await guarded(occ, sim, 'j10').done;
+  await guarded(raw, sim, 'j10', IN_PROC).done;
   assert.equal(sim.maxActive, 1);
 });
 
 test('模擬ランナー + 占有: hang（中止に従う）と crash でも占有が残らず、次が通る。再起動（restore）後は stuck で拒否', async () => {
-  const { occ } = make();
+  const { raw } = make();
   const sim = createLocalSimProvider({ mode: 'hang' });
-  const a = guarded(occ, sim, 'j1');
+  const a = guarded(raw, sim, 'j1', IN_PROC);
   await settle();
   a.timeout();
   await a.done;
   assert.equal(sim.aborted, 1);
-  assert.equal(occ.state(sim.descriptor.id).state, 'free', '中止に従えば決着が確認され、free に戻る');
+  assert.equal(raw.state(sim.descriptor.id).state, 'free', '中止に従えば決着が確認され、free に戻る');
   sim.setMode('crash');
-  await guarded(occ, sim, 'j2').done;
-  assert.equal(occ.state(sim.descriptor.id).state, 'free', '異常終了のあとも free（既存の失敗経路と同じ）');
+  await guarded(raw, sim, 'j2', IN_PROC).done;
+  assert.equal(raw.state(sim.descriptor.id).state, 'free', '異常終了のあとも free（既存の失敗経路と同じ）');
   // 実行中に再起動した想定
   sim.setMode('ignore-abort');
-  const b = guarded(occ, sim, 'j3');
+  const b = guarded(raw, sim, 'j3', IN_PROC);
   await settle();
-  const snap = JSON.parse(JSON.stringify(occ.snapshot()));
-  const { occ: after } = make();
+  const snap = JSON.parse(JSON.stringify(raw.snapshot()));
+  const { raw: after } = make();
   after.restore(snap);
-  assert.deepEqual(guarded(after, sim, 'j4'), { rejected: 'stuck' }, '再起動後は動いたままのランナーと重ならない');
+  assert.deepEqual(guarded(after, sim, 'j4', IN_PROC), { rejected: 'stuck' }, '再起動後は動いたままのランナーと重ならない');
   assert.equal(sim.maxActive, 1);
   sim.release(); await b.done;
+});
+
+test('模擬ランナー + 占有: crash・oom・corrupt・too-many-faces・extreme-size の決着のあとも占有が残らず、次が通る（生成の失敗は occupancy では release の outcome の違いだけ）', async () => {
+  const { raw } = make();
+  const sim = createLocalSimProvider({ mode: 'crash' });
+  for (const mode of ['crash', 'oom', 'corrupt', 'too-many-faces', 'extreme-size']) {
+    sim.setMode(mode);
+    const r = await guarded(raw, sim, `j-${mode}`, IN_PROC).done;
+    assert.equal(r.ok, true, mode);
+    assert.equal(raw.state(sim.descriptor.id).state, 'free', `${mode} のあとは free`);
+    assert.equal(sim.active, 0, mode);
+  }
+  sim.setMode('success');
+  assert.equal((await guarded(raw, sim, 'next', IN_PROC).done).ok, true, '最後に成功も通る');
+  assert.equal(sim.maxActive, 1);
+  const outcomes = raw.history(sim.descriptor.id).filter((h) => h.event === 'released').map((h) => h.outcome);
+  assert.deepEqual(outcomes, ['failed', 'failed', 'succeeded', 'succeeded', 'succeeded', 'succeeded'], 'crash・oom は failed、出力の不正は生成の側で扱うので Promise は成功');
 });

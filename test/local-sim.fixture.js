@@ -16,7 +16,8 @@ export const LOCAL_SIM_NOTE = '模擬のローカル生成ランナーです。�
 /** 振る舞いの一覧（setMode で切り替える）。 */
 export const LOCAL_SIM_MODES = Object.freeze([
   'success', // 指示文と画像のバイト列から決まる種の形を返す
-  'hang', // 中止されるまで待つ。中止されたら速やかに打ち切る（aborted で観測）
+  'hang', // 中止されるまで待つ。中止されたら速やかに打ち切る（aborted で観測）。中止の信号で Promise を拒否した時点で active も減る（= 決着と終了が同時。同一プロセス内の呼び出しの形。実の子プロセスのランナーとは違う）
+  'early-settle', // 中止の信号で Promise を即座に拒否するが、ランナー（プロセス）の終了は後から来る（exit() で終了。それまで active は減らない）。server/tasks/pool.js の discard（reject してから kill し、close を待たない）と同じ形
   'ignore-abort', // 中止を無視して待ち続け、release() の後に正常な結果を返す（時間切れのあとに届く結果）。保留は呼び出しごと（release() はその時点で保留中の呼び出しだけを解く。以後の呼び出しは、また保留される）
   'crash', // ランナーの異常終了（例外）
   'oom', // メモリ不足を模した失敗（例外）
@@ -51,6 +52,7 @@ export function createLocalSimProvider({ id = 'local-sim', mode = 'success', una
   const check = (m) => { if (!LOCAL_SIM_MODES.includes(m)) throw new Error(`未知の振る舞いです: ${String(m)}`); };
   check(mode);
   if (unavailableReason !== null && (typeof unavailableReason !== 'string' || !unavailableReason.trim())) throw new Error('unavailableReason は空でない文字列か null です。');
+  let lingering = 0; // early-settle で Promise は決着したが、まだ終了していないランナーの数
   let waiting = []; // ignore-abort で保留中の呼び出しの解除関数（呼び出しごと）
   const provider = {
     mode,
@@ -78,12 +80,15 @@ export function createLocalSimProvider({ id = 'local-sim', mode = 'success', una
     }),
     setMode(next) { check(next); provider.mode = next; },
     /** ignore-abort の保留を解く（時間切れのあとに結果を届ける）。 */
+    /** early-settle の「プロセスの終了」を起こす（Promise の決着より後に来る終了）。active が減る。 */
+    exit() { provider.active -= lingering; lingering = 0; },
     release() { const pending = waiting; waiting = []; for (const resolve of pending) resolve(); },
     async generate(input) {
       provider.calls += 1;
       provider.active += 1;
       provider.maxActive = Math.max(provider.maxActive, provider.active);
-      try { return await run(input); } finally { provider.active -= 1; }
+      const early = provider.mode === 'early-settle';
+      try { return await run(input); } finally { if (early) lingering += 1; else provider.active -= 1; }
     },
   };
   const run = async ({ prompt, image, signal }) => {
@@ -92,6 +97,7 @@ export function createLocalSimProvider({ id = 'local-sim', mode = 'success', una
       case 'success':
         return done(glbOf(blobMesh(seedOf(`${salt}${prompt}`, image))));
       case 'hang':
+      case 'early-settle':
         return new Promise((_, reject) => {
           const stop = () => { provider.aborted += 1; reject(new Error('中止されました。')); };
           if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true });

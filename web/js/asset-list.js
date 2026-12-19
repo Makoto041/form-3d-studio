@@ -93,7 +93,7 @@ export function createAssetList({ api, onOpen, onClose = () => {} }) {
     const list = el('ul', { class: 'asset-list' }, ...rows.map((row) => {
       if (row.broken) return el('li', { class: 'asset-row broken' }, el('span', { class: 'asset-text' }, el('b', { class: 'work-title' }, TEXT.brokenName), el('small', {}, TEXT.brokenNote)));
       const openable = row.mock; // 結果の画面は模擬の形だけを見せる（gen.js と同じ条件）
-      const meta = [formatDate(row.updatedAt), `三角形 ${row.triangles.toLocaleString('en-US')}`, openable ? null : TEXT.notShown].filter(Boolean).join(' ・ ');
+      const meta = [`更新 ${formatDate(row.updatedAt)}`, `三角形 ${row.triangles.toLocaleString('en-US')}`, openable ? null : TEXT.notShown].filter(Boolean).join(' ・ ');
       const text = el('span', { class: 'asset-text' }, el('b', { class: 'work-title' }, row.name), el('small', {}, meta));
       if (!openable) return el('li', { class: 'asset-row broken' }, text);
       const button = el('button', { type: 'button', class: 'open' }, text, el('span', { class: 'asset-go', 'aria-hidden': 'true' }, icon('chevron')));

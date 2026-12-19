@@ -763,6 +763,8 @@ test('i10. 前の試行を採用したあと、今回の POST が届かなかっ
     const status = await page.locator('#output-status').innerText();
     assert.match(status, /結果を確認できませんでした/, '今回の試行は結果不明のまま');
     assert.match(status, /^注意以前の保存（v2）は届いていました。\n/, '確かめられた前の版を先に言う（レビュー D3）');
+    assert.doesNotMatch(status, /接続できません/, '読み直しは通じているので、接続できないとは言わない（P3 A）');
+    assert.match(status, /今回の保存の応答が途中で途切れました。/);
     await page.waitForFunction(() => window.__form.state().online === true, null, { timeout: 5000 }); // 読み直しは通じた（応答は 502）: オフラインの表示を残さない
     assert.doesNotMatch(status, /として保存しました|保存できませんでした|保存に失敗/, '成功とも失敗とも言い切らない');
     const st = await formState(page);
@@ -1023,11 +1025,49 @@ test('i16. 試行が 2 つ未確認のあと、届いていた前の試行と同
     assert.equal(ctl.posts, 2, '送らない');
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I16 v2', 'I16 v1'], '同じ内容の版を増やさない');
     assert.equal(await page.locator('#save').innerText(), '確かめて保存', '後の試行（v3）は未確認のまま覚えている');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'save', 'フォーカスは保存ボタンへ戻す（P3 B）');
+    assert.match(await page.locator('#output-target').innerText(), /v2（保存済み） ・ その後の保存を未確認/, '作品の欄も本文と食い違わない（P3 C）');
+    assert.equal(await page.locator('#version-mark').innerText(), 'V.02 ・ 未確認');
+    // 押し直し: 送らず、2 回目以降は読み直したと分かる前置きが付く
+    const first = await page.locator('#output-status').innerText();
+    for (let n = 0; n < 2; n += 1) {
+      await page.locator('#save').tap();
+      await page.waitForFunction(() => !window.__form.state().saving && /^読み直しました。/.test(document.getElementById('output-status').textContent));
+      assert.equal(await page.locator('#output-status').innerText(), `読み直しました。${first}`);
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'save');
+    }
+    assert.equal(ctl.posts, 2, '押し直しても送らない');
+    assert.equal((await serverWork(id)).versions.length, 2, '版は増えない');
     // 後の試行（v3）が遅れて書かれていた: もう一度確かめると見つけて採用する（v3 の内容を、いまの形 v2 の版として送り直す）
     assert.equal((await fetch(ctl.c2.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: ctl.c2.body })).status, 201);
     await pressSave(page);
     await page.waitForFunction(() => !window.__form.state().saving && !window.__form.state().dirty && /として保存しました/.test(document.getElementById('output-status').textContent));
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I16 v2', 'I16 v3', 'I16 v2', 'I16 v1'], 'v3 を見つけたうえで、いまの形 v2 を最新にする');
+  } finally { await context.close(); }
+});
+
+test('i16b. 新規の作品が書かれていたが応答が失われ、作品ごとの読み直しだけが通じない。作品一覧の下書きの行に、同じ id の作品があることだけを添える（P3 D）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I16b a');
+    let posts = 0;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') { posts += 1; if (posts === 1) { await route.fetch(); return route.abort('connectionreset'); } }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    assert.equal((await listWorks()).length, 1, '書かれている');
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.draft-row');
+    const row = await page.locator('.draft-row').innerText();
+    assert.match(row, /編集中 ・ 保存の結果を未確認/);
+    assert.match(row, /下の作品として保存されていた可能性があります。「確かめて保存」で確かめられます。/);
+    assert.equal(await page.locator('#work-list .work').count(), 1);
   } finally { await context.close(); }
 });
 

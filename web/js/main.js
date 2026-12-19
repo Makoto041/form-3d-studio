@@ -1459,12 +1459,15 @@ const latestSeq = () => state.work.versions[0]?.seq ?? null;
 /** いま表示している形が、どの版に当たるか（保存・書き出しの対象の説明に使う）。 */
 function versionText() {
   const seq = latestSeq();
+  // 保存済みの内容と同じで、未確認の試行だけが残るとき: 保存済みの版と、その後の未確認を並べて言う
+  if (saveUnsure() && state.work.id && seq && !isDirty()) return `v${seq}（保存済み） ・ その後の保存を未確認`;
   if (saveUnsure()) return '保存の結果を未確認';
   if (!state.work.id) return '下書き（未保存）';
   if (isDirty()) return seq ? `v${seq} から変更あり（未保存）` : '未保存の変更あり';
   return seq ? `v${seq}（保存済み）` : '保存済み';
 }
-const noteNodes = (note) => (note.kind ? [badge(note.kind), note.text] : [note.text]);
+// repeat: 同じ文でも読み上げが起きるよう、文の要素を新しく作って入れ替える
+const noteNodes = (note) => (note.kind ? [badge(note.kind), note.text] : [note.repeat ? h('span', {}, note.text) : note.text]);
 
 function renderOutput() {
   // 結果を確かめていない保存があるあいだは、未保存とも版の番号とも言い切らない（サーバーには書かれている場合がある）
@@ -1519,6 +1522,7 @@ function openOutput() {
 // 保存の応答が失われた（通信断・時間切れ・500/502 など）とき、サーバーに書かれたかどうかは分からない。
 // 成功とも失敗とも言い切らず、作品を読み直して、送った内容と同じ版があれば「保存された」と確定する（自動の再送はしない）。
 const saveOutcomeUnknown = (error) => error instanceof ApiError && (error.code === 'offline' || error.code === 'timeout' || error.status >= 500);
+let lastSettled = null; // 直前に「送らずに済んだ」と伝えた { work, text }。同じ文を続けて出すときは、押した反応が分かるように前置きを付ける
 let unsureSave = null; // 結果が分からないままの保存 { work, workId, isNew, tries: [{ versionId, spec, json }] }。作品の入れ物（work）が替われば無効（再読み込みでは消える）
 /** いまの作品に、結果を確かめていない保存があるか（あいだは「未保存」「v◯ として保存」と言い切らない）。 */
 function saveUnsure() { return unsureSave !== null && unsureSave.work === state.work; }
@@ -1601,11 +1605,15 @@ async function save() {
       }
     }
     if (settled !== null) {
-      if (state.work === startWork) { saveNote = { text: settled }; exportNote = null; }
+      const repeat = lastSettled?.work === startWork && lastSettled.text === settled;
+      lastSettled = { work: startWork, text: settled };
+      if (state.work === startWork) { saveNote = { text: repeat ? `読み直しました。${settled}` : settled, repeat }; exportNote = null; }
+      if (saveUnsure()) focusSave = true; // 未確認の試行が残るなら、次の操作（確かめて保存）の保存ボタンへ戻す
       reachable();
       render();
       return;
     }
+    lastSettled = null;
     if (!work) {
       // 同じ内容なら同じ id のまま送り直す（遅れて書かれていれば 409 になり、読み直して採用する）。内容が変わっていれば新しい版の id。
       let attempt = tries.at(-1)?.json === json && tries.at(-1) !== confirmed ? tries.at(-1) : null;
@@ -1680,9 +1688,10 @@ async function save() {
       // 前の版を反映した = 読み直しは通じている。中継の応答（502 など、HTTP の状態がある）ならオフラインとは言わない。今回の送信自体の通信断は従来どおり
       if (error.reflected && error.status) reachable();
       else if (error.code === 'offline') { state.online = false; renderHeader(); }
+      const relayed = Boolean(error.reflected && error.status && error.code === 'offline'); // 読み直しは通じたので「接続できません」とは言わない（500 の文はそのまま）
       const head = error.reflected ? `${error.reflected}\n` : '';
       // 札は「注意」（操作の結果不明と同じ種類）。結果が分からないことは急ぎで伝えたいので、読み上げは alert のまま
-      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: `${head}${unsureText(error)}` }; focusSave = true; }
+      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: `${head}${unsureText(relayed ? { code: error.code, message: '今回の保存の応答が途中で途切れました。' } : error)}` }; focusSave = true; }
       else toast(`「${toastName(displayTitle(startSpec))}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'caution', { alert: true });
       render(); // 見出しの版・保存の状態を「未確認」に（前の版を反映したときは、版の一覧・保存済みの内容も変わっている）
     } else if (error instanceof ApiError && error.code === 'offline') {
@@ -1902,7 +1911,9 @@ async function openCollection() {
     const draft = !state.work.id && hasUnsavedWork()
       ? h('button', { type: 'button', class: 'draft-row', onclick: () => { dropMeshOpen(); dialog.close(); } },
         h('span', { class: 'label' }, saveUnsure() ? '編集中 ・ 保存の結果を未確認' : '編集中 ・ 未保存の下書き'),
-        h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`))
+        h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`),
+        // 端末が決めた作品の id と完全に一致する作品があるときだけ（名前や内容では照合しない）
+        ...(saveUnsure() && works.some((work) => work.id === unsureSave.workId) ? [h('span', { class: 'fine' }, '下の作品として保存されていた可能性があります。「確かめて保存」で確かめられます。')] : []))
       : '';
     if (!works.length) {
       $('work-list').replaceChildren(draft, h('div', { class: 'empty-state' },

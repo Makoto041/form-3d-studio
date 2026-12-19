@@ -1601,13 +1601,13 @@ async function save() {
       } else if (found.absent && found.current && startWork.id && json === startWork.savedJson) {
         // どの試行も届いていなかった（読み直しは通じた）。いまの形は保存済みの版と同じなので、送らない
         unsureSave = null;
-        settled = `いまの形は${startWork.versions[0]?.seq ? ` v${startWork.versions[0].seq} として` : ''}保存済みです。${tries.length > 1 ? '確かめていなかった保存は、どれも届いていませんでした。' : '前回の保存は届いていませんでした。'}`;
+        settled = `いまの形は${startWork.versions[0]?.seq ? ` v${startWork.versions[0].seq} として` : ''}保存済みです。${tries.length > 1 ? '読み直した時点では、確かめていなかった保存はどれも届いていません。' : '読み直した時点では、前回の保存は届いていません。'}`;
       }
     }
     if (settled !== null) {
       const repeat = lastSettled?.work === startWork && lastSettled.text === settled;
       lastSettled = { work: startWork, text: settled };
-      if (state.work === startWork) { saveNote = { text: repeat ? `読み直しました。${settled}` : settled, repeat }; exportNote = null; }
+      if (state.work === startWork) { saveNote = { text: repeat ? `読み直しました。${settled.replace('読み直した時点では、', '')}` : settled, repeat }; exportNote = null; }
       if (saveUnsure()) focusSave = true; // 未確認の試行が残るなら、次の操作（確かめて保存）の保存ボタンへ戻す
       reachable();
       render();

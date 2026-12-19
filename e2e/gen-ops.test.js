@@ -446,7 +446,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
   } finally { await context.close(); }
 });
 
-test('7b. 反映を確認できなかった加工のあと「もう一度確かめる」: 遅れて届いた自分の加工を「別の画面で変更」と言わず適用されていたと言い、届いていなければ適用されていなかったと言う（レビュー D2）', async () => {
+test('7b. 反映を確認できなかった加工のあと「もう一度確かめる」: 遅れて届いた自分の加工を「別の画面で変更」と言わず適用されていたと言い、届いていなければ読み直した時点の事実だけを言い、あとで届けば適用されていたと言う（レビュー D2・E）', async () => {
   const { context, page, problems } = await openApp();
   try {
     await enterResult(page);
@@ -472,14 +472,26 @@ test('7b. 反映を確認できなかった加工のあと「もう一度確か�
     assert.match(said, /通信は途切れましたが、大きさは適用されていました。/);
     assert.doesNotMatch(said, /別の画面で変更されています/, '自分の加工を別の画面の変更と言わない（結果の欄・近くの写し・トースト）');
     assert.equal(await page.locator('#ops-list li').count(), 1);
-    // (b) 届いていない
+    // (b) 届いていない（読み直した時点では）: 未適用とは言い切らない。押し直しを勧めず、読み直す操作は残す
     const before = await page.locator('#ops-list li').count();
-    await unsureOnce(120);
+    const c2 = await unsureOnce(120);
     await page.locator('#ops-retry').tap();
-    await page.waitForFunction(() => document.getElementById('ops-result').innerText.includes('読み直しました'));
+    await page.waitForFunction(() => document.getElementById('ops-result').innerText.includes('読み直した時点では'));
     await ready(page);
-    assert.match(await page.locator('#ops-result').innerText(), /読み直しました。大きさは適用されていませんでした。もう一度試せます。/);
+    const second = await page.locator('#ops-result').innerText();
+    assert.match(second, /読み直した時点では、大きさは反映されていません。遅れて反映される場合があります。一覧を読み直して確かめられます。/);
+    assert.doesNotMatch(second, /もう一度試せます|適用されていませんでした/, '未適用と言い切らず、押し直しを勧めない');
+    assert.equal(await page.locator('#ops-retry').isVisible(), true, '読み直す操作は残る');
     assert.equal(await page.locator('#ops-list li').count(), before);
+    // (c) そのあと遅れた PUT が届く: もう一度確かめると、自分の加工として取り込む（別の画面の変更と言わない）
+    assert.equal((await fetch(c2.url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: c2.body })).status, 200);
+    await page.locator('#ops-retry').tap();
+    await page.waitForFunction(() => document.getElementById('ops-result').innerText.includes('適用されていました'));
+    await ready(page);
+    const said2 = [await page.locator('#ops-result').innerText(), await page.locator('#ops-result-near').innerText(), (await page.locator('#toast').isVisible()) ? await page.locator('#toast').innerText() : ''].join('\n');
+    assert.match(said2, /通信は途切れましたが、大きさは適用されていました。/);
+    assert.doesNotMatch(said2, /別の画面で変更されています/);
+    assert.equal(await page.locator('#ops-list li').count(), before + 1);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });

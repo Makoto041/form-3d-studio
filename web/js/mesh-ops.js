@@ -1209,10 +1209,11 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       } else {
         note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag }
           : lateApplied ? { text: `通信は途切れましたが、${lateCheck.label}は適用されていました。`, kind: 'info' }
-            : lateNotApplied && !result.conflict ? { text: `読み直しました。${lateCheck.label}は適用されていませんでした。もう一度試せます。`, kind: 'warn' }
+            : lateNotApplied && !result.conflict ? { text: `読み直した時点では、${lateCheck.label}は反映されていません。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', opUnsure: true }
               : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;
-        if (lateCheck) opUnsure = null; // 読み直せたので、結果を言った（判定できなかったときは既存の文）
+        // 届いていた・別の画面の変更と分かったときだけ照合を終える。元のままなら「読み直した時点では」の事実しか言えないので、覚えたまま（遅れて届けば次の読み直しで見つかる）
+        if (lateCheck && !(lateNotApplied && !result.conflict)) opUnsure = null;
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
       if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1, restate.offer.differs.includes('shape')), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };

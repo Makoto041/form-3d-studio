@@ -975,7 +975,7 @@ test('i15. 版の保存が結果不明（届いていない）のあと、保存
     await page.locator('#save').tap();
     await idle(page);
     await page.waitForFunction(() => /保存済みです/.test(document.getElementById('output-status').textContent));
-    assert.equal(await page.locator('#output-status').innerText(), 'いまの形は v1 として保存済みです。前回の保存は届いていませんでした。');
+    assert.equal(await page.locator('#output-status').innerText(), 'いまの形は v1 として保存済みです。読み直した時点では、前回の保存は届いていません。');
     assert.equal(posts, 1, '送らない');
     assert.equal((await serverWork(id)).versions.length, 1, '同じ内容の版を増やさない');
     assert.equal(await page.locator('#save').isVisible(), false, '確かめ終わったので、保存ボタンは出さない');
@@ -1011,6 +1011,31 @@ async function twoUnsure(page, tag) {
   await idle(page);
   return { id, ctl };
 }
+
+test('i15b. 結果不明のあいだに作品が消された。保存済みの内容へ戻して「確かめて保存」しても「保存済みです」と言わず、保存先が無い案内になる（P3 G）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'I15b v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    let posts = 0;
+    await page.route(SAVE_URL, (route) => (route.request().method() === 'POST' && ++posts === 1 ? route.fulfill({ status: 502, body: 'Bad Gateway' }) : route.continue()));
+    await page.locator('#close-output').tap();
+    await rename(page, 'I15b v2');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    assert.equal((await fetch(`${server.url}/api/works/${id}`, { method: 'DELETE', headers: ORIGIN() })).status < 300, true);
+    await page.locator('#close-output').tap();
+    await rename(page, 'I15b v1');
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => /保存先の作品が見つかりません/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
+    assert.doesNotMatch(await page.locator('#output-status').innerText(), /保存済みです/);
+  } finally { await context.close(); }
+});
 
 test('i16. 試行が 2 つ未確認のあと、届いていた前の試行と同じ内容へ戻して保存。送らずに確かめたことだけを言い、後の試行は覚えたまま（レビュー C1・S2）', async () => {
   await clearWorks();

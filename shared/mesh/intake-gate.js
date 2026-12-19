@@ -293,7 +293,7 @@ function summarize(input) {
   lines.push(sized ? `上の向き: ${upText(up.id)} が上（確認済み。${declaredUp}）` : `上の向き: 未確認（${declaredUp}）`);
 
   const notices = [COMPLETENESS_NOTICE];
-  if (components > 1) notices.push(`離れた部品が ${count(components)} 個あります。意図した形か確認してください。印刷できることは保証しません。`);
+  if (components > 1) notices.push(`つながっていない部品が ${count(components)} 個あります（離れているか、重なっているだけでつながっていません）。意図した形か確認してください。印刷できることは保証しません。`);
   if (read.state === 'unknown') notices.push('単位が不明です。mm とは仮定しません。大きさを指定するまで書き出せません。');
   else if (read.state === 'unconfirmed') notices.push('単位が未確認です。単位か大きさを指定するまで書き出せません。');
   else notices.push('書き出せるかは形の検査の結果で決まります（この確認は単位・大きさ・向きだけです）。');

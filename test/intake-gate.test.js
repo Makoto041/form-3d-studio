@@ -329,13 +329,13 @@ test('要約: どの形式・どの単位の状態でも、完全性は not_guar
 test('要約: 離れた部品が 2 つ以上なら注意を出す（拒否しない・印刷できることは保証しない）。1 つなら出さない', () => {
   const one = intakeSummary({ ...cubeBase(), components: 1 });
   assert.equal(one.ok, true);
-  assert.ok(!one.notices.some((t) => t.includes('離れた部品')));
+  assert.ok(!one.notices.some((t) => t.includes('つながっていない部品')));
   for (const components of [2, 3, 24]) {
     const result = intakeSummary({ ...cubeBase(), components });
     assert.equal(result.ok, true);
     assert.equal(result.counts.components, components);
-    const notice = result.notices.find((t) => t.includes('離れた部品'));
-    assert.equal(notice, `離れた部品が ${components} 個あります。意図した形か確認してください。印刷できることは保証しません。`);
+    const notice = result.notices.find((t) => t.includes('つながっていない部品'));
+    assert.equal(notice, `つながっていない部品が ${components} 個あります（離れているか、重なっているだけでつながっていません）。意図した形か確認してください。印刷できることは保証しません。`);
   }
 });
 
@@ -423,7 +423,7 @@ test('統合: 離れた立方体 2 個を 4 種類のファイル（GLB / バイ
     assert.equal(pending.unitAllowsExport, false);
     assert.deepEqual(pending.counts, { triangles: 24, vertices: 16, components: 2 });
     assert.ok(!MM_NUMBER.test([...pending.lines, ...pending.notices].join('\n')));
-    assert.ok(pending.notices.includes('離れた部品が 2 個あります。意図した形か確認してください。印刷できることは保証しません。'), kind);
+    assert.ok(pending.notices.includes('つながっていない部品が 2 個あります（離れているか、重なっているだけでつながっていません）。意図した形か確認してください。印刷できることは保証しません。'), kind);
     assert.equal(pending.notices[0], COMPLETENESS_NOTICE);
 
     // 確認後: 換算した mm の外寸（元の 40 × 20 × 20 mm）

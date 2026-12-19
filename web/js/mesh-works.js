@@ -111,7 +111,7 @@ export const opsSummary = (operations) => (operations.length === 0 ? '操作な�
 const formatDate = (iso) => new Date(iso).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 /** 行の小さな文の部分: 「最新 v3」「100 × 80 × 60 mm」「12/12 10:30」。寸法の丸めは既存の画面（開いたあとの表示）と同じ関数。 */
-const metaParts = (row) => [`最新 v${row.head.seq}`, sizedDimensions(row.head.dimensions), formatDate(row.updatedAt)];
+const metaParts = (row) => [`最新 v${row.head.seq}`, sizedDimensions(row.head.dimensions), `更新 ${formatDate(row.updatedAt)}`];
 export const rowMeta = (row) => metaParts(row).join(' ・ ');
 
 /**

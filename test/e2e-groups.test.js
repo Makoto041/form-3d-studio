@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { GROUPS, NODE_ARGS } from '../scripts/e2e-group.js';
+import { GROUPS, SHARDS, NODE_ARGS } from '../scripts/e2e-group.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -45,4 +45,31 @@ test('通しテストの組分け: 知らない組・引数なし・余分な引
     assert.match(r.stderr, /使い方/);
     assert.equal(r.stdout, '');
   }
+});
+
+test('通しテストの 4 分割（比較用）: SHARDS も GROUPS も e2e/ の全ファイルを欠落・重複なく覆い、集合が同一', () => {
+  const onDisk = readdirSync(new URL('../e2e/', import.meta.url)).filter((f) => f.endsWith('.test.js')).map((f) => `e2e/${f}`).sort();
+  const shards = Object.values(SHARDS).flat();
+  const groups = Object.values(GROUPS).flat();
+  assert.deepEqual([...shards].sort(), onDisk);
+  assert.equal(new Set(shards).size, shards.length);
+  assert.deepEqual([...shards].sort(), [...groups].sort());
+  assert.deepEqual(Object.keys(SHARDS), ['s1', 's2', 's3', 's4']);
+  for (const files of Object.values(SHARDS)) assert.ok(files.length > 0);
+});
+
+test('通しテストの 4 分割（比較用）: CI の e2e-shard ジョブは全分割を走らせ、必須の e2e ジョブ（a/b/c）は変わらない', () => {
+  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const m = ci.match(/^\s*shard:\s*\[([^\]]*)\]\s*$/m);
+  assert.ok(m, 'ci.yml に shard の一覧がある');
+  assert.deepEqual(m[1].split(',').map((s) => s.trim()).sort(), Object.keys(SHARDS).sort());
+  const start = ci.search(/^  e2e-shard:\s*$/m);
+  assert.ok(start >= 0);
+  const rest = ci.slice(start + 1);
+  const end = rest.search(/^  \S/m);
+  const job = (end < 0 ? rest : rest.slice(0, end)).split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.match(job, /^\s+- run: node scripts\/e2e-group\.js \$\{\{ matrix\.shard \}\}\s*$/m);
+  assert.match(job, /^\s+timeout-minutes: 10\s*$/m);
+  assert.match(job, /^\s+fail-fast: false\s*$/m);
+  assert.doesNotMatch(job, /continue-on-error/);
 });

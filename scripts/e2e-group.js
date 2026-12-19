@@ -29,14 +29,25 @@ export const GROUPS = Object.freeze({
   c: Object.freeze(['e2e/gen-approval.test.js', 'e2e/gen-mesh-restate-2.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/open-race.test.js']),
 });
 
+// 【段階 1・比較用】4 分割。GROUPS（必須の e2e (a|b|c)）は変えず、別のジョブ e2e-shard (s1〜s4)（必須ではない）で同じ全件を 4 つに分けて走らせ、
+// 同一コミット・同じ環境で所要を比べるための割り当て。割り当ては 4 組案（claude/e2e-group-d-prep。ファイルごとの所要は手元の記録から求めた推定。
+// s1 推定 235 秒 / s2 243 秒 / s3 225 秒 / s4 216 秒、3 組は 301 / 372 / 313 秒）をそのまま使う。どのファイルも一時ポート・メモリ上の DB で、同じ組に置く必要のある資源はない。
+// GROUPS と SHARDS は同じ集合（欠け・重複なし）。test/e2e-groups.test.js が確かめる。
+export const SHARDS = Object.freeze({
+  s1: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/gen-mesh-restate-3.test.js', 'e2e/open-race.test.js', 'e2e/gen-accept.test.js']),
+  s2: Object.freeze(['e2e/gen-mesh-restate-2.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-approval-2.test.js', 'e2e/static.test.js']),
+  s3: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/discard-race.test.js']),
+  s4: Object.freeze(['e2e/gen-mesh-save-2.test.js', 'e2e/gen-approval.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/model.test.js', 'e2e/compare.test.js', 'e2e/gen-assets-list.test.js']),
+});
+
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる
 export const NODE_ARGS = Object.freeze(['--disable-warning=ExperimentalWarning', '--test', '--test-reporter=spec']);
 
 function main(argv) {
   const name = argv[0];
-  const files = Object.hasOwn(GROUPS, name) ? GROUPS[name] : null;
+  const files = Object.hasOwn(GROUPS, name) ? GROUPS[name] : Object.hasOwn(SHARDS, name) ? SHARDS[name] : null;
   if (argv.length !== 1 || !files || files.length === 0) {
-    console.error(`使い方: node scripts/e2e-group.js <${Object.keys(GROUPS).join('|')}>`);
+    console.error(`使い方: node scripts/e2e-group.js <${[...Object.keys(GROUPS), ...Object.keys(SHARDS)].join('|')}>`);
     return 1;
   }
   const root = fileURLToPath(new URL('..', import.meta.url));

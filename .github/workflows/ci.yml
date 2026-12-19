@@ -50,3 +50,22 @@ jobs:
       # 時間の上限と 1 回のやり直しを付ける（理由は scripts/ci-browser-deps.sh の冒頭と docs/architecture.md）。
       - run: scripts/ci-browser-deps.sh
       - run: node scripts/e2e-group.js ${{ matrix.group }}
+
+  # 【段階 1・比較用。必須チェックではない】同じ全件を 4 分割（scripts/e2e-group.js の SHARDS）で走らせ、上の e2e (a|b|c) と所要を比べる。
+  # 必須ゲートは e2e (a|b|c) のまま変えない。このジョブは落ちても必須ゲートの判定には入らない。設計は docs/architecture.md の「e2e の CI の移行」。
+  e2e-shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [s1, s2, s3, s4]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: scripts/ci-browser-deps.sh
+      - run: node scripts/e2e-group.js ${{ matrix.shard }}

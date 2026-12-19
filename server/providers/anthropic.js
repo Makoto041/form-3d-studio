@@ -137,10 +137,14 @@ export async function createAnthropicProvider(ai, deps = {}) {
       }
 
       // 利用量は信用しない。読めなければ null（不明）にして、精算側が最大額を estimated で記録する（過小計上しない）。
-      let usage = readUsage(response?.usage);
+      const rawUsage = response?.usage; // 1 回だけ読む
+      let usage = readUsage(rawUsage);
       // 出力 0 を実費として認めるのは、本文が空の配列のときだけ。本文がある・配列でないのに出力 0 は矛盾なので不明として扱う。
       if (usage && usage.outputTokens === 0 && !(Array.isArray(response.content) && response.content.length === 0)) usage = null;
-      const unknownUsage = usage === null ? { billed: 'unknown' } : { usage };
+      // 「報告なし」（usage が無い・null）と「報告はあるが読めない」を分けて伝える。後者は usageInvalid（値そのものは渡さない・ログに出さない）。
+      // 前者は最大額・estimated で記録するだけ、後者は同じ記録に加えて帳簿を止める（app.js → Budget.settle の invalid_cost）。
+      const usageInvalid = usage === null && rawUsage !== undefined && rawUsage !== null;
+      const unknownUsage = usage === null ? { billed: 'unknown', ...(usageInvalid ? { usageInvalid: true } : {}) } : { usage };
       // stop_reason を確認してから content を読む（拒否や打ち切りではスキーマどおりとは限らない）。
       if (response.stop_reason === 'refusal') {
         throw new AppError(422, 'ai_refused', 'AI がこの指示への対応を見送りました。表現を変えて試してください。', unknownUsage);
@@ -169,6 +173,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
         // 画像を送っていないのに「読み取った特徴」が返っても採用しない。
         image: image ? { received: true, analyzed: true, observations: observations.slice(0, 8).map((o) => ({ feature: o.feature.slice(0, 60), value: o.value.slice(0, 200), certainty: o.certainty })) } : null,
         usage, // 不明のときは null（アプリが最大額で精算する）
+        ...(usageInvalid ? { usageInvalid: true } : {}), // 報告はあるが読めなかった（アプリが帳簿を止める）
       };
     },
   };

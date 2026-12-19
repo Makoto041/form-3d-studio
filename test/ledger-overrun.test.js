@@ -225,6 +225,25 @@ test('不正な実費（NaN・負・無限・数でない・null）は、予約�
   assert.throws(() => real.settle(999, { costUsd: 1, status: 'ok' }), (e) => e.code === 'ledger_invalid');
 });
 
+test('費用は読めるがトークン数だけが不正（P3-1）: 報告された費用を捨てず、予約額との大きいほうを記録する。実費 > 予約なら超過の記録と停止（overrun）を残す。以下なら予約額・推定で invalid_cost。トークン数は 0', () => {
+  for (const tokens of [{ inputTokens: -1, outputTokens: 1 }, { inputTokens: 1, outputTokens: NaN }, { inputTokens: '1', outputTokens: 1 }, { inputTokens: 1.5, outputTokens: 1 }]) {
+    const label = JSON.stringify(tokens);
+    const over = pair();
+    const id = over.real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+    over.real.settle(id, { ...tokens, costUsd: 0.9, status: 'ok' });
+    assert.deepEqual(all(over.db, 'SELECT input_tokens, output_tokens, cost_usd, estimated FROM usage'), [{ input_tokens: 0, output_tokens: 0, cost_usd: 0.9, estimated: 1 }], label);
+    assert.deepEqual(all(over.db, 'SELECT usage_id, reserved_usd, actual_usd FROM ledger_overruns'), [{ usage_id: id, reserved_usd: 0.5, actual_usd: 0.9 }], label);
+    assert.equal(over.real.halted()?.reason, 'overrun', label);
+    assert.throws(() => over.real.check(0), (e) => e.code === 'budget_halted', label);
+
+    const under = pair();
+    const id2 = under.real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+    under.real.settle(id2, { ...tokens, costUsd: 0.3, status: 'ok' });
+    assert.deepEqual(all(under.db, 'SELECT input_tokens, output_tokens, cost_usd, estimated FROM usage'), [{ input_tokens: 0, output_tokens: 0, cost_usd: 0.5, estimated: 1 }], label);
+    assert.deepEqual([under.real.halted()?.reason, counts(under.db)], ['invalid_cost', { overruns: 0, halts: 1 }], label);
+  }
+});
+
 test('移行: 超過の表が無かった DB（旧版）を開くと表が足され、既存の行は変わらず、停止していない。開き直しても同じ', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'form-ovr-migrate-'));
   const file = path.join(dir, 'old.sqlite');

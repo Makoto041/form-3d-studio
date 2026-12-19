@@ -651,11 +651,14 @@ const KINDS = {
   不正な出力: { stop: 'end_turn', content: () => [{ type: 'text', text: 'JSON ではない' }], status: 502, code: 'ai_invalid_output' },
 };
 
-test('利用量: 読めない usage（18 通り）× 応答の種類（4 通り）は、最大額を estimated で記録し、予算の残りがその分だけ減る。負・NaN は DB に入らない', async () => {
+// 「報告なし」（usage が無い・null）は最大額・estimated で止めない。「報告はあるが読めない」は最大額・estimated に加えて帳簿を invalid_cost で止める。
+const ABSENT_USAGES = new Set(['無い', 'null']);
+
+test('利用量: 読めない usage（18 通り）× 応答の種類（4 通り）は、最大額を estimated で記録し、予算の残りがその分だけ減る。負・NaN は DB に入らない。報告なしは止めず、報告はあるが読めないときは invalid_cost で止まり次の有料の呼び出しが拒否される', async () => {
   for (const [label, usage] of Object.entries(BAD_USAGES)) {
     for (const [kind, k] of Object.entries(KINDS)) {
       const name = `${label} × ${kind}`;
-      const { app, provider } = await boot(() => ({ stop_reason: k.stop, ...(usage === undefined ? {} : { usage }), content: k.content() }));
+      const { app, provider, client } = await boot(() => ({ stop_reason: k.stop, ...(usage === undefined ? {} : { usage }), content: k.content() }));
       try {
         const worst = provider.worstCaseUsd(null, readyImage);
         const before = app.budget.status().remainingUsd;
@@ -669,9 +672,40 @@ test('利用量: 読めない usage（18 通り）× 応答の種類（4 通り�
         assert.equal(app.budget.status().spentUsd, Number(worst.toFixed(6)), name);
         assert.equal(app.budget.status().remainingUsd, Number((before - Number(worst.toFixed(6))).toFixed(6)), name);
         assert.ok(!JSON.stringify(app.logs).includes('ZXQ-7731'), name);
+        if (ABSENT_USAGES.has(label)) {
+          assert.equal(app.budget.halted(), null, `${name}: 報告なしは止めない`);
+        } else {
+          assert.equal(app.budget.halted()?.reason, 'invalid_cost', `${name}: 報告はあるが読めないときは帳簿を止める`);
+          const calls = client.calls.length;
+          const next = await generate(app, { prompt: 'もう一度' });
+          assert.deepEqual([next.status, next.data.error.code], [402, 'budget_halted'], name);
+          assert.equal(client.calls.length, calls, `${name}: 次の有料の呼び出しは送信されない`);
+          assert.equal(usageRows(app).length, 1, name);
+        }
       } finally { await app.close(); }
     }
   }
+});
+
+test('利用量（P3-2）: usage が付いているが値が壊れていて billed: none を返す偽のプロバイダーでも、0 円で精算せず、最大額・estimated で記録して帳簿を止める。usage が無く billed: none なら 0 円・止めない', async () => {
+  const PRICED = { ...REAL, FORM_AI_PRICE_INPUT_PER_MTOK: '3', FORM_AI_PRICE_OUTPUT_PER_MTOK: '15' };
+  const fake = (extra) => ({ name: 'fake-ai', model: 'm', billable: true, worstCaseUsd: () => 0.5, generate: async () => { throw new AppError(502, 'ai_error', '失敗', extra); } });
+  for (const broken of [{ inputTokens: -1, outputTokens: 1 }, { inputTokens: 'x', outputTokens: 1 }, {}, 'abc']) {
+    const app = await startTestApp({ env: PRICED, provider: fake({ billed: 'none', usage: broken }) });
+    try {
+      const label = JSON.stringify(broken);
+      assert.equal((await generate(app, { prompt: 'x' })).status, 502, label);
+      assert.deepEqual(usageRows(app), [{ status: 'ai_error', input: 0, output: 0, cost: 0.5, estimated: 1 }], label);
+      assert.equal(app.budget.halted()?.reason, 'invalid_cost', label);
+      assert.equal((await generate(app, { prompt: 'y' })).data.error.code, 'budget_halted', label);
+    } finally { await app.close(); }
+  }
+  const app = await startTestApp({ env: PRICED, provider: fake({ billed: 'none' }) });
+  try {
+    await generate(app, { prompt: 'x' });
+    assert.deepEqual(usageRows(app).map((r) => [r.cost, r.status]), [[0, 'ai_error']]);
+    assert.equal(app.budget.halted(), null);
+  } finally { await app.close(); }
 });
 
 test('利用量: 読める usage（キャッシュの項目が null・なし・巨大な安全な整数）は estimated なしで実費どおり。巨大な値は最大額を超えても記録する（過小計上ではない）', async () => {

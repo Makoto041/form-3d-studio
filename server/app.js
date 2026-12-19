@@ -204,10 +204,14 @@ export async function createApp({ config, works, budget, provider, providerReaso
         result = await provider.generate({ prompt: body.prompt.trim(), spec: current, image });
       } catch (error) {
         const extra = error instanceof AppError ? error.extra : {};
-        const known = extra.usage ? costUsd(extra.usage, price) : null;
+        const reported = extra.usage !== undefined && extra.usage !== null;
+        const known = reported ? costUsd(extra.usage, price) : null;
+        // 「報告はあるが読めない」（読めない usage、またはアダプタの usageInvalid）は、最大額・estimated で記録したうえで帳簿を止める。
+        // 止めるには、読めない費用（NaN）をそのまま精算へ渡す。Budget.settle が予約額・推定・トークン 0 で記録し、invalid_cost の停止の印を同じトランザクションで書く。
+        const broken = extra.usageInvalid === true || reported;
         if (known !== null) settle({ ...extra.usage, costUsd: known, status: error.code });
-        // 利用量が不明な失敗（読めない usage を含む）は、最大コストを使ったものとして記録する（過小計上しない）。
-        else if (provider.billable && (extra.usage || extra.billed !== 'none')) settle({ costUsd: worstCase, estimated: true, status: error.code || 'error' });
+        // 利用量が不明な失敗は、最大コストを使ったものとして記録する（過小計上しない）。「報告なし」だけなら止めない。
+        else if (provider.billable && (broken || extra.billed !== 'none')) settle({ costUsd: broken ? Number.NaN : worstCase, estimated: true, status: error.code || 'error' });
         else settle({ status: error.code || 'error' });
         throw error instanceof AppError ? error : new AppError(500, 'generate_failed', '生成に失敗しました。もう一度試してください。');
       }
@@ -215,7 +219,10 @@ export async function createApp({ config, works, budget, provider, providerReaso
       const measured = costUsd(result.usage, price);
       const cost = measured ?? worstCase;
       const usage = measured === null ? { costUsd: cost, estimated: true } : { ...result.usage, costUsd: cost };
-      if (measured === null) settle({ costUsd: cost, estimated: true, status: 'ok' });
+      // 報告なし（usage が無い・null）は最大額・estimated で止めない。報告はあるが読めない（アダプタの usageInvalid、または読めない usage）は、同じ記録に加えて帳簿を止める（NaN を渡す。上の失敗の経路と同じ）。
+      const broken = measured === null && (result.usageInvalid === true || (result.usage !== undefined && result.usage !== null));
+      if (broken) settle({ costUsd: Number.NaN, estimated: true, status: 'ok' });
+      else if (measured === null) settle({ costUsd: cost, estimated: true, status: 'ok' });
       else settle({ ...result.usage, costUsd: cost, status: 'ok' });
 
       // プロバイダーの出力は信頼しない。構造を厳格に検証し、実際にメッシュが成立することまで確認する。

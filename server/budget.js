@@ -258,6 +258,7 @@ export class Budget {
    * 実費は決して切り詰めない（予約額・承認額・上限を超えていても、そのまま書く）。実費が予約額を超えたら（わずかでも）、
    * 精算の書き込みと同じトランザクションで、超過の記録と永続的な停止の印を書く（どちらかが失敗すれば全部戻る）。
    * 実費が数でない・負・NaN・無限（報告が読めない）なら、予約額のまま（推定）で記録し、同じトランザクションで帳簿を永続的に止める（reason 'invalid_cost'。超過の記録は書かない）。
+   * 費用は読めるがトークン数だけが読めないときは、トークン数を 0・推定の印にして、費用は捨てず予約額との大きいほうを記録する（実費 > 予約額なら超過の記録と 'overrun' の停止。以下なら 'invalid_cost' の停止）。
    * entry.model があれば、同じ UPDATE（同じトランザクション）でモデル名も書く（精算の直後の別書き込みが失敗して成功した生成が失われるのを避ける）。
    * 「報告なし」は呼び出し側が予約額・estimated: true で渡す（止めない）。
    * 精算の書き込みが busy なら、上限つきで短く再試行する。それでも失敗したら、未精算の印（unsettled）を立てて元の例外を投げる（check が budget_unsettled で拒否する）。
@@ -307,10 +308,14 @@ export class Budget {
       let actual = cost;
       let isEstimate = estimated;
       // 報告された費用が読めない（数でない・NaN・負・無限）: 予約額のまま推定で記録し、この帳簿を止める（下で停止の印を書く）。
-      const invalidCost = typeof actual !== 'number' || !Number.isFinite(actual) || actual < 0 || !count(inputTokens) || !count(outputTokens); // トークン数が読めないときも同じ扱い
+      const badCost = typeof actual !== 'number' || !Number.isFinite(actual) || actual < 0;
+      // 費用は読めるがトークン数だけが読めない: 報告された費用は捨てない（実費は切り詰めない）。予約額との大きいほうを記録し、トークン数は 0 にする。
+      // 実費が予約額を超えるなら、超過の記録と停止（overrun）を残す。超えないときは invalid_cost で止める。
+      const badTokens = !count(inputTokens) || !count(outputTokens);
+      const invalidCost = badCost || badTokens;
       if (invalidCost) {
         inputTokens = 0; outputTokens = 0; // 読めない数は DB に入れない
-        actual = row.cost_usd; // 不明な実費は、いま記録されている額（予約額）のまま残す
+        actual = badCost ? row.cost_usd : Math.max(actual, row.cost_usd); // 不明な実費は、いま記録されている額（予約額）のまま残す
         isEstimate = true;
       }
       if (reserved === null) {
@@ -323,7 +328,7 @@ export class Budget {
       this.#db.prepare(`UPDATE ${this.#table} SET input_tokens = ?, output_tokens = ?, cost_usd = ?, estimated = ?, status = ?, model = COALESCE(?, model) WHERE id = ?`)
         .run(inputTokens, outputTokens, actual, isEstimate ? 1 : 0, status, typeof model === 'string' && model ? model : null, id);
       const at = this.#now().toISOString();
-      if (invalidCost) {
+      if (invalidCost && !(actual > reserved)) {
         this.#db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, NULL, 'invalid_cost', ?) ON CONFLICT(ledger) DO NOTHING").run(this.#table, at);
       } else if (actual > reserved) {
         const { lastInsertRowid } = this.#db.prepare('INSERT INTO ledger_overruns (ledger, usage_id, ref, provider, reserved_usd, actual_usd, at) VALUES (?, ?, ?, ?, ?, ?, ?)')

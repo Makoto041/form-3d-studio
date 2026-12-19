@@ -51,6 +51,9 @@ const MB = 1048576;
 // 既定値は実測と独立レビューのあとに決める暫定値。既存の制限（ヒープ 256MB など）は緩めない。
 const DEFAULT_MAX_RSS_MB = 768;
 const DEFAULT_RSS_POLL_MS = 100;
+// 件ごとの通知（onDisposition）で、捨てた子の終了（'exit'）を待つ上限の既定。過ぎたら unconfirmed（fail closed）。
+const DEFAULT_EXIT_CONFIRM_MS = 10000;
+const MAX_EXIT_CONFIRM_MS = 600000;
 
 /**
  * 上限が効いているかの判定（純粋な関数）。limitBytes は子の heap_size_limit。
@@ -77,14 +80,15 @@ function integer(name, value, min, max) {
  * @param {number} [options.maxRssMb] 子 1 体の常駐メモリ（RSS）の上限（64〜65536）。超えたら task_out_of_memory（内部の理由は rss_poll / rss_peak）。
  * @param {number} [options.rssPollMs] RSS を読む間隔（10〜10000）
  * @param {(event: object) => void} [options.onEvent] メモリの超過・計測不能などの内部の記録。既定は標準エラーに JSON 1 行。
+ * @param {number} [options.exitConfirmMs] 件ごとの通知（run の onDisposition）で、捨てた子の終了を待つ上限（1000〜600000。既定 10000）。
  * 子のメモリを読めないとき（/proc が無いなど）は、常に実行しない（task_unlimited）。製品には解除が無い。
  * 限界: 停止は子だけで、子の子孫には及ばない（いまの worker は子孫を作らない）。
  * 不正な値は TypeError / RangeError。
  */
 export function createTaskPool(options = {}) {
   if (options.rssUnmeasured !== undefined) throw new TypeError('rssUnmeasured という options は無い（製品のプールは、メモリを読めなければ常に実行しない）。');
-  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent } = options;
-  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS });
+  const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent, exitConfirmMs } = options;
+  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent, exitConfirmMs }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS, exitConfirmMin: 1000 });
 }
 
 /**
@@ -92,21 +96,23 @@ export function createTaskPool(options = {}) {
  * 差し替えたときは、タスク名の事前照合（shared/tasks.js）を行わず、子の側の判定に任せる。
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
+ * exitConfirmMs は 1 以上（製品は 1000 以上）。killChild は子を止める操作（worker → void）の差し替え（kill しても終了しない子を決定論的に作り、終了を確かめられない場合の通知を試すため）。
  * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。isExited は子がすでに終了しているかの判定（worker → boolean。結果の段階の「終了済みなら拒否」を、処理順に頼らず決定論的に試すため）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, exitConfirmMin: 1 });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = (w) => w.kill('SIGKILL') }) {
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
   const maxQueue = integer('maxQueue', options.maxQueue === undefined ? 16 : options.maxQueue, 0, 100000);
   const maxRssMb = integer('maxRssMb', options.maxRssMb === undefined ? DEFAULT_MAX_RSS_MB : options.maxRssMb, 64, 65536);
   const rssPollMs = integer('rssPollMs', options.rssPollMs === undefined ? DEFAULT_RSS_POLL_MS : options.rssPollMs, 10, 10000);
+  const exitConfirmMs = integer('exitConfirmMs', options.exitConfirmMs === undefined ? DEFAULT_EXIT_CONFIRM_MS : options.exitConfirmMs, exitConfirmMin, MAX_EXIT_CONFIRM_MS);
   const unmeasuredPolicy = options.rssUnmeasured === undefined ? 'reject' : options.rssUnmeasured;
   if (unmeasuredPolicy !== 'reject' && unmeasuredPolicy !== 'allow-dev') throw new RangeError("rssUnmeasured は 'reject' か 'allow-dev' にしてください。");
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') throw new TypeError('onEvent は関数にしてください。');
@@ -119,6 +125,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
   let closed = false;
   let unlimited = false; // ヒープ上限が効かないと分かったら、以後は実行しない（fail closed）
   let nextId = 1;
+  const outstanding = new Set(); // 通知の関数を持つ件のうち、通知を配り終えていないもの（close() が待つ）。関数の無い件は入らない。
 
   function spawn(slot) {
     // env は空（NODE_OPTIONS も、秘密を含みうる親の環境変数も渡さない）。標準出力は捨て、標準エラーは末尾だけ読む（親のログに流さない）。
@@ -199,6 +206,93 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
 
   function emit(event) {
     try { onEvent({ event: 'task_memory', limitMb: maxRssMb, ...event }); } catch { /* 記録の失敗で処理を止めない */ }
+  }
+
+  // ---- 件ごとの通知（run の onDispatch / onDisposition）。docs/architecture.md「件ごとの通知」----
+  // 通知の関数を持つ件（job.notify）にだけ働く。持たない件には、マイクロタスク・'exit' の listener・タイマーを一切足さない。
+  // 通知は門ではない: 呼び出し先の例外はプールの状態に影響させず、onEvent に残すだけ。
+  // stopped が保証するのは直接の子だけ（子孫・GPU メモリの解放は保証しない）。
+
+  function note(event) {
+    try { onEvent({ event: 'task_notify', ...event }); } catch { /* 記録の失敗で処理を止めない */ }
+  }
+
+  function deliver(fn, arg, done) {
+    queueMicrotask(() => {
+      try { if (fn) fn(arg); } catch { note({ reason: 'callback_threw' }); }
+      if (done) done();
+    });
+  }
+
+  /** 件の通知の状態を付ける（run で、関数を渡したときだけ）。resolve / reject を包み、決着の code を記録して安全網を張る。 */
+  function attachNotify(job, notify) {
+    const { resolve, reject } = job;
+    Object.assign(job, { notify, disposed: false, waitingExit: false, dispatched: false, sentTo: null, pid: null, outcome: null, reason: null });
+    job.settled = new Promise((r) => { job.done = () => { outstanding.delete(job); r(); }; });
+    outstanding.add(job);
+    job.resolve = (value) => {
+      if (job.outcome === null) job.outcome = 'ok';
+      resolve(value);
+      guard(job);
+    };
+    job.reject = (error) => {
+      if (job.outcome === null) { job.outcome = error.code; job.reason = error.extra?.reason ?? null; }
+      reject(error);
+      guard(job);
+    };
+  }
+
+  /** 安全網: 決着したのに、決める経路を通らなかった件（将来の経路の追加など）は unconfirmed にする（fail closed）。終了を待っている最中は正常。 */
+  function guard(job) {
+    queueMicrotask(() => {
+      if (!job.disposed && !job.waitingExit) report(job, 'unconfirmed', { child: 'unconfirmed', pid: job.pid, reason: 'unclassified' });
+    });
+  }
+
+  /** 通知の唯一の出口。件ごとに 1 回だけ。 */
+  function report(job, kind, { child, pid = null, exit = null, reason = job.reason }) {
+    if (!job.notify || job.disposed) return;
+    job.disposed = true;
+    job.waitingExit = false;
+    const d = Object.freeze({ id: job.id, kind, outcome: job.outcome, reason, dispatched: job.dispatched, pid, child, exit, stopped: child !== 'unconfirmed' });
+    deliver(job.notify.onDisposition, d, job.done);
+  }
+
+  function notStarted(job, { child = 'none', pid = null, reason } = {}) {
+    if (!job.notify) return;
+    report(job, 'not_started', { child, pid, reason: reason ?? job.reason });
+  }
+
+  function retained(job, worker) {
+    if (!job.notify) return;
+    report(job, 'retained', { child: 'alive', pid: worker?.pid ?? null });
+  }
+
+  /** その件の子（入力を送った子、または送る前にその件のために捨てた子）の 'exit' を見てから exited。exitConfirmMs を過ぎたら unconfirmed。 */
+  function awaitExit(job, worker) {
+    if (!job.notify || job.disposed || job.waitingExit) return;
+    if (!worker || worker.pid === undefined) {
+      if (job.dispatched) report(job, 'unconfirmed', { child: 'unconfirmed', pid: job.pid, reason: 'unclassified' }); // 送った件で子が分からないことは無いはず（fail closed）
+      else notStarted(job, { reason: 'spawn_failed' });
+      return;
+    }
+    const pid = worker.pid;
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      report(job, 'exited', { child: 'exited', pid, exit: { code: worker.exitCode, signal: worker.signalCode } });
+      return;
+    }
+    job.waitingExit = true;
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      report(job, 'unconfirmed', { child: 'unconfirmed', pid, reason: 'exit_unconfirmed' });
+    }, exitConfirmMs);
+    timer.unref();
+    worker.once('exit', (code, signal) => {
+      if (late) { note({ reason: 'exit_late', pid }); return; }
+      clearTimeout(timer);
+      report(job, 'exited', { child: 'exited', pid, exit: { code, signal } });
+    });
   }
 
   /**
@@ -289,12 +383,21 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       clearInterval(slot.pollTimer);
       slot.job = null;
       job.reject(ERRORS.badInput());
+      notStarted(job, { child: 'alive', pid: worker.pid ?? null }); // 子は入力を受け取っていない
       pump();
+      return;
+    }
+    // send が同期の例外なく戻った = 入力を子へ渡した。以後、この件の終了の確認はこの子で行う（replace で捨てた古い子ではない）。
+    if (job.notify && slot.job === job && !job.dispatched && !job.disposed && !job.waitingExit) {
+      job.dispatched = true;
+      job.sentTo = worker;
+      job.pid = worker.pid ?? null;
+      if (job.notify.onDispatch) deliver(job.notify.onDispatch, Object.freeze({ id: job.id, pid: job.pid }));
     }
   }
 
   function kill(worker) {
-    try { worker.kill('SIGKILL'); } catch { /* すでに終了 */ }
+    try { killChild(worker); } catch { /* すでに終了 */ }
   }
 
   /** 異常のあった子を捨て（kill）、実行中の件を拒否する。補充は次の割り当てで行う。 */
@@ -311,7 +414,13 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
       job.reject(error);
     }
     if (worker) kill(worker);
-    if (unlimited) for (const queued of queue.splice(0)) queued.reject(ERRORS.unlimited());
+    if (job) awaitExit(job, job.sentTo ?? worker); // 拒否 → kill の順は変えない。通知は子の終了の後
+    if (unlimited) {
+      for (const queued of queue.splice(0)) {
+        queued.reject(ERRORS.unlimited());
+        notStarted(queued);
+      }
+    }
     pump();
   }
 
@@ -321,6 +430,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     slot.job = null;
     if (error) job.reject(error);
     else job.resolve(result);
+    retained(job, job.sentTo ?? slot.worker); // 子は捨てずに使い回す
     pump();
   }
 
@@ -333,6 +443,8 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
         if (!slot.worker) spawn(slot);
       } catch {
         job.reject(ERRORS.crashed());
+        const w = slot.worker;
+        notStarted(job, { reason: 'spawn_failed', child: w && w.pid !== undefined ? 'alive' : 'none', pid: w?.pid ?? null });
         continue;
       }
       slot.job = job;
@@ -349,26 +461,43 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
     /**
      * @param {string} task shared/tasks.js の名前
      * @param {*} input 構造化複製（advanced シリアライズ）できるデータ
-     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[]}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
+     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
+     *   onDispatch({ id, pid }): 入力を子へ渡した直後に最大 1 回。
+     *   onDisposition({ id, kind, outcome, reason, dispatched, pid, child, exit, stopped }): run を 1 回呼ぶごとにちょうど 1 回。
+     *   kind は not_started | retained | exited | unconfirmed。stopped は「この件の処理が直接の子の中でこれ以上進まない」で、子孫・GPU メモリの解放は保証しない。
+     *   どちらもマイクロタスクで呼び、例外は onEvent（task_notify / callback_threw）に残すだけ。run の決着との前後は約束しない。
      */
-    run(task, input, { timeoutMs: limit = timeoutMs } = {}) {
-      if (closed) return Promise.reject(ERRORS.closed());
-      if (unlimited) return Promise.reject(ERRORS.unlimited());
-      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMER_MS) return Promise.reject(ERRORS.badInput());
-      if (!custom && !findTask(task)) return Promise.reject(ERRORS.unknown());
+    run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition } = {}) {
+      const notify = typeof onDispatch === 'function' || typeof onDisposition === 'function'
+        ? { onDispatch: typeof onDispatch === 'function' ? onDispatch : undefined, onDisposition: typeof onDisposition === 'function' ? onDisposition : undefined }
+        : null;
+      const early = (error) => {
+        if (notify) notStarted({ id: null, notify, disposed: false, dispatched: false, outcome: error.code, reason: error.extra?.reason ?? null, done: null });
+        return Promise.reject(error);
+      };
+      if (closed) return early(ERRORS.closed());
+      if (unlimited) return early(ERRORS.unlimited());
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMER_MS) return early(ERRORS.badInput());
+      if ((onDispatch !== undefined && typeof onDispatch !== 'function') || (onDisposition !== undefined && typeof onDisposition !== 'function')) return early(ERRORS.badInput());
+      if (!custom && !findTask(task)) return early(ERRORS.unknown());
       // 空いている子があれば待たずに始まるので、待ちに数えない（maxQueue: 0 は「待たせない」）。
       const idle = slots.filter((s) => !s.job).length;
-      if (queue.length - idle >= maxQueue) return Promise.reject(ERRORS.busy());
+      if (queue.length - idle >= maxQueue) return early(ERRORS.busy());
       return new Promise((resolve, reject) => {
-        queue.push({ id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null });
+        const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null };
+        if (notify) attachNotify(job, notify);
+        queue.push(job);
         pump();
       });
     },
-    /** 全ての子を止め（kill し、終了を待つ）、待ちと実行中の件を拒否する。 */
+    /** 全ての子を止め（kill し、終了を待つ）、待ちと実行中の件を拒否する。通知の関数を渡した件があれば、その通知を配り終えてから戻る（各件 exitConfirmMs が上限）。 */
     async close() {
       if (closed) return;
       closed = true;
-      for (const job of queue.splice(0)) job.reject(ERRORS.closed());
+      for (const job of queue.splice(0)) {
+        job.reject(ERRORS.closed());
+        notStarted(job);
+      }
       for (const slot of slots) {
         const { worker, job } = slot;
         clearTimeout(slot.startTimer);
@@ -381,6 +510,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
           job.reject(ERRORS.closed());
         }
         if (worker) kill(worker);
+        if (job) awaitExit(job, job.sentTo ?? worker);
       }
       // 捨てた子（時間切れなどで kill 済み）も含め、終了を待つ。
       // 子は unref 済みなので、終了を待つあいだはタイマーでプロセスを保持する（保持しないと、待ちが終わらないままプロセスが終了する）。
@@ -389,7 +519,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, readMemory
         await Promise.all([...alive].map((w) => new Promise((resolve) => {
           if (w.exitCode !== null || w.signalCode !== null) resolve();
           else w.once('close', resolve);
-        })));
+        })).concat([...outstanding].map((job) => job.settled)));
       } finally { clearInterval(hold); }
     },
     stats() {

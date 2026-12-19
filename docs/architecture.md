@@ -753,6 +753,48 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 - 子を起動できない場合（EMFILE・存在しない execPath など）は、fork 直後に付けた `'error'` で `task_crashed` になり、親の未捕捉の例外にならない（`close()` も戻る。EMFILE は fd を使い切って手動で確認、Node 22・24。execPath の失敗は試験で固定）。
 - 既知の制約: 子が結果を返した直後に落ちた場合、その子を割り当てられた次の無関係な件が `task_crashed` になりうる（子の終了を、結果を返した件ではなく次の件に結びつけるため）。挙動は変えていない。
 
+件ごとの通知（`run` の `onDispatch` / `onDisposition`。**実装・実物の子で試験済み・製品は未結線**）:
+
+Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了を確かめるまで保つ部品）が、件ごとに「その件を担当した子がどうなったか」を知るための口。run の Promise の決着だけでは「子を使い回した」「子を捨てて終了を確かめた」「子へ渡る前に断った」を区別できないため。いまの製品の呼び出し元（`server/gen/` ほか）はどちらの関数も渡さない（挙動は従来どおり）。
+
+- 形: `run(task, input, { timeoutMs, onDispatch, onDisposition })`。`onDispatch({ id, pid })` は入力を子へ渡した直後（`send` が同期の例外なく戻った）に最大 1 回。`onDisposition(d)` は run を 1 回呼ぶごとにちょうど 1 回で、`d = { id, kind, outcome, reason, dispatched, pid, child, exit, stopped }`。
+  - `kind`: `not_started`（子へ渡る前に終わった）／`retained`（決着して子を使い回す）／`exited`（その件の子の `'exit'` を確かめた）／`unconfirmed`（確かめられなかった）。
+  - `outcome`: `'ok'` か、run の Promise が拒否したエラーの `code`（新しい語彙は作らない）。`reason`: エラーの `extra.reason`（`heap`・`rss_poll`・`rss_peak`・`rss_unmeasured`）か、プール側の理由（`exit_unconfirmed`・`unclassified`・`spawn_failed`）か `null`。
+  - `child`: `none`・`alive`・`exited`・`unconfirmed`。`exit` は `child === 'exited'` のときだけ `{ code, signal }`。`stopped` は「この件の処理が直接の子の中でこれ以上進まない」で、`child === 'unconfirmed'` のときだけ `false`。
+  - 事前の拒否は件の番号を振らない（従来どおり。`id: null`）。どちらかが関数でない値なら `task_bad_input`（`onDisposition` が関数なら not_started で通知する）。
+  - プールの option `exitConfirmMs`（終了を待つ上限。既定 10000、製品の `createTaskPool` は 1000〜600000、試験用は 1 以上）。試験用の `createTaskPoolForTest` だけが `killChild`（子を止める操作）の差し替えを受け付ける（kill しても終わらない子を作り、unconfirmed を決定論的に試すため。製品の工場関数は渡さない）。
+
+件が終わる経路と通知（`server/tasks/pool.js`）:
+
+| 経路 | run の決着 | kind | child | dispatched |
+|---|---|---|---|---|
+| 事前の拒否（closed・unlimited・不正な timeoutMs・不正な通知の関数・unknown・busy） | 拒否 | not_started | none | false |
+| 待ち行列のまま終わる（`close()`・unlimited に転じたときの待ちの一掃） | 拒否 | not_started | none | false |
+| 子の起動の同期の例外（`pump`） | `task_crashed` | not_started（`spawn_failed`） | none | false |
+| 子の起動の失敗（pid の無い子の `'error'`） | `task_crashed` | not_started（`spawn_failed`） | none | false |
+| 取り替え（`replace`）の後の起動の例外 | `task_crashed` | not_started（`spawn_failed`。捨てた古い子はこの件の子ではない） | none | false |
+| 入力を複製できない（`send` の同期の例外、子は接続中） | `task_bad_input` | not_started | alive | false |
+| `finish`（成功・task_failed・unknown_task で子を使い回す） | 解決／拒否 | retained | alive | true |
+| `discard`: 件の時間切れ・RSS 超過（poll / peak）・計測不能・結果/失敗の段階で子を捨てる・送信のコールバックのエラー・`send` の例外で切断・pid のある子の `'error'` | 拒否 → kill | exited（`'exit'` の後）／unconfirmed | exited／unconfirmed | 送った後なら true |
+| `discard`: 子が自分で落ちた（`'close'` の処理。ヒープ超過・終了コード・シグナル） | 拒否 | exited（すでに終了しているので即時） | exited | true |
+| `discard`: 起動の時間切れ・ヒープ上限が効かない・ready の時点の計測不能・送信直前の計測不能（入力は送っていないが、その件のために子を kill した） | 拒否 → kill | exited／unconfirmed | exited／unconfirmed | false |
+| `replace`（送信直前に待機中の子が上限超過。件は新しい子へ移る） | まだ決着しない | （古い子の終了では通知しない。新しい子の結果で上のどれか） | — | — |
+| `close()` の実行中の件 | `task_closed` → kill | exited／unconfirmed | exited／unconfirmed | 送った後なら true |
+| 安全網: 決着したのにどの経路も通知を決めなかった（将来の経路の追加など） | 決着 | unconfirmed（`unclassified`） | unconfirmed | そのまま |
+
+不変条件（試験 `test/task-disposition.test.js` で固定）:
+
+- ちょうど 1 回: 件ごとの旗と、通知の出口を 1 つの関数（`report`）にまとめる形で担保する。安全網は、決着の後のマイクロタスクで未通知かつ「子の終了を待っている最中」でない件を `unconfirmed` にする（fail closed）。
+- 順序: 同じ件では `onDispatch` → `onDisposition`。run の Promise の決着との前後は約束しない（捨てる経路では通知は決着の後。既存の「拒否 → kill」の順と応答の速さは変えていない）。
+- `exited` は、割り当ての時点の子ではなく、**その件の入力を実際に送った子（送る前なら、その件のために捨てた子）**の `'exit'` で出す。`replace` で捨てた古い子の終了は、その件の通知にしない（送信前の取り替えの後に、古い子の終了で解放されて新しい子と同時に動くのを防ぐ）。
+- 終了の確認は `'close'` ではなく `'exit'`（子孫が標準エラーの pipe を持ち続けると `'close'` が遅れるため。プール内部の既存の処理が `'close'` を使う部分は変えていない）。すでに終了している子（`exitCode` / `signalCode` が null でない）は即時。`exitConfirmMs` を過ぎたら `unconfirmed`・`stopped: false`・`exit_unconfirmed`。あとから `'exit'` が来ても 2 回目の通知は出さず、`onEvent({ event: 'task_notify', reason: 'exit_late', pid })` だけ。
+- 通知は `queueMicrotask` で配り、例外はプールの状態に影響させず `onEvent({ event: 'task_notify', reason: 'callback_threw' })` に残すだけ（通知は門ではない。例外で送信を止めない）。
+- 失敗の code から子の扱いを推測しない（`task_failed` は、結果の段階のメモリの確認で子を捨てる場合も、使い回す場合もある）。実際に捨てたかで決める。
+- 影響ゼロ: 2 つの関数をどちらも渡さない件には、マイクロタスク・`'exit'` の listener・タイマーを一切足さない（分岐は件に通知の関数があるかだけ）。確認のタイマーは unref（プロセスの終了を妨げない）。そのため、ほかに何もイベントループを保持していないプロセスでは、通知が届く前にプロセスが終わりうる（サーバーでは HTTP の待ち受けが保持する）。
+- `close()` は、通知の関数を渡した件の通知（実行中の件は各 `exitConfirmMs` が上限）を配り終えてから戻る。渡した件が無ければ従来と同じ。
+
+限界: `stopped` と `exited` が保証するのは**直接の子だけ**（子孫プロセス・GPU メモリ・その他の資源の解放は保証しない）。`retained` は「子が生きていて次の件に使われる」で、件の間に資源を持ち越さないことは保証しない（持ち越すランナーを結線するときは、件ごとに子を終了させる設計にして `exited` を待つ）。占有（`server/gen/occupancy.js`。別の枝）との結線、子孫の扱い（プロセスグループごと止めるか）、実機・実 GPU での確認は未着手。
+
 メッシュのタスク（B2-1。B2-2 で自由造形の HTTP 経路へ配線した。次の節）:
 
 - 判定と文言を 1 か所にそろえるため、取り込み・組み立て・書き出しの関門を純粋な関数として `shared/mesh/pipeline.js` に切り出し、同じプロセスの経路（`jobs.js`・`api.js`。挙動は不変。この経路は 2026-12-12 に削除し、いまはタスクだけが使う）とタスクの両方から使う: `ingestMesh(bytes)`（読み取りと検査。読めなければ `{ok:false, message}`）、`buildAsset(original, asset, printer)`（操作の適用と `assetReport`。適用できなければ `{rejected}`）、`exportRefusal(report)`（422 `not_exportable` の文言と blocking。書き出せるなら `null`）、`encodeAssetMesh(asset, mesh, format)`。

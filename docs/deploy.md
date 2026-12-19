@@ -41,6 +41,7 @@ curl http://127.0.0.1:8787/api/health
 - `compose.yaml` はホストの `127.0.0.1:8787` にだけ公開する。`0.0.0.0` に変えない。
 - データは名前付きボリューム `form-data`（コンテナ内 `/data`）。
 - 更新は `git pull && docker compose up -d --build`。
+- コンテナ全体のメモリ上限の案（`compose.memlimit.example.yaml`、暫定・未適用）と実環境の確認手順は [7 章](#7-メモリの-os-上限phase-6-の実環境ゲート案手順のみ実環境は未検証)。
 
 ## 3. Tailscale Serve（tailnet 内だけに HTTPS で出す）
 
@@ -259,3 +260,128 @@ main へのマージのたびに本番が更新されないよう、既定では
   移行前のバックアップを戻す。「旧版へそのまま差し替える」は安全ではない。
 - **戻すと失うもの**: 移行後に保存したメッシュ作品とその版は失われる（バックアップに無い）。設計の作品は、バックアップを取った時点のものに戻る。
 - **このコードの側の拒否**: このコードは、DB の版が自分の版より新しいと、DB を変更せず接続を閉じて起動を失敗させる（試験あり）。新しいコードの DB を、より古い版のこのコードが壊すことは防ぐが、拒否の無い旧コードには効かない。
+
+## 7. メモリの OS 上限（Phase 6 の実環境ゲート。案・手順のみ、**実環境は未検証**）
+
+FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡）。**これはデプロイ・特権の付与・追加費用の承認ではない。** 自宅サーバーが使えないので、ここに書いたことは 1 つも実環境で実行していない。Phase 6 のモック段階の受入とは別の受入である。
+
+> **ゲート**: 7.3 の手順が済み、独立した安全性レビューと PM が証跡を受け入れるまで、**外部の実入力（利用者のファイル取り込み）と実生成の出力（7B〜7D）を処理しない**。
+
+### 7.1 いまの構成で、メモリについて何が設定されているか
+
+| 項目 | 設定 | 場所 | 状態 |
+|---|---|---|---|
+| 子の V8 ヒープ（old） | 256MB（`FORM_TASK_HEAP_MB`） | `server/config.js` | 実装済み・単体試験あり。ヒープ外は対象外 |
+| 処理の時間 | 30 秒 | `FORM_TASK_TIMEOUT_MS` | 同上 |
+| 同時に動く子 / 待ち行列 | 1 / 16 | `FORM_TASK_WORKERS` / `FORM_TASK_MAX_QUEUE` | 同上 |
+| 子 1 体の RSS | 768MB・100ms ごとに /proc を読む（暫定値） | `FORM_TASK_RSS_MB` / `FORM_TASK_RSS_POLL_MS` | 実装済み・合成試験と HTTP 回帰あり。間隔のあいだのピークと子孫の合算は保証しない（VmHWM も同様） |
+| メモリを読めない環境 | 重い処理は実行しない（`task_unlimited`） | `server/tasks/pool.js` | 実装済み（Linux 以外では 503） |
+| コンテナ全体のメモリ・swap | **無い** | `compose.yaml` | 案: `compose.memlimit.example.yaml`（未適用） |
+| pids の上限・init | **無い** | 同上 | 案（同上） |
+| 再起動の方針 | `unless-stopped` | `compose.yaml` | あり。OOM で親が落ちても再起動する |
+| 特権の削減 | `cap_drop: ALL`・`no-new-privileges`・`read_only`・非 root | `compose.yaml`・`Dockerfile` | あり（この案も特権を足さない） |
+| 子の oom_score_adj / 本番必須フラグ | **無い** | - | 未実装（実装する場合も、親の生存は保証されない） |
+| prlimit・仮想アドレスの上限 | **無い** | - | 実測まで保留（V8・WASM の予約で誤停止の見込み） |
+| 実環境での強制の確認 | **未** | ROADMAP「実環境ゲート」 | 7.3 の手順を後日実施 |
+
+### 7.2 Compose 案（`compose.memlimit.example.yaml`）
+
+- **別ファイルの案にした理由**: `compose.yaml` を変えると、`docker compose up` の既定の挙動（と 2 章の手順）が、実測前の暫定値で変わってしまう。別ファイルは自動で読み込まれない（自動で読まれるのは `compose.override.yaml` / `.yml` と `docker-compose.override.yaml` / `.yml` だけで、このリポジトリには無い）ので、既定は不変。使うときは `-f compose.yaml -f compose.memlimit.example.yaml` と明示する。実測と安全レビューのあと、確定した値を `compose.yaml` に取り込む。
+- **値（すべて暫定・実測前）**: `mem_limit: 2560m`、`memswap_limit: 2560m`（swap を使わせない）、`pids_limit: 256`、`init: true`。
+- **計算**（既定の 1 体・RSS 768MB のとき）: 子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬を想定）＋ 親 512MB（**仮定。未測定**。親は SQLite・設計の組み立て・最大 32MiB の取り込みを持つ。30 秒ごとの HEALTHCHECK の `node -e` や `docker exec` も同じ cgroup で動くが、この仮定には入れておらず、余裕の 25% で吸収する想定）＝ 2048MB。25% の余裕を足して 2560MB。ヒープ 256MB < RSS 768MB（`server/config.js` が強制）なので、子 1 体の上限と矛盾しない。`FORM_TASK_WORKERS` を n にするなら、子 768MB × 2n ＋ 親 512MB ＋ 余裕で計算し直す（捨てた子の終了を待たずに次の子を起動するので、n 体が同時に捨てられると最大 2n 体が重なる。最大 8 体では 12GB を超えるので、ホストの実メモリと照らす）。**既存のヒープ・時間・同時数・RSS の上限は緩めない。**
+- **この上限が意味しないこと**: 個々の子の強制上限ではない（コンテナ全体の合計）。親と子は同じ cgroup なので、上限に達すると OOM killer が**親を選んで落とす可能性がある**（`oom_score_adj` で子を先に選ばれやすくしても保証にならない）。落ちると、処理中の要求は失われ、`restart` で再起動する。確定済みの版は SQLite にあるので不変のはずだが、**これは 7.3 で実測する**。
+- **再起動の方針**: 現状の `unless-stopped` のまま。`on-failure:N` で再起動を打ち切る案は、落ち続けても気づきにくい面と、サーバーが止まったままになる面があり、実測前には決めない。
+- **未採用（追加の権限・構成が要る。本人の承認なしには足さない）**: privileged / `cap_add`、ホストの cgroup の書き込みマウント・委譲による子ごとの cgroup、子を別コンテナに分ける構成（親の生存には最も強いが構成が大きく変わる。実測後に比較）、`ulimit` の `as` / `data`。
+- **この環境で確かめたこと**（開発用のクラウド環境。2026-12-19）: 設定の合成だけ。`docker compose -f compose.yaml -f compose.memlimit.example.yaml config` が成功し、`mem_limit: "2684354560"`・`memswap_limit: "2684354560"`・`pids_limit: 256`・`init: true` の 4 項目が出ること、`compose.yaml` だけのときはこの項目が出ないこと（既定の挙動は変わらない）。**コンテナは起動していない**。
+- **確かめていないこと**: 実環境（自宅サーバー）での起動、cgroup に上限が設定されること、上限が強制されること（7.3 の手順 A〜C はすべて未実施）。上の合成の確認は、構文とキーの名前の確認であって、上限が効くことの証拠ではない。実環境では、手順 A4 で同じ合成の確認をやり直す。
+
+### 7.3 実環境の確認手順（Debian + Docker Compose。本人または後日の作業者）
+
+全体の方針: **読み取り → 小さな合成負荷 → 上限に達したときの挙動**の順。各段階の期待と違ったら、そこで止めて次へ進まない。ホスト全体を圧迫する負荷は、この手順に入れない。
+
+**記録の作り方**: 結果は「コマンド名・出力の該当する数行・日付」だけを記録する。`docker inspect` や `docker compose config` の全文、`env`、`.env` の中身は貼らない（環境変数に鍵が入りうる）。ホスト名・tailnet 名・IP・利用者のファイル名は、記録の前に消す。確認用の出力は `--format` や `grep` で絞る。
+
+**中止の条件**（どれか 1 つでも）: ホストのメモリの空き（`free -m` の available）が 1GB を切った／ホストの swap が増え続ける／ssh や Tailscale が応答しない／期待と違う結果が出た。中止したら、7.4 で戻す。
+
+**手順 A: 読み取りだけ（何も起動しない）**
+
+| # | コマンド | 期待 | 記録 |
+|---|---|---|---|
+| A1 | `stat -fc %T /sys/fs/cgroup` | `cgroup2fs`（cgroup v2）。`tmpfs` なら v1 なので、止めて報告（`memory.events` の読み取りも変わる） | 出力 1 行 |
+| A2 | `docker info --format '{{.CgroupVersion}} {{.CgroupDriver}}'` と `docker info 2>&1 \| grep -i warning` | `2 systemd` など。`No swap limit support` などの警告が無い | 出力と警告の有無 |
+| A3 | `free -m` / `swapon --show` | ホストの実メモリが 2560MB に 1GB 以上の余裕を足した量（約 3.5GB）以上。swap の有無を記録 | 数値の行だけ |
+| A4 | `docker compose -f compose.yaml -f compose.memlimit.example.yaml config \| grep -E '^\s*(mem_limit\|memswap_limit\|pids_limit\|init):'` | 4 項目が出る（行頭とキーで絞る。`config` は `.env` の値を展開するので、緩い grep は値の行を拾いうる。全文は記録しない） | grep の結果 |
+
+**手順 B: 上限が設定されたことの確認（通常の起動。合成負荷なし）**
+
+1. `docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d --build` → `docker compose ps` が healthy。
+2. `docker compose exec studio cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max` — 期待: `2684354560`（= 2560MiB）、`0`、`256`。**記録: この 3 行。** 値が `max` なら上限が効いていないので、そこで中止（7.4）。
+3. `docker compose exec studio cat /sys/fs/cgroup/memory.events` — 期待: `oom_kill 0`（基準値として記録。`server/tasks/procmem.js` が読むのと同じファイル）。
+4. `docker compose exec studio cat /proc/1/comm` — 期待: `docker-init`。続けてホストから `docker compose top studio` — 期待: node が init の子として並び、`<defunct>`（ゾンビ）が無い。（イメージに `ps` が入っていない見込みなので、コンテナ内の `ps` は使わない。未確認）
+
+**手順 C: 上限が効くことの確認（上限より少し大きい確保を 1 回）**
+
+**実行の前提（本人の承認が別に要る）**: 手順 C は実環境への操作で、この文書の統合は実行の承認ではない。**既存のデータ・鍵・実運用のサービスに触れない、隔離した試験用の構成**で行う。試験用の構成は、別のプロジェクト名 `-p form-memtest` と、追加ファイル `compose.memtest.example.yaml`（案）で作る。このファイルは、`studio` の `env_file`（実運用の `.env`）・`ports`・データのボリューム（`form-data`）を空にして、空の試験用ボリューム（`memtest-data`）だけを `/data` に付ける。実行の前に、次の合成を確かめる。`env_file` と `form-data` が出ず、4 項目（`init`・`mem_limit`・`memswap_limit`・`pids_limit`）が残ること。
+
+```bash
+docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml config \
+  | grep -E '^\s*(env_file|mem_limit|memswap_limit|pids_limit|init):|form-data'
+```
+
+期待: `env_file` と `form-data` の行が出ない。4 項目の行だけが出る。出たら実行しない。手順 A4・B も、この試験用の構成（`-p form-memtest` と 3 つの `-f`）でやり直してから進む。用意できなければ実行せず、未確認のままにする。現時点では実行・デプロイしない。
+
+**この環境で確かめたこと**（2026-12-19）: 上の `config` の合成だけ。`env_file` と `form-data` が消え、`memtest-data` が `/data` に付き、4 項目が残ることを確かめた。**コンテナは起動していない**。起動・上限の強制は未確認。
+
+**実行してよい条件**（すべて）: ① 手順 B の 2 で `memory.max` と `memory.swap.max`（= 0）が期待どおりに確認できた。OS の強制上限が確認できなければ実行しない。② 試験用の構成は実運用の `studio` と別のプロジェクトなので、原則は `studio` を止めずに行う。ホストの空きが足りないなどで `studio` を止める必要があるときは、**停止と再開それぞれに、別の本人の承認**が要る（実運用のサービスへの操作のため）。③ `free -m` の available が 3584MB（上限 2560MB ＋ 余裕 1024MB）以上。`studio` が動いたままだと、2 つのコンテナの合計で最大約 5GB を使いうるので、available で判断する。足りなければ実行しない。この確保は数秒で終わるので、実行中に人が中止の条件を見て止めることは当てにしない（事前の条件で守る）。止めた場合の再開は `docker compose up -d`（`compose.yaml` だけ）で行う。**暫定の上限（`compose.memlimit.example.yaml`）で実運用を起こさない**（ゲートが未達のため）。
+
+使い捨ての別コンテナで、同じ上限を持つもの（動いている `studio` の cgroup は使わない）。上限の 2560MiB より 256MiB 大きい確保を 1 回だけ行う（上限に達して止められるまで、**ホストの実メモリを最大 2560MiB 使う**）。終了後の状態を読むため `--rm` は付けない。`OOMKilled` と終了コードだけを記録してから、自分が作ったコンテナだけを `docker rm` する:
+
+```bash
+C="docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml"
+$C run --name form-memtest-alloc --no-deps --entrypoint node studio \
+  -e "const b=Buffer.alloc(2816*1024*1024,1); console.log('survived', b.length)"
+echo "exit=$?"
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' form-memtest-alloc   # この 1 行だけを記録
+docker rm form-memtest-alloc
+$C down -v   # 試験用のプロジェクトのボリューム（form-memtest_memtest-data）だけを消す。-p を必ず付ける。実運用の form-data は構成に無い
+```
+
+- 期待: `survived` が出ずに強制終了（終了コード 137 = SIGKILL）。`survived` が出たら上限が効いていない → 7.4 の「試験用の構成」の手順で片付けて、ゲート不合格。
+- **証跡の扱い**: 終了コード 137 だけでは、cgroup の OOM で止められたことの証明にしない（SIGKILL は別の理由でも起きる）。隔離した試験用の構成の OOM の記録（その cgroup の `memory.events` の `oom_kill` の増加、または `dmesg` の該当する `oom` の行。読める場合）を合わせて記録する。OOM の記録（`OOMKilled` が `true`、または上の `memory.events` / `dmesg`）が得られなければ、「上限の強制は未確認」として扱い、ゲートは通さない。`docker inspect` は上の `--format` の 1 行だけを記録し、全文は記録しない。
+- ホストの空きが期待より減る・遅くなるなど中止の条件に当たったら、`docker kill` で止める（`docker ps` で自分が起動したコンテナだけを対象にする）。
+- **限界**: これは「別コンテナが上限で止まる」ことだけを示す。**親と子が同じ cgroup のとき、親が落ちるか・子だけが落ちるか**は示さない。次の D は、設計の独立レビューと PM の承認の後に決める。
+
+**手順 D: 親の生存・確定版の不変・復旧・出力拒否（未設計・要レビュー）**
+
+PM の条件では、ホスト/親の生存、確定版の不変、後続の正常処理、失敗時の出力拒否を実証できなければ実環境ゲートは不合格。同じ cgroup の中で子だけに負荷をかける合成が必要だが、ヒープ外の確保を製品の子で起こす安全な方法（本番のコードに試験用の入口を入れずに行う方法）を、このブランチでは決めていない。**ここでは手順を書かない。** 決めるときの前提: 上限のあるコンテナの中だけで行い、1 回の確保は上限の近くにとどめ、前後で `memory.events` の `oom_kill`・親の PID・確定済みの版の取得結果（GET の応答の `version.token`）・`GET /api/health` を記録する。
+
+### 7.4 元に戻す
+
+戻し方は、どの構成を動かしたかで分ける。**試験用の構成（手順 C、`-p form-memtest`）の中止・後片付けで、実運用のプロジェクトに `down` を実行しない**（`-p` を付けない `docker compose down` は、試験用ではなく実運用のプロジェクトを止める）。
+
+**試験用の構成（手順 C と、試験用の構成でやり直した A4・B）**: 同じ `-p form-memtest` と 3 つの `-f` だけで片付ける。実運用の `studio` には触れない。
+
+```bash
+C="docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml"
+docker rm -f form-memtest-alloc 2>/dev/null   # 手順 C の使い捨てコンテナが残っていれば消す
+$C down -v                                    # 試験用のプロジェクトとそのボリュームだけを消す。-p を必ず付ける
+```
+
+**通常の構成（手順 B を実運用のプロジェクトに対して行った場合だけ）**: 実運用のサービスへの操作なので、本人の承認の範囲で行う。
+
+```bash
+docker compose down                      # 上限つきの構成を止める（volume は消さない。`-v` は付けない）
+docker compose up -d                     # 従来の構成（compose.yaml だけ）へ。上限なしに戻るので、7.3 のゲートは未達のまま
+```
+
+ゲートが未達の間は、外部の実入力・実生成の出力を処理しない状態を維持する。
+
+### 7.5 実環境でしか確かめられないこと（すべて未検証）
+
+- [ ] cgroup v2・swap・Docker の警告の有無（A1〜A3）
+- [ ] `mem_limit` / `memswap_limit` / `pids_limit` / `init` が実際に効く（B2〜B4）
+- [ ] 上限を超える確保で OOM kill が起き、ホストに影響しない（C）
+- [ ] 親（サーバー本体）の実メモリ（512MB は仮定）と、子 1 体の実際の峰。数値の確定（実測と独立した安全レビューが先）
+- [ ] 親と子が同じ cgroup のときの OOM の挙動、親の生存、再起動後の復旧、確定版の不変、失敗時の出力拒否（D。手順は未設計）
+- [ ] `pids_limit: 256` で通常の処理が止まらない（スレッドを数えるため）
+- [ ] `oom_score_adj` の効き方（実装も未）、別コンテナ・委譲 cgroup 案との比較

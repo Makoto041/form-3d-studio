@@ -350,7 +350,7 @@ test('子孫 11d: 走査を差し替えて null（読めない）なら retained
 });
 
 test('子孫 11e: 走査が子以外を返す・子を含まない・例外を投げるときも捨てる。子だけなら retained', T, async () => {
-  for (const [label, members, kind] of [['子以外', (pgid) => [pgid, pgid + 1], 'exited'], ['子を含まない', () => [], 'exited'], ['例外', () => { throw new Error('x'); }, 'exited'], ['子だけ', (pgid) => [pgid], 'retained']]) {
+  for (const [label, members, kind] of [['子以外', (pgid) => [pgid, pgid + 1], 'exited'], ['子を含まない', () => [], 'exited'], ['子でない 1 人だけ', (pgid) => [pgid + 1], 'exited'], ['例外', () => { throw new Error('x'); }, 'exited'], ['子だけ', (pgid) => [pgid], 'retained']]) {
     const { pool } = make({ groupMembers: members });
     const rec = recorder();
     try {

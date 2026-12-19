@@ -9,6 +9,7 @@ import { MATERIALS, PROMPT_MAX } from '../../shared/spec.js';
 import { planSchema, planVocabulary } from '../../shared/model/ai.js';
 import { validatePlan } from '../../shared/model/plan.js';
 import { upgradeSpec } from '../../shared/model/upgrade.js';
+import { MAX_RETRIES_LIMIT } from '../config.js';
 import { costUsd } from '../budget.js';
 import { IMAGE_TOKEN_CAP } from '../image.js';
 
@@ -70,6 +71,12 @@ export function readUsage(u) {
 }
 
 export async function createAnthropicProvider(ai, deps = {}) {
+  // 再試行回数は予約額（最悪額）と再試行の打ち切りの両方に使う。設定の読み込み（loadConfig）を通らない構築でも、0〜上限の整数以外は拒む
+  // （fail-closed。丸めない・既定値に落とさない。undefined も拒む: 呼び出し元は必ず設定の値を渡す）。
+  const retries = ai?.maxRetries;
+  if (typeof retries !== 'number' || !Number.isInteger(retries) || retries < 0 || retries > MAX_RETRIES_LIMIT) {
+    throw new Error(`ai.maxRetries は 0〜${MAX_RETRIES_LIMIT} の整数（number）でなければなりません。`);
+  }
   let { client, errors } = deps;
   if (!client) {
     const Anthropic = deps.Anthropic ?? (await import('@anthropic-ai/sdk')).default; // deps.Anthropic は試験が作るときの引数を確かめるための差し替え

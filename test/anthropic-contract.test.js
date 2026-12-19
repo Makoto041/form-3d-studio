@@ -1115,3 +1115,31 @@ test('再試行の帳簿: 既定（環境変数なし）は再試行しない。
     assert.equal(provider.worstCaseUsd(null) * 2, retry1.worstCaseUsd(null), '予約は最大額 × 1（再試行 1 の半分）');
   } finally { await app.close(); }
 });
+
+// ---------------------------------------------------------------- アダプタ自身の再試行回数の検査（loadConfig を通らない構築でも fail-closed）
+test('再試行回数の検査: undefined・NaN・Infinity・-1・1.5・"2"・4・null・その他の型は構築を拒む', async () => {
+  const base = loadConfig(REAL).ai;
+  const bad = [undefined, NaN, Infinity, -Infinity, -1, 1.5, '2', '', 4, 100, null, true, [], {}, 2n];
+  for (const value of bad) {
+    const client = fakeClient(() => okResponse());
+    await assert.rejects(createAnthropicProvider({ ...base, maxRetries: value }, { client, errors }), /maxRetries/, `maxRetries = ${String(value)}`);
+    assert.equal(client.calls.length, 0);
+  }
+  const { maxRetries, ...without } = base; // キー自体が無い
+  await assert.rejects(createAnthropicProvider(without, { client: fakeClient(() => okResponse()), errors }), /maxRetries/);
+});
+
+test('再試行回数の検査: 0〜3 は通り、時間切れが続くと「再試行 + 1」回で止まり、予約額はその回数ぶん', async () => {
+  const base = loadConfig(REAL).ai;
+  let one;
+  for (const retries of [0, 1, 2, 3]) {
+    const client = fakeClient(() => { throw new FakeConnection('timeout'); });
+    const sleeps = [];
+    const provider = await createAnthropicProvider({ ...base, maxRetries: retries }, { client, errors, sleep: async (ms) => { sleeps.push(ms); } });
+    one ??= provider.worstCaseUsd(null);
+    assert.ok(Math.abs(provider.worstCaseUsd(null) - one * (retries + 1)) < 1e-12, `予約額 retries=${retries}`);
+    await rejectsWith(provider.generate({ prompt: 'a', spec: null }), 'ai_timeout');
+    assert.equal(client.calls.length, retries + 1, `呼び出し回数 retries=${retries}`);
+    assert.equal(sleeps.length, retries);
+  }
+});

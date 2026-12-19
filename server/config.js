@@ -9,6 +9,9 @@ export const KNOWN_PRICES = Object.freeze({
   'claude-haiku-5-5': { input: 0.1, output: 0.5 },
 });
 
+// 1 回の生成での再試行回数の上限。設定の検査と、アダプタの構築時の検査（server/providers/anthropic.js）が同じ値を使う。
+export const MAX_RETRIES_LIMIT = 3;
+
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 function number(env, key, fallback, { min = -Infinity, max = Infinity, integer = false } = {}) {
@@ -68,7 +71,7 @@ export function loadConfig(env = process.env) {
       price: priceInput === null || priceOutput === null ? null : { input: priceInput, output: priceOutput },
       maxOutputTokens: number(env, 'FORM_AI_MAX_OUTPUT_TOKENS', 4000, { min: 256, max: 16000, integer: true }),
       timeoutMs: number(env, 'FORM_AI_TIMEOUT_MS', 60000, { min: 1000, max: 300000, integer: true }),
-      maxRetries: number(env, 'FORM_AI_MAX_RETRIES', 0, { min: 0, max: 3, integer: true }),
+      maxRetries: number(env, 'FORM_AI_MAX_RETRIES', 0, { min: 0, max: MAX_RETRIES_LIMIT, integer: true }),
       monthlyBudgetUsd: number(env, 'FORM_AI_MONTHLY_BUDGET_USD', 20, { min: 0, max: 1000 }),
       dailyRequestLimit: number(env, 'FORM_AI_DAILY_REQUEST_LIMIT', 100, { min: 0, max: 10000, integer: true }),
     },

@@ -32,6 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
+import { newerNote, newerSentence } from './save-notes.js';
 import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, leaveNoticeKind, foreignCheckTarget, foreignCheckSend, foreignCheckResult, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, resultCostLine, sizeLine, stageSubtitle } from './gen.js';
 
@@ -253,7 +254,9 @@ function toast(text, kind = 'info', { alert = false } = {}) {
   el.setAttribute('role', kind === 'error' || alert ? 'alert' : 'status');
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, kind === 'info' ? 3500 : 7000);
+  // 長い文（40 字超）は読み終える前に消えないよう、文字数に比例して延ばす（上限 8 秒）。短い文の時間は変えない
+  const base = kind === 'info' ? 3500 : 7000;
+  toastTimer = setTimeout(() => { el.hidden = true; }, [...text].length > 40 ? Math.min(8000, Math.max(base, [...text].length * 120)) : base);
 }
 
 /** 確認。実行ボタンには、何が起きるかを書く（「OK」のような中身のない文言は使わない）。 */
@@ -1549,20 +1552,6 @@ function latestJsonOf(work) {
 }
 /** 読み直した一覧の先頭が自分の版でないとき、そのあとに足された版（別の画面での保存）。自分の版が一覧に無い・先頭なら null。 */
 const newerThan = (work, versionId) => (work.versions[0] && work.versions[0].id !== versionId && work.versions.some((v) => v.id === versionId) ? work.versions[0] : null);
-/** 別の画面が足した版（配列）を言う。1 件: v3／2〜3 件: v3・v4／4 件以上: 連続なら v3〜v6 の 4 件、連続しなければ v3 ほか 3 件。 */
-const newerSentence = (versions) => {
-  const seqs = versions.map((v) => v.seq).sort((a, b) => a - b);
-  const tail = 'が保存されています（別の画面での保存）。';
-  if (seqs.length <= 3) return `そのあとに ${seqs.map((n) => `v${n}`).join('・')} ${tail}`;
-  const consecutive = seqs.every((n, i) => i === 0 || n === seqs[i - 1] + 1);
-  return consecutive ? `そのあとに v${seqs[0]}〜v${seqs.at(-1)} の ${seqs.length} 件${tail}` : `そのあとに v${seqs[0]} ほか ${seqs.length - 1} 件${tail}`;
-};
-/** 自分の版（versionId）より後に足された、自分の試行ではない版。無ければ（先頭が自分の後の試行など）先頭の版だけを言う。 */
-const foreignAfter = (work, versionId, tries, newest) => {
-  const own = work.versions.find((v) => v.id === versionId);
-  const list = own ? work.versions.filter((v) => v.seq > own.seq && !tries.some((t) => t.versionId === v.id)) : [];
-  return list.length ? list : [newest];
-};
 const unsureText = (error) => `${error.code === 'conflict_unverified' ? '' : `${error.message}\n`}保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、保存されていたかを確かめてから保存します。`;
 
 async function save() {
@@ -1576,6 +1565,7 @@ async function save() {
   const startSpec = state.spec;
   const startWork = state.work;
   const startPending = state.pendingAi;
+  const clearUnsure = () => { if (unsureSave?.work === startWork) unsureSave = null; }; // 別の作品の「未確認」は消さない
   let focusSave = false; // 結果不明のとき、保存ボタンへフォーカスを戻す
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
@@ -1592,7 +1582,7 @@ async function save() {
     let ownId = null; // 画面に反映する「自分の版」の id（版の番号は、読み直した一覧のなかからこの id で探す。先頭の版の番号を使わない）
     let recovered = false; // 応答ではなく、読み直しで書かれていたと確かめた
     const adopt = (found) => {
-      unsureSave = null;
+      clearUnsure();
       ownId = found.hit.versionId;
       recovered = true;
       saved = found.hit.json === json ? { json, sent: true } : { json: found.hit.json, sent: false };
@@ -1619,7 +1609,7 @@ async function save() {
         if (!later.length && found.hit.json === json) work = adopt(found);
         else {
           reflect(found);
-          if (!later.length) unsureSave = null;
+          if (!later.length) clearUnsure();
           confirmed = found.hit;
           adoptedEarlier = true;
           laterLeft = later.length > 0;
@@ -1632,14 +1622,14 @@ async function save() {
             if (json === found.hit.json) settled = `${earlierWord}（v${earlierSeq}）は届いていました。いまの形は v${earlierSeq} として保存済みです。${laterNote}`;
           } else if (json === startWork.savedJson) {
             // 届いていた版のあとに、別の画面が版を足している。いまの形は最新の版と同じ（送らない）
-            settled = `${earlierWord}（v${earlierSeq}）は届いていました。${newerSentence(foreignAfter(found.work, found.hit.versionId, tries, newer))}いまの形は v${newer.seq} と同じ内容です。${laterNote}`;
+            settled = `${earlierWord}（v${earlierSeq}）は届いていました。${newerNote(found.work, found.hit.versionId, tries, newer)}いまの形は v${newer.seq} と同じ内容です。${laterNote}`;
           }
           // 届いていた版と同じ形で、後の試行が未確認のまま残るとき（または先頭が他人の版のとき）も、止めずに通常どおり送る。
           // （後の試行が無ければ、上の adopt で採用済み。利用者が押した保存の実行であり、自動の再送ではない）
         }
       } else if (found.absent && found.current && startWork.id && json === startWork.savedJson) {
         // どの試行も届いていなかった（読み直しは通じた）。いまの形は保存済みの版と同じなので、送らない
-        unsureSave = null;
+        clearUnsure();
         settled = `いまの形は${startWork.versions[0]?.seq ? ` v${startWork.versions[0].seq} として` : ''}保存済みです。${tries.length > 1 ? '読み直した時点では、確かめていなかった保存はどれも届いていません。' : '読み直した時点では、前回の保存は届いていません。'}`;
       }
     }
@@ -1661,7 +1651,7 @@ async function save() {
       const target = adoptedEarlier ? startWork.id : workId;
       try {
         ({ work } = asNew ? await api.createWork({ ...version, id: workId, versionId: attempt.versionId }) : await api.addVersion(target, { ...version, versionId: attempt.versionId }));
-        unsureSave = null;
+        clearUnsure();
         ownId = attempt.versionId;
         saved = { json, sent: true }; // 前の試行を採用していても、今回の内容が保存済み（画面に反映する版は今回のもの）
       } catch (error) {
@@ -1676,7 +1666,7 @@ async function save() {
           unsureSave = { work: startWork, workId: found.work.id, isNew: false, tries };
           const seqFound = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq;
           const newerFound = newerThan(found.work, found.hit.versionId);
-          throw Object.assign(error, { unsure: true, responded: true, reflected: `以前の保存（v${seqFound}）は届いていました。${newerFound ? newerSentence(foreignAfter(found.work, found.hit.versionId, tries, newerFound)) : ''}` });
+          throw Object.assign(error, { unsure: true, responded: true, reflected: `以前の保存（v${seqFound}）は届いていました。${newerFound ? newerNote(found.work, found.hit.versionId, tries, newerFound) : ''}` });
         }
         else if (conflict) {
           // 自分のものと確かめられない 409（理論上のみ）。採用せず、結果不明として扱う（サーバーの内部寄りの文は出さない）
@@ -1704,9 +1694,9 @@ async function save() {
     // 届いていた前の試行（earlierSeq）と今回の版のあいだに、自分の試行でない版（別の画面の保存）があれば、そのことを添える（番号の差ではなく、試行の版 id で判定する）
     const foreign = earlierSeq && saved.sent ? work.versions.filter((v) => v.seq > earlierSeq && v.seq < seqSaved && !tries.some((t) => t.versionId === v.id)) : [];
     let message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。${foreign.length ? newerSentence(foreign) : ''}いまの形を v${seqSaved} として保存しました。` : (recovered ? `「${work.name}」は v${seqSaved} として保存されていました。` : `「${work.name}」を v${seqSaved} として保存しました。`);
-    const newerList = newer ? foreignAfter(work, ownId, tries, newer) : [];
-    if (newer && !newerDiffers) message = `${message}${newerSentence(newerList)}いまの形は v${newer.seq} と同じ内容です。`;
-    if (newerDiffers) message = `${saved.sent ? `いまの形は v${seqSaved} として${recovered ? '保存されていました' : '保存しました'}。` : `前回の保存（v${seqSaved}）は届いていました。`}${newerSentence(newerList)}いまの形は最新の版（v${newer.seq}）とは違います。`;
+    const newerText = newer ? newerNote(work, ownId, tries, newer) : '';
+    if (newer && !newerDiffers) message = `${message}${newerText}いまの形は v${newer.seq} と同じ内容です。`;
+    if (newerDiffers) message = `${saved.sent ? `いまの形は v${seqSaved} として${recovered ? '保存されていました' : '保存しました'}。` : `前回の保存（v${seqSaved}）は届いていました。`}${newerText}いまの形は最新の版（v${newer.seq}）とは違います。`;
     if (state.work === startWork) {
       // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
       if (state.spec === startSpec && saved.sent) {
@@ -1726,7 +1716,7 @@ async function save() {
       const head = !saved.sent ? `${named}: 前回の保存（v${seqSaved}）は届いていました。`
         : earlierSeq ? `${named}: ${earlierWord}（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。`
           : recovered ? `${named}は v${seqSaved} として保存されていました。` : `${named}を v${seqSaved} として保存しました。`;
-      toast(`${head}${newerDiffers ? newerSentence(newerList) : ''}`);
+      toast(`${head}${newerDiffers ? newerText : ''}`);
     }
     reachable();
     render();
@@ -1749,7 +1739,7 @@ async function save() {
       const relayed = answered && error.code === 'offline'; // 読み直しは通じたので「接続できません」とは言わない（500 の文はそのまま）
       const head = error.reflected ? `${error.reflected}\n` : '';
       // 札は「注意」（操作の結果不明と同じ種類）。結果が分からないことは急ぎで伝えたいので、読み上げは alert のまま
-      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: `${head}${unsureText(relayed ? { code: error.code, message: '今回の保存の応答が途中で途切れました。' } : error)}` }; focusSave = true; }
+      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: `${head}${unsureText(relayed ? { code: error.code, message: '今回の保存の通信が途中で途切れました。' } : error)}` }; focusSave = true; }
       else toast(`「${toastName(displayTitle(startSpec))}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'caution', { alert: true });
       render(); // 見出しの版・保存の状態を「未確認」に（前の版を反映したときは、版の一覧・保存済みの内容も変わっている）
     } else if (error instanceof ApiError && error.code === 'offline') {
@@ -1770,8 +1760,11 @@ async function save() {
     renderOutput();
     // 保存ボタンが消えたときは、フォーカスをシート内に残す。結果不明のときは、次の操作（確かめて保存）の保存ボタンへ戻す。
     // 保存中の無効化でフォーカスが body に落ちたときも、保存ボタン（見えなければ閉じる）へ戻す。
-    if ($('output').open && $('save').hidden) $('close-output').focus({ preventScroll: true });
-    else if ($('output').open && (focusSave || keptFocus)) $('save').focus({ preventScroll: true });
+    // どちらも、保存中に利用者がシート内の別のボタンへ動かしていたら動かさない。
+    if ($('output').open && keptFocus) {
+      if ($('save').hidden) $('close-output').focus({ preventScroll: true });
+      else $('save').focus({ preventScroll: true });
+    }
   }
 }
 
@@ -1850,7 +1843,7 @@ async function confirmDiscard() {
   if (!hasUnsavedWork()) return true;
   // 確認の間に、先に送っていた AI の返答の適用などで設計が変わったら、利用者が見ていない変更まで捨てないよう、破棄しない。
   const { spec, work } = state;
-  const message = saveUnsure() ? '保存の結果を確かめていない変更があります。\n破棄すると、この画面の形は元に戻せません（保存されていた場合は、作品一覧に残っています）。' : '保存していない変更があります。\n破棄すると、いまの形は元に戻せません。';
+  const message = saveUnsure() ? '保存の結果を確かめていない変更があります。\n破棄すると、この画面の形は元に戻せません（確かめていない保存が届いていた場合は、その時点の形が作品一覧に残っています）。' : '保存していない変更があります。\n破棄すると、いまの形は元に戻せません。';
   if (!(await confirmDialog(message, '変更を破棄する'))) return false;
   // 確認の間に保存が終わり失うものが無くなったなら、そのまま進む（保存の応答で state.spec が同じ中身の別オブジェクトになるため）。
   if ((state.spec === spec && state.work === work) || !hasUnsavedWork()) return true;
@@ -1994,7 +1987,7 @@ async function openCollection() {
           h('button', { type: 'button', class: 'open', onclick: () => openWork(work.id) },
             frame,
             h('span', { class: 'work-text' },
-              h('span', { class: 'label' }, `No. ${number}${current ? ' ・ 編集中' : ''}${unsureSave !== null && unsureSave.workId === work.id ? ' ・ この画面での保存を未確認' : ''}`),
+              h('span', { class: 'label' }, `No. ${number}`, ...[current ? '編集中' : null, unsureSave !== null && unsureSave.workId === work.id ? 'この画面での保存を未確認' : null].filter(Boolean).flatMap((part) => [' ', h('span', { class: 'label-part' }, `・ ${part}`)])),
               h('b', { class: 'work-title', 'data-dot': wantsDot(work.name) || null }, work.name),
               h('small', {}, [workKind(work), `最新 v${work.versionCount}`, formatDate(work.updatedAt)].join(' ・ ')))),
           // 削除は行に直接置かず、この作品の操作の中に入れる（誤って押さない・確認を挟む）。

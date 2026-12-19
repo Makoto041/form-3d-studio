@@ -158,7 +158,7 @@ CI と Codex レビューの結果は PR を参照（この文書には転記し
 
 | 待っているもの | 確かめたいこと |
 |---|---|
-| 自宅サーバーでのメモリの OS 上限の確認（Phase 6 の実環境ゲート） | Compose のコンテナ全体の上限（`compose.memlimit.example.yaml`、暫定値・未適用）と確認手順（[docs/deploy.md](docs/deploy.md) の 7 章）は**案・手順のみで、実環境は未検証**。親と子が同じ cgroup のときの親の生存などの手順 D は未設計。済むまで外部の実入力・実生成の出力は処理しない |
+| 自宅サーバーでのメモリの OS 上限の確認（Phase 6 の実環境ゲート） | Compose のコンテナ全体の上限（`compose.memlimit.example.yaml`、暫定値・未適用）と確認手順（[docs/deploy.md](docs/deploy.md) の 7 章。手順 C は試験用の `compose.memtest.example.yaml` と別プロジェクト名で隔離。`config` の合成だけ確認、起動は未実施）は**案・手順のみで、実環境は未検証**。親と子が同じ cgroup のときの親の生存などの手順 D は未設計。済むまで外部の実入力・実生成の出力は処理しない |
 | API キーの設定（本人の確認後。追加課金なしの範囲） | 上の「実 API」の 3 項目。手順は [docs/deploy.md](docs/deploy.md) の 4 章 |
 | iPhone 実機（Safari / ホーム画面） | 形状カーネル（WebAssembly）と別スレッドでの検証が動くか、スライダーの追従、写真の添付、共有シートでの保存、文字組み |
 | 自宅サーバー（現在は利用不能）と Tailscale Serve | 常時稼働、iPhone からの到達、SQLite の永続化 |

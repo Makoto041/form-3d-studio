@@ -310,7 +310,7 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 | A1 | `stat -fc %T /sys/fs/cgroup` | `cgroup2fs`（cgroup v2）。`tmpfs` なら v1 なので、止めて報告（`memory.events` の読み取りも変わる） | 出力 1 行 |
 | A2 | `docker info --format '{{.CgroupVersion}} {{.CgroupDriver}}'` と `docker info 2>&1 \| grep -i warning` | `2 systemd` など。`No swap limit support` などの警告が無い | 出力と警告の有無 |
 | A3 | `free -m` / `swapon --show` | ホストの実メモリが 2560MB に 1GB 以上の余裕を足した量（約 3.5GB）以上。swap の有無を記録 | 数値の行だけ |
-| A4 | `docker compose -f compose.yaml -f compose.memlimit.example.yaml config \| grep -E 'mem_limit\|memswap_limit\|pids_limit\|init'` | 4 項目が出る（`config` の全文は記録しない） | grep の結果 |
+| A4 | `docker compose -f compose.yaml -f compose.memlimit.example.yaml config \| grep -E '^\s*(mem_limit\|memswap_limit\|pids_limit\|init):'` | 4 項目が出る（行頭とキーで絞る。`config` は `.env` の値を展開するので、緩い grep は値の行を拾いうる。全文は記録しない） | grep の結果 |
 
 **手順 B: 上限が設定されたことの確認（通常の起動。合成負荷なし）**
 
@@ -321,20 +321,33 @@ FORM-P6-MEMLIMIT-01 の④（Compose 案）と⑤（実環境の手順と証跡�
 
 **手順 C: 上限が効くことの確認（上限より少し大きい確保を 1 回）**
 
-**実行の前提（本人の承認が別に要る）**: 手順 C は実環境への操作で、この文書の統合は実行の承認ではない。**既存のデータ・鍵・実運用のサービスに触れない、隔離した試験用の構成**で行う。下のコマンドの `run` は `studio` のサービス定義（`compose.yaml` の `env_file` とデータのボリューム）を引き継ぐので、そのまま実運用の構成に対して実行しない。実行する前に、試験用に ① 別のプロジェクト名（`-p` で分ける）、② 空の試験用ボリューム（実運用のデータのボリュームを付けない）、③ 鍵を含まない試験用の環境設定（実運用の `.env` を読ませない）を用意し、その構成で手順 A4・B をやり直してから進む。用意できなければ実行せず、未確認のままにする。現時点では実行・デプロイしない。
-
-**実行してよい条件**（すべて）: ① 手順 B の 2 で `memory.max` と `memory.swap.max`（= 0）が期待どおりに確認できた。OS の強制上限が確認できなければ実行しない。② 先に `docker compose stop studio` で `studio` を止めた（動かしたままだと、2 つのコンテナの合計で最大約 5GB を使いうる）。③ 止めたあとの `free -m` の available が 3584MB（上限 2560MB ＋ 余裕 1024MB）以上。足りなければ実行しない。この確保は数秒で終わるので、実行中に人が中止の条件を見て止めることは当てにしない（事前の条件で守る）。終わったら `docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d` で `studio` を起こす。
-
-使い捨ての別コンテナで、同じ上限を持つもの（動いている `studio` の cgroup は使わない）。上限の 2560MiB より 256MiB 大きい確保を 1 回だけ行う（上限に達して止められるまで、**ホストの実メモリを最大 2560MiB 使う**）:
+**実行の前提（本人の承認が別に要る）**: 手順 C は実環境への操作で、この文書の統合は実行の承認ではない。**既存のデータ・鍵・実運用のサービスに触れない、隔離した試験用の構成**で行う。試験用の構成は、別のプロジェクト名 `-p form-memtest` と、追加ファイル `compose.memtest.example.yaml`（案）で作る。このファイルは、`studio` の `env_file`（実運用の `.env`）・`ports`・データのボリューム（`form-data`）を空にして、空の試験用ボリューム（`memtest-data`）だけを `/data` に付ける。実行の前に、次の合成を確かめる。`env_file` と `form-data` が出ず、4 項目（`init`・`mem_limit`・`memswap_limit`・`pids_limit`）が残ること。
 
 ```bash
-docker compose -f compose.yaml -f compose.memlimit.example.yaml run --rm --no-deps --entrypoint node studio \
+docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml config \
+  | grep -E '^\s*(env_file|mem_limit|memswap_limit|pids_limit|init):|form-data'
+```
+
+期待: `env_file` と `form-data` の行が出ない。4 項目の行だけが出る。出たら実行しない。手順 A4・B も、この試験用の構成（`-p form-memtest` と 3 つの `-f`）でやり直してから進む。用意できなければ実行せず、未確認のままにする。現時点では実行・デプロイしない。
+
+**この環境で確かめたこと**（2026-12-19）: 上の `config` の合成だけ。`env_file` と `form-data` が消え、`memtest-data` が `/data` に付き、4 項目が残ることを確かめた。**コンテナは起動していない**。起動・上限の強制は未確認。
+
+**実行してよい条件**（すべて）: ① 手順 B の 2 で `memory.max` と `memory.swap.max`（= 0）が期待どおりに確認できた。OS の強制上限が確認できなければ実行しない。② 試験用の構成は実運用の `studio` と別のプロジェクトなので、原則は `studio` を止めずに行う。ホストの空きが足りないなどで `studio` を止める必要があるときは、**停止と再開それぞれに、別の本人の承認**が要る（実運用のサービスへの操作のため）。③ `free -m` の available が 3584MB（上限 2560MB ＋ 余裕 1024MB）以上。`studio` が動いたままだと、2 つのコンテナの合計で最大約 5GB を使いうるので、available で判断する。足りなければ実行しない。この確保は数秒で終わるので、実行中に人が中止の条件を見て止めることは当てにしない（事前の条件で守る）。止めた場合の再開は `docker compose up -d`（`compose.yaml` だけ）で行う。**暫定の上限（`compose.memlimit.example.yaml`）で実運用を起こさない**（ゲートが未達のため）。
+
+使い捨ての別コンテナで、同じ上限を持つもの（動いている `studio` の cgroup は使わない）。上限の 2560MiB より 256MiB 大きい確保を 1 回だけ行う（上限に達して止められるまで、**ホストの実メモリを最大 2560MiB 使う**）。終了後の状態を読むため `--rm` は付けない。`OOMKilled` と終了コードだけを記録してから、自分が作ったコンテナだけを `docker rm` する:
+
+```bash
+C="docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml"
+$C run --name form-memtest-alloc --no-deps --entrypoint node studio \
   -e "const b=Buffer.alloc(2816*1024*1024,1); console.log('survived', b.length)"
 echo "exit=$?"
+docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' form-memtest-alloc   # この 1 行だけを記録
+docker rm form-memtest-alloc
+$C down -v   # 試験用のプロジェクトのボリューム（form-memtest_memtest-data）だけを消す。-p を必ず付ける。実運用の form-data は構成に無い
 ```
 
 - 期待: `survived` が出ずに強制終了（終了コード 137 = SIGKILL）。`survived` が出たら上限が効いていない → 7.4 で戻して、ゲート不合格。
-- **証跡の扱い**: 終了コード 137 だけでは、cgroup の OOM で止められたことの証明にしない（SIGKILL は別の理由でも起きる）。隔離した試験用の構成の OOM の記録（その cgroup の `memory.events` の `oom_kill` の増加、または `dmesg` の該当する `oom` の行。読める場合）を合わせて記録する。OOM の記録が得られなければ、「上限の強制は未確認」として扱い、ゲートは通さない。`docker inspect` の全文は記録しない。
+- **証跡の扱い**: 終了コード 137 だけでは、cgroup の OOM で止められたことの証明にしない（SIGKILL は別の理由でも起きる）。隔離した試験用の構成の OOM の記録（その cgroup の `memory.events` の `oom_kill` の増加、または `dmesg` の該当する `oom` の行。読める場合）を合わせて記録する。OOM の記録（`OOMKilled` が `true`、または上の `memory.events` / `dmesg`）が得られなければ、「上限の強制は未確認」として扱い、ゲートは通さない。`docker inspect` は上の `--format` の 1 行だけを記録し、全文は記録しない。
 - ホストの空きが期待より減る・遅くなるなど中止の条件に当たったら、`docker kill` で止める（`docker ps` で自分が起動したコンテナだけを対象にする）。
 - **限界**: これは「別コンテナが上限で止まる」ことだけを示す。**親と子が同じ cgroup のとき、親が落ちるか・子だけが落ちるか**は示さない。次の D は、設計の独立レビューと PM の承認の後に決める。
 
@@ -349,7 +362,7 @@ docker compose down                      # 上限つきの構成を止める（v
 docker compose up -d                     # 従来の構成（compose.yaml だけ）へ。上限なしに戻るので、7.3 のゲートは未達のまま
 ```
 
-使い捨てコンテナは `--rm` で消える。ゲートが未達の間は、外部の実入力・実生成の出力を処理しない状態を維持する。
+使い捨てコンテナ（手順 C）は、手順内の `docker rm` と `down -v`（`-p form-memtest` のとき）で消す。ゲートが未達の間は、外部の実入力・実生成の出力を処理しない状態を維持する。
 
 ### 7.5 実環境でしか確かめられないこと（すべて未検証）
 

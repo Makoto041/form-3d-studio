@@ -2,9 +2,11 @@
 # 既定では読み込まれない（compose.yaml だけで従来どおり動く）。実環境ゲート（docs/deploy.md の 7 章）を通すまで、
 # この値で外部の実入力・実生成の出力を処理しない。数値は実測と独立した安全レビューのあとに決め直す。
 #
-# 使い方（本人または後日の作業者。この環境では実行していない）:
+# 使い方（本人または後日の作業者。この環境では `config` の合成だけを確かめた。起動・上限の強制は未実施）:
 #   docker compose -f compose.yaml -f compose.memlimit.example.yaml config    # 合成結果の確認だけ（起動しない）
 #   docker compose -f compose.yaml -f compose.memlimit.example.yaml up -d     # 7 章の手順 A〜B のあと
+#
+# 手順 C（実環境での上限の確認）は、実運用の構成に対しては行わない。別ファイル compose.memtest.example.yaml と -p form-memtest で隔離する（docs/deploy.md の 7.3）。
 #
 # 数値の根拠（既定の FORM_TASK_WORKERS=1・FORM_TASK_RSS_MB=768 のとき。docs/deploy.md の 7.2）:
 #   子 768MB × 2（捨てた子の回収と次の子の起動が重なる一瞬） + 親 512MB（仮定・未測定） = 2048MB、

@@ -1224,7 +1224,7 @@ async function assertNotMistaken(page, { id, mineName, theirsSeq, unsure = false
   const status = await page.locator('#output-status').innerText();
   assert.doesNotMatch(status, new RegExp(`v${theirsSeq} として保存しました`), '他の画面の版の番号で「保存しました」と言わない');
   assert.match(status, new RegExp(`そのあとに v${theirsSeq} が保存されています（別の画面での保存）`));
-  assert.match(status, /いまの形は最新の版とは違います/);
+  assert.match(status, new RegExp(`いまの形は最新の版（v${theirsSeq}）とは違います`));
   assert.match(await page.locator('#output-target').innerText(), unsure ? /保存の結果を未確認/ : new RegExp(`v${theirsSeq} から変更あり`)); // 未確認の試行が残るあいだは、未確認と言う（設計どおり）
   await page.waitForFunction(() => !document.getElementById('export-stl').disabled);
   const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
@@ -1427,5 +1427,263 @@ test('p4. 一覧が 3 件で、結果不明の作品より新しい作品が間�
     assert.match(row, /No\. 001 として保存されていた可能性があります。/);
     const mineRow = await page.locator('#work-list .work', { hasText: 'P4 mine' }).locator('.label').innerText();
     assert.match(mineRow, /no\. 001/i, '指している番号は、結果不明の作品の行の番号');
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- q. Issue #62 P3 の残件（接続の言い方・フォーカス・複数の別画面・トースト・一覧・破棄の確認）
+const activeId = (page) => page.evaluate(() => document.activeElement?.id ?? null);
+/** 保存済み（v1）の作品を作り、シートを閉じて、v2 の名前に替えたところまで進める。 */
+async function savedThenEdited(page, tag) {
+  await rename(page, `${tag} v1`);
+  await pressSave(page);
+  await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+  const id = (await formState(page)).workId;
+  await page.locator('#close-output').tap();
+  await rename(page, `${tag} v2`);
+  return id;
+}
+
+test('q1. 保存の要求が届かず（通信断）、読み直しは通じた（作品が返る）: 「サーバーに接続できません」と言わず、オフラインの表示も出さない。保存ボタンへフォーカス（P3 A）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await savedThenEdited(page, 'Q1');
+    let posts = 0;
+    await page.route(SAVE_URL, (route) => { if (route.request().method() === 'POST') { posts += 1; return route.abort('connectionreset'); } return route.continue(); });
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    const status = await page.locator('#output-status').innerText();
+    assert.doesNotMatch(status, /接続できません/, '読み直しは通じているので、接続できないとは言わない');
+    assert.match(status, /^注意今回の保存の応答が途中で途切れました。\n保存の結果を確認できませんでした。/);
+    assert.equal((await formState(page)).online, true, 'オフラインの表示を残さない');
+    assert.equal(await page.locator('#offline').isVisible().catch(() => false), false);
+    assert.equal(await activeId(page), 'save', 'フォーカスは保存ボタンへ');
+    assert.equal(posts, 1, '自動の再送はしない');
+  } finally { await context.close(); }
+});
+
+test('q1b. 保存の要求も読み直しも通じない（応答なし）: 今のまま「サーバーに接続できません。」とオフラインの表示。alert と保存ボタンへのフォーカスは変えない（P3 A）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await savedThenEdited(page, 'Q1b');
+    await page.route(SAVE_URL, (route) => (route.request().method() === 'POST' ? route.abort('connectionreset') : route.continue()));
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    assert.match(await page.locator('#output-status').innerText(), /サーバーに接続できません。/);
+    assert.equal((await formState(page)).online, false);
+    assert.equal(await page.locator('#output-status').getAttribute('role'), 'alert');
+    assert.equal(await activeId(page), 'save');
+  } finally { await context.close(); }
+});
+
+test('q2. 保存が断られて（400）保存ボタンが残るとき、フォーカスを保存ボタンへ戻す。保存中に利用者がほかへ動かしていたら動かさない（P3 C）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await savedThenEdited(page, 'Q2');
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let reached;
+    const held = new Promise((resolve) => { reached = resolve; });
+    let count = 0;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      count += 1;
+      reached();
+      await gate;
+      return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'invalid', message: '保存できません。' } }) });
+    });
+    await pressSave(page);
+    await held;
+    release();
+    await idle(page);
+    assert.equal(await page.locator('#save').isVisible(), true);
+    assert.equal(await activeId(page), 'save', '保存のあと、フォーカスが body に落ちない');
+    assert.equal(await page.locator('#save').getAttribute('disabled'), null, '保存中の disabled は保存のあとに外れる');
+    // 保存中にほかへ動かしたら、動かさない
+    let release2;
+    const gate2 = new Promise((resolve) => { release2 = resolve; });
+    let reached2;
+    const held2 = new Promise((resolve) => { reached2 = resolve; });
+    await page.unroute(SAVE_URL);
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      reached2();
+      await gate2;
+      return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'invalid', message: '保存できません。' } }) });
+    });
+    await page.locator('#save').tap();
+    await held2;
+    await page.evaluate(() => document.getElementById('close-output').focus());
+    release2();
+    await idle(page);
+    assert.equal(await activeId(page), 'close-output', '利用者が動かしたフォーカスは動かさない');
+    assert.equal(count, 1);
+  } finally { await context.close(); }
+});
+
+for (const n of [2, 4]) {
+  test(`q3-${n}. 読み直しの前に別の画面が ${n} 件の版を足した: 版を並べて言い、「最新の版（v${2 + n}）とは違います」と言う（P3 D）`, async () => {
+    await clearWorks();
+    const { context, page } = await openApp();
+    try {
+      const id = await savedThenEdited(page, `Q3-${n}`);
+      let posts = 0;
+      let injected = false;
+      await page.route(SAVE_URL, async (route) => {
+        if (route.request().method() === 'POST' && ++posts === 1) { await route.fetch(); return route.abort('connectionreset'); } // 書かれる。応答だけ失われる
+        return route.continue();
+      });
+      await page.route('**/api/works/*', async (route) => {
+        if (route.request().method() === 'GET' && !injected) { injected = true; for (let i = 0; i < n; i += 1) await otherTabAdds(id, `Q3 theirs ${i}`, 150 + i); }
+        return route.fallback();
+      });
+      await pressSave(page);
+      await page.waitForFunction(() => !window.__form.state().saving && /そのあとに/.test(document.getElementById('output-status').textContent));
+      const status = await page.locator('#output-status').innerText();
+      const expected = n === 2 ? 'そのあとに v3・v4 が保存されています（別の画面での保存）。' : 'そのあとに v3〜v6 の 4 件が保存されています（別の画面での保存）。';
+      assert.ok(status.includes(expected), status);
+      assert.ok(status.includes(`いまの形は最新の版（v${2 + n}）とは違います。`), status);
+      assert.equal((await serverWork(id)).versions.length, 2 + n, '自動の再送・上書きはしない');
+      assert.equal(posts, 1);
+    } finally { await context.close(); }
+  });
+}
+
+test('q4. 別の作品へ移ったあとの保存の知らせ: 読み直しで分かったときは「保存されていました」、前の試行が届いていたときは「前回の保存（v2）は届いていました」（P3 E）', async () => {
+  await clearWorks();
+  const idE = await createWork('Q4 作品 E', 141);
+  const { context, page } = await openApp();
+  try {
+    await savedThenEdited(page, 'Q4');
+    // (a) 応答は失われたが書かれていた。待つ間に別の作品を開く
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let reached;
+    const held = new Promise((resolve) => { reached = resolve; });
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      await route.fetch();
+      reached();
+      await gate;
+      return route.abort('connectionreset');
+    });
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await held;
+    await page.locator('#close-output').tap();
+    await openFromList(page, 'Q4 作品 E', { confirm: true });
+    release();
+    await waitToast(page, /として保存されていました/);
+    assert.match(await toastText(page), /^「Q4 v2」は v2 として保存されていました。$/);
+    assert.equal(await page.locator('#toast').getAttribute('role'), 'status');
+    assert.equal((await formState(page)).workId, idE, '画面の作品は動かさない');
+    await page.unroute(SAVE_URL);
+    // (b) 前の試行が届いていて、今回の保存の応答を待つ間に別の作品を開く
+    await openFromList(page, 'Q4 v2', { confirm: false });
+    await rename(page, 'Q4 v3');
+    let posts = 0;
+    let block = true;
+    let release2;
+    const gate2 = new Promise((resolve) => { release2 = resolve; });
+    let reached2;
+    const held2 = new Promise((resolve) => { reached2 = resolve; });
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      posts += 1;
+      if (posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+      reached2();
+      await gate2;
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    block = false;
+    await page.locator('#close-output').tap();
+    await rename(page, 'Q4 v4');
+    await pressSave(page);
+    await held2;
+    await page.locator('#close-output').tap();
+    await openFromList(page, 'Q4 作品 E', { confirm: true });
+    release2();
+    await waitToast(page, /前回の保存/);
+    assert.match(await toastText(page), /^「Q4 v4」: 前回の保存（v3）は届いていました。いまの形を v4 として保存しました。$/);
+  } finally { await context.close(); }
+});
+
+test('q5. 作品一覧: 結果不明の作品の行（いまの画面の入れ物でなくても）に「この画面での保存を未確認」。下書きの行は「この画面での保存が No. 001 として…」（P3 F）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await savedThenEdited(page, 'Q5');
+    await page.route(SAVE_URL, (route) => (route.request().method() === 'POST' ? route.abort('connectionreset') : route.continue()));
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForFunction(() => document.querySelectorAll('#work-list .work').length === 1);
+    assert.equal(await page.locator('#work-list .work .label').first().textContent(), 'No. 001 ・ 編集中 ・ この画面での保存を未確認');
+  } finally { await context.close(); }
+});
+
+test('q5b. 新しい作品の保存が結果不明のまま: 下書きの行は「この画面での保存が No. 001 として保存されていた可能性があります。」、作品の行に「この画面での保存を未確認」（P3 F）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'Q5b mine');
+    let posts = 0;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST' && ++posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.draft-row');
+    await page.waitForFunction(() => document.querySelectorAll('#work-list .work').length === 1);
+    assert.match(await page.locator('.draft-row').innerText(), /この画面での保存が No\. 001 として保存されていた可能性があります。「確かめて保存」で確かめられます。/);
+    assert.equal(await page.locator('#work-list .work .label').first().textContent(), 'No. 001 ・ この画面での保存を未確認');
+  } finally { await context.close(); }
+});
+
+test('q6. 保存の結果を確かめていない変更を破棄するときの確認は、保存されていたかもしれないことと作品一覧を言う（P3 H）。確かめていない変更が無いときは今の文', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'Q6 mine');
+    await page.locator('#open-collection').tap();
+    await page.evaluate(() => document.getElementById('new-work').click());
+    await page.waitForSelector('#confirm[open]');
+    assert.equal(await page.locator('#confirm-text').innerText(), '保存していない変更があります。\n破棄すると、いまの形は元に戻せません。');
+    await page.locator('#confirm-cancel').tap();
+    await page.locator('#close-collection').tap().catch(() => {});
+    await page.evaluate(() => document.getElementById('collection').close());
+    let posts = 0;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST' && ++posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.evaluate(() => document.getElementById('new-work').click());
+    await page.waitForSelector('#confirm[open]');
+    assert.equal(await page.locator('#confirm-text').innerText(), '保存の結果を確かめていない変更があります。\n破棄すると、この画面の形は元に戻せません（保存されていた場合は、作品一覧に残っています）。');
+    assert.equal(await page.locator('#confirm-ok').innerText(), '変更を破棄する');
+    await page.locator('#confirm-cancel').tap();
   } finally { await context.close(); }
 });

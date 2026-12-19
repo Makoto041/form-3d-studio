@@ -809,6 +809,16 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     }
     // 先頭へ戻したのに、フォーカスが本文の外の押したボタンに残るときは、「もう一度確かめる」へ移す（押せるときだけ。読み上げは増えない）
     if (toTop && hadFocus && document.activeElement !== $('ops-retry') && !$('ops-retry').hasAttribute('aria-disabled')) $('ops-retry').focus({ preventScroll: true });
+    // 結果不明（もう一度確かめるが見えている）で、押したボタンが本文の見える範囲の外にあるときは、「もう一度確かめる」へ移す（読み上げは増えない。利用者が本文の外へ動かしたものには触れない）
+    if (hadFocus && note?.opUnsure === true && !$('ops-retry').hidden && !$('ops-retry').hasAttribute('aria-disabled')) {
+      const active = document.activeElement;
+      const body = $('mesh-ops').querySelector('.ops-body');
+      if (active !== $('ops-retry') && body.contains(active) && active.offsetParent !== null) {
+        const bodyBox = body.getBoundingClientRect();
+        const box = active.getBoundingClientRect();
+        if (box.top < bodyBox.top - 1 || box.bottom > bodyBox.bottom + 1) $('ops-retry').focus({ preventScroll: true });
+      }
+    }
     // 隠した欄の中にフォーカスがあった（取り消しを押した直後など）ときは、見出しへ戻す
     if (hadFocus && (document.activeElement === document.body || document.activeElement?.offsetParent === null)) $('ops-title').focus({ preventScroll: true });
     // 通信断の直後・開き直し: 注意の欄と押せるボタンを、本文の見える範囲へ送る（見えるようになった最初の 1 回だけ）
@@ -1228,12 +1238,12 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           : expected.reason ? { text: `${expected.reason}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' }
             // 通信が途切れた場合: 要求がサーバーの順番待ちで遅れて書かれることがある。読み直した時点の結果としてだけ言い、未適用とは言い切らない。
             // 押し直しを勧めない（遅れて反映されていると、押し直しは別の画面の変更として断られる）。「もう一度確かめる」で一覧を読み直せる
-            : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', opUnsure: true };
+            : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。「もう一度確かめる」で確かめられます。`, kind: 'warn', opUnsure: true };
         if (!applied && !expected.reason) opUnsure = { captured, json: JSON.stringify(expected.operations), base: JSON.stringify(view.operations), label: expected.label };
       } else {
         note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag }
           : lateApplied ? { text: `通信は途切れましたが、${lateCheck.label}は適用されていました。`, kind: 'info' }
-            : lateNotApplied && !result.conflict ? { text: `読み直した時点では、${lateCheck.label}は反映されていません。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', opUnsure: true }
+            : lateNotApplied && !result.conflict ? { text: `読み直した時点では、${lateCheck.label}は反映されていません。遅れて反映される場合があります。「もう一度確かめる」で確かめられます。`, kind: 'warn', opUnsure: true }
               : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;
         // 届いていた・別の画面の変更と分かったときだけ照合を終える。元のままなら「読み直した時点では」の事実しか言えないので、覚えたまま（遅れて届けば次の読み直しで見つかる）
@@ -1243,6 +1253,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
       if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1, restate.offer.differs.includes('shape')), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };
       ensureWork(captured);
       render();
+      // 読み直しても結果が分からないまま（「もう一度確かめる」が見えている）: 読み直しの間に隠れたボタンの代わりに置いた見出しから、「もう一度確かめる」へ戻す。決着したときは見出しのまま。利用者がほかへ動かしていたら動かさない
+      if (recheck && note?.opUnsure === true && opUnsure !== null && !$('ops-retry').hidden && !$('ops-retry').hasAttribute('aria-disabled') && (document.activeElement === document.body || document.activeElement === $('ops-title'))) $('ops-retry').focus({ preventScroll: true });
       if (reverified && restate !== null && !$('ops-restate').hidden) {
         // 本文は読み込みの間に先頭へ戻っている。案内の位置へ戻し、有効になったボタンにフォーカスを置く（押したボタンは読み込みの間に隠れている）
         $('ops-restate').scrollIntoView({ block: 'start' });

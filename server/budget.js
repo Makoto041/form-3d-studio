@@ -2,6 +2,7 @@
 // 判定は「記録済みの支出（未精算の予約を含む）+ これから起こり得る最大支出」で行うので、上限を超える呼び出しは始まらない。
 // 予約は呼び出しの前に SQLite へ書くため、応答を待つ間にプロセスが止まっても、その呼び出しは最大コストで計上されたまま残る
 // （過小計上して次の有料呼び出しを通すことがない）。
+import { randomBytes } from 'node:crypto';
 import { AppError } from './errors.js';
 
 export function costUsd(usage, price) {
@@ -31,13 +32,31 @@ class SettledMismatch extends AppError {}
 /** 帳簿の表。表の名前は SQL に埋め込むので、許可した 2 つからしか選べない（利用者・AI の入力は通さない）。 */
 export const LEDGER_TABLES = Object.freeze({ real: 'usage', simulated: 'sim_usage' });
 
+/**
+ * このプロセスの予約の持ち主の印（暗号学的な乱数 16 バイト。プロセスの起動ごとに変わり、外からは変えられない）。予約の行（holder 列）に書く。
+ * 生きている予約と残骸を区別するために使う: status が reserved で holder がこの値の行は、このプロセスがいま持っている予約（生存中）。
+ * それ以外の reserved の行（前のプロセスの残骸・holder の無い旧版の行・別のプロセスの予約）は、生存中と確実には区別できないので、
+ * 有料の予約・見積もりを拒否する根拠にする（fail closed）。同じプロセスの中の別の接続・別の Budget は同じ印を使う（互いを止めない）。
+ * 前提: DB を使う実行主体は 1 つ（単一の実行主体。docs/architecture.md の排他の契約）。別のプロセスが同時に動くと、互いの予約を残骸と区別できず止まる。
+ */
+const PROCESS_HOLDER = randomBytes(16).toString('hex');
+
+/** 停止の理由ごとの文（[実, 模擬]）。内部の名前（reason の値）は応答に出さない。 */
+const HALT_WHY = Object.freeze({
+  overrun: ['実費が予約額を超えたため、有料の AI 生成を停止しています', '模擬の費用（報告された額）が予約額を超えたため、模擬の有料方式を停止しています'],
+  invalid_cost: ['プロバイダーが報告した費用を読めなかったため、有料の AI 生成を停止しています', 'プロバイダーが報告した模擬の費用を読めなかったため、模擬の有料方式を停止しています'],
+  unsettled_reservation: ['前回までの実行で費用の記録が確定しないまま残った予約があるため、有料の AI 生成を停止しています', '前回までの実行で費用の記録が確定しないまま残った模擬の予約があるため、模擬の有料方式を停止しています'],
+});
+const HALT_WHY_UNKNOWN = ['費用の記録の確認のため、有料の AI 生成を停止しています', '費用の記録の確認のため、模擬の有料方式を停止しています'];
+
 export class Budget {
   // 表の名前・帳簿の種類は外から書き換えられない（私的フィールド）。書き換えられると、模擬の帳簿が実際の usage を指す・その逆が起こり得る。
   #table;
   #db;
   #now;
   #ai;
-  // 精算できなかったことの印（このプロセスの中で消えない。自動では消さない）。立っている間、check（reserve・見積もり）は budget_unsettled で拒否する。
+  // 精算できなかったこと、または起動時の照合で状態を確かめられなかった（読めない・停止の印を書けない）ことの印（このプロセスの中で消えない。自動では消さない）。
+  // 立っている間、check（reserve・見積もり）は budget_unsettled で拒否する。
   #unsettled = false;
   #unsettledReason = null;
   #retry;
@@ -59,6 +78,50 @@ export class Budget {
     // 模擬の帳簿の上限は、作ったときの値を凍結して持つ（後から上限を書き換えて通すことはできない）。実際の予算の ai は、従来どおり設定の参照。
     this.#ai = table === LEDGER_TABLES.simulated && ai !== null && typeof ai === 'object' ? Object.freeze({ ...ai }) : ai;
     if (this.simulated) this.#assertLimits();
+    this.#reconcile();
+  }
+
+  /**
+   * 起動時の照合（Budget を作るたび。製品ではプロセスの起動時に帳簿ごとに 1 回）。この帳簿に、生存中と区別できない reserved の行（残骸）があれば、
+   * 永続的な停止の印（reason 'unsettled_reservation'）を書く。読めない・書けないときは、未精算の印を立てる（このプロセスは有料を拒否する）。
+   * 停止の印が書けなくても、check は残骸の行そのものを見て拒否する（停止の印の書き込みだけには依存しない）。
+   * 例外は投げない（起動は止めない。無料の経路・寸法編集は使えるまま）。
+   */
+  #reconcile() {
+    let stale;
+    try {
+      stale = this.#staleReservations();
+    } catch {
+      this.#unsettled = true; // DB が読めない・状態が不明: 有料を拒否する
+      return;
+    }
+    if (stale === 0) return;
+    try {
+      this.withBusyRetry(() => this.#db.exec('BEGIN IMMEDIATE'));
+      try {
+        // 書き込みの権利を取ってから数え直す（読んでから書くまでの間の変化を、書く根拠に入れない）。
+        if (this.#staleReservations() > 0) {
+          this.#db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES (?, NULL, 'unsettled_reservation', ?) ON CONFLICT(ledger) DO NOTHING").run(this.#table, this.#now().toISOString());
+        }
+        this.#db.exec('COMMIT');
+      } catch (error) {
+        try { this.#db.exec('ROLLBACK'); } catch { /* 元の例外を隠さない */ }
+        throw error;
+      }
+    } catch {
+      this.#unsettled = true; // 停止の印を書けなかった: このプロセスでは印で拒否し、再起動後も残骸の行の観測で拒否する
+    }
+  }
+
+  /** 生存中と区別できない reserved の行の数（このプロセスの印を持たない予約。holder が NULL の旧版の行を含む）。読めなければ例外。 */
+  #staleReservations() {
+    return this.#db.prepare(`SELECT COUNT(*) AS n FROM ${this.#table} WHERE status = 'reserved' AND (holder IS NULL OR holder != ?)`).get(PROCESS_HOLDER).n;
+  }
+
+  #unsettledError() {
+    return new AppError(402, 'budget_unsettled', this.simulated
+      ? '模擬の費用の記録を確定できなかったため、模擬の有料方式を止めています。再起動しても解消しない場合があります。寸法スライダーでの編集は引き続き使えます。'
+      : '費用の記録を確定できなかったため、有料の AI 生成を止めています。再起動しても解消しない場合があります。寸法スライダーでの編集は引き続き使えます。');
   }
 
   get ai() { return this.#ai; }
@@ -127,22 +190,20 @@ export class Budget {
     return this.#db.prepare('SELECT ledger, overrun_id AS overrunId, reason, at FROM ledger_halts WHERE ledger = ?').get(this.#table) ?? null;
   }
 
-  /** @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む） */
+  /**
+   * 拒否の順: 未精算の印 → 永続的な停止の印 → 生存中と区別できない予約の観測 → 日次の回数 → 月の予算。
+   * @param {number} worstCaseUsd この呼び出しで発生し得る最大コスト（再試行ぶんを含む）
+   */
   check(worstCaseUsd) {
     // 停止中は、日次・月の余裕に関係なく有料の予約・見積もりを拒否する（reserve もこの check を通る）。
-    if (this.#unsettled) {
-      throw new AppError(402, 'budget_unsettled', this.simulated
-        ? '模擬の費用の記録を確定できなかったため、模擬の有料方式を止めています。再起動しても解消しない場合があります。寸法スライダーでの編集は引き続き使えます。'
-        : '費用の記録を確定できなかったため、有料の AI 生成を止めています。再起動しても解消しない場合があります。寸法スライダーでの編集は引き続き使えます。');
-    }
+    if (this.#unsettled) throw this.#unsettledError();
     const halt = this.halted();
     if (halt) {
-      const sim = this.simulated;
-      const why = halt.reason === 'invalid_cost'
-        ? (sim ? 'プロバイダーが報告した模擬の費用を読めなかったため、模擬の有料方式を停止しています' : 'プロバイダーが報告した費用を読めなかったため、有料の AI 生成を停止しています')
-        : (sim ? '模擬の費用（報告された額）が予約額を超えたため、模擬の有料方式を停止しています' : '実費が予約額を超えたため、有料の AI 生成を停止しています');
+      const why = (Object.hasOwn(HALT_WHY, halt.reason) ? HALT_WHY[halt.reason] : HALT_WHY_UNKNOWN)[this.simulated ? 1 : 0];
       throw new AppError(402, 'budget_halted', `${why}（自動では解除されません）。寸法スライダーでの編集は引き続き使えます。`);
     }
+    // 停止の印が無くても、生存中と区別できない予約（残骸・別のプロセスの予約）が見えたら拒否する（停止の印の書き込みが失敗した場合・起動後に現れた場合）。
+    if (this.#staleReservations() > 0) throw this.#unsettledError();
     const s = this.status();
     if (s.requestsToday >= s.dailyRequestLimit) {
       throw new AppError(429, 'daily_limit', `本日の AI 呼び出し上限（${s.dailyRequestLimit} 回）に達しました。寸法スライダーでの編集は引き続き使えます。`);
@@ -171,8 +232,9 @@ export class Budget {
       if (providerCapUsd !== undefined && this.providerSpentUsd(provider) + worstCaseUsd > providerCapUsd) {
         throw new AppError(402, 'provider_cap_exceeded', `この生成方式の今月の上限（$${providerCapUsd}）に達するため、実行しませんでした。`);
       }
-      const { lastInsertRowid } = this.#db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES (?, ?, ?, 0, 0, ?, 1, ?)`)
-        .run(this.#now().toISOString(), provider, model, worstCaseUsd, 'reserved');
+      // holder: このプロセスの印（生存中の予約の目印。起動時の照合・check が残骸と区別する）
+      const { lastInsertRowid } = this.#db.prepare(`INSERT INTO ${this.#table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status, holder) VALUES (?, ?, ?, 0, 0, ?, 1, ?, ?)`)
+        .run(this.#now().toISOString(), provider, model, worstCaseUsd, 'reserved', PROCESS_HOLDER);
       // 予約と同じトランザクションで行う書き込み（例: 生成ジョブの行）。例外なら予約も残さない。
       if (within !== undefined) {
         const returned = within(Number(lastInsertRowid));
@@ -195,6 +257,8 @@ export class Budget {
    * 「報告なし」は呼び出し側が予約額・estimated: true で渡す（止めない）。
    * 精算の書き込みが busy なら、上限つきで短く再試行する。それでも失敗したら、未精算の印（unsettled）を立てて元の例外を投げる（check が budget_unsettled で拒否する）。
    * 精算済みの行への再精算は、同じ値なら何もしない・違う値なら 500 ledger_invalid。
+   * このプロセスの印を持たない予約（前のプロセスの残骸・旧版の行・別のプロセスの予約）は精算しない（500 ledger_invalid。書き換えない）。
+   * 残骸の実費は分からないので予約額のまま残し（真の実費とは断定しない）、あとからの報告で減らさない。照合と解除は本人の復旧の手順（未実装）。
    * @param {{ref?: string|null}} entry ref: 超過の記録に残すジョブの ID など（任意）
    * @param {{within?: () => void}} [options] within: 精算の BEGIN IMMEDIATE の直後（書く前）に実行する同期の検査。例外なら何も書かずに戻し、未精算の印を立てて投げる（照合と精算の間の書き換えを防ぐ）。
    */
@@ -231,8 +295,9 @@ export class Budget {
         const returned = within();
         if (returned !== null && returned !== undefined && (typeof returned === 'object' || typeof returned === 'function') && typeof returned.then === 'function') throw new AppError(500, 'ledger_invalid', 'within は Promise を返せません（同期の検査だけ）。');
       }
-      const row = this.#db.prepare(`SELECT provider, cost_usd, status, input_tokens, output_tokens, estimated FROM ${this.#table} WHERE id = ?`).get(id);
+      const row = this.#db.prepare(`SELECT provider, cost_usd, status, input_tokens, output_tokens, estimated, holder FROM ${this.#table} WHERE id = ?`).get(id);
       if (!row) throw new AppError(500, 'ledger_invalid', '精算する予約が見つかりません。');
+      if (row.status === 'reserved' && row.holder !== PROCESS_HOLDER) throw new AppError(500, 'ledger_invalid', 'このプロセスが持っていない予約は精算できません（予約額のまま残します）。');
       const reserved = row.status === 'reserved' ? row.cost_usd : null;
       let actual = cost;
       let isEstimate = estimated;

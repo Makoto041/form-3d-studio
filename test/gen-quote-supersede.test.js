@@ -202,7 +202,7 @@ test('移行 10: 版 9 の DB（置き換えの列が無い）を開くと列が
   const file = path.join(dir, 'v9.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = 9;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; PRAGMA user_version = 9;');
     const quoteId = `qt_${'E'.repeat(43)}`;
     db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at, voided_at, voided_key) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z', 'v', 'k')").run(quoteId, 'a'.repeat(64));
     const before = JSON.stringify({ ...db.prepare('SELECT * FROM gen_quotes').get() });

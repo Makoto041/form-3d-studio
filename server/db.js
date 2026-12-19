@@ -165,6 +165,22 @@ const MIGRATIONS = [
      at TEXT NOT NULL,
      CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
    );`,
+  // 未精算の予約の残骸（FORM-PREAPI-D-UNSETTLED-01）。予約の行に持ち主の印（holder: 予約したプロセスの起動ごとの乱数。server/budget.js）を足し、
+  // 停止の理由に 'unsettled_reservation'（起動時の照合で、生存中と区別できない reserved の行を見つけた。overrun_id は NULL）を足す。
+  // CHECK は変えられないので ledger_halts は作り直す（既存の停止の行はそのまま写す）。既存の予約の行の holder は NULL = 生存中と区別できない
+  // （旧版の DB に reserved が残っていれば、起動時の照合で停止になる）。精算済みの行は変えない。
+  `ALTER TABLE usage ADD COLUMN holder TEXT;
+   ALTER TABLE sim_usage ADD COLUMN holder TEXT;
+   CREATE TABLE ledger_halts_v12 (
+     ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
+     overrun_id INTEGER REFERENCES ledger_overruns(id),
+     reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost', 'unsettled_reservation')),
+     at TEXT NOT NULL,
+     CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
+   );
+   INSERT INTO ledger_halts_v12 (ledger, overrun_id, reason, at) SELECT ledger, overrun_id, reason, at FROM ledger_halts;
+   DROP TABLE ledger_halts;
+   ALTER TABLE ledger_halts_v12 RENAME TO ledger_halts;`,
   // ジョブの記録に「どの帳簿に載せたか」を持つ（gen_jobs.ledger）。有料のジョブの予約と同じトランザクションで、予約に使った Budget の表の名前を書く
   // （プロバイダーの旗や登録の印からは書かない）。値は 'usage'（実際の AI 予算）| 'sim_usage'（模擬）| NULL。
   // NULL は「予約・精算をしない」（無料のジョブ。費用 0 の記録は usage に入る）と「不明」（この列が無かった時代の行。既存の行はそのまま）の両方で、記録だけでは区別しない

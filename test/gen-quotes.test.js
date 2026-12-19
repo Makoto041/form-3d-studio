@@ -585,7 +585,7 @@ test('移行 8: 版 7 の DB（見積もりの表も quote_id も無い）を開
   const file = path.join(dir, 'v7.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = 7;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; PRAGMA user_version = 7;');
     db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, created_at) VALUES ('old', 'old-key-0001', 'mock-creative', 'creative', 'succeeded', 'p', 't')").run();
     db.close();
     for (let i = 0; i < 2; i += 1) {

@@ -202,11 +202,12 @@ test('超過でない: 少ない実費・ちょうど同額・0 の精算では�
 
 test('2 回の超過: 停止の印は 1 つのまま（最初の超過を指す）、超過の記録は 2 件', () => {
   const { db, real } = pair();
+  // 2 つの予約を先に取る（停止の後は予約できないため。どちらもこのプロセスの生存中の予約）
   const a = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
+  const b = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
   real.settle(a, { costUsd: 0.6, status: 'ok' });
   const first = real.halted();
-  const b = db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-18T00:00:00.000Z', 'p', 'm', 0, 0, 0.5, 1, 'reserved')").run().lastInsertRowid;
-  real.settle(Number(b), { costUsd: 0.7, status: 'ok' });
+  real.settle(b, { costUsd: 0.7, status: 'ok' });
   assert.deepEqual(counts(db), { overruns: 2, halts: 1 });
   assert.deepEqual(real.halted(), first);
 });
@@ -229,14 +230,17 @@ test('移行: 超過の表が無かった DB（旧版）を開くと表が足さ
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; PRAGMA user_version = ' + (SCHEMA_VERSION - 2));
+    // 版 10 の形へ戻す（移行 11 の表と、移行 12 の holder 列と移行 13 の gen_jobs.ledger 列を消す）
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; PRAGMA user_version = ' + (SCHEMA_VERSION - 3));
     db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'p', 'm', 1, 2, 0.3, 0, 'ok')").run();
-    const before = JSON.stringify(all(db, 'SELECT * FROM usage'));
+    const COLS = 'SELECT id, at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status FROM usage'; // 版 10 の列（移行 12 の holder は NULL で足される）
+    const before = JSON.stringify(all(db, COLS));
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
       assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
-      assert.equal(JSON.stringify(all(re, 'SELECT * FROM usage')), before);
+      assert.equal(JSON.stringify(all(re, COLS)), before);
+      assert.deepEqual(all(re, 'SELECT holder FROM usage'), [{ holder: null }]);
       assert.deepEqual(counts(re), { overruns: 0, halts: 0 });
       assert.equal(new Budget(re, loadConfig({}).ai).halted(), null);
       re.close();
@@ -500,7 +504,7 @@ test('精算の UPDATE にモデル名も含まれる: 停止の印の書き込�
 test('停止の印の書き込みは ON CONFLICT(ledger) DO NOTHING: 一意制約だけを無視し、CHECK 違反は例外になる（INSERT OR IGNORE を使わない）', () => {
   const src = readFileSync(new URL('../server/budget.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /INSERT OR IGNORE INTO ledger_halts/);
-  assert.equal((src.match(/INSERT INTO ledger_halts[^`"]*ON CONFLICT\(ledger\) DO NOTHING/g) ?? []).length, 2);
+  assert.equal((src.match(/INSERT INTO ledger_halts[^`"]*ON CONFLICT\(ledger\) DO NOTHING/g) ?? []).length, 3); // 超過・不正な実費・起動時の照合（未精算の予約）
   const { db, real } = pair();
   const id = real.reserve({ provider: 'p', model: 'm', worstCaseUsd: 0.5 });
   real.settle(id, { costUsd: 0.9, status: 'ok' });

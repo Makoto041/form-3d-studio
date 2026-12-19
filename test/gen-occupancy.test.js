@@ -741,3 +741,168 @@ test('模擬ランナー + 占有: crash・oom・corrupt・too-many-faces・extr
   const outcomes = raw.history(sim.descriptor.id).filter((h) => h.event === 'released').map((h) => h.outcome);
   assert.deepEqual(outcomes, ['failed', 'failed', 'succeeded', 'succeeded', 'succeeded', 'succeeded'], 'crash・oom は failed、出力の不正は生成の側で扱うので Promise は成功');
 });
+
+// ---------------------------------------------------------------- 結線の契約（独立 QA の P2・P3 への対応。製品には未結線）
+
+test('拒否の応答は、占有していない呼び出しに、占有中のジョブの ID を渡さない（state() は操作者向けに ID を返す）', () => {
+  for (const enter of ['running', 'stopping', 'stuck']) {
+    const { c, raw } = make();
+    const a = raw.acquire(P, 'secret-job');
+    if (enter !== 'running') raw.markTimedOut(P, 'secret-job', a.lease);
+    if (enter === 'stuck') c.tick(DEFAULT_LIMITS.stopConfirmMs);
+    const rejections = [
+      raw.acquire(P, 'other'),
+      raw.release(P, 'other', 1, 'failed'),
+      raw.markTimedOut(P, 'other', 1),
+      raw.confirmStopped(P, 'other', 1, { kind: 'exit' }),
+      raw.release(P, 'other', 999, 'failed'),
+    ];
+    for (const r of rejections) {
+      assert.equal(r.ok, false);
+      assert.equal(r.state.jobId, null, `${enter}: ${r.code}`);
+      assert.equal(r.state.state, enter);
+      assert.ok(!JSON.stringify(r).includes('secret-job'), JSON.stringify(r));
+      assert.ok(Object.isFrozen(r.state));
+    }
+    // 自分のジョブへの応答（古い lease でも jobId が同じ）と state() には ID が入る
+    assert.equal(raw.release(P, 'secret-job', a.lease + 5, 'failed').state.jobId, 'secret-job');
+    assert.equal(raw.state(P).jobId, 'secret-job');
+  }
+});
+
+test('requireRestore: restore が成功するまで acquire は not_restored。失敗した restore では解けず、正しい写し（空でもよい）で解ける', () => {
+  assert.throws(() => createOccupancy({ now: () => 0, requireRestore: 'yes' }), /requireRestore/);
+  let t = 0;
+  const occ = createOccupancy({ now: () => t, requireRestore: true, limits: { maxProviders: 1 } });
+  assert.deepEqual(codes(occ.acquire(P, 'j1')), [false, 'not_restored']);
+  assert.equal(occ.size(), 0, '拒否で記録を作らない');
+  // 失敗する restore: 壊れた写し・上限を超える写し
+  assert.deepEqual(occ.restore({ version: 99, providers: {} }), { ok: false, code: 'bad_input' });
+  const stuck = { state: 'stuck', jobId: 'old', since: 0, stopDeadline: null, stuckReason: 'restart', history: [] };
+  assert.deepEqual(occ.restore({ version: 1, providers: { a: stuck, b: stuck } }), { ok: false, code: 'limit' });
+  assert.deepEqual(codes(occ.acquire(P, 'j1')), [false, 'not_restored'], '失敗のあとも受け付けない');
+  // 前回の stuck を持つ正しい写し: 受け付けは始まるが、その方式は stuck のまま
+  assert.deepEqual(occ.restore({ version: 1, providers: { [P]: stuck } }), { ok: true });
+  assert.deepEqual(codes(occ.acquire(P, 'j1')), [false, 'stuck']);
+  // 空の写しでの初回の起動
+  const fresh = createOccupancy({ now: () => t, requireRestore: true });
+  assert.deepEqual(fresh.restore({ version: 1, providers: {} }), { ok: true });
+  assert.equal(fresh.acquire(P, 'j1').ok, true);
+  // 既定（requireRestore なし）は従来どおり
+  assert.equal(createOccupancy({ now: () => t }).acquire(P, 'j1').ok, true);
+});
+
+test('abandon: running・stopping の取り残しを stuck にする（free にはしない）。recover のあとだけ再開。証跡が履歴と写しに残る', () => {
+  for (const enter of ['running', 'stopping']) {
+    const { c, raw } = make(undefined, 500);
+    const a = raw.acquire(P, 'lost');
+    if (enter === 'stopping') raw.markTimedOut(P, 'lost', a.lease);
+    c.tick(7);
+    assert.deepEqual(codes(raw.abandon(P, { confirmedBy: '', basis: 'x' })), [false, 'bad_input']);
+    assert.deepEqual(codes(raw.abandon(P, { confirmedBy: 'owner' })), [false, 'bad_input']);
+    assert.equal(raw.state(P).state, enter, '不正な入力で状態は変わらない');
+    const r = raw.abandon(P, { confirmedBy: 'owner', basis: '呼び出し側が応答しない' });
+    assert.deepEqual([r.ok, r.state.state, r.state.stuckReason, r.state.jobId], [true, 'stuck', 'abandoned', 'lost']);
+    assert.deepEqual(raw.history(P).at(-1), { at: 507, event: 'abandoned', jobId: 'lost', from: enter, confirmedBy: 'owner', basis: '呼び出し側が応答しない' });
+    assert.deepEqual(codes(raw.acquire(P, 'next')), [false, 'stuck'], 'abandon だけでは次は通らない');
+    // 遅れて届いた決着・終了の確認でも自動では解けない
+    assert.deepEqual(codes(raw.release(P, 'lost', a.lease, 'failed')), [false, 'stuck']);
+    assert.deepEqual(codes(raw.confirmStopped(P, 'lost', a.lease, { kind: 'exit' })), [false, 'stuck']);
+    assert.deepEqual(codes(raw.abandon(P, { confirmedBy: 'owner', basis: 'もう一度' })), [false, 'stuck']);
+    // 写しを経由しても理由が残る
+    const copy = createOccupancy({ now: () => 9000 });
+    assert.deepEqual(copy.restore(JSON.parse(JSON.stringify(raw.snapshot()))), { ok: true });
+    assert.deepEqual([copy.state(P).state, copy.state(P).stuckReason], ['stuck', 'abandoned']);
+    assert.equal(raw.recover(P, { confirmedBy: 'owner', basis: 'プロセスが無いことを確認' }).ok, true);
+    assert.equal(raw.acquire(P, 'next').ok, true);
+  }
+  const { raw } = make();
+  assert.deepEqual(codes(raw.abandon(P, { confirmedBy: 'owner', basis: 'x' })), [false, 'not_held'], '記録の無い方式');
+  const a = raw.acquire(P, 'j', IN_PROC); raw.release(P, 'j', a.lease, 'succeeded');
+  assert.deepEqual(codes(raw.abandon(P, { confirmedBy: 'owner', basis: 'x' })), [false, 'not_held'], 'free');
+  assert.equal(raw.size(), 1);
+});
+
+// 件ごとの終了の知らせ（docs/phase7b-local-gen.md 8.7 の案 A）の契約を、偽のプールで固定する。
+// 偽のプールは server/tasks/pool.js の discard と同じ順（拒否 → kill。close は後から来る）で動く。製品の pool.js は変更していない。
+function fakePool() {
+  const pool = { alive: 0, maxAlive: 0, jobs: [] };
+  pool.run = ({ onWorkerExit } = {}) => {
+    pool.alive += 1; pool.maxAlive = Math.max(pool.maxAlive, pool.alive);
+    const job = { closed: false };
+    const promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+    promise.catch(() => {});
+    /** 子の close（終了）。件ごとに 1 回だけ知らせる。 */
+    job.close = () => { if (job.closed) return; job.closed = true; pool.alive -= 1; onWorkerExit?.({ code: null, signal: 'SIGKILL' }); };
+    pool.jobs.push(job);
+    return { promise, job };
+  };
+  return pool;
+}
+/** 結線の参照の形: acquire → run（onWorkerExit で終了の確認）→ 決着で release。時間切れは markTimedOut。 */
+function wired(raw, pool, jobId) {
+  const a = raw.acquire(P, jobId);
+  if (!a.ok) return { rejected: a.code };
+  const log = [];
+  const { promise, job } = pool.run({ onWorkerExit: () => { log.push(['exit', raw.confirmStopped(P, jobId, a.lease, { kind: 'exit' }).ok]); } });
+  const done = promise.then(() => { log.push(['release', raw.release(P, jobId, a.lease, 'succeeded').code ?? null]); }, () => { log.push(['release', raw.release(P, jobId, a.lease, 'failed').code ?? null]); });
+  return { job, done, log, lease: a.lease, timeout: () => raw.markTimedOut(P, jobId, a.lease) };
+}
+
+test('件ごとの終了の知らせ（偽のプール）: 異常終了・時間切れ・終了が先・終了が来ない、のどの順でも同時に動くのは 1 つ', async () => {
+  // 1. 拒否 → 後から close（discard の順）
+  {
+    const { raw } = make(); const pool = fakePool();
+    const first = wired(raw, pool, 'j1');
+    first.job.reject(new Error('異常終了')); await first.done;
+    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stopping' }, '拒否のあと、close の前は次を始めない');
+    first.job.close();
+    assert.deepEqual(first.log, [['release', 'stopping'], ['exit', true]]);
+    assert.ok(wired(raw, pool, 'j2').job);
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 2. 時間切れ → 拒否 → close
+  {
+    const { raw } = make(); const pool = fakePool();
+    const first = wired(raw, pool, 'j1');
+    first.timeout(); first.job.reject(new Error('時間切れ')); await first.done;
+    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stopping' });
+    first.job.close();
+    assert.ok(wired(raw, pool, 'j2').job);
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 3. close が拒否より先（子が先に落ちた）: free になり、遅れた release は次のジョブに効かない
+  {
+    const { raw } = make(); const pool = fakePool();
+    const first = wired(raw, pool, 'j1');
+    first.job.close();
+    const second = wired(raw, pool, 'j2');
+    assert.ok(second.job);
+    first.job.reject(new Error('異常終了')); await first.done;
+    assert.deepEqual(first.log, [['exit', true], ['release', 'unknown_job']]);
+    assert.deepEqual([raw.state(P).state, raw.state(P).jobId], ['running', 'j2']);
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 4. close が来ない（kill の失敗）: stuck。知らせが期限の後に届いても自動では解けない
+  {
+    const { c, raw } = make(); const pool = fakePool();
+    const first = wired(raw, pool, 'j1');
+    first.job.reject(new Error('異常終了')); await first.done;
+    c.tick(DEFAULT_LIMITS.stopConfirmMs);
+    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stuck' });
+    first.job.close();
+    assert.deepEqual(first.log.at(-1), ['exit', false]);
+    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stuck' });
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 5. 正常終了で子を使い回す（close は来ない）: 決着だけでは解放されない。資源を持ち越さないランナーは resource_released を届ける
+  {
+    const { raw } = make(); const pool = fakePool();
+    const first = wired(raw, pool, 'j1');
+    first.job.resolve(); await first.done;
+    assert.deepEqual(first.log, [['release', 'stopping']]);
+    assert.deepEqual(codes(raw.acquire(P, 'j2')), [false, 'stopping']);
+    assert.equal(raw.confirmStopped(P, 'j1', first.lease, { kind: 'resource_released' }).ok, true);
+    assert.equal(raw.acquire(P, 'j2').ok, true);
+  }
+});

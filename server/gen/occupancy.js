@@ -19,10 +19,13 @@
 //   と保証する同一プロセス内の呼び出しなどの）ときだけ受け付ける。既定は false（受け付けない）。
 // - 取得ごとの lease（1 から増える番号）で、遅れて届いた release / markTimedOut / confirmStopped が、同じ jobId を使い直した
 //   後のジョブに効かないようにする。
+// - 拒否の応答は、呼び出したジョブが占有していないとき、占有中のジョブの ID を含めない（独立 QA の P3）。
+// - requireRestore: true で作ると、restore が成功するまで acquire を拒否する（復元の失敗・呼び忘れで、stuck を知らずに受け付けない）。
+// - running の取り残しは abandon（→ stuck）→ recover の 2 段で解く。どちらも人の操作で、証跡を残す。
 // - restore は記録が空のときだけ（起動時に 1 回）。動いている記録や stuck を、空の写しで消せない。
 
 export const OCCUPANCY_STATES = Object.freeze(['free', 'running', 'stopping', 'stuck']);
-export const OCCUPANCY_CODES = Object.freeze(['busy', 'stopping', 'stuck', 'unknown_job', 'not_stopping', 'not_stuck', 'not_empty', 'bad_input', 'limit']);
+export const OCCUPANCY_CODES = Object.freeze(['busy', 'stopping', 'stuck', 'unknown_job', 'not_stopping', 'not_stuck', 'not_held', 'not_empty', 'not_restored', 'bad_input', 'limit']);
 // not_started: ランナーを起動する前に失敗した（予約の拒否・DB の失敗など）という呼び出し側の申告。起動していないので終了を待つものが無い。
 export const EVIDENCE_KINDS = Object.freeze(['exit', 'settled', 'resource_released', 'not_started']);
 export const OUTCOMES = Object.freeze(['succeeded', 'failed']);
@@ -38,7 +41,7 @@ const PROVIDER_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TEXT_MAX = 200;
 const WHO_MAX = 64;
-const EVENTS = ['acquired', 'released', 'stop_requested', 'settled_unconfirmed', 'stopped', 'stuck', 'recovered', 'restored_stuck'];
+const EVENTS = ['acquired', 'released', 'stop_requested', 'settled_unconfirmed', 'stopped', 'stuck', 'recovered', 'restored_stuck', 'abandoned'];
 
 const isInt = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
 const isText = (s, max) => typeof s === 'string' && s.trim().length > 0 && s.length <= max && !/[\u0000-\u001f\u007f]/.test(s);
@@ -53,8 +56,9 @@ const take = (o, keys) => {
 };
 const isLease = (n) => Number.isSafeInteger(n) && n >= 1;
 
-export function createOccupancy({ now, limits = {} } = {}) {
+export function createOccupancy({ now, limits = {}, requireRestore = false } = {}) {
   if (typeof now !== 'function') throw new Error('now（時計の関数）が必要です。');
+  if (typeof requireRestore !== 'boolean') throw new Error('requireRestore は真偽値です。');
   if (!plain(limits) || !onlyKeys(limits, Object.keys(DEFAULT_LIMITS))) throw new Error('limits に未知のキーがあります。');
   const cfg = { ...DEFAULT_LIMITS, ...limits };
   if (!isInt(cfg.stopConfirmMs, 1, 86_400_000) || !isInt(cfg.historyMax, 1, 1000) || !isInt(cfg.maxProviders, 1, 1000)) throw new Error('limits の値が範囲外です。');
@@ -62,11 +66,17 @@ export function createOccupancy({ now, limits = {} } = {}) {
   /** @type {Map<string, {state:string, jobId:string|null, lease:number|null, settlesAfterExit:boolean, since:number, stopDeadline:number|null, stuckReason:string|null, history:object[]}>} */
   const records = new Map();
   let nextLease = 1;
+  // requireRestore: true のとき、restore が成功するまで acquire を拒否する（not_restored）。復元を呼び忘れた・失敗を無視した起動で、
+  // 前回の stuck を知らないまま受け付けないため（fail closed）。記録が無い初回の起動は、空の写しを restore して始める。
+  let restored = !requireRestore;
 
   const reply = (ok, code, st, extra = {}) => Object.freeze({ ok, ...(ok ? {} : { code }), state: st, ...extra });
   const view = (rec) => Object.freeze(rec
     ? { state: rec.state, jobId: rec.jobId, since: rec.since, stopDeadline: rec.stopDeadline, stuckReason: rec.stuckReason }
     : { state: 'free', jobId: null, since: null, stopDeadline: null, stuckReason: null });
+  // 拒否の応答に添える状態。呼び出したジョブが占有していないときは、占有中のジョブの ID を伏せる（別のジョブの ID を、拒否された側に渡さない）。
+  // 占有中のジョブを知る必要がある操作者は state() を使う。
+  const seen = (rec, jobId) => (rec && rec.jobId !== null && rec.jobId !== jobId ? Object.freeze({ ...view(rec), jobId: null }) : view(rec));
   const read = () => { // 不正な時計は null（呼び出し側が bad_input にする）。
     let t;
     try { t = now(); } catch { return null; }
@@ -89,10 +99,10 @@ export function createOccupancy({ now, limits = {} } = {}) {
   const prepare = (providerId, jobId, opts = {}) => {
     const { create = false, lease } = opts;
     if (typeof providerId !== 'string' || !PROVIDER_ID.test(providerId)) return { fail: reply(false, 'bad_input', view(null)) };
-    if (jobId !== undefined && (typeof jobId !== 'string' || !JOB_ID.test(jobId))) return { fail: reply(false, 'bad_input', view(records.get(providerId))) };
-    if ('lease' in opts && !isLease(lease)) return { fail: reply(false, 'bad_input', view(records.get(providerId))) };
+    if (jobId !== undefined && (typeof jobId !== 'string' || !JOB_ID.test(jobId))) return { fail: reply(false, 'bad_input', seen(records.get(providerId), jobId)) };
+    if ('lease' in opts && !isLease(lease)) return { fail: reply(false, 'bad_input', seen(records.get(providerId), jobId)) };
     const at = read();
-    if (at === null) return { fail: reply(false, 'bad_input', view(records.get(providerId))) };
+    if (at === null) return { fail: reply(false, 'bad_input', seen(records.get(providerId), jobId)) };
     let rec = records.get(providerId);
     if (!rec) {
       if (!create) return { at, rec: null };
@@ -115,12 +125,13 @@ export function createOccupancy({ now, limits = {} } = {}) {
       if (typeof jobId !== 'string') return reply(false, 'bad_input', view(null));
       const o = opts === undefined ? {} : take(opts, ['settlesAfterExit']);
       if (!o || (o.settlesAfterExit !== undefined && typeof o.settlesAfterExit !== 'boolean')) return reply(false, 'bad_input', view(null));
+      if (!restored) return reply(false, 'not_restored', view(null));
       const p = prepare(providerId, jobId, { create: true });
       if (p.fail) return p.fail;
       const { rec, at } = p;
-      if (rec.state === 'running') return reply(false, 'busy', view(rec));
-      if (rec.state === 'stopping') return reply(false, 'stopping', view(rec));
-      if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
+      if (rec.state === 'running') return reply(false, 'busy', seen(rec, jobId));
+      if (rec.state === 'stopping') return reply(false, 'stopping', seen(rec, jobId));
+      if (rec.state === 'stuck') return reply(false, 'stuck', seen(rec, jobId));
       rec.state = 'running'; rec.jobId = jobId; rec.lease = nextLease; nextLease += 1; rec.since = at;
       rec.settlesAfterExit = o.settlesAfterExit === true;
       log(rec, at, 'acquired', jobId);
@@ -141,7 +152,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
       const p = prepare(providerId, jobId, { lease });
       if (p.fail) return p.fail;
       const { rec, at } = p;
-      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', view(rec));
+      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', seen(rec, jobId));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
       if (!rec.settlesAfterExit) {
         // 宣言の無い方式では、決着は終了の証拠にならない（running でも）。失敗・異常終了の検知・時間切れより先に届いた決着でも、
@@ -164,7 +175,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
       const p = prepare(providerId, jobId, { lease });
       if (p.fail) return p.fail;
       const { rec, at } = p;
-      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', view(rec));
+      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', seen(rec, jobId));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
       if (rec.state === 'stopping') return reply(true, null, view(rec));
       rec.state = 'stopping'; rec.since = at; rec.stopDeadline = at + cfg.stopConfirmMs;
@@ -183,7 +194,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
       const p = prepare(providerId, jobId, { lease });
       if (p.fail) return p.fail;
       const { rec, at } = p;
-      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', view(rec));
+      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', seen(rec, jobId));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
       if (e.kind === 'settled' && !rec.settlesAfterExit) return reply(false, 'bad_input', view(rec));
       // running 中でも、exit / resource_released は受け付ける（終了が決着より先に届く順序。終了したものを占有し続けない）。
@@ -205,6 +216,25 @@ export function createOccupancy({ now, limits = {} } = {}) {
       const jobId = rec.jobId;
       log(rec, at, 'recovered', jobId, { confirmedBy: info.confirmedBy, basis: info.basis });
       toFree(rec, at);
+      return reply(true, null, view(rec));
+    },
+
+    /**
+     * 占有を持ったまま、操作する側（lease を持つ呼び出し）が居なくなったときの明示の操作（running の取り残し）。lease は要らない。
+     * running / stopping → stuck（理由 abandoned）。**free にはしない**: ランナーが止まったことは確認できていないので、後続を拒否する側へ倒す。
+     * そのあと、止まったことを人が確かめて recover する（stuck を解く経路は recover だけ、を保つ）。誰が・何を根拠に、を履歴に残す。
+     */
+    abandon(providerId, rawInfo) {
+      const info = take(rawInfo, ['confirmedBy', 'basis']);
+      if (!info || !isText(info.confirmedBy, WHO_MAX) || !isText(info.basis, TEXT_MAX)) return reply(false, 'bad_input', view(null));
+      const p = prepare(providerId);
+      if (p.fail) return p.fail;
+      const { rec, at } = p;
+      if (!rec || rec.state === 'free') return reply(false, 'not_held', view(rec));
+      if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
+      const from = rec.state;
+      rec.state = 'stuck'; rec.stuckReason = 'abandoned'; rec.stopDeadline = null; rec.since = at;
+      log(rec, at, 'abandoned', rec.jobId, { from, confirmedBy: info.confirmedBy, basis: info.basis });
       return reply(true, null, view(rec));
     },
 
@@ -256,6 +286,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
         }
       }
       for (const [id, rec] of next) records.set(id, rec);
+      restored = true;
       return { ok: true };
     },
 
@@ -264,7 +295,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
   };
   // 例外は外へ出さない（入力の getter・Proxy などが投げても bad_input）。検査を終えるまで状態は変えないので、例外のとき状態は変わっていない。
   const failed = { restore: () => ({ ok: false, code: 'bad_input' }) };
-  for (const name of ['acquire', 'release', 'markTimedOut', 'confirmStopped', 'recover', 'restore']) {
+  for (const name of ['acquire', 'release', 'markTimedOut', 'confirmStopped', 'recover', 'abandon', 'restore']) {
     const fn = api[name];
     api[name] = (...args) => { try { return fn(...args); } catch { return (failed[name] ?? (() => reply(false, 'bad_input', view(null))))(); } };
   }
@@ -281,7 +312,7 @@ function parseSnapshot(snap, cfg) {
     const held = r.state !== 'free';
     if (held !== (typeof r.jobId === 'string') || (typeof r.jobId === 'string' && !JOB_ID.test(r.jobId)) || (!held && r.jobId !== null)) return null;
     if (r.state === 'stopping' ? !Number.isFinite(r.stopDeadline) : r.stopDeadline !== null) return null;
-    if (r.state === 'stuck' ? !['confirm_timeout', 'restart'].includes(r.stuckReason) : r.stuckReason !== null) return null;
+    if (r.state === 'stuck' ? !['confirm_timeout', 'restart', 'abandoned'].includes(r.stuckReason) : r.stuckReason !== null) return null;
     if (!Array.isArray(r.history) || r.history.length > cfg.historyMax) return null;
     const history = [];
     for (const h of r.history) {

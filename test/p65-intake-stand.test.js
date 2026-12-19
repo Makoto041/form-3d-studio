@@ -76,7 +76,7 @@ test('式の手計算（独立の確認）: 輪郭の面積 72.5・外寸 8 × 1
   assert.deepEqual(EXPECT.dims, [8, 18, 24]);
   assert.equal(EXPECT.volume, 580);
   assert.deepEqual([EXPECT.triangles, EXPECT.vertices], [28, 16]);
-  // 三角形の和で作ったメッシュも、式と同じ体積・頂点の数（fixture の取り違えの検出）
+  // 三角形の和で作ったメッシュも、式と同じ面・頂点の数（fixture の取り違えの検出。体積の照合は下の形式ごとの試験）
   const mesh = standMesh();
   assert.deepEqual([mesh.f.length, mesh.v.length], [28, 16]);
 });
@@ -179,14 +179,14 @@ test('取込 1: GLB は Y 上で書かれており（上は +y）、読み取り
 // ---------------------------------------------------------------- 2. 大きさ未指定（mm と仮定しない）
 
 for (const entry of FORMATS) {
-  test(`大きさ未指定 ${entry.label}: 操作が空のままでは unsized で書き出しを拒否する（STL・GLB・3MF のどの出力も。数値を mm とみなさない）`, async () => {
+  test(`大きさ未指定 ${entry.label}: 操作が空のままでは unsized で書き出しを拒否する（数値を mm とみなさない）`, async () => {
     const result = await run(entry.bytes(), []);
     const { report, refusal, built, ingested } = result;
     assert.deepEqual([report.sized, report.exportable, report.level, report.blocking], [false, false, 'error', ['unsized']]);
     assert.ok(refusal, '書き出さない理由がある');
     assert.deepEqual(refusal.blocking, ['unsized']);
     assert.ok(refusal.message.includes(report.issues.find((issue) => issue.id === 'unsized').text));
-    assert.equal(result.files, null, '書き出しのバイト列を作らない（関門は STL・GLB・3MF で共通）');
+    assert.equal(result.files, null, '試験の補助 run() は、関門が拒んだら符号化の関数を呼ばない（製品の出力経路の確認ではない）');
     // 形そのものは正しい（ほかの問題は無い）。閉じた形・自己交差なしと、単位の無い数のまま
     assert.deepEqual([report.check.watertight, report.check.shells, result.self.status], [true, 1, 'clear']);
     // 数値は単位の無いまま: mm を名乗る量（体積 mm³・平均の厚み mm）は null。外寸は読み取った数そのまま（GLB の m の換算もしない）
@@ -196,22 +196,23 @@ for (const entry of FORMATS) {
     assert.equal(report.precision, null, '書き出す精度の検算は、大きさが決まってから');
     // 操作なしの形は元の形そのもの（造形面へ置くだけ）
     assert.deepEqual(built.mesh.f, ingested.mesh.f);
-    // 大きさを決めるまで、何度試しても通らない（再試行で通る経路が無い）
+    // 関門は report だけで決まる純関数（同じ report なら同じ結果）
     assert.ok(exportRefusal(report));
   });
 }
 
-test('大きさ未指定: 画面に渡す文は mm の数字を出さない（単位なし）。GLB の m は換算されない（現状の固定）', () => {
+test('大きさ未指定: 画面に渡す文は mm の数字を出さない（単位なし）。GLB の数も換算しない（生成出力として契約どおり）', () => {
   const unsized = { sized: false, dimensions: [8, 18, 24] };
   assert.equal(sizeText(unsized), '大きさ未指定（単位なし）', '寸法の数字を出さない');
   assert.equal(unitlessDimensions(unsized.dimensions), '8 × 18 × 24（単位なし）');
   assert.ok(!/mm/.test(sizeText(unsized)));
   assert.equal(sizeLine({ sized: false }), '大きさ未指定（単位なし）');
-  // 現状の固定: 取込契約は「GLB の m を仕様と照合し、換算後の mm 寸法と単位不明の選択肢を示す」だが、読み取りは数を換算しない。
-  // GLB は書かれた数（ここでは 8 × 18 × 24 を m とみなしたものでもよい）を単位なしのまま返し、換算の提案も記録も無い。
+  // 契約どおり（生成出力の経路）: ingestMesh は生成プロバイダーの出力の読み取りで、契約は「形式によらず物理寸法未指定」。GLB の数を m として換算しないのが正しい。ここを ×1000 に「直す」と契約に反する。
+  // 未検証（未実装）: 利用者ファイルの GLB を m と照合して換算後の mm と単位不明の選択肢を示すのは、取込 API（Phase 6.5、まだ無い）の範囲で、この試験では確かめられない。
+  // 契約との差（未実装）: 元の単位・軸・変換の記録欄が、読み取りの結果に無い（GLB の Y 上 → Z 上の変換も記録されない）。
   const glb = ingestMesh(FORMATS.find((entry) => entry.id === 'glb').bytes());
-  assert.deepEqual(glb.size, [8, 18, 24], '現状の固定: GLB の数を m として mm へ（×1000）換算しない');
-  assert.deepEqual(Object.keys(glb).sort(), ['format', 'mesh', 'notes', 'ok', 'size', 'triangles', 'vertices'], '現状の固定: 取込の結果に、元の単位・軸・換算の項目は無い');
+  assert.deepEqual(glb.size, [8, 18, 24], '生成出力として契約どおり: GLB の数を m として mm へ（×1000）換算しない');
+  for (const key of ['unit', 'sourceUnit', 'units', 'axis', 'up', 'sourceUp', 'frame', 'transform', 'scale']) assert.ok(!(key in glb), `契約との差（未実装）: 読み取りの結果に、元の単位・軸・変換の項目（${key}）は無い。足したらこの試験を記録の確認へ書き換える`);
 });
 
 // ---------------------------------------------------------------- 3. scale で大きさを確定 → 書き出し
@@ -493,8 +494,8 @@ test('壊した変種: 支えが板に食い込む（自己交差）は、殻は
 test('壊した変種: 支えが板から離れている（殻 2 つ）は、どの関門も止めない — 現状の固定（警告 components だけ。浮いた殻は書き出せる）', async () => {
   const entry = BROKEN.find((b) => b.id === 'detached');
   const result = await run(entry.bytes(), BROKEN_OPS);
-  // 現状の固定: 離れた 2 つの殻は、それぞれ閉じていて交わらないので、検査の「問題」にならない。つながっていない塊の注意（warn）が付くだけで、書き出せる。
-  // 取込契約に「離れた殻」の扱いは書かれていない（判断が必要: 利用者へ確認するか、止めるか）。
+  // 採用された設計（PM 決定 FORM-P65-INTAKE-EDGE-01 の 4）: 離れた殻は一律に拒否しない。つながっていない塊の注意（warn の components）を保ち、ほかの安全ゲート（自己交差・開放・非多様体）が不合格なら拒否する。
+  // この注意は印刷できることの保証ではない。未実装: 取込確認で「意図した形か」を利用者に確かめる段（取込 API・画面がまだ無い）。
   assert.deepEqual([result.report.check.watertight, result.report.check.shells, result.report.check.components, result.self.status], [true, 2, 2, 'clear']);
   assert.deepEqual([result.report.exportable, result.report.level, result.report.blocking, result.refusal], [true, 'warn', [], null]);
   assert.deepEqual(result.report.issues.map((issue) => [issue.id, issue.level]), [['components', 'warn']]);
@@ -537,12 +538,13 @@ test('取込上限と表示上限の間（15 万 < 面 ≤ 40 万）: 取り込�
   assert.ok(mesh.f.length > PREVIEW_MAX_TRIANGLES && mesh.f.length < MESH_LIMITS.maxTriangles);
   const bytes = binaryStl(mesh);
   assert.ok(bytes.byteLength < MESH_LIMITS.maxBytes);
-  // 現状の固定（取込契約との差）: ROADMAP.md の契約は「利用者ファイルの取込は表示上限（15 万面・45 万頂点）を超える場合は、表示用簡略化の経路ができるまで
-  // 拒否し理由を示す」。現状の読み取りは 40 万面まで受け入れ、表示上限での拒否は取込（ingestMesh）には無い。
+  // 生成出力の経路（ingestMesh）: 取込上限（40 万面）までを受け入れて原本を保つのは契約どおり（「受入済みで表示上限を超えた出力は原本と費用記録を保持」）。ここで 15 万面超を拒否するよう「直す」と契約に反する。
+  // 契約との差（未実装、Phase 6.5）: 表示上限を超えた出力を「表示不可・未確認」と明示し、編集・確定保存・出力を止める門が無い（下で、書き出せてしまうことを固定）。
+  // 未検証（未実装）: 「利用者ファイルは表示上限超過で拒否」は取込 API（まだ無い）の範囲で、この試験では確かめられない。
   const ingested = ingestMesh(bytes);
-  assert.equal(ingested.ok, true, '現状の固定: 表示上限を超える入力を取り込める（契約は拒否）');
+  assert.equal(ingested.ok, true, '生成出力として契約どおり: 表示上限を超えても取込上限内なら受け入れる');
   assert.deepEqual([ingested.format, ingested.triangles, ingested.vertices], ['stl', 154_688, 77_346]);
-  assert.deepEqual(ingested.notes, [], '現状の固定: 表示できないことの注意は無い');
+  assert.deepEqual(ingested.notes, [], '契約との差（未実装）: 表示不可・未確認の明示が無い');
   nearAll(ingested.size, EXPECT.dims, 1e-5, '外寸は同じ形のまま');
   const check = checkMesh(ingested.mesh);
   assert.deepEqual([check.watertight, check.shells, check.degenerate], [true, 1, 0]);
@@ -633,7 +635,7 @@ test('サーバーの経路（OBJ）: 取込 → 大きさ未指定 → 操作 �
     const earlyView = readAssetView({ asset: doc }, assetId);
     assert.ok(earlyView, '画面が読める応答');
     assert.equal(sizeText({ sized: earlyView.sized, dimensions: earlyView.dimensions }), '大きさ未指定（単位なし）', '寸法の行に mm の数字を出さない');
-    // 現状の固定: レポートの外寸（metrics.dimensions）は単位なしの数として返る（画面は unitlessDimensions で「単位なし」と添える）
+    // 契約どおり: レポートの外寸（metrics.dimensions）は単位なしの数として返る（画面は unitlessDimensions で「単位なし」と添える）
     assert.deepEqual(doc.report.metrics.dimensions, [8, 18, 24]);
     assert.equal(doc.report.metrics.volumeMm3, null);
 
@@ -734,11 +736,12 @@ test('サーバーの経路: 壊した変種は、検査の関門ごとに止ま
   } finally { await app.close(); }
 });
 
-test('サーバーの経路: 取込上限と表示上限の間（154,688 面）は、取込・確定・書き出し・作品の保存ができ、preview だけが 422 — 現状の固定（取込契約との差）', { timeout: 180_000 }, async () => {
+test('サーバーの経路: 取込上限と表示上限の間（154,688 面）は、取込・確定・書き出し・作品の保存ができ、preview だけが 422 — 契約との差（未実装）: 編集・確定・出力・保存が止まらない', { timeout: 180_000 }, async () => {
   const app = await startTestApp({ genProviders: [standProvider()] });
   try {
     const { assetId, created } = await generate(app, 'between');
-    // 現状の固定: 契約は「表示上限を超える利用者ファイルの取込は拒否」。サーバーは受け入れ、原本を保存する
+    // 生成出力の経路（偽のプロバイダー → 生成ジョブ）: 受け入れて原本を保存するのは契約どおり（原本と費用記録を保持）。
+    // 契約との差（未実装、Phase 6.5）: 「表示不可・未確認と明示し、表示に依存する編集・確定保存・出力を止める」門が UI と API のどちらにも無い。下の確定・書き出し・保存の成功がその固定。
     assert.deepEqual([created.data.asset.asset.original.triangles, created.data.asset.asset.original.vertices], [154_688, 77_346]);
     assert.ok(originalRow(app, created.data.asset.asset.original.sha256), '原本を保存している');
     assert.deepEqual(created.data.asset.report.blocking, ['unsized']);

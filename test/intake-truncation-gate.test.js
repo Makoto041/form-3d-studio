@@ -5,8 +5,10 @@
 //   - 殻が 1 つのファイル: どの位置で切っても、読み取りで拒否されるか、関門（open など）で書き出しを止める。
 //   - 殻が複数のファイル（OBJ・ASCII STL の solid）: 殻の境目で切ると、残りが閉じた形になり、読み取りも関門も通って書き出せてしまう。
 //     OBJ・ASCII STL には全体の面数・殻数を持つ欄が無く、境目で切れたファイルは「短い正しいファイル」と区別できない。
-//     これは `// 現状の固定` として切れ方の件数を固定する（直さない。判断が必要: 取込の結果に「面数・殻数」を示して利用者に確認させる等）。
-//   - バイナリ STL・GLB: 長さの欄（面数・全体の長さ・チャンクの長さ）があるので、切れ方・欄の書き換えは読み取りで拒否される（理由のコードを固定）。
+//     これは `// 現状の固定` として切れ方の件数を固定する。採用された設計（PM 決定 FORM-P65-INTAKE-EDGE-01 の 3）: 構文上正常な短いファイルを破損と断定しない。
+//     取込確認で面数・殻数・外寸・単位/軸と「元ファイルの完全性は形式上保証できない」を示して利用者が確かめる（その段は未実装。欠落の推定・補完・修復はしない）。
+//   - バイナリ STL・GLB: 長さの欄（面数・全体の長さ・チャンクの長さ）があるので、長さだけ・欄だけの食い違いは読み取りで拒否される（理由のコードを固定）。
+//     ただしバイナリ STL も、面数の欄と長さの両方をそろえて殻の境目で切られると、短い正しいファイルと区別できず書き出せる（末尾の試験で固定）。
 // 入力は試験の中で式から作る合成メッシュだけ（試験用のファイルは置かない）。鍵・外部通信・実生成なし。
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
@@ -150,7 +152,7 @@ for (const layout of OBJ_LAYOUTS) {
     }
     // 行の境目（改行の直後）の位置
     const boundary = exported.filter((r) => text[r.at - 1] === '\n');
-    assert.equal(boundary.length, layout.boundaries, '行の境目で切って書き出せてしまう位置の数（構造から数えた値）');
+    assert.equal(boundary.length, layout.boundaries, '現状の固定: 行の境目で切って書き出せる位置の数（構造から数えた値）。減ったなら読み取りが厳しくなった変更で、数え方の誤りではない。OBJ_LAYOUTS の boundaries / total を見直す');
     assert.deepEqual([...new Set(boundary.map((r) => r.shells))].sort(), [1, 2], '殻 1 個だけ・2 個だけが残る切れ方の両方がある');
     // 注意（job の note に出る）: 読み飛ばした頂点があるときだけ。殻の最後の面の行の直後などは、何も出ない
     const silent = boundary.filter((r) => r.notes.length === 0);
@@ -208,7 +210,7 @@ test('ASCII STL・殻 3 つが 3 つの solid: solid の境目で切ると、残
   assert.equal(exported.length, regions.reduce((sum, region) => sum + region.to - region.from + 1, 0), '書き出せてしまう位置は、境目の区間だけ');
   // 現状の固定: 区間の長さ = 「 s0\n」（空白・名前 2 文字・改行）の 4 文字 + 1 = 5 と、その総数 10。注意（notes）は何も出ない（上）
   assert.deepEqual(regions.map((region) => region.to - region.from + 1), [5, 5]);
-  assert.equal(exported.length, 10);
+  assert.equal(exported.length, 10, '現状の固定: 複数 solid の境目で書き出せる位置の総数。減ったなら読み取りが厳しくなった変更（期待値を見直す）');
   // 2 つ目の solid の途中（見出しの途中・facet の途中・endsolid の語の途中）は、すべて拒否
   const second = results.filter((r) => r.at > starts[1] && r.at < ends[1]);
   assert.ok(second.length > 1000 && second.every((r) => r.stage === 'read' && r.code === 'malformed'), '2 つ目の solid の途中');
@@ -259,7 +261,7 @@ test('バイナリ STL・殻 3 つ: 長さと面数の欄の両方をそろえ�
     if (k % FACES === 0) { assert.equal(r.stage, 'exported', `${k} 面`); exported.push(k); } else assert.deepEqual([r.stage, r.blocking], ['gate', ['open']], `${k} 面`);
   }
   // 現状の固定: 面数の欄は、書き手が切り詰めた後で更新できる欄なので、全体の面数を別に持たない限り、短い正しいファイルと区別できない
-  assert.deepEqual(exported, [FACES, 2 * FACES]);
+  assert.deepEqual(exported, [FACES, 2 * FACES], '現状の固定: 面数の欄と長さをそろえた切り詰めで書き出せるのは殻の境目だけ。変わったなら読み取りか関門の変更（期待値を見直す）');
 });
 
 // ---------------------------------------------------------------- GLB

@@ -364,7 +364,7 @@ test('32. 案内を捨てる条件: 閉じて開き直す・別の読み直し�
     await offerShown(page);
     await page.route('**/operations', (route) => route.abort('connectionreset'));
     await page.locator('#ops-undo').tap();
-    await page.waitForFunction(() => /適用/.test(document.getElementById('ops-result').innerText));
+    await page.waitForFunction(() => /反映を確認できませんでした/.test(document.getElementById('ops-result').innerText));
     await page.unroute('**/operations');
     assert.equal(await page.locator('#ops-restate').isVisible(), false, 'ほかの読み直しの後は案内を捨てる');
     assert.equal(saves.length, 2);

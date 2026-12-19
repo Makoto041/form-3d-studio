@@ -407,7 +407,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await ready(page);
     assert.equal(gets(genRequests).length, getsBefore + 1, '通信が切れた後に GET して確かめた');
     assert.equal(gets(genRequests).at(-1).search, '', '保存の失敗の後の自動の確認は、いまの状態を読むだけ（recheck を付けない）');
-    assert.match(await page.locator('#ops-status').innerText(), /大きさは、読み直した時点では反映を確認できませんでした。遅れて反映される場合があります。もう一度試せます/);
+    assert.match(await page.locator('#ops-status').innerText(), /大きさの反映を確認できませんでした。遅れて反映される場合があります。もう一度試せます。/);
     assert.doesNotMatch(await page.locator('#ops-status').innerText(), /適用されていませんでした/, '遅れて書かれうるので、未適用と言い切らない');
     assert.equal(await page.locator('#ops-list li').count(), 0);
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');

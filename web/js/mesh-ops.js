@@ -1198,7 +1198,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
           ? { text: `${expected.reason ?? ''}${expected.reason ? '' : '通信は途切れましたが、'}${expected.label}は適用されていました。`, kind: 'info' }
           : expected.reason ? { text: `${expected.reason}${expected.label}は適用されていませんでした。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' }
             // 通信が途切れた場合: 要求がサーバーの順番待ちで遅れて書かれることがある。読み直した時点の結果としてだけ言い、未適用とは言い切らない。
-            : { text: `${expected.label}は、読み直した時点では反映を確認できませんでした。遅れて反映される場合があります。${expected.noRetry ? '' : 'もう一度試せます（反映済みなら、別の画面で変更されたものとして知らせます）。'}`, kind: 'warn' };
+            : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。${expected.noRetry ? '' : 'もう一度試せます。'}`, kind: 'warn' };
       } else {
         note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;

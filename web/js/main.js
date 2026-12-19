@@ -1538,6 +1538,16 @@ async function lookupSaved(workId, tries) {
     return error instanceof ApiError && error.code === 'not_found' ? { absent: true } : { unknown: true, error };
   }
 }
+/** 読み直した作品の最新の版（先頭）の内容。「作品を開く」と同じ直列化（検証を通した設計の JSON）。検証できなければ null（＝変更ありとして扱う）。 */
+function latestJsonOf(work) {
+  try {
+    const result = validateDesign(work.versions[0]?.spec);
+    return result.ok ? JSON.stringify(result.spec) : null;
+  } catch { return null; }
+}
+/** 読み直した一覧の先頭が自分の版でないとき、そのあとに足された版（別の画面での保存）。自分の版が一覧に無い・先頭なら null。 */
+const newerThan = (work, versionId) => (work.versions[0] && work.versions[0].id !== versionId && work.versions.some((v) => v.id === versionId) ? work.versions[0] : null);
+const newerSentence = (newer) => `そのあとに v${newer.seq} が保存されています（別の画面での保存）。`;
 const unsureText = (error) => `${error.code === 'conflict_unverified' ? '' : `${error.message}\n`}保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、保存されていたかを確かめてから保存します。`;
 
 async function save() {
@@ -1564,14 +1574,19 @@ async function save() {
     const workId = earlier ? earlier.workId : (state.work.id ?? globalThis.crypto.randomUUID());
     const tries = earlier ? earlier.tries : [];
     let saved = { json, sent: true }; // 画面に「保存した内容」として反映する版（前の試行が書かれていたときは、その内容）
+    let ownId = null; // 画面に反映する「自分の版」の id（版の番号は、読み直した一覧のなかからこの id で探す。先頭の版の番号を使わない）
+    let recovered = false; // 応答ではなく、読み直しで書かれていたと確かめた
     const adopt = (found) => {
       unsureSave = null;
+      ownId = found.hit.versionId;
+      recovered = true;
       saved = found.hit.json === json ? { json, sent: true } : { json: found.hit.json, sent: false };
       return found.work;
     };
     // 前の試行だけが書かれていたと分かった: その版を作品の状態（id・版の一覧・保存済みの内容）へ反映する。今回の内容の保存は、これだけでは確定しない
     const reflect = (found) => {
-      Object.assign(startWork, { id: found.work.id, versions: found.work.versions, savedJson: found.hit.json });
+      // 先頭が見つかった版でなければ（別の画面が足している）、保存済みの内容は先頭の版のもの
+      Object.assign(startWork, { id: found.work.id, versions: found.work.versions, savedJson: newerThan(found.work, found.hit.versionId) ? latestJsonOf(found.work) : found.hit.json });
       if (state.catalog && !state.catalog.some((entry) => entry.id === found.work.id)) state.catalog.push({ id: found.work.id, createdAt: found.work.createdAt });
     };
     // 前回の結果が分からないままなら、送り直す前に自分の id で読み直す（書かれていたら採用し、二重に保存しない）
@@ -1596,7 +1611,16 @@ async function save() {
           earlierWord = laterLeft ? '以前の保存' : '前回の保存';
           earlierSeq = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq ?? null;
           // いまの形が、届いていた版と同じ: 送らない（同じ内容の版を増やさない）。後の試行が残れば、覚えたまま
-          if (json === startWork.savedJson) settled = `${earlierWord}（v${earlierSeq}）は届いていました。いまの形は v${earlierSeq} として保存済みです。${laterLeft ? '\nその後の保存の結果は、まだ確かめていません。' : ''}`;
+          const newer = newerThan(found.work, found.hit.versionId);
+          const laterNote = laterLeft ? '\nその後の保存の結果は、まだ確かめていません。' : '';
+          if (!newer) {
+            if (json === found.hit.json) settled = `${earlierWord}（v${earlierSeq}）は届いていました。いまの形は v${earlierSeq} として保存済みです。${laterNote}`;
+          } else if (json === startWork.savedJson) {
+            // 届いていた版のあとに、別の画面が版を足している。いまの形は最新の版と同じ（送らない）
+            settled = `${earlierWord}（v${earlierSeq}）は届いていました。${newerSentence(newer)}いまの形は v${newer.seq} と同じです。${laterNote}`;
+          }
+          // 届いていた版と同じ形で、後の試行が未確認のまま残るとき（または先頭が他人の版のとき）も、止めずに通常どおり送る。
+          // （後の試行が無ければ、上の adopt で採用済み。利用者が押した保存の実行であり、自動の再送ではない）
         }
       } else if (found.absent && found.current && startWork.id && json === startWork.savedJson) {
         // どの試行も届いていなかった（読み直しは通じた）。いまの形は保存済みの版と同じなので、送らない
@@ -1623,6 +1647,7 @@ async function save() {
       try {
         ({ work } = asNew ? await api.createWork({ ...version, id: workId, versionId: attempt.versionId }) : await api.addVersion(target, { ...version, versionId: attempt.versionId }));
         unsureSave = null;
+        ownId = attempt.versionId;
         saved = { json, sent: true }; // 前の試行を採用していても、今回の内容が保存済み（画面に反映する版は今回のもの）
       } catch (error) {
         const conflict = error instanceof ApiError && error.code === 'already_exists';
@@ -1635,7 +1660,8 @@ async function save() {
           reflect(found);
           unsureSave = { work: startWork, workId: found.work.id, isNew: false, tries };
           const seqFound = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq;
-          throw Object.assign(error, { unsure: true, reflected: `以前の保存（v${seqFound}）は届いていました。` });
+          const newerFound = newerThan(found.work, found.hit.versionId);
+          throw Object.assign(error, { unsure: true, reflected: `以前の保存（v${seqFound}）は届いていました。${newerFound ? newerSentence(newerFound) : ''}` });
         }
         else if (conflict) {
           // 自分のものと確かめられない 409（理論上のみ）。採用せず、結果不明として扱う（サーバーの内部寄りの文は出さない）
@@ -1649,11 +1675,20 @@ async function save() {
       }
     }
     // 保存した版の情報は、保存を始めた作品の入れ物（履歴のスナップショットも共有する）へ書く。savedJson は保存した内容。
-    Object.assign(startWork, { id: work.id, versions: work.versions, savedJson: saved.json });
+    // 自分の版の番号は、一覧の先頭ではなく、自分の版の id で探す（読み直しまでに別の画面が版を足していると、先頭は他人の版）。
+    // 先頭が自分の版でないときは、保存済みの内容を先頭の版のものにする（内容が違えば「変更あり」になり、書き出しも「保存していない形」になる）。
+    const own = ownId ? work.versions.find((v) => v.id === ownId) : null;
+    const newer = own ? newerThan(work, ownId) : null;
+    const seqSaved = own?.seq ?? work.versions[0].seq;
+    const savedJson = newer ? latestJsonOf(work) : saved.json;
+    const newerDiffers = Boolean(newer) && savedJson !== saved.json; // 先頭の版は、いまの形（保存した内容）と違う
+    Object.assign(startWork, { id: work.id, versions: work.versions, savedJson });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
-    const seqSaved = work.versions[0].seq;
+    const edited = state.spec !== startSpec;
     // 前の試行が届いていたと分かってから今回を保存したときは、版の番号が予告より進んだ理由を添える
-    const message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
+    let message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
+    if (newer && !newerDiffers) message = `${message}${newerSentence(newer)}いまの形は v${newer.seq} と同じ内容です。`;
+    if (newerDiffers) message = `${saved.sent ? `いまの形は v${seqSaved} として${recovered ? '保存されていました' : '保存しました'}。` : `前回の保存（v${seqSaved}）は届いていました。`}${newerSentence(newer)}いまの形は最新の版とは違います。`;
     if (state.work === startWork) {
       // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
       if (state.spec === startSpec && saved.sent) {
@@ -1663,13 +1698,13 @@ async function save() {
         state.lastSource = 'manual';
       }
       if (state.pendingAi === startPending && saved.sent) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
-      saveNote = { text: !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
+      saveNote = { text: newerDiffers ? (edited ? `${message}\nその後の編集は、まだ保存していません。` : message) : !isDirty() ? message : `${message}\nその後の編集は、まだ保存していません。` };
       exportNote = null; // 保存前に書き出した結果（「保存していない形」）を、保存済みの表示と並べない
     } else {
       // 別の作品に替わった・新しく始めた: 画面の設計・会話・状態には何も書かない（保存はサーバーで済んでいる）。
       // 同じ作品を開き直していたときだけ、いまの入れ物の版の一覧と savedJson（最新の版の内容）を新しくする（設計には触れない。内容が違えば「変更あり」になる）。
-      if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson: saved.json });
-      toast(`「${toastName(work.name)}」を v${seqSaved} として保存しました。`);
+      if (work.id === state.work.id) Object.assign(state.work, { versions: work.versions, savedJson });
+      toast(`「${toastName(work.name)}」を v${seqSaved} として保存しました。${newerDiffers ? newerSentence(newer) : ''}`);
     }
     reachable();
     render();
@@ -1913,7 +1948,9 @@ async function openCollection() {
         h('span', { class: 'label' }, saveUnsure() ? '編集中 ・ 保存の結果を未確認' : '編集中 ・ 未保存の下書き'),
         h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`),
         // 端末が決めた作品の id と完全に一致する作品があるときだけ（名前や内容では照合しない）
-        ...(saveUnsure() && works.some((work) => work.id === unsureSave.workId) ? [h('span', { class: 'fine' }, '下の作品として保存されていた可能性があります。「確かめて保存」で確かめられます。')] : []))
+        // 番号は一覧の No.（id で照合した作品のもの）。位置（「下の」）では指さない
+        ...(saveUnsure() && works.some((work) => work.id === unsureSave.workId)
+          ? [h('span', { class: 'fine' }, `${order.includes(unsureSave.workId) ? `No. ${String(order.indexOf(unsureSave.workId) + 1).padStart(3, '0')} として` : '一覧の作品として'}保存されていた可能性があります。「確かめて保存」で確かめられます。`)] : []))
       : '';
     if (!works.length) {
       $('work-list').replaceChildren(draft, h('div', { class: 'empty-state' },

@@ -1091,8 +1091,12 @@ test('i16b. 新規の作品が書かれていたが応答が失われ、作品�
     await page.waitForSelector('.draft-row');
     const row = await page.locator('.draft-row').innerText();
     assert.match(row, /編集中 ・ 保存の結果を未確認/);
-    assert.match(row, /下の作品として保存されていた可能性があります。「確かめて保存」で確かめられます。/);
+    assert.match(row, /No\. 001 として保存されていた可能性があります。「確かめて保存」で確かめられます。/);
+    assert.doesNotMatch(row, /下の作品/);
     assert.equal(await page.locator('#work-list .work').count(), 1);
+    // 添え書きは独立した行（寸法の行の下端より下から始まる）
+    const boxes = await page.locator('.draft-row').evaluate((el) => { const spans = [...el.querySelectorAll('span')]; return { size: spans[1].getBoundingClientRect().bottom, fine: el.querySelector('.fine').getBoundingClientRect().top }; });
+    assert.ok(boxes.fine >= boxes.size, `添え書きの上端 ${boxes.fine} が寸法の行の下端 ${boxes.size} より下`);
   } finally { await context.close(); }
 });
 
@@ -1200,5 +1204,228 @@ test('i19. 前の試行を反映して結果不明になったとき（応答は
     assert.equal((await formState(page)).versions, 2);
     assert.equal(await page.locator('#version-mark').innerText(), 'V.02 ・ 未確認', '反映した版（v2）を見出しにも出し、未確認と言う');
     assert.equal(await page.locator('#save-state').textContent(), '保存の結果を未確認');
+  } finally { await context.close(); }
+});
+
+// ---------------------------------------------------------------- Issue #62 P3: 読み直しまでに別の画面が新しい版を足していても、自分の版を「最新」と取り違えない
+/** 別の画面（API 直叩き）が、同じ作品へ新しい版を足す。 */
+async function otherTabAdds(id, name, height) {
+  const spec = { ...defaultSpec(), name, params: { ...defaultSpec().params, height } };
+  const res = await fetch(`${server.url}/api/works/${id}/versions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: JSON.stringify({ spec, source: 'manual', prompt: null, reply: null }) });
+  assert.equal(res.status, 201);
+}
+/** 取り違えが無い状態の確認: 一覧の先頭は他の画面の版、画面は自分の形（変更あり）、書き出しの名前は下書き扱い。 */
+async function assertNotMistaken(page, { id, mineName, theirsSeq, unsure = false }) {
+  const st = await formState(page);
+  assert.equal(st.dirty, true, '画面の形は最新の版と違うので「変更あり」');
+  assert.equal(st.spec.params.height, defaultSpec().params.height, '画面は自分の形のまま');
+  assert.equal(st.versions, theirsSeq);
+  assert.equal((await serverWork(id)).versions[0].spec.params.height, 150);
+  const status = await page.locator('#output-status').innerText();
+  assert.doesNotMatch(status, new RegExp(`v${theirsSeq} として保存しました`), '他の画面の版の番号で「保存しました」と言わない');
+  assert.match(status, new RegExp(`そのあとに v${theirsSeq} が保存されています（別の画面での保存）`));
+  assert.match(status, /いまの形は最新の版とは違います/);
+  assert.match(await page.locator('#output-target').innerText(), unsure ? /保存の結果を未確認/ : new RegExp(`v${theirsSeq} から変更あり`)); // 未確認の試行が残るあいだは、未確認と言う（設計どおり）
+  await page.waitForFunction(() => !document.getElementById('export-stl').disabled);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
+  assert.match(download.suggestedFilename(), /-draft\.stl$/, `書き出しは保存していない形（${mineName}）の名前`);
+  assert.doesNotMatch(download.suggestedFilename(), new RegExp(`-v${theirsSeq}\\.`));
+}
+
+test('p1. 保存の応答が失われ（自分の版 v2 は書かれた）、読み直しの前に別の画面が v3（高さ 150）を足した。v2 として保存されていたと言い、v3 とは言わない。画面は変更あり・書き出しは下書き名', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'P1 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    await page.locator('#close-output').tap();
+    let posts = 0;
+    let injected = false;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST' && ++posts === 1) { await route.fetch(); return route.abort('connectionreset'); } // 書かれる。応答だけ失われる
+      return route.continue();
+    });
+    await page.route('**/api/works/*', async (route) => {
+      if (route.request().method() === 'GET' && !injected) { injected = true; await otherTabAdds(id, 'P1 theirs', 150); } // 読み直しの直前に、別の画面が v3 を足す
+      return route.fallback();
+    });
+    await rename(page, 'P1 mine');
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && /そのあとに v3/.test(document.getElementById('output-status').textContent));
+    assert.match(await page.locator('#output-status').innerText(), /いまの形は v2 として保存されていました。/);
+    await assertNotMistaken(page, { id, mineName: 'P1 mine', theirsSeq: 3 });
+    assert.equal((await serverWork(id)).versions.length, 3, '自動の再送・上書きはしない');
+    assert.equal(posts, 1);
+  } finally { await context.close(); }
+});
+
+test('p2. 前の試行（v2）だけ届き、後の試行（v3 の内容）は未確認。読み直しの前に別の画面が v3 を足し、いまの形は v2 と同じ。何度押しても止まらず、押すと版が 1 つ増えて v4 になる（同じ内容の版が増えるのは、利用者が押した保存だから）', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    const { id, ctl } = await twoUnsure(page, 'P2');
+    await otherTabAdds(id, 'P2 theirs', 150);
+    await page.locator('#close-output').tap();
+    await rename(page, 'P2 v2');
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && /として保存しました/.test(document.getElementById('output-status').textContent));
+    const status = await page.locator('#output-status').innerText();
+    assert.match(status, /^以前の保存（v2）は届いていました。いまの形を v4 として保存しました。/, '文が版番号と合う');
+    assert.equal(ctl.posts, 3, '押した保存を 1 回送る');
+    assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['P2 v2', 'P2 theirs', 'P2 v2', 'P2 v1'], '版は 1 つだけ増える');
+    assert.equal((await formState(page)).dirty, false);
+    assert.equal(await page.locator('#save').isVisible(), false, 'ボタンは塞がらず、保存済みなので出さない');
+  } finally { await context.close(); }
+});
+
+test('p5. 前の試行（v2）だけ届き、後の試行は未確認。別の画面が、いまの形と同じ内容を v3 として足した。送らず「v3 と同じです」と言い、変更なし', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    const { id, ctl } = await twoUnsure(page, 'P5');
+    const mine = (await formState(page)).spec;
+    const res = await fetch(`${server.url}/api/works/${id}/versions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: JSON.stringify({ spec: mine, source: 'manual', prompt: null, reply: null }) });
+    assert.equal(res.status, 201);
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && /いまの形は v3 と同じです/.test(document.getElementById('output-status').textContent));
+    assert.equal(ctl.posts, 2, '送らない');
+    assert.equal((await serverWork(id)).versions.length, 3);
+    assert.equal((await formState(page)).dirty, false);
+  } finally { await context.close(); }
+});
+
+test('p6. 前の試行（v2）が届き、今回は 500（書かれない）。別の画面が v3 を足していた。結果不明の文に「そのあとに v3」を添える', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'P6 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    await page.locator('#close-output').tap();
+    let posts = 0;
+    let block = true;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') {
+        posts += 1;
+        if (posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+        if (posts === 2) return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal', message: 'サーバーで問題が起きました。' } }) });
+      }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback()));
+    await rename(page, 'P6 A');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    block = false;
+    await otherTabAdds(id, 'P6 theirs', 150);
+    await page.locator('#close-output').tap();
+    await rename(page, 'P6 B');
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    const status = await page.locator('#output-status').innerText();
+    assert.match(status, /以前の保存（v2）は届いていました。そのあとに v3 が保存されています（別の画面での保存）。/);
+    assert.match(status, /結果を確認できませんでした/);
+    // 見出しの読み上げ名「保存した版 3」は、「保存済みの版の番号」を言うだけで、自分が保存したとは言っていないため、変えていない
+  } finally { await context.close(); }
+});
+
+test('p7. 別の画面が、いまの形と同じ内容を v3 として足していた（自分の版は v2）。文は v3 と同じ内容だと添え、見出し・書き出し名の v3 と食い違わない', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'P7 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    await page.locator('#close-output').tap();
+    await rename(page, 'P7 mine');
+    const mine = (await formState(page)).spec;
+    let posts = 0;
+    let injected = false;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST' && ++posts === 1) { await route.fetch(); return route.abort('connectionreset'); }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', async (route) => {
+      if (route.request().method() === 'GET' && !injected) {
+        injected = true;
+        const res = await fetch(`${server.url}/api/works/${id}/versions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: JSON.stringify({ spec: mine, source: 'manual', prompt: null, reply: null }) });
+        assert.equal(res.status, 201);
+      }
+      return route.fallback();
+    });
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && /いまの形は v3 と同じ内容です/.test(document.getElementById('output-status').textContent));
+    const status = await page.locator('#output-status').innerText();
+    assert.match(status, /そのあとに v3 が保存されています（別の画面での保存）。いまの形は v3 と同じ内容です。/);
+    assert.equal((await formState(page)).dirty, false);
+    assert.match(await page.locator('#output-target').innerText(), /v3（保存済み）/);
+    await page.waitForFunction(() => !document.getElementById('export-stl').disabled);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
+    assert.match(download.suggestedFilename(), /-v3\.stl$/);
+  } finally { await context.close(); }
+});
+
+test('p3. 版の追加が遅れて書かれ、送り直しは 409。読み直しの前に別の画面が v3 を足していた。v2 として保存されていたと言い、v3 とは言わない', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'P3 v1');
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    const id = (await formState(page)).workId;
+    await page.locator('#close-output').tap();
+    let captured = null;
+    await page.route(SAVE_URL, (route) => {
+      if (route.request().method() === 'POST' && !captured) { captured = { url: route.request().url(), body: route.request().postData() }; return route.fulfill({ status: 502, body: 'Bad Gateway' }); }
+      return route.continue();
+    });
+    await rename(page, 'P3 mine');
+    await pressSave(page);
+    await unsureShown(page);
+    assert.equal((await fetch(captured.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: captured.body })).status, 201);
+    await otherTabAdds(id, 'P3 theirs', 150);
+    // 最初の読み直しだけ古い答え（404）。送り直しは同じ版の id なので 409 → 読み直して採用する（先頭は他の画面の v3）
+    let stale = true;
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && stale ? ((stale = false), route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: '作品が見つかりません。' } }) })) : route.fallback()));
+    await pressSave(page);
+    await page.waitForFunction(() => !window.__form.state().saving && /そのあとに v3/.test(document.getElementById('output-status').textContent));
+    assert.match(await page.locator('#output-status').innerText(), /いまの形は v2 として保存されていました。/);
+    await assertNotMistaken(page, { id, mineName: 'P3 mine', theirsSeq: 3 });
+    assert.equal((await serverWork(id)).versions.length, 3);
+  } finally { await context.close(); }
+});
+
+test('p4. 一覧が 3 件で、結果不明の作品より新しい作品が間にある。下書きの行の添え書きは、位置ではなく id で照合した作品の番号を言う', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    await rename(page, 'P4 mine');
+    let posts = 0;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST') { posts += 1; if (posts === 1) { await route.fetch(); return route.abort('connectionreset'); } }
+      return route.continue();
+    });
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+    await pressSave(page);
+    await unsureShown(page);
+    await idle(page);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await createWork('P4 other 2', 100);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await createWork('P4 other 3', 110);
+    await page.locator('#close-output').tap();
+    await page.locator('#open-collection').tap();
+    await page.waitForSelector('.draft-row');
+    await page.waitForFunction(() => document.querySelectorAll('#work-list .work').length === 3);
+    const row = await page.locator('.draft-row').innerText();
+    assert.match(row, /No\. 001 として保存されていた可能性があります。/);
+    const mineRow = await page.locator('#work-list .work', { hasText: 'P4 mine' }).locator('.label').innerText();
+    assert.match(mineRow, /no\. 001/i, '指している番号は、結果不明の作品の行の番号');
   } finally { await context.close(); }
 });

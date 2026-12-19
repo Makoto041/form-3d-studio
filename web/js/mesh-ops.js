@@ -1539,6 +1539,8 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         if (gone.gone) return;
         await resolveWork({ force: true });
         if (!live()) return;
+        // 資産を読み直せなかった（古い表示のまま）: 「変わった」とも「変わっていない」とも言わず、確かめ直しの入口を出す（通常の保存の 409 と同じ言い分け。書き込みはしない）
+        if (!gone.latest) { say(`${R.sameUnsure}${works.SAVE_TEXT_SET.latestUnchecked}`, 'warn', { recheck: true }); return; }
         const keep = saveNow().button?.action === 'save'; // 通常の保存のボタンが実際に出ているときだけ案内する
         // 読み直した作品の最新が確かめる前と同じ版で、資産の token も変わっていない: 「変わった」と言い切る証拠がない（読めた事実だけ言う）
         const unchanged = gone.latest?.version?.token === same.token && captured.work?.seq === same.seq && captured.work?.headId === same.versionId;

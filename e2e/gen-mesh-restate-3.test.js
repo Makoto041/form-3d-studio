@@ -1,4 +1,4 @@
-// 「作品に保存」の再保存の、foreign（確かめられなかった v(N+1)）のあとの「いまの確認結果と同じか確かめる」の通し確認（試験 FS1〜FS19）。gen-mesh-restate-2.test.js の続きの場面を、1 ファイルあたりの所要を伸ばさないよう別のファイルにしたもの。
+// 「作品に保存」の再保存の、foreign（確かめられなかった v(N+1)）のあとの「いまの確認結果と同じか確かめる」の通し確認（試験 FS1〜FS22）。gen-mesh-restate-2.test.js の続きの場面を、1 ファイルあたりの所要を伸ばさないよう別のファイルにしたもの。
 // 実サーバー（一時ポート・メモリ上の DB・モック）に対して行い、失敗の再現にだけ route を使う。鍵・外部通信なし。Chromium による模擬で、実機 Safari の確認ではない。共通の補助は gen-mesh-save-helpers.js。
 // ファイルごとに別のプロセス・別のサーバーで走るので、試験どうしは互いの状態に頼らない。
 import test, { after, before } from 'node:test';
@@ -598,5 +598,85 @@ test('FS19. 409 conflict と同時に作品の読み直しが失敗した: 作�
     assert.equal(normalPosts(saves).length, posts + 1, '待っても増えない');
     assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '版は増えない');
     assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+const assetGetFails = (page) => page.route(/\/api\/gen\/assets\/[^/?]+(\?.*)?$/, (route) => (route.request().method() === 'GET' ? route.abort('connectionreset') : route.fallback()));
+
+test('FS20. 409 conflict と同時に資産の読み直しが失敗した: 古い表示を確定として扱わない（「変わりました」「のままです」と言わない）。書き込みなしで、「もう一度確かめる」の案内（通常の保存の 409 と同じ系統）。押すと読み直せて、案内は消える', async () => {
+  const { context, page, problems, saves } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const posts = normalPosts(saves).length;
+    await page.route('**/save', async (route) => {
+      await assetGetFails(page);
+      await route.fulfill(json(409, { error: { code: 'conflict', message: 'サーバーの文' } }));
+    });
+    await sameButton(page).tap();
+    await waitResult(page, /最新を確かめられませんでした/);
+    await page.unroute('**/save');
+    await settled(page);
+    assert.equal(await resultText(page), '注意同じかは確かめられていません。最新を確かめられませんでした。「もう一度確かめる」で確かめてください。', '完全一致（古い表示の事実を言わない）');
+    assert.doesNotMatch(await resultText(page), /変わりました|のままです|同じでした|違います|保存しました/);
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), true, '押せる操作として「もう一度確かめる」が出ている（読み直しが成功したときと同じ入口）');
+    assert.equal(normalPosts(saves).length, posts + 1, '送ったのは確かめる 1 回だけ（自動の再送なし）');
+    await page.waitForTimeout(300);
+    assert.equal(normalPosts(saves).length, posts + 1, '待っても増えない');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '書き込みなし（版は増えない）');
+    // 通信が戻ってから押すと、読み直せる（案内は消え、同じか確かめるが押せる）
+    await page.unroute(/\/api\/gen\/assets\/[^/?]+(\?.*)?$/);
+    await page.locator('#ops-work-recheck').tap();
+    await settled(page);
+    await page.waitForFunction(() => !/最新を確かめられませんでした/.test(document.getElementById('ops-result')?.innerText ?? ''));
+    assert.equal(await page.locator('#ops-work-recheck').isVisible(), false, '読み直せたので入口は消える');
+    assert.equal(await sameButton(page).isVisible(), true, '「同じか確かめる」は押せる');
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems.filter((p) => !/connectionreset|ERR_|Failed to load resource/i.test(String(p))), []);
+  } finally { await context.close(); }
+});
+
+// 422・404 は settleSameCheck を通らず、通常の保存の失敗と同じ既存の文になる（確かめる操作は版を作らないので「作品には保存していません」は事実）。504 は通信断と同じ系統（読み直した事実だけ）
+for (const [status, code, expected, wait] of [
+  [422, 'not_confirmed', '注意書き出せることを確かめ直してから保存してください。作品には保存していません。', /確かめ直してから保存/],
+  [404, 'not_found', '失敗保存先の作品か形が見つかりません。作品には保存していません。', /見つかりません/],
+  [504, 'gateway_timeout', null, /同じかは確かめられていません/],
+]) {
+  test(`FS21. 確かめる操作が ${status}（${code}）で断られた: 確定版（作品の版）に書かない。同じとも違うとも「保存しました」とも言わない${status === 504 ? '。読み直した最新の版だけを言い、ボタンは残る' : '。既存の失敗の文（作品には保存していません）'}`, async () => {
+    const { context, page, problems, saves } = await openApp();
+    try {
+      const a = await foreignScene(page, { same: true });
+      const posts = normalPosts(saves).length;
+      await page.route('**/save', (route) => route.fulfill(json(status, { error: { code, message: 'サーバーの文' } })));
+      await sameButton(page).tap();
+      await waitResult(page, wait);
+      await page.unroute('**/save');
+      await settled(page);
+      const text = await resultText(page);
+      if (expected !== null) assert.equal(text, expected);
+      else {
+        assert.match(text, /^注意.*同じかは確かめられていません。作品の最新は v3 のままです。$/, text);
+        assert.equal(await sameButton(page).isVisible(), true, 'ボタンが残る（押し直せる）');
+        assert.equal(await page.locator('#ops-work-text').innerText(), FOREIGN_ROW, 'foreign のまま');
+      }
+      assert.doesNotMatch(text, /同じでした|違います|保存しました|サーバーの文/);
+      assert.equal(normalPosts(saves).length, posts + 1, '送ったのは 1 回だけ（自動の再送なし）');
+      assert.deepEqual(await versionsOf(a.workId), [1, 2, 3], '確定版に書かれていない');
+      assert.deepEqual(problems.filter((p) => !/Failed to load resource/i.test(String(p))), []);
+    } finally { await context.close(); }
+  });
+}
+
+test('FS22. 確かめている途中は、設計に戻るボタンがパネルに覆われて押せない（利用者の操作から、パネルを開いたまま設計へ戻る経路は無い）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const a = await foreignScene(page, { same: true });
+    const held = await holdSaveResponse(page);
+    await sameButton(page).tap();
+    await held.reached;
+    await assert.rejects(page.locator('#gen-back').tap({ timeout: 2000 }), 'パネルが開いている間は押せない');
+    held.release();
+    await settled(page);
+    assert.deepEqual(await versionsOf(a.workId), [1, 2, 3]);
+    assert.deepEqual(problems, []);
   } finally { await context.close(); }
 });

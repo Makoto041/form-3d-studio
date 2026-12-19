@@ -295,6 +295,13 @@
             <button class="link" id="ops-verify-go" type="button" aria-describedby="ops-verify-text">この再保存の版か確かめる</button>
           </div>
         </div>
+        <!-- foreign（この再保存の版かは確かめられなかった最新の版）のあと。押したときだけ、通常の保存を 1 回送る（同じなら何も増えない。違えば違いの案内）。自動では送らない -->
+        <div class="ops-restate ops-verify" id="ops-same" role="group" aria-label="記録された内容の確認" aria-describedby="ops-same-text" hidden>
+          <p class="fine" id="ops-same-text"></p>
+          <div class="ops-actions">
+            <button class="link" id="ops-same-go" type="button" aria-describedby="ops-same-text">いまの確認結果と同じか確かめる</button>
+          </div>
+        </div>
         <div class="ops-actions" id="ops-work-actions" hidden>
           <button class="link" id="ops-work-save" type="button" hidden>作品に保存</button>
           <button class="link" id="ops-work-recheck" type="button" hidden>もう一度確かめる</button>

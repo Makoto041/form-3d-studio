@@ -679,6 +679,9 @@ test('T4. 既知の「書かない」エラー（422 not_confirmed）は従来�
     await page.route('**/save', (route) => route.fulfill(json(422, { error: { code: 'not_confirmed', message: 'x' } })));
     await pressSave(page);
     await waitResult(page, /書き出せることを確かめ直してから保存してください。作品には保存していません。/);
+    // 保存の断りでは、上部の「もう一度確かめる」（加工の結果不明のときだけ）を出さない（同じ名前のボタンを 2 つにしない）
+    assert.equal(await page.locator('#ops-retry').isVisible(), false);
+    assert.equal((await page.locator('#mesh-ops button:visible').allInnerTexts()).filter((t) => t === 'もう一度確かめる').length <= 1, true);
     await page.locator('#close-ops').tap();
     await backToDesign(page);
     assert.doesNotMatch(await toastText(page), /分かりません/);

@@ -406,7 +406,7 @@ test('c3. 保存の通信が失敗したとき、別の作品に替わってい�
     await page.locator('#open-output').tap(); // シートを開いたまま、失敗の応答を届ける
     assert.equal(await page.locator('#output').evaluate((el) => el.open), true);
     hold.release();
-    await page.waitForFunction(() => /前の作品を保存できませんでした/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await page.waitForFunction(() => /の保存の結果を確認できませんでした。「作品一覧」で確かめてください/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
     await settled(page);
     assert.equal((await formState(page)).workId, idD);
     assert.equal(await page.locator('#output').evaluate((el) => el.open), true, 'シートは開いたまま');
@@ -422,7 +422,7 @@ test('c4. 保存の通信が失敗したとき、同じ作品のままなら従�
     await page.locator('#save').tap();
     await hold.held;
     hold.release();
-    await page.waitForFunction(() => /下書きとして残っています/.test(document.getElementById('output-status').textContent), null, { timeout: 5000 });
+    await page.waitForFunction(() => /下書き(として|は)[^。]*残っています/.test(document.getElementById('output-status').textContent), null, { timeout: 5000 });
     assert.equal(await page.locator('#toast').isVisible(), false);
   } finally { await context.close(); }
 });
@@ -455,7 +455,7 @@ test('d1. 最初の保存の応答待ちで手動で形の種類を変えても�
     assert.doesNotMatch(await noteText(page), /保存済み/);
     assert.doesNotMatch(await messagesText(page), /保存済み/);
     hold.release();
-    await page.waitForFunction(() => /前の作品を保存できませんでした/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
+    await page.waitForFunction(() => /の保存の結果を確認できませんでした。「作品一覧」で確かめてください/.test(document.getElementById('toast').textContent), null, { timeout: 5000 });
     await settled(page);
     assert.doesNotMatch(await noteText(page), /保存済み/);
     assert.doesNotMatch(await messagesText(page), /保存済み/);

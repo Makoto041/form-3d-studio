@@ -133,14 +133,23 @@ function optionalText(value, name, max) {
   return value;
 }
 
-function versionInput(body) {
-  onlyKeys(body, ['spec', 'source', 'prompt', 'reply']);
+// クライアントが決める id（任意）。crypto.randomUUID() の形（小文字 16 進 8-4-4-4-12）だけを受ける。
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function optionalId(value, name) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !UUID_RE.test(value)) throw new AppError(400, 'invalid_request', `${name} は UUID の形式で指定してください。`);
+  return value;
+}
+
+function versionInput(body, { newWork = false } = {}) {
+  onlyKeys(body, newWork ? ['spec', 'source', 'prompt', 'reply', 'id', 'versionId'] : ['spec', 'source', 'prompt', 'reply', 'versionId']);
+  const ids = { id: newWork ? optionalId(body.id, 'id') : undefined, versionId: optionalId(body.versionId, 'versionId') };
   if (!SOURCES.includes(body.source)) throw new AppError(400, 'invalid_request', `source は ${SOURCES.join(' / ')} のいずれかです。`);
   const spec = requireSpec(body.spec);
   // 保存の入口では、実際に書き出す解像度でも組み立てて確かめる（表示では成立し、出力で破綻する設計を保存させない）。
   const problem = checkDesign(spec, { thorough: true });
   if (problem) throw new AppError(400, 'invalid_spec', problem);
-  return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000) };
+  return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000), ...ids };
 }
 
 /**
@@ -308,7 +317,7 @@ export async function createApp({ config, works, budget, provider, providerReaso
     }
     if (pathname === '/api/generate' && method === 'POST') return sendJson(res, 200, await generate(await readJson(req, MAX_BODY_WITH_IMAGE)));
     if (pathname === '/api/works' && method === 'GET') return sendJson(res, 200, { works: works.list() });
-    if (pathname === '/api/works' && method === 'POST') return sendJson(res, 201, { work: works.create(versionInput(await readJson(req))) });
+    if (pathname === '/api/works' && method === 'POST') return sendJson(res, 201, { work: works.create(versionInput(await readJson(req), { newWork: true })) });
 
     if ((m = new RegExp(`^/api/works/${ID}$`).exec(pathname))) {
       if (method === 'GET') return sendJson(res, 200, { work: requireWork(works.get(m[1])) });

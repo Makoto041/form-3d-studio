@@ -475,6 +475,7 @@ const ops = {
   'markTimedOut(古い lease)': (o) => o.raw.markTimedOut(P, J, OLD),
   'confirmStopped(古い lease)': (o) => o.raw.confirmStopped(P, J, OLD, E),
   'confirmStopped(J, settled)': (o) => o.confirmStopped(P, J, { kind: 'settled' }),
+  'confirmStopped(J, not_started)': (o) => o.confirmStopped(P, J, { kind: 'not_started' }),
   'acquire(別)': (o) => o.acquire(P, O),
   'acquire(同じ)': (o) => o.acquire(P, J),
   'release(J)': (o) => o.release(P, J, 'succeeded'),
@@ -494,7 +495,7 @@ const TABLE = {
     'confirmStopped(J)': ['unknown_job', 'free'], 'confirmStopped(O)': ['unknown_job', 'free'],
     recover: ['not_stuck', 'free'],
     'release(古い lease)': ['unknown_job', 'free'], 'markTimedOut(古い lease)': ['unknown_job', 'free'], 'confirmStopped(古い lease)': ['unknown_job', 'free'],
-    'confirmStopped(J, settled)': ['unknown_job', 'free'],
+    'confirmStopped(J, settled)': ['unknown_job', 'free'], 'confirmStopped(J, not_started)': ['unknown_job', 'free'],
   },
   running: {
     'acquire(別)': ['busy', 'running'], 'acquire(同じ)': ['busy', 'running'],
@@ -503,7 +504,7 @@ const TABLE = {
     'confirmStopped(J)': [null, 'free'], 'confirmStopped(O)': ['unknown_job', 'running'],
     recover: ['not_stuck', 'running'],
     'release(古い lease)': ['unknown_job', 'running'], 'markTimedOut(古い lease)': ['unknown_job', 'running'], 'confirmStopped(古い lease)': ['unknown_job', 'running'],
-    'confirmStopped(J, settled)': ['bad_input', 'running'],
+    'confirmStopped(J, settled)': ['bad_input', 'running'], 'confirmStopped(J, not_started)': [null, 'free'],
   },
   stopping: {
     'acquire(別)': ['stopping', 'stopping'], 'acquire(同じ)': ['stopping', 'stopping'],
@@ -512,7 +513,7 @@ const TABLE = {
     'confirmStopped(J)': [null, 'free'], 'confirmStopped(O)': ['unknown_job', 'stopping'],
     recover: ['not_stuck', 'stopping'],
     'release(古い lease)': ['unknown_job', 'stopping'], 'markTimedOut(古い lease)': ['unknown_job', 'stopping'], 'confirmStopped(古い lease)': ['unknown_job', 'stopping'],
-    'confirmStopped(J, settled)': ['bad_input', 'stopping'],
+    'confirmStopped(J, settled)': ['bad_input', 'stopping'], 'confirmStopped(J, not_started)': [null, 'free'],
   },
   stuck: {
     'acquire(別)': ['stuck', 'stuck'], 'acquire(同じ)': ['stuck', 'stuck'],
@@ -521,11 +522,11 @@ const TABLE = {
     'confirmStopped(J)': ['stuck', 'stuck'], 'confirmStopped(O)': ['unknown_job', 'stuck'],
     recover: [null, 'free'],
     'release(古い lease)': ['unknown_job', 'stuck'], 'markTimedOut(古い lease)': ['unknown_job', 'stuck'], 'confirmStopped(古い lease)': ['unknown_job', 'stuck'],
-    'confirmStopped(J, settled)': ['stuck', 'stuck'],
+    'confirmStopped(J, settled)': ['stuck', 'stuck'], 'confirmStopped(J, not_started)': ['stuck', 'stuck'],
   },
 };
 
-test('状態 × 操作の全組（4 × 13）が表のとおり', () => {
+test('状態 × 操作の全組（4 × 14）が表のとおり', () => {
   let n = 0;
   for (const [from, row] of Object.entries(TABLE)) {
     assert.deepEqual(Object.keys(row).sort(), Object.keys(ops).sort(), `${from}: 表が全操作を含む`);
@@ -538,7 +539,7 @@ test('状態 × 操作の全組（4 × 13）が表のとおり', () => {
       n += 1;
     }
   }
-  assert.equal(n, 52);
+  assert.equal(n, 56);
 });
 
 // ---------------------------------------------------------------- 模擬ランナーとの組み合わせ
@@ -756,6 +757,8 @@ test('拒否の応答は、占有していない呼び出しに、占有中の�
       raw.markTimedOut(P, 'other', 1),
       raw.confirmStopped(P, 'other', 1, { kind: 'exit' }),
       raw.release(P, 'other', 999, 'failed'),
+      raw.release(P, 'other', 0, 'failed'), // 不正な lease（bad_input）
+      raw.markStarted(P, 'other', 1),
     ];
     for (const r of rejections) {
       assert.equal(r.ok, false);
@@ -823,86 +826,181 @@ test('abandon: running・stopping の取り残しを stuck にする（free に�
   assert.equal(raw.size(), 1);
 });
 
-// 件ごとの終了の知らせ（docs/phase7b-local-gen.md 8.7 の案 A）の契約を、偽のプールで固定する。
-// 偽のプールは server/tasks/pool.js の discard と同じ順（拒否 → kill。close は後から来る）で動く。製品の pool.js は変更していない。
+// 件ごとの「子の行き先」の知らせ（docs/phase7b-local-gen.md 8.7 の案 A）の契約を、偽のプールで固定する。
+// 偽のプールは server/tasks/pool.js と同じ形で動く: 割り当ての前の拒否（子に渡らない）／dispatch（子へ送る）／finish（決着。子は使い回す）／
+// discard（拒否 → kill。close は後から来る）／replace（割り当て済みで未送信の件を残したまま、古い子を kill して取り替える）。
+// 製品の pool.js は変更していない。知らせは件ごとに 1 回だけ: not_started（子に渡らなかった）/ retained（子を使い回した）/ exited（その件を送った子が終了した）。
 function fakePool() {
-  const pool = { alive: 0, maxAlive: 0, jobs: [] };
-  pool.run = ({ onWorkerExit } = {}) => {
-    pool.alive += 1; pool.maxAlive = Math.max(pool.maxAlive, pool.alive);
-    const job = { closed: false };
+  const pool = { alive: 0, maxAlive: 0 };
+  pool.run = ({ onDispatch, onDisposition } = {}) => {
+    const job = { dispatched: false, told: false };
     const promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
     promise.catch(() => {});
-    /** 子の close（終了）。件ごとに 1 回だけ知らせる。 */
-    job.close = () => { if (job.closed) return; job.closed = true; pool.alive -= 1; onWorkerExit?.({ code: null, signal: 'SIGKILL' }); };
-    pool.jobs.push(job);
+    const tell = (kind) => { if (job.told) return; job.told = true; onDisposition?.({ kind }); };
+    /** 子へ件を送る。ここから子が動く。 */
+    job.dispatch = () => { job.dispatched = true; pool.alive += 1; pool.maxAlive = Math.max(pool.maxAlive, pool.alive); onDispatch?.(); };
+    /** 割り当ての前の拒否（待ち行列が満杯など）。子に渡っていない。 */
+    job.rejectBeforeDispatch = (error) => { job.reject(error); tell('not_started'); };
+    /** 決着（成功・失敗）。子は使い回す（close は来ない）。 */
+    job.finish = (error) => { pool.alive -= 1; if (error) job.reject(error); else job.resolve(); tell('retained'); };
+    /** 異常のあった子を捨てる: 先に拒否し、終了（close）は後から来る。 */
+    job.discard = (error) => { job.reject(error); };
+    job.close = () => { if (!job.dispatched || job.closed) return; job.closed = true; pool.alive -= 1; tell('exited'); };
+    /** 未送信の件を残したまま、古い子を取り替える。古い子の close は、この件の知らせにしない。 */
+    job.replaceWorkerBeforeDispatch = () => { /* 古い子の close。件は未送信なので何も知らせない */ };
     return { promise, job };
   };
   return pool;
 }
-/** 結線の参照の形: acquire → run（onWorkerExit で終了の確認）→ 決着で release。時間切れは markTimedOut。 */
+const EVIDENCE_OF = { not_started: 'not_started', retained: 'resource_released', exited: 'exit' };
+/** 結線の参照の形: acquire → run（dispatch で markStarted、知らせで confirmStopped）→ 決着で release。時間切れは markTimedOut。 */
 function wired(raw, pool, jobId) {
   const a = raw.acquire(P, jobId);
   if (!a.ok) return { rejected: a.code };
   const log = [];
-  const { promise, job } = pool.run({ onWorkerExit: () => { log.push(['exit', raw.confirmStopped(P, jobId, a.lease, { kind: 'exit' }).ok]); } });
+  const { promise, job } = pool.run({
+    onDispatch: () => { raw.markStarted(P, jobId, a.lease); },
+    onDisposition: ({ kind }) => { const r = raw.confirmStopped(P, jobId, a.lease, { kind: EVIDENCE_OF[kind] }); log.push([kind, r.ok ? true : r.code]); },
+  });
   const done = promise.then(() => { log.push(['release', raw.release(P, jobId, a.lease, 'succeeded').code ?? null]); }, () => { log.push(['release', raw.release(P, jobId, a.lease, 'failed').code ?? null]); });
   return { job, done, log, lease: a.lease, timeout: () => raw.markTimedOut(P, jobId, a.lease) };
 }
+const next = (raw, pool, jobId = 'j2') => { const w = wired(raw, pool, jobId); if (w.job) w.job.dispatch(); return w.job ? 'started' : w.rejected; };
 
-test('件ごとの終了の知らせ（偽のプール）: 異常終了・時間切れ・終了が先・終了が来ない、のどの順でも同時に動くのは 1 つ', async () => {
+test('件ごとの知らせ（偽のプール）: 捨てた子・時間切れ・終了が先・終了が来ない・使い回し（成功と失敗）・渡る前の拒否・未送信での取り替え、のどれでも同時に動くのは 1 つで、正当な失敗で詰まらない', async () => {
+  const start = () => { const { c, raw } = make(); const pool = fakePool(); const first = wired(raw, pool, 'j1'); return { c, raw, pool, first }; };
   // 1. 拒否 → 後から close（discard の順）
   {
-    const { raw } = make(); const pool = fakePool();
-    const first = wired(raw, pool, 'j1');
-    first.job.reject(new Error('異常終了')); await first.done;
-    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stopping' }, '拒否のあと、close の前は次を始めない');
+    const { raw, pool, first } = start(); first.job.dispatch();
+    first.job.discard(new Error('異常終了')); await first.done;
+    assert.equal(next(raw, pool), 'stopping', '拒否のあと、close の前は次を始めない');
     first.job.close();
-    assert.deepEqual(first.log, [['release', 'stopping'], ['exit', true]]);
-    assert.ok(wired(raw, pool, 'j2').job);
+    assert.deepEqual(first.log, [['release', 'stopping'], ['exited', true]]);
+    assert.equal(next(raw, pool), 'started');
     assert.equal(pool.maxAlive, 1);
   }
   // 2. 時間切れ → 拒否 → close
   {
-    const { raw } = make(); const pool = fakePool();
-    const first = wired(raw, pool, 'j1');
-    first.timeout(); first.job.reject(new Error('時間切れ')); await first.done;
-    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stopping' });
+    const { raw, pool, first } = start(); first.job.dispatch();
+    first.timeout(); first.job.discard(new Error('時間切れ')); await first.done;
+    assert.equal(next(raw, pool), 'stopping');
     first.job.close();
-    assert.ok(wired(raw, pool, 'j2').job);
+    assert.equal(next(raw, pool), 'started');
     assert.equal(pool.maxAlive, 1);
   }
   // 3. close が拒否より先（子が先に落ちた）: free になり、遅れた release は次のジョブに効かない
   {
-    const { raw } = make(); const pool = fakePool();
-    const first = wired(raw, pool, 'j1');
+    const { raw, pool, first } = start(); first.job.dispatch();
     first.job.close();
-    const second = wired(raw, pool, 'j2');
-    assert.ok(second.job);
-    first.job.reject(new Error('異常終了')); await first.done;
-    assert.deepEqual(first.log, [['exit', true], ['release', 'unknown_job']]);
+    assert.equal(next(raw, pool), 'started');
+    first.job.discard(new Error('異常終了')); await first.done;
+    assert.deepEqual(first.log, [['exited', true], ['release', 'unknown_job']]);
     assert.deepEqual([raw.state(P).state, raw.state(P).jobId], ['running', 'j2']);
     assert.equal(pool.maxAlive, 1);
   }
   // 4. close が来ない（kill の失敗）: stuck。知らせが期限の後に届いても自動では解けない
   {
-    const { c, raw } = make(); const pool = fakePool();
-    const first = wired(raw, pool, 'j1');
-    first.job.reject(new Error('異常終了')); await first.done;
+    const { c, raw, pool, first } = start(); first.job.dispatch();
+    first.job.discard(new Error('異常終了')); await first.done;
     c.tick(DEFAULT_LIMITS.stopConfirmMs);
-    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stuck' });
+    assert.equal(next(raw, pool), 'stuck');
     first.job.close();
-    assert.deepEqual(first.log.at(-1), ['exit', false]);
-    assert.deepEqual(wired(raw, pool, 'j2'), { rejected: 'stuck' });
+    assert.deepEqual(first.log.at(-1), ['exited', 'stuck']);
+    assert.equal(next(raw, pool), 'stuck');
     assert.equal(pool.maxAlive, 1);
   }
-  // 5. 正常終了で子を使い回す（close は来ない）: 決着だけでは解放されない。資源を持ち越さないランナーは resource_released を届ける
-  {
-    const { raw } = make(); const pool = fakePool();
-    const first = wired(raw, pool, 'j1');
-    first.job.resolve(); await first.done;
-    assert.deepEqual(first.log, [['release', 'stopping']]);
-    assert.deepEqual(codes(raw.acquire(P, 'j2')), [false, 'stopping']);
-    assert.equal(raw.confirmStopped(P, 'j1', first.lease, { kind: 'resource_released' }).ok, true);
-    assert.equal(raw.acquire(P, 'j2').ok, true);
+  // 5・6. 子を使い回す決着（成功・失敗）: プールが retained を知らせ、資源の解放として受け取る。失敗でも詰まらない
+  for (const error of [null, new Error('task_failed')]) {
+    const { c, raw, pool, first } = start(); first.job.dispatch();
+    first.job.finish(error); await first.done;
+    assert.deepEqual(first.log.map((x) => x[0]).sort(), ['release', 'retained']);
+    c.tick(DEFAULT_LIMITS.stopConfirmMs * 2);
+    assert.equal(raw.state(P).state, 'free', '時間が経っても stuck にならない');
+    assert.equal(next(raw, pool), 'started');
+    assert.equal(pool.maxAlive, 1);
   }
+  // 7. 子に渡る前の拒否（待ち行列が満杯など）: not_started で解放。子は動いていない
+  {
+    const { c, raw, pool, first } = start();
+    first.job.rejectBeforeDispatch(new Error('busy')); await first.done;
+    assert.deepEqual(first.log.map((x) => x[0]).sort(), ['not_started', 'release']);
+    c.tick(DEFAULT_LIMITS.stopConfirmMs * 2);
+    assert.equal(raw.state(P).state, 'free');
+    assert.equal(next(raw, pool), 'started');
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 8. 未送信のまま古い子を取り替える: 古い子の close では解放されない（実行中に次が通らない）
+  {
+    const { raw, pool, first } = start();
+    first.job.replaceWorkerBeforeDispatch();
+    assert.equal(raw.state(P).state, 'running');
+    first.job.dispatch();
+    assert.equal(next(raw, pool), 'busy');
+    first.job.finish(null); await first.done;
+    assert.equal(next(raw, pool), 'started');
+    assert.equal(pool.maxAlive, 1);
+  }
+  // 9. 送った後は、not_started と申告しても解放されない（起動後の失敗を「起動していない」にできない）
+  {
+    const { raw, pool, first } = start(); first.job.dispatch();
+    assert.deepEqual(codes(raw.confirmStopped(P, 'j1', first.lease, { kind: 'not_started' })), [false, 'started']);
+    assert.equal(next(raw, pool), 'busy');
+    first.job.discard(new Error('同期の例外')); await first.done;
+    assert.deepEqual(codes(raw.confirmStopped(P, 'j1', first.lease, { kind: 'not_started' })), [false, 'started']);
+    assert.equal(next(raw, pool), 'stopping');
+    assert.equal(pool.maxAlive, 1);
+  }
+});
+
+test('markStarted: 自分のジョブ・lease だけ。stuck では拒否。次の取得では起動の記録が持ち越されない。復元した記録は not_started を受け付けない', () => {
+  const { c, raw } = make();
+  const a = raw.acquire(P, 'j1');
+  assert.deepEqual(codes(raw.markStarted(P, 'other', a.lease)), [false, 'unknown_job']);
+  assert.deepEqual(codes(raw.markStarted(P, 'j1', a.lease + 1)), [false, 'unknown_job']);
+  assert.equal(raw.confirmStopped(P, 'j1', a.lease, { kind: 'not_started' }).ok, true, '記録の前は申告できる');
+  const b = raw.acquire(P, 'j1');
+  assert.equal(raw.markStarted(P, 'j1', b.lease).ok, true);
+  assert.equal(raw.markStarted(P, 'j1', b.lease).ok, true, '冪等');
+  assert.deepEqual(codes(raw.confirmStopped(P, 'j1', b.lease, { kind: 'not_started' })), [false, 'started']);
+  assert.equal(raw.confirmStopped(P, 'j1', b.lease, { kind: 'exit' }).ok, true);
+  const d = raw.acquire(P, 'j1');
+  assert.equal(raw.confirmStopped(P, 'j1', d.lease, { kind: 'not_started' }).ok, true, '前の取得の記録を持ち越さない');
+  const e = raw.acquire(P, 'j1'); raw.markTimedOut(P, 'j1', e.lease); c.tick(DEFAULT_LIMITS.stopConfirmMs);
+  assert.deepEqual(codes(raw.markStarted(P, 'j1', e.lease)), [false, 'stuck']);
+  assert.deepEqual(codes(raw.confirmStopped(P, 'j1', e.lease, { kind: 'not_started' })), [false, 'stuck'], 'stuck を解く経路は recover だけ');
+});
+
+// 参照の模型との照合（種つきの乱数。決定論的）。模型は「終了が確認されていないランナー」を 1 つだけ覚え、取得が通った時点で残っていれば違反。
+test('参照の模型との照合（2,000 回 × 100 操作）: 終了の確認・復旧の前に次の取得が通らない。宣言なしの release・settled・起動後の not_started では解放されない', () => {
+  let seed = 20261219;
+  const rnd = (n) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  let violations = 0; let acquired = 0; let freed = 0;
+  for (let run = 0; run < 2000; run += 1) {
+    let t = 0;
+    const occ = createOccupancy({ now: () => t, limits: { stopConfirmMs: 50 } });
+    let alive = null; const jobs = [];
+    const gone = (job) => { freed += 1; if (alive === job) alive = null; };
+    for (let step = 0; step < 100; step += 1) {
+      t += rnd(30);
+      const op = rnd(9); const job = jobs.length ? jobs[rnd(jobs.length)] : null;
+      if (op === 0) {
+        const declared = rnd(4) === 0; const id = `j${rnd(3)}`;
+        const r = occ.acquire('p', id, declared ? { settlesAfterExit: true } : undefined);
+        if (r.ok) { acquired += 1; if (alive) violations += 1; alive = { id, lease: r.lease, declared, started: false }; jobs.push(alive); }
+      } else if (!job) continue;
+      else if (op === 1) { const r = occ.release('p', job.id, job.lease, rnd(2) ? 'failed' : 'succeeded'); if (r.ok) { if (!job.declared) violations += 1; gone(job); } }
+      else if (op === 2) occ.markTimedOut('p', job.id, job.lease, { reason: rnd(2) ? 'timeout' : 'cancel' });
+      else if (op === 3) { if (occ.markStarted('p', job.id, job.lease).ok) job.started = true; }
+      else if (op === 4) {
+        const kind = ['exit', 'resource_released', 'settled', 'not_started'][rnd(4)];
+        const before = occ.state('p').state;
+        const r = occ.confirmStopped('p', job.id, job.lease, { kind });
+        if (r.ok) { if ((kind === 'settled' && !job.declared) || (kind === 'not_started' && job.started) || before === 'stuck') violations += 1; gone(job); }
+      } else if (op === 5) { const before = occ.state('p').state; const r = occ.recover('p', { confirmedBy: 'o', basis: 'b' }); if (r.ok) { if (before !== 'stuck') violations += 1; alive = null; } }
+      else if (op === 6) { const r = occ.abandon('p', { confirmedBy: 'o', basis: 'b' }); if (r.ok && occ.state('p').state !== 'stuck') violations += 1; }
+      else occ.state('p');
+    }
+  }
+  assert.equal(violations, 0);
+  assert.ok(acquired > 5000 && freed > 1000, `照合が空回りしていない（取得 ${acquired}・解放 ${freed}）`);
 });

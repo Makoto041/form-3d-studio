@@ -25,7 +25,7 @@
 // - restore は記録が空のときだけ（起動時に 1 回）。動いている記録や stuck を、空の写しで消せない。
 
 export const OCCUPANCY_STATES = Object.freeze(['free', 'running', 'stopping', 'stuck']);
-export const OCCUPANCY_CODES = Object.freeze(['busy', 'stopping', 'stuck', 'unknown_job', 'not_stopping', 'not_stuck', 'not_held', 'not_empty', 'not_restored', 'bad_input', 'limit']);
+export const OCCUPANCY_CODES = Object.freeze(['busy', 'stopping', 'stuck', 'unknown_job', 'not_stopping', 'not_stuck', 'not_held', 'not_empty', 'not_restored', 'started', 'bad_input', 'limit']);
 // not_started: ランナーを起動する前に失敗した（予約の拒否・DB の失敗など）という呼び出し側の申告。起動していないので終了を待つものが無い。
 export const EVIDENCE_KINDS = Object.freeze(['exit', 'settled', 'resource_released', 'not_started']);
 export const OUTCOMES = Object.freeze(['succeeded', 'failed']);
@@ -93,7 +93,7 @@ export function createOccupancy({ now, limits = {}, requireRestore = false } = {
       log(rec, at, 'stuck', rec.jobId, { reason: 'confirm_timeout' });
     }
   };
-  const toFree = (rec, at) => { rec.state = 'free'; rec.jobId = null; rec.lease = null; rec.settlesAfterExit = false; rec.since = at; rec.stopDeadline = null; rec.stuckReason = null; };
+  const toFree = (rec, at) => { rec.state = 'free'; rec.jobId = null; rec.lease = null; rec.settlesAfterExit = false; rec.started = false; rec.since = at; rec.stopDeadline = null; rec.stuckReason = null; };
 
   // 共通の前処理: 入力・時計の検査、記録の取得、期限の評価。拒否のときは { fail } を返す。
   const prepare = (providerId, jobId, opts = {}) => {
@@ -107,7 +107,7 @@ export function createOccupancy({ now, limits = {}, requireRestore = false } = {
     if (!rec) {
       if (!create) return { at, rec: null };
       if (records.size >= cfg.maxProviders) return { fail: reply(false, 'limit', view(null)) };
-      rec = { state: 'free', jobId: null, lease: null, settlesAfterExit: false, since: at, stopDeadline: null, stuckReason: null, history: [] };
+      rec = { state: 'free', jobId: null, lease: null, settlesAfterExit: false, started: false, since: at, stopDeadline: null, stuckReason: null, history: [] };
       records.set(providerId, rec);
     }
     settle(rec, at);
@@ -134,6 +134,7 @@ export function createOccupancy({ now, limits = {}, requireRestore = false } = {
       if (rec.state === 'stuck') return reply(false, 'stuck', seen(rec, jobId));
       rec.state = 'running'; rec.jobId = jobId; rec.lease = nextLease; nextLease += 1; rec.since = at;
       rec.settlesAfterExit = o.settlesAfterExit === true;
+      rec.started = false;
       log(rec, at, 'acquired', jobId);
       return reply(true, null, view(rec), { lease: rec.lease });
     },
@@ -197,11 +198,29 @@ export function createOccupancy({ now, limits = {}, requireRestore = false } = {
       if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', seen(rec, jobId));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
       if (e.kind === 'settled' && !rec.settlesAfterExit) return reply(false, 'bad_input', view(rec));
+      // 起動を記録した（markStarted）あとは、not_started の申告を受け付けない（起動後の失敗を「起動していない」として解放しない）。
+      if (e.kind === 'not_started' && rec.started) return reply(false, 'started', view(rec));
       // running 中でも、exit / resource_released は受け付ける（終了が決着より先に届く順序。終了したものを占有し続けない）。
       // settled は決着の届け先（release）で扱うので、running 中の確認としては受け付けない。
       if (rec.state === 'running' && e.kind === 'settled') return reply(false, 'not_stopping', view(rec));
       log(rec, at, 'stopped', jobId, { evidence: e.kind, ...(e.detail ? { detail: e.detail } : {}) });
       toFree(rec, at);
+      return reply(true, null, view(rec));
+    },
+
+    /**
+     * ランナー（子プロセスなど）へ件を渡した、という記録。これ以後、そのジョブの confirmStopped(not_started) は拒否する（started）。
+     * 呼び出し側は、件を子へ送る直前（プールの dispatch の知らせ）に呼ぶ。呼ばなければ従来どおり（not_started の申告は呼び出し側の責任）。
+     * running・stopping のどちらでも記録できる（時間切れのあとに dispatch の知らせが届く順序）。冪等。
+     */
+    markStarted(providerId, jobId, lease) {
+      if (typeof jobId !== 'string') return reply(false, 'bad_input', view(null));
+      const p = prepare(providerId, jobId, { lease });
+      if (p.fail) return p.fail;
+      const { rec } = p;
+      if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', seen(rec, jobId));
+      if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
+      rec.started = true;
       return reply(true, null, view(rec));
     },
 
@@ -295,7 +314,7 @@ export function createOccupancy({ now, limits = {}, requireRestore = false } = {
   };
   // 例外は外へ出さない（入力の getter・Proxy などが投げても bad_input）。検査を終えるまで状態は変えないので、例外のとき状態は変わっていない。
   const failed = { restore: () => ({ ok: false, code: 'bad_input' }) };
-  for (const name of ['acquire', 'release', 'markTimedOut', 'confirmStopped', 'recover', 'abandon', 'restore']) {
+  for (const name of ['acquire', 'release', 'markTimedOut', 'markStarted', 'confirmStopped', 'recover', 'abandon', 'restore']) {
     const fn = api[name];
     api[name] = (...args) => { try { return fn(...args); } catch { return (failed[name] ?? (() => reply(false, 'bad_input', view(null))))(); } };
   }
@@ -323,7 +342,7 @@ function parseSnapshot(snap, cfg) {
       if (h.confirmedBy !== undefined && !isText(h.confirmedBy, WHO_MAX)) return null;
       history.push({ ...h });
     }
-    out.set(id, { state: r.state, jobId: r.jobId, lease: null, settlesAfterExit: false, since: r.since, stopDeadline: r.stopDeadline, stuckReason: r.stuckReason, history });
+    out.set(id, { state: r.state, jobId: r.jobId, lease: null, settlesAfterExit: false, started: true, since: r.since, stopDeadline: r.stopDeadline, stuckReason: r.stuckReason, history });
   }
   return out;
 }

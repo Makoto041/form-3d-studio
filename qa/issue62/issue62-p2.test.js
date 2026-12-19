@@ -2,9 +2,9 @@
 // 置き場所は qa/。e2e/*.test.js と test/*.test.js の glob に入らないので、npm test / npm run e2e / test/e2e-groups.test.js には影響しない。
 // 実行: node --disable-warning=ExperimentalWarning --test --test-reporter=spec qa/issue62/issue62-p2.test.js
 //
-// 本体の件は、現行 main では失敗する（再現済み）。そのため { todo } を付けてある。修正を入れる PR で todo を外すこと。
-// 対照の件（todo なし）は現行でも通る。試験の仕掛け（応答だけ落とす・順序の関門）が正しく働いていることの証明で、
-// 本体の失敗が「仕掛けの失敗」ではなく「製品の挙動」であることを示す。
+// 本体の件は、修正前の main（de661a7）では失敗した（再現済み）。修正を入れたので todo は外してあり、本体も通ることが期待。
+// 対照の件は修正前でも通る。試験の仕掛け（応答だけ落とす・順序の関門）が正しく働いていることの証明で、
+// 本体の失敗が「仕掛けの失敗」ではなく「製品の挙動」だったことを示す。
 //
 // 鍵・実 API・外部通信なし。サーバーは一時ポート・メモリ上の DB。Chromium（iPhone 14 相当）による模擬で、実機 Safari・実ネットワークの確認ではない。
 import test, { after, before } from 'node:test';
@@ -27,7 +27,6 @@ after(async () => {
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const todo = (n, what) => ({ todo: `Issue #62 P2-${n}: ${what}（修正後に todo を外す）` });
 
 // ---------------------------------------------------------------- 判定（文言の完全一致は避け、言い切りの否定文を含むかどうかで見る）
 /** 「保存できませんでした」「失敗」など、結果が分かっているかのように失敗を言い切る文。 */

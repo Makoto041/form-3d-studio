@@ -1554,19 +1554,33 @@ async function save() {
       saved = found.hit.json === json ? { json, sent: true } : { json: found.hit.json, sent: false };
       return found.work;
     };
+    // 前の試行だけが書かれていたと分かった: その版を作品の状態（id・版の一覧・保存済みの内容）へ反映する。今回の内容の保存は、これだけでは確定しない
+    const reflect = (found) => {
+      Object.assign(startWork, { id: found.work.id, versions: found.work.versions, savedJson: found.hit.json });
+      if (state.catalog && !state.catalog.some((entry) => entry.id === found.work.id)) state.catalog.push({ id: found.work.id, createdAt: found.work.createdAt });
+    };
     // 前回の結果が分からないままなら、送り直す前に自分の id で読み直す（書かれていたら採用し、二重に保存しない）
     let adoptedEarlier = false;
+    let confirmed = null; // 書かれていたと確かめた試行（同じ id では送り直さない）
+    let earlierSeq = null; // 前の試行が届いていたときの、その版の番号（結果の文に添える）
     if (earlier) {
       const found = await lookupSaved(workId, tries);
       if (found.work) {
-        const adopted = adopt(found);
-        if (saved.sent) work = adopted;
-        else { Object.assign(startWork, { id: adopted.id, versions: adopted.versions }); adoptedEarlier = true; }
+        // 見つかった試行より後の試行は、まだ確かめられていない（覚えたまま。遅れて書かれていれば、次の読み直しで見つかる）
+        const later = tries.slice(tries.indexOf(found.hit) + 1);
+        if (!later.length && found.hit.json === json) work = adopt(found);
+        else {
+          reflect(found);
+          if (!later.length) unsureSave = null;
+          confirmed = found.hit;
+          adoptedEarlier = true;
+          earlierSeq = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq ?? null;
+        }
       }
     }
     if (!work) {
       // 同じ内容なら同じ id のまま送り直す（遅れて書かれていれば 409 になり、読み直して採用する）。内容が変わっていれば新しい版の id。
-      let attempt = tries.at(-1)?.json === json && !adoptedEarlier ? tries.at(-1) : null;
+      let attempt = tries.at(-1)?.json === json && tries.at(-1) !== confirmed ? tries.at(-1) : null;
       if (!attempt) { attempt = { versionId: globalThis.crypto.randomUUID(), spec, json }; tries.push(attempt); }
       const asNew = isNew && !adoptedEarlier;
       const target = adoptedEarlier ? startWork.id : workId;
@@ -1578,7 +1592,14 @@ async function save() {
         const conflict = error instanceof ApiError && error.code === 'already_exists';
         if (!conflict && !saveOutcomeUnknown(error)) throw error;
         const found = await lookupSaved(target, tries);
-        if (found.work) work = adopt(found);
+        // 成功として採用するのは、今回の試行が見つかったときだけ。409 は今回の試行が確実に拒まれているので、見つかった前の試行を採用してよい
+        if (found.work && (found.hit === attempt || conflict)) work = adopt(found);
+        else if (found.work) {
+          // 前の試行だけが書かれていた: 前の版は反映し、今回の試行は結果不明のまま覚える（あとから遅れて書かれうる。忘れると二重になる）
+          reflect(found);
+          unsureSave = { work: startWork, workId: found.work.id, isNew: false, tries };
+          throw Object.assign(error, { unsure: true, reflected: true });
+        }
         else if (conflict) {
           // 自分のものと確かめられない 409（理論上のみ）。採用せず、結果不明として扱う（サーバーの内部寄りの文は出さない）
           unsureSave = { work: startWork, workId: target, isNew: asNew, tries };
@@ -1628,6 +1649,7 @@ async function save() {
       if (error.code === 'offline') { state.online = false; renderHeader(); }
       if (sameWork) saveNote = { kind: 'error', text: unsureText(error) };
       else toast(`「${displayTitle(startSpec)}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'error');
+      if (error.reflected) render(); // 前の版を作品に反映した（版の一覧・保存済みの内容が変わった）
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
       if (sameWork) saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };

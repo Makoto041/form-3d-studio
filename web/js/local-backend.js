@@ -177,17 +177,27 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
     return value;
   }
 
-  function versionInput(body) {
-    onlyKeys(body, ['spec', 'source', 'prompt', 'reply']);
+  function optionalId(value, name) {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw new ApiError('invalid_request', `${name} は UUID の形式で指定してください。`, 400);
+    return value;
+  }
+  // サーバーと同じ契約: 任意の id / versionId（新規）、versionId（版の追加）。既にあれば上書きせず 409 already_exists。
+  const alreadyExists = (what) => new ApiError('already_exists', `指定された${what}の id は、すでに使われています。`, 409);
+  const versionIdTaken = (data, id) => id !== undefined && data.works.some((work) => work.versions.some((v) => v.id === id));
+
+  function versionInput(body, { newWork = false } = {}) {
+    onlyKeys(body, newWork ? ['spec', 'source', 'prompt', 'reply', 'id', 'versionId'] : ['spec', 'source', 'prompt', 'reply', 'versionId']);
+    const ids = { id: newWork ? optionalId(body.id, 'id') : undefined, versionId: optionalId(body.versionId, 'versionId') };
     if (!SOURCES.includes(body.source)) throw new ApiError('invalid_request', `source は ${SOURCES.join(' / ')} のいずれかです。`, 400);
     const spec = requireSpec(body.spec);
     // 保存の入口では、実際に書き出す解像度でも組み立てて確かめる（サーバーと同じ）。
     const problem = checkDesign(spec, { thorough: true });
     if (problem) throw new ApiError('invalid_spec', problem, 400);
-    return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000) };
+    return { spec, source: body.source, prompt: optionalText(body.prompt, 'prompt', PROMPT_MAX), reply: optionalText(body.reply, 'reply', 2000), ...ids };
   }
 
-  const newVersion = (seq, input, at) => ({ id: uuid(), seq, spec: input.spec, source: input.source, prompt: input.prompt, reply: input.reply, createdAt: at });
+  const newVersion = (seq, input, at) => ({ id: input.versionId ?? uuid(), seq, spec: input.spec, source: input.source, prompt: input.prompt, reply: input.reply, createdAt: at });
   const budget = () => ({ month: now().toISOString().slice(0, 7), monthlyBudgetUsd: 0, spentUsd: 0, remainingUsd: 0, requestsToday: 0, dailyRequestLimit: 0 });
 
   return {
@@ -276,11 +286,13 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
 
     async createWork(version) {
       await ready();
-      const input = versionInput(version);
+      const input = versionInput(version, { newWork: true });
       return exclusive(() => {
         const data = read(); // ロックを取ったあとに読む（最新の状態から変える）
+        if (input.id !== undefined && data.works.some((w) => w.id === input.id)) throw alreadyExists('作品');
+        if (versionIdTaken(data, input.versionId)) throw alreadyExists('版');
         const at = now().toISOString();
-        const work = { id: uuid(), name: input.spec.name, createdAt: at, updatedAt: at, versions: [newVersion(1, input, at)] };
+        const work = { id: input.id ?? uuid(), name: input.spec.name, createdAt: at, updatedAt: at, versions: [newVersion(1, input, at)] };
         data.works.push(work);
         write(data);
         return { work: workView(work) };
@@ -294,6 +306,7 @@ export function createLocalBackend({ storage, now = () => new Date(), uuid = () 
         const data = read();
         const work = find(data, id);
         if (!work) throw notFound();
+        if (versionIdTaken(data, input.versionId)) throw alreadyExists('版');
         const at = now().toISOString();
         // 版は追記のみ。番号は「いまある最大 + 1」（途中の版が欠けていても重複しない）。
         work.versions.push(newVersion(latest(work).seq + 1, input, at));

@@ -32,7 +32,8 @@ const toastText = (page) => page.locator('#toast').textContent();
 const waitToast = (page, pattern) => page.waitForFunction((source) => new RegExp(source).test(document.getElementById('toast').textContent), pattern.source, { timeout: 5000 });
 const waitStatus = (page, pattern) => page.waitForFunction((source) => new RegExp(source).test(document.getElementById('output-status').textContent), pattern.source, { timeout: 5000 });
 // 500 の応答でブラウザが出す「Failed to load resource」だけは、想定内の出力
-const unexpected = (problems) => problems.filter((p) => !/Failed to load resource.*status of (500|404)/.test(p));
+// 500 と、自分の id での読み直し（GET /api/works/<id>）の 404 だけを想定内にする（ほかの資源の 404 は見逃さない）
+const unexpected = (problems) => problems.filter((p) => !/Failed to load resource.*status of 500/.test(p) && !/Failed to load resource.*status of 404.*\/api\/works\/[0-9a-f-]{36}$/.test(p));
 
 async function createWork(name, height) {
   const spec = { ...defaultSpec(), name, params: { ...defaultSpec().params, height } };
@@ -64,7 +65,7 @@ async function openApp() {
   const page = await context.newPage();
   const problems = [];
   page.on('pageerror', (error) => problems.push(`pageerror: ${error.message}`));
-  page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()}`); });
+  page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()} ${message.location().url ?? ''}`); });
   await page.goto(server.url);
   await page.waitForFunction(() => window.__form?.state().online === true);
   return { context, page, problems };
@@ -599,7 +600,7 @@ test('i4. 版の保存が結果不明のあと、作品が消された。保存�
   } finally { await context.close(); }
 });
 
-test('i5. 要求が届いていなかった（502）。保存し直すと 1 件だけできる。遅れて書かれた場合は、同じ id の送り直しが 409 になり、読み直して採用する（二重にならない）', async () => {
+test('i5. 要求が届いていなかった（502）が、そのあと遅れて書かれた。保存し直すと、送り直す前の読み直しで採用する（二重にならない）', async () => {
   await clearWorks();
   const { context, page } = await openApp();
   try {
@@ -665,3 +666,64 @@ test('i7. 版の追加の要求が遅れて書かれた（読み直し時は無�
     assert.equal((await serverWork(id)).versions.length, 2, '二重にならない');
   } finally { await context.close(); }
 });
+
+test('i8. 新規保存が遅れて書かれた（読み直しは古い 404、送り直しは同じ作品 id・版の id で 409）。読み直して採用し、作品は 1 件のまま', async () => {
+  await clearWorks();
+  const { context, page } = await openApp();
+  try {
+    let captured = null;
+    await page.route(SAVE_URL, (route) => {
+      if (route.request().method() === 'POST' && !captured) { captured = { url: route.request().url(), body: route.request().postData() }; return route.fulfill({ status: 502, body: 'Bad Gateway' }); }
+      return route.continue();
+    });
+    await pressSave(page);
+    await unsureShown(page);
+    assert.equal((await listWorks()).length, 0);
+    assert.equal((await fetch(captured.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: captured.body })).status, 201);
+    let stale = true;
+    await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && stale ? ((stale = false), route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: '作品が見つかりません。' } }) })) : route.fallback()));
+    await pressSave(page);
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    assert.equal(stale, false);
+    assert.equal((await listWorks()).length, 1, '二重にならない');
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+  } finally { await context.close(); }
+});
+
+for (const secondLost of [false, true]) {
+  test(`i9. 前の試行が書かれていた（結果不明）あと内容を変えて保存（2 回目の POST は${secondLost ? '書かれて応答が落ちる' : '成功'}）。保存済みと表示し、未保存にならず、版は二重にならない（レビュー R6）`, async () => {
+    await clearWorks();
+    const { context, page } = await openApp();
+    try {
+      await rename(page, 'I9 v1');
+      await pressSave(page);
+      await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+      const id = (await formState(page)).workId;
+      let posts = 0;
+      let block = true;
+      await page.route(SAVE_URL, async (route) => {
+        const m = route.request().method();
+        if (m === 'POST') {
+          posts += 1;
+          if (posts === 1 || (posts === 2 && secondLost)) { await route.fetch(); return route.abort('connectionreset'); }
+        }
+        return route.continue();
+      });
+      await page.route('**/api/works/*', (route) => (route.request().method() === 'GET' && block ? route.abort('connectionreset') : route.fallback())); // 自分の id での読み直し
+      await page.locator('#close-output').tap();
+      await rename(page, 'I9 v2');
+      await pressSave(page);
+      await unsureShown(page);
+      block = false;
+      await page.locator('#close-output').tap();
+      await rename(page, 'I9 v3');
+      await pressSave(page);
+      await page.waitForFunction(() => /v\d+ として保存しました/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
+      const status = await page.locator('#output-status').innerText();
+      assert.equal((await formState(page)).dirty, false, '現在の内容は保存済み');
+      assert.doesNotMatch(status, /その後の編集は、まだ保存していません/);
+      const names = (await serverWork(id)).versions.map((v) => v.spec.name);
+      assert.deepEqual(names, ['I9 v3', 'I9 v2', 'I9 v1'], '版は二重にならない');
+    } finally { await context.close(); }
+  });
+}

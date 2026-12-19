@@ -1518,13 +1518,13 @@ let unsureSave = null; // 結果が分からないままの保存 { work, workId
 async function lookupSaved(workId, tries) {
   try {
     const { work } = await api.getWork(workId);
-    const hit = tries.find((t) => work.versions.some((v) => v.id === t.versionId));
+    const hit = [...tries].reverse().find((t) => work.versions.some((v) => v.id === t.versionId));
     return hit ? { work, hit } : { absent: true };
   } catch (error) {
     return error instanceof ApiError && error.code === 'not_found' ? { absent: true } : { unknown: true, error };
   }
 }
-const unsureText = (error) => `${error.message}\n保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、書かれていたかを確かめてから保存します。`;
+const unsureText = (error) => `${error.code === 'conflict_unverified' ? '' : `${error.message}\n`}保存の結果を確認できませんでした。下書きはこの端末に残っています。もう一度保存を押すと、書かれていたかを確かめてから保存します。`;
 
 async function save() {
   if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
@@ -1551,8 +1551,7 @@ async function save() {
     let saved = { json, sent: true }; // 画面に「保存した内容」として反映する版（前の試行が書かれていたときは、その内容）
     const adopt = (found) => {
       unsureSave = null;
-      if (found.hit.json === json) return found.work;
-      saved = { json: found.hit.json, sent: false };
+      saved = found.hit.json === json ? { json, sent: true } : { json: found.hit.json, sent: false };
       return found.work;
     };
     // 前回の結果が分からないままなら、送り直す前に自分の id で読み直す（書かれていたら採用し、二重に保存しない）
@@ -1574,12 +1573,17 @@ async function save() {
       try {
         ({ work } = asNew ? await api.createWork({ ...version, id: workId, versionId: attempt.versionId }) : await api.addVersion(target, { ...version, versionId: attempt.versionId }));
         unsureSave = null;
+        saved = { json, sent: true }; // 前の試行を採用していても、今回の内容が保存済み（画面に反映する版は今回のもの）
       } catch (error) {
         const conflict = error instanceof ApiError && error.code === 'already_exists';
         if (!conflict && !saveOutcomeUnknown(error)) throw error;
         const found = await lookupSaved(target, tries);
         if (found.work) work = adopt(found);
-        else if (conflict) throw error; // 自分のものと確かめられない 409（理論上のみ）。採用せず、そのまま知らせる
+        else if (conflict) {
+          // 自分のものと確かめられない 409（理論上のみ）。採用せず、結果不明として扱う（サーバーの内部寄りの文は出さない）
+          unsureSave = { work: startWork, workId: target, isNew: asNew, tries };
+          throw Object.assign(new ApiError('conflict_unverified', error.message, error.status), { unsure: true });
+        }
         else {
           unsureSave = { work: startWork, workId: target, isNew: asNew, tries };
           throw Object.assign(error, { unsure: true });

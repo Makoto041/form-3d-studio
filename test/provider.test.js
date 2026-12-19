@@ -53,6 +53,19 @@ test('プロバイダー選択: 条件が 1 つでも欠ければモックに倒
   assert.equal(pick({ ...REAL, FORM_AI_MODEL: 'some-future-model' }).use, 'mock'); // 単価不明
   assert.equal(pick({ ...REAL, FORM_AI_MONTHLY_BUDGET_USD: '0' }).use, 'mock');
   assert.equal(pick(REAL).use, 'anthropic');
+  // 単価が 0・片方だけ 0・負・非数なら、上限が効かなくなるのでモックへ倒れる（正の単価は従来どおり有効）
+  const P = (i, o) => ({ ...REAL, FORM_AI_PRICE_INPUT_PER_MTOK: i, FORM_AI_PRICE_OUTPUT_PER_MTOK: o });
+  assert.equal(pick(P('0', '0')).use, 'mock');
+  assert.equal(pick(P('0', '5')).use, 'mock');
+  assert.equal(pick(P('1', '0')).use, 'mock');
+  assert.match(pick(P('0', '0')).reason, /単価/);
+  assert.equal(pick(P('1', '5')).use, 'anthropic');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: -1, output: 5 } }).use, 'mock');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: NaN, output: 5 } }).use, 'mock');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: 1, output: Infinity } }).use, 'mock');
+  assert.equal(resolveProvider({ provider: 'anthropic', inCi: false, keyPresent: true, model: 'm', monthlyBudgetUsd: 20, price: { input: '1', output: 5 } }).use, 'mock');
+  // 既定の単価表にあるモデルは、単価を明示しなくても有効になる
+  for (const m of ['claude-sonnet-5-5', 'claude-haiku-5-5']) assert.equal(pick({ ...REAL, FORM_AI_MODEL: m }).use, 'anthropic');
   assert.equal(pick({ ...REAL, FORM_AI_MODEL: 'some-future-model', FORM_AI_PRICE_INPUT_PER_MTOK: '1', FORM_AI_PRICE_OUTPUT_PER_MTOK: '5' }).use, 'anthropic');
   for (const env of [{}, { ...REAL, CI: 'true' }]) assert.match(pick(env).reason, /./);
 });

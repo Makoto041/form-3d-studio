@@ -647,6 +647,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
   let declinedNote = null; // 409 のあと、読み直し・形の取得が終わらなかった: { head, text, tag }（tag: 戻す操作なら { scope: 'restore', seq }。結果の文を履歴の欄の中に出す）。「もう一度確かめる」で確かめたあとも、押した加工が入っていないことを言う
   let scrollTarget = null; // 取り消し・元に戻すが断られたとき 'undo'（一覧と取り消しの欄が見える位置に合わせる）
   let expectedAfter = null; // 通信が切れた PUT の、送った一覧（確かめ直すときに、適用されたかを比べる）
+  let opUnsure = null; // 反映を確認できなかった加工 { captured, json（送った一覧）, base（読み直した時点の一覧）, label }。次の読み直しで、送った一覧・元の一覧と比べて結果を言う（次の加工を送れば捨てる）
   let open = false;
   let opener = null;
   let exporting = null; // 書き出し中の要求の番号（二重に押せない・適用と同時にできない）
@@ -1141,6 +1142,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const id = begin();
     const signal = abort.signal;
     const expected = expectedAfter;
+    const lateCheck = !expected && opUnsure?.captured === captured ? opUnsure : null;
     pending = true;
     if (expected) { state = 'checking'; } else { state = 'loading'; note = null; failure = null; }
     render();
@@ -1167,7 +1169,10 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
         }
       }
       const applied = Boolean(expected) && JSON.stringify(view.operations) === JSON.stringify(expected.operations);
-      const result = await adopt(view, { captured, force: applied, signal, isLatest: () => requests.isLatest(id) });
+      // 反映を確認できなかった加工の読み直し: 送った一覧と同じなら、遅れて届いた自分の加工（別の画面の変更とは言わない）。元の一覧のままなら、適用されていない
+      const lateApplied = Boolean(lateCheck) && JSON.stringify(view.operations) === lateCheck.json;
+      const lateNotApplied = Boolean(lateCheck) && JSON.stringify(view.operations) === lateCheck.base;
+      const result = await adopt(view, { captured, force: applied || lateApplied, signal, isLatest: () => requests.isLatest(id) });
       if (result.stale || !requests.isLatest(id)) return;
       if (keepRestate && restate !== null) {
         // 今の形を表示し直す: 形・作品・版・token が変わっていないときだけ、メッシュを取り直して「確かめた」とする。変わっていれば案内は捨てる（次の 409 で取り直す）
@@ -1200,9 +1205,14 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
             // 通信が途切れた場合: 要求がサーバーの順番待ちで遅れて書かれることがある。読み直した時点の結果としてだけ言い、未適用とは言い切らない。
             // 押し直しを勧めない（遅れて反映されていると、押し直しは別の画面の変更として断られる）。「もう一度確かめる」で一覧を読み直せる
             : { text: `${expected.label}の反映を確認できませんでした。遅れて反映される場合があります。一覧を読み直して確かめられます。`, kind: 'warn', opUnsure: true };
+        if (!applied && !expected.reason) opUnsure = { captured, json: JSON.stringify(expected.operations), base: JSON.stringify(view.operations), label: expected.label };
       } else {
-        note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag } : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
+        note = declinedNote ? { text: declinedNote.text, kind: 'warn', ...declinedNote.tag }
+          : lateApplied ? { text: `通信は途切れましたが、${lateCheck.label}は適用されていました。`, kind: 'info' }
+            : lateNotApplied && !result.conflict ? { text: `読み直しました。${lateCheck.label}は適用されていませんでした。もう一度試せます。`, kind: 'warn' }
+              : result.conflict ? { text: CONFLICT_TEXT, kind: 'warn' } : null;
         declinedNote = null;
+        if (lateCheck) opUnsure = null; // 読み直せたので、結果を言った（判定できなかったときは既存の文）
       }
       if (result.conflict && !expected) notify(CONFLICT_TEXT);
       if (reverified && restate !== null) note = { text: works.RESTATE_TEXT.verified(restate.offer.seq + 1, restate.offer.differs.includes('shape')), kind: 'info', scope: 'save', dup: true, droppedSeq: restate.offer.seq };
@@ -1233,6 +1243,7 @@ export function createMeshOps({ api, getShown, onShown, notify = () => {}, confi
     const captured = shownOf();
     const assetId = assetIdOf(captured);
     if (busy() || !assetId || !confirmed) return;
+    opUnsure = null; // 次の加工を送る: 前の加工の結果の照合は捨てる
     // 一覧 next は、呼び出し元が押した時点の confirmed から作ったもの（確認ダイアログの後も作り直さない）。その版を土台として送る。
     // pinned（baseToken）: 呼び出し元が、押した時点の画面の版として先に控えて固定したもの（確認つきの加工・戻す操作。確認や読み込みの間に画面の版が替わっても差し替えない）。undefined のときだけ、ここで confirmed から読む。
     // 版（token）が分からなければ、baseToken なしでは送らず、何も書かずに断る（fail-closed。readAssetView が検証済みなので、いまは起きない経路）

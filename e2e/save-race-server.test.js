@@ -380,7 +380,8 @@ test('h3. 版の追加の応答（500）を待つ間に別の作品 E を開く�
     release();
     await waitToast(page, /の保存の結果を確認できませんでした。「作品一覧」で確かめてください/);
     await settled(page);
-    assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/, '失敗として知らせる');
+    assert.match(await page.locator('#toast').getAttribute('class'), /\bcaution\b/, '結果不明は「注意」として知らせる（失敗とは言わない。レビュー D4）');
+    assert.equal(await page.locator('#toast').getAttribute('role'), 'alert');
     const state = await formState(page);
     assert.deepEqual(core(state), core(before), 'E の画面の状態は変わらない');
     assert.equal(state.dirty, false);
@@ -405,7 +406,8 @@ test('h4. 新規保存の応答（500）を待つ間に「新しい作品」を�
     release();
     await waitToast(page, /の保存の結果を確認できませんでした。「作品一覧」で確かめてください/);
     await settled(page);
-    assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/);
+    assert.match(await page.locator('#toast').getAttribute('class'), /\bcaution\b/);
+    assert.equal(await page.locator('#toast').getAttribute('role'), 'alert');
     assert.deepEqual(core(await formState(page)), core(before), '新しい作品の画面の状態は変わらない');
     await page.locator('#open-output').tap();
     assert.doesNotMatch(await page.locator('#output-status').innerText(), /サーバー内部|下書きとして残っています/, '新しい作品のシートに、前の作品の失敗を出さない');
@@ -435,7 +437,8 @@ test('h5. 新規保存の応答（500）を待つ間に作品 D を開く。D �
     release();
     await waitToast(page, /の保存の結果を確認できませんでした。「作品一覧」で確かめてください/);
     await settled(page);
-    assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/);
+    assert.match(await page.locator('#toast').getAttribute('class'), /\bcaution\b/);
+    assert.equal(await page.locator('#toast').getAttribute('role'), 'alert');
     assert.deepEqual(core(await formState(page)), core(before), 'D の画面の状態は変わらない');
     await page.locator('#open-output').tap();
     assert.doesNotMatch(await page.locator('#output-status').innerText(), /サーバー内部|下書き|保存できませんでした/);
@@ -759,6 +762,8 @@ test('i10. 前の試行を採用したあと、今回の POST が届かなかっ
     await idle(page);
     const status = await page.locator('#output-status').innerText();
     assert.match(status, /結果を確認できませんでした/, '今回の試行は結果不明のまま');
+    assert.match(status, /^注意以前の保存（v2）は届いていました。\n/, '確かめられた前の版を先に言う（レビュー D3）');
+    await page.waitForFunction(() => window.__form.state().online === true, null, { timeout: 5000 }); // 読み直しは通じた（応答は 502）: オフラインの表示を残さない
     assert.doesNotMatch(status, /として保存しました|保存できませんでした|保存に失敗/, '成功とも失敗とも言い切らない');
     const st = await formState(page);
     assert.equal(st.dirty, true, '今回の内容は保存済みと扱わない');
@@ -885,6 +890,17 @@ test('i13. 保存が結果不明のあと、シートを閉じて開き直して
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'save', 'フォーカスは保存ボタン');
     assert.equal(await page.locator('#save').innerText(), '確かめて保存', 'ボタンは版の番号を言わない');
     assert.match(await page.locator('#output-target').innerText(), /保存の結果を未確認/);
+    // メイン画面も言い切らない（レビュー D1）
+    assert.equal(await page.locator('#version-mark').innerText(), '未確認');
+    assert.equal(await page.locator('#version-mark').getAttribute('aria-label'), '保存の結果を未確認');
+    assert.equal(await page.locator('#save-state').textContent(), '保存の結果を未確認');
+    // 書き出しの結果も「保存していない形」と言い切らない
+    await page.waitForFunction(() => !document.getElementById('export-stl').disabled);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-stl').tap()]);
+    await download.path();
+    await page.waitForSelector('#output-result:not([hidden])');
+    assert.match(await page.locator('#output-result').innerText(), /保存されたかを確かめていない形/);
+    assert.doesNotMatch(await page.locator('#output-result').innerText(), /保存していない形/);
     // 閉じて開き直す
     await page.locator('#close-output').tap();
     await page.locator('#open-output').tap();
@@ -902,6 +918,7 @@ test('i13. 保存が結果不明のあと、シートを閉じて開き直して
     await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
     assert.match(await status.innerText(), /v1 として保存しました/);
     assert.equal((await listWorks()).length, 1);
+    assert.equal(await page.locator('#version-mark').innerText(), 'V.01', '確かめたあとは、ふだんの表示に戻る');
   } finally { await context.close(); }
 });
 
@@ -929,6 +946,8 @@ test('i14. 別の作品へ移ったあとに出るトーストでは、長い作
     const text = await toastText(page);
     assert.ok(text.includes(`「${[...name].slice(0, 16).join('')}…」の保存の結果を確認できませんでした。`), text);
     assert.ok(!text.includes(name), '作品名を全部は入れない');
+    assert.equal(await page.locator('#toast .badge').innerText(), '注意', '札は「注意」（レビュー D4）');
+    assert.equal(await page.locator('#toast').getAttribute('role'), 'alert', '読み上げは変えない');
   } finally { await context.close(); }
 });
 
@@ -1114,6 +1133,7 @@ test('i19. 前の試行を反映して結果不明になったとき（応答は
     await idle(page);
     assert.equal((await formState(page)).online, true, '前提: 接続は保たれている');
     assert.equal((await formState(page)).versions, 2);
-    assert.match(await page.locator('#version-mark').innerText(), /^V\.02/, '反映した版（v2）を見出しにも出す');
+    assert.equal(await page.locator('#version-mark').innerText(), 'V.02 ・ 未確認', '反映した版（v2）を見出しにも出し、未確認と言う');
+    assert.equal(await page.locator('#save-state').textContent(), '保存の結果を未確認');
   } finally { await context.close(); }
 });

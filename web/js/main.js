@@ -243,14 +243,14 @@ function objectNumber() {
 // ---------------------------------------------------------------- 通知・確認
 
 let toastTimer = 0;
-function toast(text, kind = 'info') {
+function toast(text, kind = 'info', { alert = false } = {}) {
   const el = $('toast');
   // モーダルは最前面レイヤーに描かれるため、開いているときはその中へ移して隠れないようにする。
   const open = [...document.querySelectorAll('dialog[open]')].pop();
   (open || document.body).append(el);
   el.replaceChildren(...(kind === 'info' ? [text] : [badge(kind), text]));
   el.className = kind === 'info' ? 'toast' : `toast ${kind}`;
-  el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+  el.setAttribute('role', kind === 'error' || alert ? 'alert' : 'status');
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, kind === 'info' ? 3500 : 7000);
@@ -439,6 +439,7 @@ function render() {
 const isDeviceStorage = () => state.health?.storage === 'device';
 
 function saveStateText() {
+  if (saveUnsure()) return '保存の結果を未確認'; // 書かれている場合があるので、未保存とは言い切らない
   if (!state.work.id) return '未保存';
   if (isDirty()) return '未保存の変更';
   return '保存済み';
@@ -452,10 +453,11 @@ function renderHeader() {
   const title = displayTitle(spec);
   const color = COLORS.find((candidate) => candidate.hex === spec.color);
   $('object-mark').textContent = number ? `Object / ${String(number).padStart(3, '0')}` : 'Object';
-  // 版の表示は状態込み: 下書き / 保存した版 / 保存した版から変更あり。
+  // 版の表示は状態込み: 下書き / 保存した版 / 保存した版から変更あり / 保存の結果を未確認（書かれている場合があるので言い切らない）。
   const changed = Boolean(seq) && isDirty();
-  $('version-mark').textContent = !seq ? 'Draft' : `V.${String(seq).padStart(2, '0')}${changed ? ' ・ 変更あり' : ''}`;
-  $('version-mark').setAttribute('aria-label', !seq ? '未保存の下書き' : changed ? `保存した版 ${seq} から変更あり（未保存）` : `保存した版 ${seq}`);
+  const unsure = saveUnsure();
+  $('version-mark').textContent = unsure ? (seq ? `V.${String(seq).padStart(2, '0')} ・ 未確認` : '未確認') : !seq ? 'Draft' : `V.${String(seq).padStart(2, '0')}${changed ? ' ・ 変更あり' : ''}`;
+  $('version-mark').setAttribute('aria-label', unsure ? (seq ? `保存した版 ${seq}。その後の保存の結果を未確認` : '保存の結果を未確認') : !seq ? '未保存の下書き' : changed ? `保存した版 ${seq} から変更あり（未保存）` : `保存した版 ${seq}`);
   $('work-name').textContent = title;
   $('work-name').toggleAttribute('data-dot', wantsDot(title));
   $('work-name').setAttribute('aria-label', `${title}。作品名を変更`);
@@ -1624,7 +1626,8 @@ async function save() {
           // 前の試行だけが書かれていた: 前の版は反映し、今回の試行は結果不明のまま覚える（あとから遅れて書かれうる。忘れると二重になる）
           reflect(found);
           unsureSave = { work: startWork, workId: found.work.id, isNew: false, tries };
-          throw Object.assign(error, { unsure: true, reflected: true });
+          const seqFound = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq;
+          throw Object.assign(error, { unsure: true, reflected: `以前の保存（v${seqFound}）は届いていました。` });
         }
         else if (conflict) {
           // 自分のものと確かめられない 409（理論上のみ）。採用せず、結果不明として扱う（サーバーの内部寄りの文は出さない）
@@ -1674,11 +1677,14 @@ async function save() {
       render();
     } else if (error?.unsure) {
       // 書かれたかどうか分からない: 失敗とも成功とも言わない。下書きは残し、送り直す前に読み直して確かめる
-      if (error.code === 'offline') { state.online = false; renderHeader(); }
+      // 前の版を反映した = 読み直しは通じている。中継の応答（502 など、HTTP の状態がある）ならオフラインとは言わない。今回の送信自体の通信断は従来どおり
+      if (error.reflected && error.status) reachable();
+      else if (error.code === 'offline') { state.online = false; renderHeader(); }
+      const head = error.reflected ? `${error.reflected}\n` : '';
       // 札は「注意」（操作の結果不明と同じ種類）。結果が分からないことは急ぎで伝えたいので、読み上げは alert のまま
-      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: unsureText(error) }; focusSave = true; }
-      else toast(`「${toastName(displayTitle(startSpec))}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'error');
-      if (error.reflected) render(); // 前の版を作品に反映した（版の一覧・保存済みの内容が変わった）
+      if (sameWork) { saveNote = { kind: 'caution', alert: true, text: `${head}${unsureText(error)}` }; focusSave = true; }
+      else toast(`「${toastName(displayTitle(startSpec))}」の保存の結果を確認できませんでした。「作品一覧」で確かめてください。`, 'caution', { alert: true });
+      render(); // 見出しの版・保存の状態を「未確認」に（前の版を反映したときは、版の一覧・保存済みの内容も変わっている）
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
       if (sameWork) saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };
@@ -1710,6 +1716,7 @@ async function exportModel(kind) {
   const spec = state.spec;
   const work = state.work;
   const version = exportVersion({ id: work.id, dirty: isDirty(), seq: latestSeq() });
+  const unsure = saveUnsure(); // 押した時点で、結果を確かめていない保存があるか（「保存していない形」と言い切らない）
   // 別の作品の画面には結果を出さない。同じ作品を開き直した場合（作品の入れ物は新しくなる）は、同じ作品なので出す。
   const setNote = (note) => { if (state.work === work || (work.id && state.work.id === work.id)) exportNote = note; };
   try {
@@ -1748,7 +1755,7 @@ async function exportModel(kind) {
       return;
     }
     // 何を書き出したかを、ファイル名・寸法・面の数・どの版の形かで示す（印刷できるとは言わない）。
-    const origin = saved ? `v${seq} と同じ形` : '保存していない形（下書き）';
+    const origin = saved ? `v${seq} と同じ形` : unsure ? '保存されたかを確かめていない形' : '保存していない形（下書き）';
     const { text: issues } = issueSummary(report);
     setNote({
       // 書き出しは成功しているので「エラー」とは言わない。検証に問題が残っていることは、札と文で示す。
@@ -1894,7 +1901,7 @@ async function openCollection() {
     // まだ保存していない編集中の形は、一覧の前に 1 行で示す（一覧に無い理由が分かるように）。
     const draft = !state.work.id && hasUnsavedWork()
       ? h('button', { type: 'button', class: 'draft-row', onclick: () => { dropMeshOpen(); dialog.close(); } },
-        h('span', { class: 'label' }, '編集中 ・ 未保存の下書き'),
+        h('span', { class: 'label' }, saveUnsure() ? '編集中 ・ 保存の結果を未確認' : '編集中 ・ 未保存の下書き'),
         h('span', {}, `${displayTitle(state.spec)} ・ ${sizeText(state.spec)}`))
       : '';
     if (!works.length) {

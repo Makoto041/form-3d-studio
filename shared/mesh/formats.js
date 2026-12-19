@@ -458,18 +458,43 @@ function parseGlb(bytes, limits) {
       if (weights[k] === 0 || target.POSITION === undefined) return;
       const delta = accessor(target.POSITION, 'VEC3', [5126]);
       if (delta.count !== count) bad('malformed', 'glTF のモーフターゲットの頂点数が、元の頂点数と合いません。');
-      deltas.push([weights[k], delta]);
+      // 3 つ目は、同じ読み取りを使い回すための目印（何番目のターゲットが、どのアクセサを使うか）
+      deltas.push([weights[k], delta, `${k}:${target.POSITION}`]);
     });
-    // ここまでは範囲の照合だけで、差分はまだ読んでいない。頂点の無い差分も、照合の手間として 1 つに数える。
-    spend('deltas', Math.max(count, 1) * deltas.length, '読み取るモーフの差分が多すぎます');
+    // ここまでは範囲の照合だけで、差分はまだ読んでいない（数えるのは呼び出し側。読むかどうかで数え方が変わる）
     if (deltas.length) morphed += 1;
     return deltas;
   };
 
   const out = builder(limits);
+  /** プリミティブの位置を読み、モーフとノードの変換をかけて、まとめた後の頂点の番号の並びを返す。 */
+  const readVertices = (position, deltas, world) => {
+    const ids = new Array(position.count);
+    for (let i = 0; i < position.count; i++) {
+      let x = position.read(i, 0);
+      let y = position.read(i, 1);
+      let z = position.read(i, 2);
+      for (const [w, delta] of deltas) {
+        x += w * delta.read(i, 0);
+        y += w * delta.read(i, 1);
+        z += w * delta.read(i, 2);
+      }
+      const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+      const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
+      const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+      // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
+      ids[i] = out.point(wx, -wz, wy);
+    }
+    return ids;
+  };
   let skipped = 0;
   let stitches = 0;
   const visited = new Set();
+  // 読み取りの使い回し（ノードごと）: 材質ごとにプリミティブを分けるファイルは、位置のアクセサ 1 つを共有し、添字だけを分ける。
+  // 同じノード（＝同じ変換・同じモーフの重み）の中で、位置のアクセサと重みが 0 でないターゲットの組が同じなら、
+  // 読んだ結果（まとめた後の頂点の番号）は同じになるので、読むのも延べに数えるのも 1 回にする。
+  // 結果は読み直したときと同じ（同じ位置は builder が同じ番号にまとめ、新しい頂点は増えない）。
+  // ノードが違えば変換が違うので読み直し、延べにも数える（同じメッシュを多数のノードに置くものは、置いた数だけ数える）。
   const walk = (index, parent, depth) => {
     if (depth > limits.maxDepth) bad('too_complex', 'ノードの入れ子が深すぎます。');
     const node = nodes[uint(index)];
@@ -489,6 +514,7 @@ function parseGlb(bytes, limits) {
       const weights = morphWeights(node, mesh);
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
       // 点・線（読まずに通知するもの）も数える。並びを 1 つも調べる前に断る。
+      const readCache = new Map();
       reads.primitives += mesh.primitives.length;
       if (reads.primitives > limits.maxPrimitives) bad('too_complex', 'プリミティブ（面の集まり）が多すぎます。');
       for (const primitive of mesh.primitives) {
@@ -498,23 +524,18 @@ function parseGlb(bytes, limits) {
         if (mode > 6) bad('malformed', 'glTF のプリミティブの種類（mode）が不正です。');
         if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
-        spend('positions', position.count, '読み取る頂点が多すぎます');
         const deltas = morphDeltas(primitive, weights, position.count);
-        const ids = new Array(position.count);
-        for (let i = 0; i < position.count; i++) {
-          let x = position.read(i, 0);
-          let y = position.read(i, 1);
-          let z = position.read(i, 2);
-          for (const [w, delta] of deltas) {
-            x += w * delta.read(i, 0);
-            y += w * delta.read(i, 1);
-            z += w * delta.read(i, 2);
-          }
-          const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
-          const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
-          const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
-          // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
-          ids[i] = out.point(wx, -wz, wy);
+        const key = [primitive.attributes.POSITION, ...deltas.map((d) => d[2])].join(',');
+        let ids = readCache.get(key);
+        if (ids) {
+          // 使い回すときも、ターゲットの照合（上の morphDeltas）は毎回するので、その手間はターゲット 1 つにつき 1 と数える
+          spend('deltas', deltas.length, '読み取るモーフの差分が多すぎます');
+        } else {
+          spend('positions', position.count, '読み取る頂点が多すぎます');
+          // 頂点の無い差分も、照合の手間として 1 つに数える
+          spend('deltas', Math.max(position.count, 1) * deltas.length, '読み取るモーフの差分が多すぎます');
+          ids = readVertices(position, deltas, world);
+          readCache.set(key, ids);
         }
         const indices = primitive.indices === undefined ? null : accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]);
         const count = indices ? indices.count : position.count;

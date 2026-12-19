@@ -186,7 +186,12 @@ test('子孫 8: 子の終了が確かめられないときは従来どおり exi
     assert.deepEqual([d.kind, d.stopped, d.reason], ['unconfirmed', false, 'exit_unconfirmed']);
     process.kill(-d.pid, 'SIGKILL'); // 後始末（killChild を無効にしたので自分で止める）
     await waitUntil(() => dead(g), '孫の停止');
-  } finally { await pool.close(); }
+  } finally {
+    // assert が途中で落ちても、killChild を無効にした子が残って close() が終わらないことのないように、グループを止めてから閉じる。
+    const pid = rec.dispatched?.pid;
+    if (pid) { spawned.add(pid); try { process.kill(-pid, 'SIGKILL'); } catch { /* すでに無い */ } }
+    await pool.close();
+  }
 });
 
 test('子孫 9: グループへの送信が失敗したら直接の子へ SIGKILL にフォールバックし、記録する（孫は残るので unconfirmed）', T, async () => {
@@ -244,5 +249,37 @@ test('子孫 11: 件が正常に終わった子の使い回し（retained）は�
     assert.ok(!dead(g), '孫は残っている（検出しない。未対応）');
     await pool.close();
     await waitUntil(() => dead(g), '孫の停止（close が全ての子のグループを止める）');
+  } finally { await pool.close(); }
+});
+
+test('子孫 12: グループの存在確認が EPERM のときは「いない」と扱わない（ESRCH だけが「いない」。fail closed）→ unconfirmed・group_unconfirmed', T, async () => {
+  const signalGroup = (pid, signal) => {
+    if (signal === 0) throw Object.assign(new Error('x'), { code: 'EPERM' });
+    process.kill(-pid, signal);
+  };
+  const { pool } = make({ signalGroup, exitConfirmMs: 300 });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.reason], ['unconfirmed', 'unconfirmed', false, 'group_unconfirmed']);
+  } finally { await pool.close(); }
+});
+
+test('子孫 13: 製品の既定の createTaskPool（差し替えなし）の子は、グループの先頭（pgid = pid）。win32 など usesProcessGroup() が false なら先頭にならない', T, async () => {
+  const pool = createTaskPool({ size: 1 });
+  const rec = recorder();
+  try {
+    const cube = { v: [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2]],
+      f: [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]] };
+    await pool.run('mesh.check', { mesh: cube }, { ...rec.opts });
+    const child = rec.dispatched.pid;
+    spawned.add(child);
+    const state = procState(child);
+    assert.notEqual(state, null, '使い回しの子が生きている');
+    if (usesProcessGroup()) assert.equal(state[2], String(child), '子の pgid = 子の pid');
+    else assert.notEqual(state[2], String(child));
   } finally { await pool.close(); }
 });

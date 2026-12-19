@@ -466,8 +466,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
   /**
    * グループ停止の既定の killChild。子（pgid = 子の pid）のグループ全体へ SIGKILL。
    * pid の再利用の対策: 子の終了（'exit'。親が回収済み）を見たあとには -pid へ送らない。
-   * exitCode / signalCode の確認と process.kill は同じ同期の区間で行う（親は 'exit' のイベントでしか回収を知らず、その間に回収は進まない）ので、
-   * 「確認した時点で回収前」なら送る時点でも子は pid を保持している（ゾンビでも pid・pgid は残る）。
+   * exitCode / signalCode の確認と process.kill は同じ同期の区間で行うので、単体の子の回収では安全
+   * （「確認した時点で回収前」なら送る時点でも子は pid を保持している。ゾンビでも pid・pgid は残る）。
+   * まとめて回収されたときは理論上の窓が残る（従来の直接の kill と同じ）。
    * 送信に失敗（ESRCH・EPERM など）したら、直接の子への SIGKILL にフォールバックし、記録する。
    */
   function killGroupOf(worker) {

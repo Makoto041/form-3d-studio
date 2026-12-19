@@ -816,7 +816,7 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 
 - 子の起動: `fork` に `detached: true` を付け、子を新しいセッション・プロセスグループの先頭にする（pgid = 子の pid。孫は子と同じグループに入る）。`unref` の扱い・IPC・stdio は従来のまま。win32 には負の pid へのシグナルが無いので、`usesProcessGroup(platform)` が false を返し、従来どおり直接の子だけ（`detached` も付けない）。製品の `createTaskPool` の既定は「グループで止める」。試験の `createTaskPoolForTest` は `killGroup: false` で従来の挙動に切り替えられ、`signalGroup(pid, signal)` で送信と存在確認を差し替えられる（製品の入口からは使えない）。
 - 止め方: 子を捨てる経路（時間切れ・取り消し・ヒープ／RSS 超過・close・送る前の取り替え）はすべて `kill()` を通り、`process.kill(-pid, 'SIGKILL')` でグループ全体へ送る。送信が例外（ESRCH・EPERM など）なら、直接の子への `SIGKILL` にフォールバックし、`onEvent` に `{ event: 'task_notify', reason: 'group_kill_failed', pid, code }` を残す。
-- pid の再利用の対策: 直接の子の終了（`exitCode` / `signalCode` が付く = 親が回収済み）を見たあとには、`-pid` へ `SIGKILL` を送らない。確認と送信は同じ同期の区間で行う（親が子の回収を知るのは `'exit'` のイベントだけで、その間に回収は進まない）。回収後に送ると、孫が全員いなくなったあと別のプロセスが同じ番号を得ていた場合に、無関係のグループを撃つ危険があるため。孫が 1 体でも残っていれば、グループの番号は pid として再利用されないので、「回収前に送る」順序なら安全。回収後に行うのは存在確認（シグナル 0）だけ。
+- pid の再利用の対策: 直接の子の終了（`exitCode` / `signalCode` が付く = 親が回収済み）を見たあとには、`-pid` へ `SIGKILL` を送らない。確認と送信は同じ同期の区間で行う（親が子の回収を知るのは `'exit'` のイベントだけで、その間に回収は進まない）。回収後に送ると、孫が全員いなくなったあと別のプロセスが同じ番号を得ていた場合に、無関係のグループを撃つ危険があるため。単体の子の回収では安全（「回収前に送る」順序）。まとめて回収されたとき（親が複数の終了を一度に回収する場合など）は、確認から送信までの間に理論上の窓が残る（従来の直接の `kill` と同じ）。回収後に行うのは存在確認（シグナル 0）だけ。
 - 「止まった」の確認: 件ごとの通知の `exited` は、直接の子の `'exit'` に加え、`kill(-pid, 0)` が ESRCH（グループに生きているプロセスが無い）になってから。残っていれば `exitConfirmMs` の枠内で 20ms ごとに確かめ直し、過ぎたら `unconfirmed`（`stopped: false`、`child: 'unconfirmed'`）。`reason` は、直接の子が終了しないなら従来どおり `exit_unconfirmed`、直接の子は終了したがグループに残っているなら新しい `group_unconfirmed`（このとき `exit` に直接の子の終了を添える。任意の項目で、`stopped` の意味は変えない）。ゾンビ（終了して init などの回収待ち）も「残っている」と数える（`kill(-pid, 0)` は成功する）。EPERM など ESRCH 以外は残っているとして扱う（fail closed）。
 - 変えないこと: 子が自分で正常に終わる・使い回される（`retained`）経路、通知の形、既存の制限（ヒープ・RSS・時間・同時数）。自動の再実行はしない。
 - 保証しないこと（未対応）:
@@ -825,8 +825,9 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
   - 子の子孫が `setsid` / `detached` で別のグループに移った場合は、グループでは止まらない（確認もできない）。
   - 親プロセスが異常終了（SIGKILL など）したとき: 子は従来どおり IPC の切断と見張りで自分で終わるが、グループに送る者がいないので、**孫は残る**（従来も残った。子が親のグループから外れたので、端末の Ctrl-C のグループへの SIGINT も子へ届かなくなった点が変わる）。
   - GPU メモリの解放、cgroup・コンテナの制限による強制。
-- 未検証（環境待ち）: Docker の中での挙動。PID 名前空間の中で、孫が終了したあと init（PID 1）が回収するか（`--init` や tini が無く Node が PID 1 だと、孤児になった孫のゾンビが回収されず、`kill(-pid, 0)` が成功し続けて `group_unconfirmed` になりうる。この試験環境では回収されることだけを確かめた）。macOS など Linux 以外。
-- 結線の前に決めること: 占有（`occupancy`）が `group_unconfirmed` をどう扱うか（再実行しない・占有を解放しない、など）。子が自分で終わった件の孫の扱い。コンテナの init の前提。試験: `test/task-descendants.test.js` 11 件（実物の子と孫。`test/task-descendants.fixture.js`）。
+- PID 名前空間（`unshare`）で実測: Node が PID 1 のとき、止めた孫がゾンビで残り `group_unconfirmed` が続く。孫を作らない現在の製品の子では `exited`。孫を作るタスクを結線する前に compose の `init: true`（または tini）が前提。実際の Docker では未検証。macOS など Linux 以外も未検証。
+- 通知の無い件（`onDispatch` / `onDisposition` を渡さない件）では、`close()` は孫の停止を待たない（SIGKILL を送って戻る。孫の消滅は少し遅れうる）。
+- 結線の前に決めること: 占有（`occupancy`）が `group_unconfirmed` をどう扱うか（再実行しない・占有を解放しない、など）。子が自分で終わった件の孫の扱い。コンテナの init の前提。試験: `test/task-descendants.test.js` 13 件（実物の子と孫。`test/task-descendants.fixture.js`）。
 
 未対応・結線の前に決めること:
 

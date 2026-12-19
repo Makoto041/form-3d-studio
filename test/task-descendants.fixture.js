@@ -1,11 +1,11 @@
-// 試験専用の子プロセスの入口: 長生きの孫（子の子孫）を起こす。孫は子と同じプロセスグループに入る（detached にしない）。
+// 試験専用の子プロセスの入口: 長生きの孫（子の子孫。60 秒で自分で終わる。後始末の漏れが残り続けないように）を起こす。孫は子と同じプロセスグループに入る（detached にしない）。
 // 子が死んでも孫は残る（グループ停止がなければ）。孫の pid は input.path のファイルに書いて知らせる。
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { serveTasks } from '../server/tasks/serve.js';
 
 function grandchild(path) {
-  const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)'], { stdio: 'ignore' });
   writeFileSync(path, String(g.pid));
   return g.pid;
 }

@@ -75,6 +75,26 @@ function mockGlb(prompt) {
   return new Uint8Array(toGlb({ v: unit.v.map((p) => [p[0] * 1000, p[1] * 1000, p[2] * 1000]), f: unit.f }, { name: 'mock' }));
 }
 
+/**
+ * 模擬の帳簿へ入れてよい方式の印。印は記述子ではなく方式の入れ物（{descriptor, generate}）に付ける。宣言の旗（mock / paid / sendsDataOut）の
+ * 自己申告だけでは、模擬の帳簿に入らない（実際の有料アダプタが旗を写し間違えても、実費が模擬の帳簿へ入らないように）。
+ * 限界: このモジュールを呼べるコードは印を付けられる（防ぐのは宣言の写し間違いで、悪意のあるコードではない）。
+ */
+const SIMULATED = new WeakSet();
+
+/** 模擬の有料方式として登録する。mock・paid・外部へ送らない、のどれかが欠ければ例外（印は付けない）。 */
+export function asSimulatedProvider(provider) {
+  const d = provider?.descriptor;
+  if (d?.mock !== true || d.paid !== true || d.sendsDataOut !== false || typeof provider.generate !== 'function') {
+    throw new Error('模擬の有料方式は、mock・paid で、外部へ送らず（sendsDataOut が false）、generate を持つ必要があります。');
+  }
+  SIMULATED.add(provider);
+  return provider;
+}
+
+/** 登録口を通した方式か（組み込みの模擬の有料方式を含む）。 */
+export const isSimulatedProvider = (provider) => provider !== null && typeof provider === 'object' && SIMULATED.has(provider);
+
 export const MOCK_PAID_MODEL = 'mock-ultra-v1';
 export const MOCK_PAID_NOTE = '模擬の有料方式です。実際の課金・外部送信はありません（費用は模擬の帳簿に仮想の値で記録します）。決まった作り方の形を返し、指示の内容は形に反映していません。';
 
@@ -85,7 +105,7 @@ export const MOCK_PAID_NOTE = '模擬の有料方式です。実際の課金・�
  */
 export function createMockPaidProvider({ costUsd }) {
   if (typeof costUsd !== 'number' || !Number.isFinite(costUsd) || costUsd <= 0) throw new Error('模擬の有料方式の費用は、0 より大きい有限の数で指定します。');
-  return {
+  return asSimulatedProvider({
     descriptor: defineProvider({
       id: 'mock-ultra',
       tier: 'ultra',
@@ -101,7 +121,7 @@ export function createMockPaidProvider({ costUsd }) {
     async generate({ prompt }) {
       return { bytes: mockGlb(prompt), model: MOCK_PAID_MODEL, license: null, note: MOCK_PAID_NOTE };
     },
-  };
+  });
 }
 
 export function createMockMeshProvider() {

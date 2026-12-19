@@ -1,0 +1,17 @@
+# 【案・暫定】手順 C（docs/deploy.md の 7.3）用の、隔離した試験用の追加分。FORM-P6-MEMLIMIT-01。
+# 既定では読み込まれない。必ず別のプロジェクト名（-p form-memtest）と一緒に使い、実運用の構成には使わない。
+# 実運用の .env（鍵を含みうる）と実運用のデータのボリューム（form-data）を引き継がないために、
+# env_file とボリュームを空にして、空の試験用ボリュームだけを /data に付ける（read_only のため /data は書き込める場所が要る）。
+#
+#   docker compose -p form-memtest -f compose.yaml -f compose.memlimit.example.yaml -f compose.memtest.example.yaml config
+#
+# 合成の確認だけをこの環境で行った。起動・上限の強制は未実施。
+services:
+  studio:
+    env_file: !reset []
+    ports: !reset []        # 実運用の 127.0.0.1:8787 と衝突させない（run は既定で公開しないが、念のため）
+    volumes: !override
+      - memtest-data:/data
+volumes:
+  form-data: !reset null
+  memtest-data: {}

@@ -403,11 +403,12 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     const getsBefore = gets(genRequests).length;
     await page.locator('#ops-to').fill('100');
     await page.locator('#ops-add-scale').tap();
-    await page.waitForFunction(() => document.getElementById('ops-status').innerText.includes('適用されていませんでした'));
+    await page.waitForFunction(() => document.getElementById('ops-status').innerText.includes('反映を確認できませんでした'));
     await ready(page);
     assert.equal(gets(genRequests).length, getsBefore + 1, '通信が切れた後に GET して確かめた');
     assert.equal(gets(genRequests).at(-1).search, '', '保存の失敗の後の自動の確認は、いまの状態を読むだけ（recheck を付けない）');
-    assert.match(await page.locator('#ops-status').innerText(), /大きさは適用されていませんでした。もう一度試せます。/);
+    assert.match(await page.locator('#ops-status').innerText(), /大きさは、読み直した時点では反映を確認できませんでした。遅れて反映される場合があります。もう一度試せます/);
+    assert.doesNotMatch(await page.locator('#ops-status').innerText(), /適用されていませんでした/, '遅れて書かれうるので、未適用と言い切らない');
     assert.equal(await page.locator('#ops-list li').count(), 0);
     assert.equal(await page.locator('#gen-dims-text').innerText(), '大きさ未指定（単位なし）');
     // (b) 届いて保存されたが、応答が失われた
@@ -435,7 +436,7 @@ test('7. 通信が切れたとき（checking）: 実際の状態を GET して�
     await page.locator('#ops-retry').tap();
     await ready(page);
     assert.equal(gets(genRequests).at(-1).search, '?recheck=1', '「もう一度確かめる」は利用者の明示的な操作（recheck=1）');
-    assert.match(await page.locator('#ops-status').innerText(), /適用されていませんでした/);
+    assert.match(await page.locator('#ops-status').innerText(), /反映を確認できませんでした/);
     assert.equal(await page.locator('#ops-add-orient').getAttribute('aria-disabled'), null);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }

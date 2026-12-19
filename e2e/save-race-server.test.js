@@ -481,7 +481,7 @@ test('h6. 保存の応答が失われ、読み直しも通じない（結果不�
     await page.locator('#save').tap();
     await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
     assert.equal((await snapshot()).size, before + 1, '二重に保存されない');
-    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存されていました/);
     assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });
@@ -622,7 +622,7 @@ test('i5. 要求が届いていなかった（502）が、そのあと遅れて�
     await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
     assert.equal((await listWorks()).length, 1, '二重にならない');
     assert.equal((await formState(page)).workId, (await listWorks())[0].id);
-    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存されていました/);
   } finally { await context.close(); }
 });
 
@@ -689,7 +689,7 @@ test('i8. 新規保存が遅れて書かれた（読み直しは古い 404、送
     await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
     assert.equal(stale, false);
     assert.equal((await listWorks()).length, 1, '二重にならない');
-    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存されていました/);
   } finally { await context.close(); }
 });
 
@@ -1046,7 +1046,7 @@ test('i16. 試行が 2 つ未確認のあと、届いていた前の試行と同
     await rename(page, 'I16 v2');
     await pressSave(page);
     await page.waitForFunction(() => /保存済みです/.test(document.getElementById('output-status').textContent) && !window.__form.state().saving);
-    assert.equal(await page.locator('#output-status').innerText(), '以前の保存（v2）は届いていました。いまの形は v2 として保存済みです。\nその後の保存の結果は、まだ確かめていません。');
+    assert.equal(await page.locator('#output-status').innerText(), '以前の保存（v2）は届いていました。いまの形は v2 として保存済みです。\nこの画面でのその後の保存の結果は、まだ確かめていません。');
     assert.equal(ctl.posts, 2, '送らない');
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['I16 v2', 'I16 v1'], '同じ内容の版を増やさない');
     assert.equal(await page.locator('#save').innerText(), '確かめて保存', '後の試行（v3）は未確認のまま覚えている');
@@ -1272,7 +1272,7 @@ test('p2. 前の試行（v2）だけ届き、後の試行（v3 の内容）は�
     await pressSave(page);
     await page.waitForFunction(() => !window.__form.state().saving && /として保存しました/.test(document.getElementById('output-status').textContent));
     const status = await page.locator('#output-status').innerText();
-    assert.match(status, /^以前の保存（v2）は届いていました。いまの形を v4 として保存しました。/, '文が版番号と合う');
+    assert.match(status, /^以前の保存（v2）は届いていました。そのあとに v3 が保存されています（別の画面での保存）。いまの形を v4 として保存しました。/, '間の v3 は別の画面の版と言い、文が版番号と合う');
     assert.equal(ctl.posts, 3, '押した保存を 1 回送る');
     assert.deepEqual((await serverWork(id)).versions.map((v) => v.spec.name), ['P2 v2', 'P2 theirs', 'P2 v2', 'P2 v1'], '版は 1 つだけ増える');
     assert.equal((await formState(page)).dirty, false);
@@ -1280,7 +1280,7 @@ test('p2. 前の試行（v2）だけ届き、後の試行（v3 の内容）は�
   } finally { await context.close(); }
 });
 
-test('p5. 前の試行（v2）だけ届き、後の試行は未確認。別の画面が、いまの形と同じ内容を v3 として足した。送らず「v3 と同じです」と言い、変更なし', async () => {
+test('p5. 前の試行（v2）だけ届き、後の試行は未確認。別の画面が、いまの形と同じ内容を v3 として足した。送らず「v3 と同じ内容です」と言い、変更なし', async () => {
   await clearWorks();
   const { context, page } = await openApp();
   try {
@@ -1289,7 +1289,7 @@ test('p5. 前の試行（v2）だけ届き、後の試行は未確認。別の�
     const res = await fetch(`${server.url}/api/works/${id}/versions`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...ORIGIN() }, body: JSON.stringify({ spec: mine, source: 'manual', prompt: null, reply: null }) });
     assert.equal(res.status, 201);
     await pressSave(page);
-    await page.waitForFunction(() => !window.__form.state().saving && /いまの形は v3 と同じです/.test(document.getElementById('output-status').textContent));
+    await page.waitForFunction(() => !window.__form.state().saving && /いまの形は v3 と同じ内容です/.test(document.getElementById('output-status').textContent));
     assert.equal(ctl.posts, 2, '送らない');
     assert.equal((await serverWork(id)).versions.length, 3);
     assert.equal((await formState(page)).dirty, false);
@@ -1330,7 +1330,7 @@ test('p6. 前の試行（v2）が届き、今回は 500（書かれない）。�
     const status = await page.locator('#output-status').innerText();
     assert.match(status, /以前の保存（v2）は届いていました。そのあとに v3 が保存されています（別の画面での保存）。/);
     assert.match(status, /結果を確認できませんでした/);
-    // 見出しの読み上げ名「保存した版 3」は、「保存済みの版の番号」を言うだけで、自分が保存したとは言っていないため、変えていない
+    // 見出しの読み上げ名「保存済みの版 3」は、「保存済みの版の番号」を言うだけで、自分が保存したとは言っていないため、変えていない
   } finally { await context.close(); }
 });
 

@@ -453,11 +453,11 @@ function renderHeader() {
   const title = displayTitle(spec);
   const color = COLORS.find((candidate) => candidate.hex === spec.color);
   $('object-mark').textContent = number ? `Object / ${String(number).padStart(3, '0')}` : 'Object';
-  // 版の表示は状態込み: 下書き / 保存した版 / 保存した版から変更あり / 保存の結果を未確認（書かれている場合があるので言い切らない）。
+  // 版の表示は状態込み: 下書き / 保存済みの版 / 保存済みの版から変更あり / 保存の結果を未確認（書かれている場合があるので言い切らない）。
   const changed = Boolean(seq) && isDirty();
   const unsure = saveUnsure();
   $('version-mark').textContent = unsure ? (seq ? `V.${String(seq).padStart(2, '0')} ・ 未確認` : '未確認') : !seq ? 'Draft' : `V.${String(seq).padStart(2, '0')}${changed ? ' ・ 変更あり' : ''}`;
-  $('version-mark').setAttribute('aria-label', unsure ? (seq ? `保存した版 ${seq}。その後の保存の結果を未確認` : '保存の結果を未確認') : !seq ? '未保存の下書き' : changed ? `保存した版 ${seq} から変更あり（未保存）` : `保存した版 ${seq}`);
+  $('version-mark').setAttribute('aria-label', unsure ? (seq ? `保存済みの版 ${seq}。その後の保存の結果を未確認` : '保存の結果を未確認') : !seq ? '未保存の下書き' : changed ? `保存済みの版 ${seq} から変更あり（未保存）` : `保存済みの版 ${seq}`);
   $('work-name').textContent = title;
   $('work-name').toggleAttribute('data-dot', wantsDot(title));
   $('work-name').setAttribute('aria-label', `${title}。作品名を変更`);
@@ -1612,12 +1612,12 @@ async function save() {
           earlierSeq = found.work.versions.find((v) => v.id === found.hit.versionId)?.seq ?? null;
           // いまの形が、届いていた版と同じ: 送らない（同じ内容の版を増やさない）。後の試行が残れば、覚えたまま
           const newer = newerThan(found.work, found.hit.versionId);
-          const laterNote = laterLeft ? '\nその後の保存の結果は、まだ確かめていません。' : '';
+          const laterNote = laterLeft ? '\nこの画面でのその後の保存の結果は、まだ確かめていません。' : '';
           if (!newer) {
             if (json === found.hit.json) settled = `${earlierWord}（v${earlierSeq}）は届いていました。いまの形は v${earlierSeq} として保存済みです。${laterNote}`;
           } else if (json === startWork.savedJson) {
             // 届いていた版のあとに、別の画面が版を足している。いまの形は最新の版と同じ（送らない）
-            settled = `${earlierWord}（v${earlierSeq}）は届いていました。${newerSentence(newer)}いまの形は v${newer.seq} と同じです。${laterNote}`;
+            settled = `${earlierWord}（v${earlierSeq}）は届いていました。${newerSentence(newer)}いまの形は v${newer.seq} と同じ内容です。${laterNote}`;
           }
           // 届いていた版と同じ形で、後の試行が未確認のまま残るとき（または先頭が他人の版のとき）も、止めずに通常どおり送る。
           // （後の試行が無ければ、上の adopt で採用済み。利用者が押した保存の実行であり、自動の再送ではない）
@@ -1686,7 +1686,9 @@ async function save() {
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
     const edited = state.spec !== startSpec;
     // 前の試行が届いていたと分かってから今回を保存したときは、版の番号が予告より進んだ理由を添える
-    let message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。いまの形を v${seqSaved} として保存しました。` : `「${work.name}」を v${seqSaved} として保存しました。`;
+    // 届いていた前の試行（earlierSeq）と今回の版のあいだに、自分の試行でない版（別の画面の保存）があれば、そのことを添える（番号の差ではなく、試行の版 id で判定する）
+    const foreign = earlierSeq && saved.sent ? work.versions.filter((v) => v.seq > earlierSeq && v.seq < seqSaved && !tries.some((t) => t.versionId === v.id)).at(-1) : null;
+    let message = earlierSeq && saved.sent ? `${earlierWord}（v${earlierSeq}）は届いていました。${foreign ? newerSentence(foreign) : ''}いまの形を v${seqSaved} として保存しました。` : (recovered ? `「${work.name}」は v${seqSaved} として保存されていました。` : `「${work.name}」を v${seqSaved} として保存しました。`);
     if (newer && !newerDiffers) message = `${message}${newerSentence(newer)}いまの形は v${newer.seq} と同じ内容です。`;
     if (newerDiffers) message = `${saved.sent ? `いまの形は v${seqSaved} として${recovered ? '保存されていました' : '保存しました'}。` : `前回の保存（v${seqSaved}）は届いていました。`}${newerSentence(newer)}いまの形は最新の版とは違います。`;
     if (state.work === startWork) {

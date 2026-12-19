@@ -50,14 +50,25 @@ function other(file, table, mode) {
     if (mode === 'crash') process.exit(1);
     setTimeout(() => process.exit(2), 20000); // 試験が途中で落ちても残らない（安全網）
     process.stdin.once('data', () => { b.settle(id, { costUsd: 0.2, status: 'ok' }); db.close(); process.exit(0); });`;
-  const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', code, file, table, mode], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, ['--no-warnings', '--input-type=module', '-e', code, file, table, mode], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += String(chunk); }); // 子の異常は、失敗の文に含める（試験の出力を汚さない）
   children.add(child);
   child.on('exit', () => children.delete(child));
   const exited = new Promise((resolve) => child.on('exit', resolve));
   return new Promise((resolve, reject) => {
+    let got = false;
+    let buffered = '';
+    // 出力が来る前に子が終わった（起動の失敗・例外）ら、待たずに失敗させる。'close' は標準出力を読み切ったあとなので、終了の直前に書かれた出力を取りこぼさない。
     child.on('error', reject);
-    child.stdout.once('data', (chunk) => {
-      const { id } = JSON.parse(String(chunk));
+    child.on('close', (status, signal) => { if (!got) reject(new Error(`子プロセスが出力の前に終了した（status=${status}, signal=${signal}, 出力=${JSON.stringify(buffered)}, stderr=${JSON.stringify(stderr.slice(0, 300))}）`)); });
+    child.stdout.on('data', (chunk) => {
+      if (got) return;
+      buffered += String(chunk);
+      if (!buffered.includes('\n')) return;
+      got = true;
+      let id;
+      try { ({ id } = JSON.parse(buffered)); } catch (error) { reject(error); return; }
       if (mode === 'crash') exited.then((status) => resolve({ id, status }));
       else resolve({ id, settle: async () => { child.stdin.write('go\n'); return exited; } });
     });
@@ -278,14 +289,19 @@ test('生存中の予約では止めない: 同じプロセスの予約（別の
   });
 });
 
+/** 版 11 の形を作る（holder 列を消し、ledger_halts を旧い CHECK で作り直して、user_version を 11 に戻す）。ledger_overruns（版 11 で追加）はそのまま。 */
+function makeV11(db) {
+  db.exec(`ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; DROP TABLE ledger_halts;
+    CREATE TABLE ledger_halts (ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')), overrun_id INTEGER REFERENCES ledger_overruns(id),
+      reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost')), at TEXT NOT NULL, CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL)));
+    PRAGMA user_version = ${SCHEMA_VERSION - 1};`);
+}
+const columns = (db, table) => all(db, `PRAGMA table_info(${table})`).map((c) => c.name);
+
 test('移行: 版 11 の DB（holder 列・新しい理由なし）を上げても、既存の行・停止の行は保たれる。reserved が残っていた旧 DB の帳簿は停止になる', async () => {
   await withFile(async (file) => {
     const db = openDb(file);
-    // 版 11 の形を作る（holder 列を消し、ledger_halts を旧い CHECK で作り直す）
-    db.exec(`ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; DROP TABLE ledger_halts;
-      CREATE TABLE ledger_halts (ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')), overrun_id INTEGER REFERENCES ledger_overruns(id),
-        reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost')), at TEXT NOT NULL, CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL)));
-      PRAGMA user_version = ${SCHEMA_VERSION - 1};`);
+    makeV11(db);
     const ins = (table, cost, status) => db.prepare(`INSERT INTO ${table} (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'p', 'm', 1, 2, ?, 1, ?)`).run(cost, status);
     ins('usage', 0.3, 'ok');
     ins('usage', 0.5, 'reserved'); // 旧版のプロセスが残した予約
@@ -316,4 +332,85 @@ test('reason の制約（移行 12）: unsettled_reservation は overrun_id な�
   db.prepare("INSERT INTO ledger_overruns (ledger, usage_id, provider, reserved_usd, actual_usd, at) VALUES ('usage', 1, 'p', 0.1, 0.2, 'x')").run();
   assert.throws(() => db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', 1, 'unsettled_reservation', 'x')").run(), /constraint/i);
   assert.doesNotThrow(() => db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', NULL, 'unsettled_reservation', 'x')").run());
+});
+
+test('移行 12（overrun の停止がある旧 DB）: 停止の行と overrun_id が保たれ、外部キーは壊れず（foreign_key_check が空）、新しい CHECK が入る', async () => {
+  await withFile(async (file) => {
+    const db = openDb(file);
+    makeV11(db);
+    db.prepare("INSERT INTO ledger_overruns (ledger, usage_id, ref, provider, reserved_usd, actual_usd, at) VALUES ('usage', 7, 'job-1', 'p', 0.5, 0.9, '2026-12-01T00:00:00.000Z')").run();
+    db.prepare("INSERT INTO ledger_overruns (ledger, usage_id, ref, provider, reserved_usd, actual_usd, at) VALUES ('sim_usage', 3, 'job-2', 'p', 0.1, 0.2, '2026-12-01T00:00:01.000Z')").run();
+    db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', 2, 'overrun', '2026-12-02T00:00:00.000Z')").run(); // 帳簿と別の行を指す（値がそのまま保たれることを見るため）
+    const COLS = 'SELECT ledger, overrun_id, reason, at FROM ledger_halts ORDER BY ledger';
+    const overrunsBefore = JSON.stringify(all(db, 'SELECT * FROM ledger_overruns ORDER BY id'));
+    const before = JSON.stringify(all(db, COLS));
+    assert.deepEqual(all(db, COLS), [{ ledger: 'usage', overrun_id: 2, reason: 'overrun', at: '2026-12-02T00:00:00.000Z' }]);
+    db.close();
+    const re = openDb(file);
+    try {
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+      assert.equal(JSON.stringify(all(re, COLS)), before, '停止の行（overrun_id・reason・at）はそのまま');
+      assert.equal(JSON.stringify(all(re, 'SELECT * FROM ledger_overruns ORDER BY id')), overrunsBefore, '超過の記録も変わらない');
+      assert.deepEqual(all(re, 'PRAGMA foreign_key_check'), [], '外部キーの不整合がない');
+      assert.deepEqual(all(re, 'PRAGMA foreign_key_list(ledger_halts)').map((f) => [f.table, f.from, f.to]), [['ledger_overruns', 'overrun_id', 'id']], '外部キーの定義が残る');
+      assert.deepEqual(all(re, "SELECT name FROM sqlite_master WHERE name LIKE 'ledger_halts%'"), [{ name: 'ledger_halts' }], '作業用の表は残らない');
+      // 外部キーは効いている（存在しない超過の記録は指せない）
+      assert.throws(() => re.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('sim_usage', 999, 'overrun', 'x')").run(), /FOREIGN KEY|constraint/i);
+      // 新しい CHECK: unsettled_reservation を overrun_id なしで受け付け、overrun_id つきと知らない理由は拒否する
+      assert.throws(() => re.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('sim_usage', 1, 'unsettled_reservation', 'x')").run(), /constraint/i);
+      assert.throws(() => re.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('sim_usage', NULL, 'bogus', 'x')").run(), /constraint/i);
+      assert.doesNotThrow(() => re.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('sim_usage', NULL, 'unsettled_reservation', 'x')").run());
+      assert.deepEqual(all(re, 'PRAGMA foreign_key_check'), []);
+      // 旧い overrun の停止は、新しい Budget から見ても overrun のまま（理由・overrun_id を上書きしない）
+      const b = real(re);
+      assert.deepEqual([b.halted()?.reason, b.halted()?.overrunId], ['overrun', 2]);
+    } finally { re.close(); }
+  });
+});
+
+test('移行 12 が途中で失敗: 全体が戻る（版 11 のまま・holder 列なし・停止の行はそのまま）。原因を除けば、もう一度の起動で上がる', async () => {
+  await withFile(async (file) => {
+    const db = openDb(file);
+    makeV11(db);
+    db.prepare("INSERT INTO ledger_overruns (ledger, usage_id, provider, reserved_usd, actual_usd, at) VALUES ('usage', 1, 'p', 0.5, 0.9, '2026-12-01T00:00:00.000Z')").run();
+    db.prepare("INSERT INTO ledger_halts (ledger, overrun_id, reason, at) VALUES ('usage', 1, 'overrun', '2026-12-02T00:00:00.000Z')").run();
+    db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'p', 'm', 1, 2, 0.3, 1, 'ok')").run();
+    // 移行 12 は holder 列を足した後、ledger_halts_v12 を作る。先に同名の表があると、その CREATE TABLE が失敗する（列の追加のあと・表の入れ替えの前）
+    db.exec('CREATE TABLE ledger_halts_v12 (x INTEGER)');
+    const snapshot = (d) => JSON.stringify([all(d, 'SELECT * FROM ledger_halts'), all(d, 'SELECT * FROM ledger_overruns'), all(d, 'SELECT * FROM usage'), all(d, 'SELECT * FROM sim_usage'), columns(d, 'usage'), columns(d, 'sim_usage'), all(d, 'SELECT name, sql FROM sqlite_master ORDER BY name')]);
+    const before = snapshot(db);
+    db.close();
+    assert.throws(() => openDb(file), /ledger_halts_v12|already exists/i);
+    const raw = new DatabaseSync(file);
+    try {
+      assert.equal(raw.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION - 1, '版は 11 のまま');
+      assert.equal(columns(raw, 'usage').includes('holder'), false, 'usage に holder が残らない');
+      assert.equal(columns(raw, 'sim_usage').includes('holder'), false, 'sim_usage に holder が残らない');
+      assert.deepEqual(all(raw, 'SELECT ledger, overrun_id, reason FROM ledger_halts'), [{ ledger: 'usage', overrun_id: 1, reason: 'overrun' }], '停止の行はそのまま');
+    } finally { raw.close(); }
+    const check = new DatabaseSync(file);
+    try {
+      assert.equal(snapshot(check), before, '移行の前と同じ（表・列・行・定義）');
+      assert.match(all(check, "SELECT sql FROM sqlite_master WHERE name = 'ledger_halts'")[0].sql, /reason IN \('overrun', 'invalid_cost'\)/, '旧い CHECK のまま');
+      check.exec('DROP TABLE ledger_halts_v12'); // 原因を除く
+    } finally { check.close(); }
+    const re = openDb(file);
+    try {
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+      assert.ok(columns(re, 'usage').includes('holder'));
+      assert.deepEqual(all(re, 'SELECT ledger, overrun_id, reason FROM ledger_halts'), [{ ledger: 'usage', overrun_id: 1, reason: 'overrun' }]);
+      assert.deepEqual(all(re, 'PRAGMA foreign_key_check'), []);
+    } finally { re.close(); }
+  });
+});
+
+test('試験の補助（other）: 子が出力の前に終了したら、待ち続けずに失敗する（子は残らない）', async () => {
+  await withFile(async (file) => {
+    const started = Date.now();
+    // 不正な帳簿の表名で、子は Budget の構築で例外を出して出力の前に終了する
+    await assert.rejects(other(file, 'no_such_table', 'hold'), /出力の前に終了/);
+    assert.ok(Date.now() - started < 10000, '子の安全網（20 秒）を待たずに失敗する');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(children.size, 0, '終了した子は追跡から外れる');
+  });
 });

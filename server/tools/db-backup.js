@@ -158,8 +158,12 @@ export async function backupDb(src, dest, options = {}) {
   const from = path.resolve(src);
   const to = path.resolve(dest);
   if (dest.endsWith('/')) throw new ToolError('usage', '出力先の末尾が / です（ファイル名まで指定してください）');
-  if (from === to) throw new ToolError('usage', '元と出力先が同じです');
-  if (['-wal', '-shm', '-journal'].some((s) => to === `${from}${s}`)) throw new ToolError('usage', '出力先が元の -wal / -shm / -journal と同じ名前です（サーバーが古いジャーナルとして消すため使えません）');
+  // 同じ場所かどうかは、ディレクトリの実体のパスで比べる（シンボリックリンクにしたディレクトリ経由で、元の -journal などの名前を指せないように）。
+  const real = (file) => { try { return path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); } catch { return file; } };
+  const realFrom = real(from);
+  const realTo = real(to);
+  if (from === to || realFrom === realTo) throw new ToolError('usage', '元と出力先が同じです');
+  if (['-wal', '-shm', '-journal'].some((s) => to === `${from}${s}` || realTo === `${realFrom}${s}`)) throw new ToolError('usage', '出力先が元の -wal / -shm / -journal と同じ名前です（サーバーが古いジャーナルとして消すため使えません）');
   if (!fs.existsSync(from)) throw new ToolError('missing', '元の DB がありません');
   if (fs.existsSync(to)) {
     throw new ToolError('exists', fs.statSync(to).isDirectory() ? '出力先はディレクトリです（その下のファイル名まで指定してください）' : '出力先が既にあります（上書きしません）');

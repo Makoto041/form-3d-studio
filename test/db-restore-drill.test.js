@@ -56,7 +56,7 @@ test('R1: 合成 DB → backup → verify → 持ち出し → 手順どおり�
   } finally { try { ctx.db.close(); } catch { /* 閉じ済み */ } rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('R2: 退避の後の追記は復元で消え、退避時点の内容に戻る。予算・帳簿の合計は退避時点と一致（二重計上・消失なし）', async () => {
+test('R2: 退避の後の記録は復元で戻らず、退避時点の内容になる（予算の使用額も退避時点に巻き戻る。退避時点までの帳簿に二重計上・欠けはない）', async () => {
   const dir = tmp();
   const ctx = buildSynthetic(dir);
   try {
@@ -239,7 +239,8 @@ test('R6: 旧い版（user_version 5）の写しを置いて openDb で移行で
     const data = path.join(dir, 'data');
     mkdirSync(data);
     const dest = restoreByRunbook(data, carried, path.join(dir, 'aside'));
-    assert.equal(new DatabaseSync(dest, { readOnly: true }).prepare('PRAGMA user_version').get().user_version, 5, '置いた直後はまだ旧い版');
+    const placed = new DatabaseSync(dest, { readOnly: true });
+    try { assert.equal(placed.prepare('PRAGMA user_version').get().user_version, 5, '置いた直後はまだ旧い版'); } finally { placed.close(); }
     const db = openDb(dest);
     try {
       assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION, '起動（openDb）で移行された');

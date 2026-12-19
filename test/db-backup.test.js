@@ -469,6 +469,14 @@ test('退避: 出力先の検査（末尾が / ・ディレクトリ・元の -w
     assert.equal(await kind(() => backupDb(file, `${file}-wal`)), 'usage');
     assert.equal(await kind(() => backupDb(file, `${file}-shm`)), 'usage');
     assert.equal(await kind(() => backupDb(file, `${file}-journal`)), 'usage');
+    // シンボリックリンクにしたディレクトリ経由でも、元と同じ場所・元の -journal などの名前は拒否する（実体のパスで比べる）
+    const alias = path.join(tmpdir(), `form-dbbak-alias-${process.pid}`);
+    symlinkSync(dir, alias);
+    try {
+      const viaAlias = path.join(alias, path.basename(file));
+      assert.equal(await kind(() => backupDb(file, viaAlias)), 'usage');
+      for (const suffix of ['-wal', '-shm', '-journal']) assert.equal(await kind(() => backupDb(file, `${viaAlias}${suffix}`)), 'usage', suffix);
+    } finally { rmSync(alias, { force: true }); }
     const sub = path.join(dir, 'sub');
     mkdirSync(sub);
     const e = await backupDb(file, sub).catch((x) => x);

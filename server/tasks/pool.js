@@ -3,7 +3,7 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../errors.js';
 import { findTask } from '../../shared/tasks.js';
-import { readProcMemory, procLiveness } from './procmem.js';
+import { readProcMemory, procLiveness, listGroupMembers } from './procmem.js';
 
 // ポーリングで読めなくなった（null）とき、子の終了（close）を待つために見逃す連続の回数。子が死んだ直後は /proc に VmRSS が無く、親がまだ回収していない。
 const POLL_NULL_GRACE = 3;
@@ -96,7 +96,7 @@ function integer(name, value, min, max) {
  * 子のメモリを読めないとき（/proc が無いなど）は、常に実行しない（task_unlimited）。製品には解除が無い。
  * 子は自分のプロセスグループの先頭として起動し（POSIX。win32 は従来どおり直接の子だけ）、止めるときはグループ全体に SIGKILL を送り、
  * 件ごとの通知の確認は「子の 'exit' ＋ グループに生きているプロセスが残っていない」まで広げる（docs/architecture.md「子孫の停止」）。
- * 限界: 件が終わっても子が使い回される（retained）経路で、その件が起こした子孫が残っていても検出しない。子が先に終わった（自己終了・外部の kill など）あとに残った子孫は、子ごとの 'exit' の
+ * 限界: 通知の関数が無い件が終わって子が使い回される経路では、その件が起こした子孫が残っていても検出しない（通知のある件は retained の前に /proc を走査する）。子が先に終わった（自己終了・外部の kill など）あとに残った子孫は、子ごとの 'exit' の
  * listener が、存在確認（kill(-pid, 0)）に成功したときだけ SIGKILL を送って止める（回収後の -pid への送信。pid 再利用の窓は理論上のみ・未実測）。
  * 止まらなければ unconfirmed（group_unconfirmed）。グループ停止が使えない環境（win32）の通知は unconfirmed（group_unsupported）。
  * 不正な値は TypeError / RangeError。
@@ -116,16 +116,17 @@ export function createTaskPool(options = {}) {
 killGroup（boolean。既定は usesProcessGroup()）は、グループで止めるかの切り替え（false は従来の直接の子だけ。変異・退行の試験用）。signalGroup は (pid, signal) → void の差し替え（既定は process.kill(-pid, signal)。グループへの送信の失敗・「グループに残っている」を決定論的に作る）。
  * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。isExited は子がすでに終了しているかの判定（worker → boolean。結果の段階の「終了済みなら拒否」を、処理順に頼らず決定論的に試すため）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, classify, killGroup, signalGroup, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, classify, killGroup, signalGroup, groupMembers, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, classify, exitConfirmMin: 1, groupStop: killGroup === undefined ? usesProcessGroup() : killGroup === true, signalGroup });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, classify, exitConfirmMin: 1, groupStop: killGroup === undefined ? usesProcessGroup() : killGroup === true, signalGroup, groupMembers });
 }
 
 function defaultKill(w) { return w.kill('SIGKILL'); }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = defaultKill, classify = () => true, groupStop = false, signalGroup = (pid, signal) => process.kill(-pid, signal) }) {
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = defaultKill, classify = () => true, groupStop = false, signalGroup = (pid, signal) => process.kill(-pid, signal), groupMembers = (pgid) => listGroupMembers(pgid) }) {
   if (typeof signalGroup !== 'function') throw new TypeError('signalGroup は関数にしてください。');
+  if (typeof groupMembers !== 'function') throw new TypeError('groupMembers は関数にしてください。');
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -250,7 +251,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
   // 通知は門ではない: 呼び出し先の例外はプールの状態に影響させず、onEvent に残すだけ。
   // stopped: true の意味: その件の入力を受け取った子と、その子のプロセスグループ（pgid = 子の pid）の全員が、この件のためにもう動かないとプールが確かめた。
   // 確かめられないときは stopped: false（unconfirmed）。保証しないもの: setsid などでグループから出た子孫、GPU・ドライバの資源、外部への副作用。
-  // 例外: retained（子を使い回す）は孫を確かめていない（解放の判断に使うときは件ごとに子を捨てる設定が前提。既知の制約。生成の経路は件ごとに子を捨てる設定を前提にする。次の段で対応）。
+  // retained（子を使い回す）は、通知の関数がある件に限り、報告の前にグループの構成員を /proc で走査し「子だけ」と確かめたときだけ（finish）。
+  // 子以外がいる・読めない・グループ停止が無効なら、子を捨てて exited / unconfirmed にする。走査はその時点の写しで、あとから起きる子孫は見えない。
+  // 通知の関数が無い件は走査しない（件ごとの足し増しゼロ）。run の retain: false なら、結果を受け取ったあとに必ず子を捨てる（生成の経路はこちらを推奨）。
 
   function note(event) {
     try { onEvent({ event: 'task_notify', ...event }); } catch { /* 記録の失敗で処理を止めない */ }
@@ -539,13 +542,33 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     pump();
   }
 
+  /** 子だけがグループにいると確かめられたか（通知の関数がある件の retained の条件）。 */
+  function groupIsOnlyChild(worker) {
+    if (!groupStop || !worker || worker.pid === undefined) return false;
+    let members;
+    try { members = groupMembers(worker.pid); } catch { return false; }
+    return Array.isArray(members) && members.length === 1 && members[0] === worker.pid;
+  }
+
+  /** 結果を受け取ったあとに子を捨てる（run の決着は変えない）。kill → 終了の確認の順は discard と同じ。 */
+  function dropAfterResult(slot, job) {
+    const worker = slot.worker;
+    clearTimeout(slot.startTimer);
+    slot.worker = null;
+    slot.ready = false;
+    if (worker) kill(worker);
+    awaitExit(job, job.sentTo ?? worker);
+  }
+
   function finish(slot, job, error, result) {
     clearTimeout(job.timer);
     clearInterval(slot.pollTimer);
     slot.job = null;
     if (error) job.reject(error);
     else job.resolve(result);
-    retained(job, job.sentTo ?? slot.worker); // 子は捨てずに使い回す
+    // 子を使い回すのは、retain が false でなく、通知の関数が無い、または通知のある件でグループに子しかいないと確かめられたとき。
+    if (job.retain === false || (job.notify && classify(job) && !groupIsOnlyChild(job.sentTo ?? slot.worker))) dropAfterResult(slot, job);
+    else retained(job, job.sentTo ?? slot.worker);
     pump();
   }
 
@@ -583,14 +606,14 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     /**
      * @param {string} task shared/tasks.js の名前
      * @param {*} input 構造化複製（advanced シリアライズ）できるデータ
-     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function, signal?: AbortSignal}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
+     * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function, signal?: AbortSignal, retain?: boolean}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
      *   onDispatch({ id, pid }): 入力を子へ渡した直後に最大 1 回。
      *   onDisposition({ id, kind, outcome, reason, dispatched, pid, child, exit, stopped }): run を 1 回呼ぶごとにちょうど 1 回。
-     *   kind は not_started | retained | exited | unconfirmed。stopped: true は「入力を受け取った子と、その子のプロセスグループの全員が、この件のためにもう動かないと確かめた」。例外: retained は「結果を受け取り子が生きている」という意味だけで孫は確かめていない（解放の判断に使うときは件ごとに子を捨てる設定が前提。次の段）。保証しないもの: グループから出た子孫・GPU メモリの解放・外部への副作用は保証しない。
+     *   kind は not_started | retained | exited | unconfirmed。stopped: true は「入力を受け取った子と、その子のプロセスグループの全員が、この件のためにもう動かないと確かめた」。retained は通知の関数がある件では、グループに子しかいないと /proc の走査で確かめたときだけ（その時点の写し。あとから起きる子孫は見えない）。子以外がいる・読めない・グループ停止が無効なら子を捨てて exited / unconfirmed。通知の関数が無い件は走査しない。retain: false（既定 true。真偽値以外は task_bad_input）は結果を受け取ったあとに必ず子を捨てる（run の決着は変えない。通知は exited / unconfirmed）。保証しないもの: グループから出た子孫・GPU メモリの解放・外部への副作用は保証しない。
      *   signal: abort で件を取り消す（task_cancelled）。渡す前に abort 済みなら子へ送らず拒否。行列にいれば外して not_started。子に割り当て済みならその子を kill し、'exit' を確かめて通知（時間切れと同じ止め方）。止めるのは子とそのプロセスグループ（使えない環境では直接の子だけで、通知は unconfirmed）。AbortSignal でない値は task_bad_input。
      *   どちらもマイクロタスクで呼び、例外は onEvent（task_notify / callback_threw）に残すだけ。run の決着との前後は約束しない。
      */
-    run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition, signal } = {}) {
+    run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition, signal, retain } = {}) {
       const notify = typeof onDispatch === 'function' || typeof onDisposition === 'function'
         ? { onDispatch: typeof onDispatch === 'function' ? onDispatch : undefined, onDisposition: typeof onDisposition === 'function' ? onDisposition : undefined }
         : null;
@@ -603,13 +626,14 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMER_MS) return early(ERRORS.badInput());
       if ((onDispatch !== undefined && typeof onDispatch !== 'function') || (onDisposition !== undefined && typeof onDisposition !== 'function')) return early(ERRORS.badInput());
       if (signal !== undefined && !(signal instanceof AbortSignal)) return early(ERRORS.badInput());
+      if (retain !== undefined && typeof retain !== 'boolean') return early(ERRORS.badInput());
       if (!custom && !findTask(task)) return early(ERRORS.unknown());
       if (signal?.aborted) return early(ERRORS.cancelled()); // 子へは送らない
       // 空いている子があれば待たずに始まるので、待ちに数えない（maxQueue: 0 は「待たせない」）。
       const idle = slots.filter((s) => !s.job).length;
       if (queue.length - idle >= maxQueue) return early(ERRORS.busy());
       return new Promise((resolve, reject) => {
-        const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null, signal, sent: false };
+        const job = { id: nextId++, task, input, timeoutMs: limit, resolve, reject, timer: null, signal, sent: false, retain: retain !== false };
         if (signal) {
           // 件が決着したら（成功・失敗・時間切れ・close のどれでも）listener を外す。signal を渡さない件には何も足さない。
           const onAbort = () => cancel(job);

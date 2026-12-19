@@ -283,11 +283,11 @@ test('子孫 10c: 子が先に終わったあとの存在確認が EPERM なら 
 test('子孫 10d: 待機中の子（使い回し中。通知なし）が外から kill されて落ちても、残った孫は止まる', T, async () => {
   const { pool } = make();
   const path = pidFile();
-  const rec = recorder();
   try {
-    await pool.run('grandchild', { path }, { onDispatch: rec.opts.onDispatch });
+    // 通知の関数を一切渡さない（onDispatch だけでも「通知のある件」になり、孫を見つけて子を捨てる）。子の pid は孫なしのタスクで知る。
+    const child = await pool.run('pid', null);
+    await pool.run('grandchild', { path });
     const g = await readPid(path);
-    const child = rec.dispatched.pid;
     spawned.add(child);
     assert.ok(!dead(g));
     process.kill(child, 'SIGKILL'); // 子だけを外から kill（グループへは送らない）
@@ -295,21 +295,165 @@ test('子孫 10d: 待機中の子（使い回し中。通知なし）が外か�
   } finally { await pool.close(); }
 });
 
-test('子孫 11: 件が正常に終わった子の使い回し（retained）は変えない。件が起こした孫は検出せず、close で止まる', T, async () => {
-  const sent = [];
-  const signalGroup = (pid, signal) => { sent.push(signal); process.kill(-pid, signal); };
-  const { pool } = make({ signalGroup });
+test('子孫 11: 通知のある件が孫を残して正常に終わったら、retained と言わず子を捨てる。exited・stopped: true で孫が止まり、run は成功のまま。子は使い回されない', T, async () => {
+  const { pool } = make();
   const path = pidFile();
   const rec = recorder();
   try {
-    await pool.run('grandchild', { path }, { ...rec.opts });
+    const value = await pool.run('grandchild', { path }, { ...rec.opts });
+    assert.ok(Number.isInteger(value), 'run の決着は成功のまま');
     const g = await readPid(path);
     const d = await rec.disposition;
-    assert.deepEqual([d.kind, d.child, d.stopped], ['retained', 'alive', true]);
-    assert.deepEqual(sent, [], 'retained では何も送らない');
-    assert.ok(!dead(g), '孫は残っている（検出しない。未対応）');
-    await pool.close();
-    await waitUntil(() => dead(g), '孫の停止（close が全ての子のグループを止める）');
+    assert.deepEqual([d.kind, d.child, d.stopped, d.outcome], ['exited', 'exited', true, 'ok']);
+    assert.ok(dead(g), '通知の時点で孫も止まっている');
+    assert.ok(dead(d.pid), '子も止まっている');
+    const next = await pool.run('pid', null);
+    assert.notEqual(next, d.pid, '子は使い回されない');
+  } finally { await pool.close(); }
+});
+
+test('子孫 11b: 孫のいない正常完了は従来どおり retained で、同じ子を使い回す（グループは子だけ）', T, async () => {
+  const { pool } = make();
+  const rec = recorder();
+  try {
+    const pid = await pool.run('pid', null, { ...rec.opts });
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.pid], ['retained', 'alive', true, pid]);
+    assert.equal(await pool.run('pid', null), pid, '同じ子');
+  } finally { await pool.close(); }
+});
+
+test('子孫 11c: 孫を残した task_failed も、通知のある件は子を捨てる（exited・outcome: task_failed）', T, async () => {
+  const { pool } = make();
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('grandchildthrow', { path }, { ...rec.opts }));
+    assert.equal(error.code, 'task_failed');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.stopped, d.outcome], ['exited', true, 'task_failed']);
+    assert.ok(dead(g));
+  } finally { await pool.close(); }
+});
+
+test('子孫 11d: 走査を差し替えて null（読めない）なら retained と言わず子を捨てる（exited）。run は成功のまま。子は使い回されない', T, async () => {
+  const { pool } = make({ groupMembers: () => null });
+  const rec = recorder();
+  try {
+    const pid = await pool.run('pid', null, { ...rec.opts });
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.pid], ['exited', 'exited', true, pid]);
+    assert.ok(dead(pid));
+    assert.notEqual(await pool.run('pid', null), pid);
+  } finally { await pool.close(); }
+});
+
+test('子孫 11e: 走査が子以外を返す・子を含まない・例外を投げるときも捨てる。子だけなら retained', T, async () => {
+  for (const [label, members, kind] of [['子以外', (pgid) => [pgid, pgid + 1], 'exited'], ['子を含まない', () => [], 'exited'], ['例外', () => { throw new Error('x'); }, 'exited'], ['子だけ', (pgid) => [pgid], 'retained']]) {
+    const { pool } = make({ groupMembers: members });
+    const rec = recorder();
+    try {
+      await pool.run('pid', null, { ...rec.opts });
+      const d = await rec.disposition;
+      assert.equal(d.kind, kind, label);
+    } finally { await pool.close(); }
+  }
+});
+
+test('子孫 11f: グループ停止が無効（killGroup: false）なら、通知のある件は retained と言わず unconfirmed・group_unsupported（走査は呼ばない）', T, async () => {
+  let calls = 0;
+  const { pool } = make({ killGroup: false, groupMembers: () => { calls++; return null; } });
+  const rec = recorder();
+  try {
+    const pid = await pool.run('pid', null, { ...rec.opts });
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.stopped, d.reason, d.pid], ['unconfirmed', false, 'group_unsupported', pid]);
+    assert.equal(calls, 0);
+  } finally { await pool.close(); }
+});
+
+test('子孫 11g: 通知の関数が無い件では走査を呼ばない（子は使い回す）。通知のある件では 1 件につき 1 回、子の pid で', T, async () => {
+  const calls = [];
+  const { pool } = make({ groupMembers: (pgid) => { calls.push(pgid); return [pgid]; } });
+  try {
+    const pid = await pool.run('pid', null);
+    assert.equal(await pool.run('pid', null), pid);
+    assert.deepEqual(calls, [], '通知なしでは呼ばれない');
+    const rec = recorder();
+    await pool.run('pid', null, { ...rec.opts });
+    await rec.disposition;
+    assert.deepEqual(calls, [pid]);
+  } finally { await pool.close(); }
+});
+
+test('R2-1: retain: false は、結果が成功でも孫ごと子を捨てる。run は成功、通知は exited・stopped: true。次の run は別の子', T, async () => {
+  const { pool } = make({ groupMembers: (pgid) => [pgid] }); // 走査は「子だけ」と答える差し替え。捨てるのは retain: false の効果だけにする
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const value = await pool.run('grandchild', { path }, { retain: false, ...rec.opts });
+    assert.ok(Number.isInteger(value));
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.outcome, d.dispatched], ['exited', 'exited', true, 'ok', true]);
+    assert.deepEqual(d.exit, { code: null, signal: 'SIGKILL' });
+    assert.ok(dead(g), '孫が止まっている');
+    const next = await pool.run('pid', null);
+    assert.notEqual(next, d.pid, '次の run は別の子');
+    assert.equal(await pool.run('pid', null), next, '補充された子は（retain 省略なので）使い回される');
+  } finally { await pool.close(); }
+});
+
+test('R2-2: retain: false は task_failed でも同じ（run は task_failed のまま。exited・stopped: true・孫が止まる）', T, async () => {
+  const { pool } = make({ groupMembers: (pgid) => [pgid] }); // 走査は「子だけ」と答える差し替え。捨てるのは retain: false の効果だけにする
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('grandchildthrow', { path }, { retain: false, ...rec.opts }));
+    assert.equal(error.code, 'task_failed');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.stopped, d.outcome], ['exited', true, 'task_failed']);
+    assert.ok(dead(g));
+    assert.notEqual(await pool.run('pid', null), d.pid);
+  } finally { await pool.close(); }
+});
+
+test('R2-3: 通知の関数が無い件でも retain: false は子を捨てる（孫も止まる。次の run は別の子）', T, async () => {
+  const { pool } = make();
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const first = await pool.run('pid', null, { retain: false, onDispatch: rec.opts.onDispatch });
+    const child = rec.dispatched.pid;
+    assert.equal(first, child);
+    spawned.add(child);
+    await waitUntil(() => dead(child), '子の停止');
+    await pool.run('grandchild', { path }, { retain: false });
+    const g = await readPid(path);
+    await waitUntil(() => dead(g), '孫の停止（件の通知なし。SIGKILL の配達を待つ）');
+    assert.notEqual(await pool.run('pid', null), child);
+  } finally { await pool.close(); }
+});
+
+test('R2-4: retain が真偽値でなければ task_bad_input（子へ送らない）。省略・true は従来どおり retained で子を使い回す', T, async () => {
+  const { pool } = make();
+  try {
+    const pid = await pool.run('pid', null);
+    for (const bad of [null, 0, 1, 'false', {}, []]) {
+      const rec = recorder();
+      const { error } = await settled(pool.run('pid', null, { retain: bad, ...rec.opts }));
+      assert.equal(error.code, 'task_bad_input', String(bad));
+      const d = await rec.disposition;
+      assert.deepEqual([d.kind, d.dispatched], ['not_started', false]);
+    }
+    for (const opts of [{}, { retain: true }, { retain: undefined }]) {
+      const rec = recorder();
+      assert.equal(await pool.run('pid', null, { ...opts, ...rec.opts }), pid, '同じ子');
+      const d = await rec.disposition;
+      assert.deepEqual([d.kind, d.stopped], ['retained', true]);
+    }
   } finally { await pool.close(); }
 });
 

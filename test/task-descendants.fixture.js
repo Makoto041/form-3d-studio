@@ -13,6 +13,8 @@ function grandchild(path) {
 const TASKS = {
   echo: (input) => input,
   grandchild: (input) => grandchild(input.path), // 孫を起こして、すぐ返す（子は使い回される）
+  grandchildthrow: (input) => { grandchild(input.path); throw new Error('x'); }, // 孫を起こして、例外で終わる（task_failed。子は生きている）
+  pid: () => process.pid, // 孫なし。子の pid を返す
   hang: (input) => { grandchild(input.path); for (;;); }, // 孫を起こして、止まらない（時間切れ・取り消し・close で止める）
   crash: (input) => { grandchild(input.path); process.exit(3); }, // 孫を起こして、子が自分で異常終了する
 };

@@ -2,10 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseProcStatus, readProcMemory, parseOomKills, readCgroupOomKills } from '../server/tasks/procmem.js';
+import { parseProcStatus, readProcMemory, parseOomKills, readCgroupOomKills, parseProcStat, listGroupMembers } from '../server/tasks/procmem.js';
 
 const STATUS = [
   'Name:\tnode', 'Umask:\t0022', 'State:\tR (running)', 'Pid:\t4242', 'VmPeak:\t  1234567 kB', 'VmSize:\t  1200000 kB',
@@ -87,4 +87,56 @@ test('readCgroupOomKills: 偽ファイルで v2 優先・v1・ファイルなし
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseProcStat: 通常・空白や括弧を含む comm（最後の ")" から後ろを読む）', () => {
+  assert.deepEqual(parseProcStat('4242 (node) S 1 4242 4242 0 -1 4194560 1000\n'), { pid: 4242, pgrp: 4242, session: 4242, state: 'S' });
+  assert.deepEqual(parseProcStat('77 (a b) c) Z 5 66 55 0 -1\n'), { pid: 77, pgrp: 66, session: 55, state: 'Z' });
+  assert.deepEqual(parseProcStat('78 ((x) 9 R 5 1 2 3) R 5 11 22 0\n'), { pid: 78, pgrp: 11, session: 22, state: 'R' }, 'comm に ") R 5 1 2" のような偽の続きがあっても最後の ")" を使う');
+  assert.deepEqual(parseProcStat('9 ( ) S 1 2 3 4'), { pid: 9, pgrp: 2, session: 3, state: 'S' });
+});
+
+test('parseProcStat: 壊れた入力は null（推測しない）', () => {
+  for (const bad of ['', 'abc', '12 node S 1 2 3', '12 (node', '12 (node) ', '12 (node) S 1 2', '12 (node) S x 2 3', '12 (node) SS 1 2 3', '12 (node) S 1 -x 3', 'x (node) S 1 2 3', '12 (node)S 1 2 3', `1 (${'a'.repeat(5000)}) S 1 2 3`, undefined, null, 5, {}, Buffer.from('1 (a) S 1 2 3')]) {
+    assert.equal(parseProcStat(bad), null, String(bad).slice(0, 30));
+  }
+});
+
+function fakeProc(entries) {
+  const root = mkdtempSync(join(tmpdir(), 'fakeproc-'));
+  for (const [pid, text] of Object.entries(entries)) {
+    mkdirSync(join(root, pid));
+    if (text !== null) writeFileSync(join(root, pid, 'stat'), text);
+  }
+  return root;
+}
+
+test('listGroupMembers: pgrp が一致する pid の一覧（ゾンビも数える・数字でない項目は無視・消えたプロセスは数えない）', () => {
+  const procRoot = fakeProc({ 10: '10 (a b) S 1 10 10 0', 11: '11 (c)) Z 10 10 10 0', 12: '12 (d) S 1 99 99 0', 13: null });
+  try {
+    mkdirSync(join(procRoot, 'self'));
+    assert.deepEqual(listGroupMembers(10, { procRoot }).sort(), [10, 11]);
+    assert.deepEqual(listGroupMembers(99, { procRoot }), [12]);
+    assert.deepEqual(listGroupMembers(55, { procRoot }), [], '一致なしは空（null と区別する）');
+  } finally { rmSync(procRoot, { recursive: true, force: true }); }
+});
+
+test('listGroupMembers: 読めない（/proc が無い・壊れた stat・pid の不一致・不正な引数）は null', () => {
+  assert.equal(listGroupMembers(10, { procRoot: join(tmpdir(), 'no-such-proc-dir') }), null);
+  const broken = fakeProc({ 10: '10 (a) S 1 10 10 0', 11: 'garbage' });
+  const mismatch = fakeProc({ 10: '99 (a) S 1 10 10 0' });
+  try {
+    assert.equal(listGroupMembers(10, { procRoot: broken }), null);
+    assert.equal(listGroupMembers(10, { procRoot: mismatch }), null);
+  } finally { rmSync(broken, { recursive: true, force: true }); rmSync(mismatch, { recursive: true, force: true }); }
+  for (const bad of [0, -1, 1.5, '1', NaN, undefined]) assert.equal(listGroupMembers(bad), null, String(bad));
+});
+
+test('listGroupMembers: 実際の /proc で自プロセスのグループに自分がいる', { skip: NO_PROC ? '/proc が無い環境のため' : false }, () => {
+  const own = parseProcStat(readFileSync('/proc/self/stat', 'utf8'));
+  const t0 = process.hrtime.bigint();
+  const members = listGroupMembers(own.pgrp);
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(Array.isArray(members) && members.includes(process.pid), JSON.stringify(members));
+  console.log(`# listGroupMembers 実測 ${ms.toFixed(1)} ms`);
 });

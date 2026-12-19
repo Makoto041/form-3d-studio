@@ -550,3 +550,43 @@ test('退避: SIGTERM / SIGINT で止めると、一時ファイル（-journal �
     assert.equal(existsSync(path.join(dir, 'o3.sqlite')), false, '本名は作られない');
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('表のハッシュ: 列の数を含める（列 2 つで行 0 件の表と、列 1 つで値が次の列名と同じ行 1 件の表が、別の値になる）', () => {
+  const dir = tmp();
+  try {
+    const one = new DatabaseSync(path.join(dir, 'one.sqlite'));
+    const two = new DatabaseSync(path.join(dir, 'two.sqlite'));
+    try {
+      one.exec("CREATE TABLE t (a TEXT PRIMARY KEY, b TEXT)");
+      two.exec("CREATE TABLE t (a TEXT PRIMARY KEY); INSERT INTO t VALUES ('b')");
+      assert.notEqual(hashTables(one, ['t']).t, hashTables(two, ['t']).t);
+    } finally { one.close(); two.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('検査: walHeader は、ヘッダーの書き込み形式が WAL かを返す（この道具の写しと、動いている DB の本体だけを写したファイルの区別の手がかり）', async () => {
+  const dir = tmp();
+  try {
+    const src = path.join(dir, 'src.sqlite');
+    const db = new DatabaseSync(src);
+    try {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA user_version = 1; CREATE TABLE t (a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)');
+      const dest = path.join(dir, 'copy.sqlite');
+      await backupDb(src, dest, { allowNewer: true });
+      const viaTool = verifyDb(dest, { allowNewer: true });
+      assert.equal(typeof viaTool.walHeader, 'boolean');
+      // 本体だけを写したファイル（-wal を持ち出さない）は、WAL のヘッダーのまま
+      // WAL を本体へ反映してから 1 行足す（足した行は -wal にだけある）
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (2)');
+      const bare = path.join(dir, 'bare.sqlite');
+      writeFileSync(bare, readFileSync(src));
+      const partial = verifyDb(bare, { allowNewer: true });
+      assert.deepEqual([partial.ok, partial.tables.t, partial.walHeader], [true, 1, true], '古い件数のまま ok になる。walHeader が手がかり');
+      // rollback 形式の DB
+      const plain = path.join(dir, 'plain.sqlite');
+      const p = new DatabaseSync(plain);
+      try { p.exec('PRAGMA user_version = 1; CREATE TABLE t (a INTEGER PRIMARY KEY)'); } finally { p.close(); }
+      assert.equal(verifyDb(plain, { allowNewer: true }).walHeader, false);
+    } finally { db.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -56,7 +56,7 @@ function feedValue(hash, v) {
 
 /**
  * 表ごとの内容のハッシュ。主キー（無ければ rowid）の順に行を 1 つずつ読み、全列を決まった形で直列化して SHA-256 に足す。
- * 同じ内容なら（挿入の順や物理配置が違っても）同じ値、1 つでも値が違えば別の値。BLOB を含め 1 行ぶんしかメモリに載せない。
+ * 主キーのある表では、同じ内容なら（挿入の順や物理配置が違っても）同じ値、1 つでも値が違えば別の値。主キーの無い表は rowid の順なので、挿入の順で値が変わる。BLOB を含め 1 行ぶんしかメモリに載せない。
  * 列名と列の数も含める（表の形が変わったら値が変わる）。
  */
 export function hashTables(db, names) {
@@ -69,6 +69,7 @@ export function hashTables(db, names) {
     stmt.setReadBigInts(true);
     const hash = createHash('sha256');
     feedValue(hash, name);
+    feedValue(hash, cols.length); // 列の数（列名の並びと行の値の境目。これが無いと、列 2 つで行 0 件の表と、列 1 つで行 1 件の表が同じ値になりうる）
     for (const c of cols) feedValue(hash, c.name);
     for (const row of stmt.iterate()) for (const c of cols) feedValue(hash, row[c.name]);
     out[name] = hash.digest('hex');
@@ -118,6 +119,8 @@ export function verifyDb(file, { allowNewer = false } = {}) {
     return {
       file: abs, ok: true, userVersion, codeSchemaVersion: SCHEMA_VERSION, integrity: 'ok', tables, tableHashes,
       newerThanCode: userVersion > SCHEMA_VERSION,
+      // ヘッダーの書き込み形式が WAL（18 バイト目が 2）か。true の写しは、隣の -wal に未反映の内容があったかもしれない（動いている DB の本体だけを写した場合。verify では分からない）。
+      walHeader: head[18] === 2,
       sha256: sha256File(abs), bytes: stat.size,
     };
   } catch (error) {

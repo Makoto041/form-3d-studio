@@ -159,6 +159,19 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       detached: groupStop,
     });
     alive.add(worker);
+    // グループ停止のとき、子ごとに 'exit' の listener を 1 つだけ付ける（件の通知の有無に関係なく。件ごとには何も足さない）。
+    // 子が先に終わった（自己 SIGKILL・process.exit・ヒープ超過・外部の kill）あとに残った孫を止める。
+    // 存在確認（kill(-pid, 0)）が成功したときだけ SIGKILL を送る。この 2 つの間に await・タイマー・他の処理を挟まない（同じ同期の区間）。
+    // pid の再利用: この時点で子は回収済みだが、グループに 1 人でも残っていれば番号は再利用されない（確認が成功した = 残っている）。
+    // 残る窓は、回収から確認までにグループが空になり、同じ番号が新しいグループの先頭に割り当てられた場合だけ（理論上。未実測）。
+    // 失敗（ESRCH・EPERM など）は送らない・または記録だけ（例外を外へ出さない）。そのあとの確認は awaitExit の groupGone のまま。
+    if (groupStop && worker.pid !== undefined) {
+      worker.on('exit', () => {
+        const pid = worker.pid;
+        try { signalGroup(pid, 0); } catch { return; }
+        try { signalGroup(pid, 'SIGKILL'); } catch (error) { note({ reason: 'group_kill_failed', phase: 'after_exit', pid, code: error?.code ?? null }); }
+      });
+    }
     let stderrTail = '';
     slot.worker = worker;
     // fork の直後に付ける。fork の失敗（EMFILE など）は同期の例外でなく 'error' で届くことがあり、付けないと親の未捕捉の例外になる。
@@ -231,9 +244,12 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
   }
 
   // ---- 件ごとの通知（run の onDispatch / onDisposition）。docs/architecture.md「件ごとの通知」----
-  // 通知の関数を持つ件（job.notify）にだけ働く。持たない件には、マイクロタスク・'exit' の listener・タイマーを一切足さない。
+  // 通知の関数を持つ件（job.notify）にだけ働く。持たない件には、通知のためのマイクロタスク・'exit' の listener・タイマーを一切足さない
+  // （spawn で子ごとに 1 つ付けるグループ停止の 'exit' の listener は、件ごとの足し増しではない）。
   // 通知は門ではない: 呼び出し先の例外はプールの状態に影響させず、onEvent に残すだけ。
-  // stopped が保証するのは直接の子だけ（子孫・GPU メモリの解放は保証しない）。
+  // stopped: true の意味: その件の入力を受け取った子と、その子のプロセスグループ（pgid = 子の pid）の全員が、この件のためにもう動かないとプールが確かめた。
+  // 確かめられないときは stopped: false（unconfirmed）。保証しないもの: setsid などでグループから出た子孫、GPU・ドライバの資源、外部への副作用。
+  // retained（子を使い回す）は孫を確かめていない（既知の制約。生成の経路は件ごとに子を捨てる設定を前提にする。次の段で対応）。
 
   function note(event) {
     try { onEvent({ event: 'task_notify', ...event }); } catch { /* 記録の失敗で処理を止めない */ }
@@ -305,14 +321,21 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
     const pid = worker.pid;
     // 直接の子の終了を見たあと、グループ停止なら「グループに生きているプロセスが残っていない」まで確かめてから exited にする。
     // 残っていれば exitConfirmMs の枠内で GROUP_POLL_MS ごとに確かめ直し、過ぎたら unconfirmed（reason: group_unconfirmed。stopped: false）。
-    // このあいだ -pid へ送るのはシグナル 0（存在確認）だけで、SIGKILL は送らない（子の回収後は pid が再利用されうる）。
+    // このあいだ -pid へ送るのはシグナル 0（存在確認）だけ。子が先に終わった場合の残りの孫への SIGKILL は、spawn の 'exit' の listener が確認成功のときだけ送る（そこに理由）。
+    // グループ停止が使えない（groupStop が false）なら、孫を止めも確かめもできないので exited にせず unconfirmed（reason: group_unsupported）。
     let late = false;
     let childExited = worker.exitCode !== null || worker.signalCode !== null;
     let exitInfo = childExited ? { code: worker.exitCode, signal: worker.signalCode } : null;
     let timer = null;
     let poll = null;
     const settle = (code, signal) => {
-      if (!groupStop || groupGone(pid)) {
+      if (!groupStop) {
+        // グループで止められない環境（win32・groupStop 無効）: 子孫を止めも確かめもできないので、exited（stopped: true）とは言わない（fail closed）。
+        clearTimeout(timer);
+        report(job, 'unconfirmed', { child: 'unconfirmed', pid, reason: 'group_unsupported', exit: { code, signal } });
+        return;
+      }
+      if (groupGone(pid)) {
         clearTimeout(timer);
         report(job, 'exited', { child: 'exited', pid, exit: { code, signal } });
         return;
@@ -443,7 +466,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
 
   // ---- 取り消し（run の signal）。docs/architecture.md「取り消し（signal）」----
   // 待ち行列にいる件は外して拒否（not_started）。子に割り当て済みの件は discard（時間切れと同じ止め方。送った後なら exited / unconfirmed）。
-  // すでに決着した件（listener は決着のときに外れている）や、行列にも slot にもいない件には何もしない。止めるのは直接の子だけ。
+  // すでに決着した件（listener は決着のときに外れている）や、行列にも slot にもいない件には何もしない。止めるのは子と、その子のプロセスグループ（グループ停止が使えない環境では直接の子だけ。その場合の通知は unconfirmed・group_unsupported）。
   function cancel(job) {
     const at = queue.indexOf(job);
     if (at >= 0) {
@@ -469,7 +492,7 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
 
   /**
    * グループ停止の既定の killChild。子（pgid = 子の pid）のグループ全体へ SIGKILL。
-   * pid の再利用の対策: 子の終了（'exit'。親が回収済み）を見たあとには -pid へ送らない。
+   * 子の終了（'exit'。親が回収済み）を見たあとは、ここでは送らない（spawn の 'exit' の listener が、存在確認が成功したときだけ送る）。
    * exitCode / signalCode の確認と process.kill は同じ同期の区間で行うので、単体の子の回収では安全
    * （「確認した時点で回収前」なら送る時点でも子は pid を保持している。ゾンビでも pid・pgid は残る）。
    * まとめて回収されたときは理論上の窓が残る（従来の直接の kill と同じ）。
@@ -562,8 +585,8 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
      * @param {{timeoutMs?: number, transfer?: ArrayBuffer[], onDispatch?: Function, onDisposition?: Function, signal?: AbortSignal}} [opts] transfer は互換のために受け付けるが、子プロセスへは常にコピーで渡す（呼び出し側のバッファは空にならない）
      *   onDispatch({ id, pid }): 入力を子へ渡した直後に最大 1 回。
      *   onDisposition({ id, kind, outcome, reason, dispatched, pid, child, exit, stopped }): run を 1 回呼ぶごとにちょうど 1 回。
-     *   kind は not_started | retained | exited | unconfirmed。stopped は「この件の処理が直接の子の中でこれ以上進まない」で、子孫・GPU メモリの解放は保証しない。
-     *   signal: abort で件を取り消す（task_cancelled）。渡す前に abort 済みなら子へ送らず拒否。行列にいれば外して not_started。子に割り当て済みならその子を kill し、'exit' を確かめて通知（時間切れと同じ止め方）。止めるのは直接の子だけ。AbortSignal でない値は task_bad_input。
+     *   kind は not_started | retained | exited | unconfirmed。stopped: true は「入力を受け取った子と、その子のプロセスグループの全員が、この件のためにもう動かないと確かめた」で、グループから出た子孫・GPU メモリの解放・外部への副作用は保証しない。
+     *   signal: abort で件を取り消す（task_cancelled）。渡す前に abort 済みなら子へ送らず拒否。行列にいれば外して not_started。子に割り当て済みならその子を kill し、'exit' を確かめて通知（時間切れと同じ止め方）。止めるのは子とそのプロセスグループ（使えない環境では直接の子だけで、通知は unconfirmed）。AbortSignal でない値は task_bad_input。
      *   どちらもマイクロタスクで呼び、例外は onEvent（task_notify / callback_threw）に残すだけ。run の決着との前後は約束しない。
      */
     run(task, input, { timeoutMs: limit = timeoutMs, onDispatch, onDisposition, signal } = {}) {

@@ -759,8 +759,8 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 
 - 形: `run(task, input, { timeoutMs, onDispatch, onDisposition })`。`onDispatch({ id, pid })` は入力を子へ渡した直後（`send` が同期の例外なく戻った）に最大 1 回。`onDisposition(d)` は run を 1 回呼ぶごとにちょうど 1 回で、`d = { id, kind, outcome, reason, dispatched, pid, child, exit, stopped }`。
   - `kind`: `not_started`（子へ渡る前に終わった）／`retained`（決着して子を使い回す）／`exited`（その件の子の `'exit'` を確かめた）／`unconfirmed`（確かめられなかった）。
-  - `outcome`: `'ok'` か、run の Promise が拒否したエラーの `code`（新しい語彙は作らない）。`reason`: エラーの `extra.reason`（`heap`・`rss_poll`・`rss_peak`・`rss_unmeasured`）か、プール側の理由（`exit_unconfirmed`・`unclassified`・`spawn_failed`）か `null`。
-  - `child`: `none`・`alive`・`exited`・`unconfirmed`。`exit` は `child === 'exited'` のときだけ `{ code, signal }`。`stopped` は「この件の処理が直接の子の中でこれ以上進まない」で、`child === 'unconfirmed'` のときだけ `false`。
+  - `outcome`: `'ok'` か、run の Promise が拒否したエラーの `code`（新しい語彙は作らない）。`reason`: エラーの `extra.reason`（`heap`・`rss_poll`・`rss_peak`・`rss_unmeasured`）か、プール側の理由（`exit_unconfirmed`〔子の終了を確かめられない〕・`group_unconfirmed`〔子は終了したがグループに生きているプロセスが残る〕・`group_unsupported`〔グループで止められない環境。win32・groupStop 無効。孫を止めも確かめもできないので `exited` と言わない〕・`unclassified`・`spawn_failed`）か `null`。
+  - `child`: `none`・`alive`・`exited`・`unconfirmed`。`exit` は `child === 'exited'` のときだけ `{ code, signal }`。`stopped` は下の「`stopped` の定義」のとおりで、`child === 'unconfirmed'` のときだけ `false`。
   - 事前の拒否は件の番号を振らない（従来どおり。`id: null`）。どちらかが関数でない値なら `task_bad_input`（`onDisposition` が関数なら not_started で通知する）。
   - プールの option `exitConfirmMs`（終了を待つ上限。既定 10000、製品の `createTaskPool` は 1000〜600000、試験用は 1 以上）。試験用の `createTaskPoolForTest` だけが `killChild`（子を止める操作）の差し替えを受け付ける（kill しても終わらない子を作り、unconfirmed を決定論的に試すため。製品の工場関数は渡さない）。
 
@@ -776,7 +776,7 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 | 入力を複製できない（`send` の同期の例外、子は接続中） | `task_bad_input` | not_started | alive | false |
 | `finish`（成功・task_failed・unknown_task で子を使い回す） | 解決／拒否 | retained | alive | true |
 | `discard`: 件の時間切れ・RSS 超過（poll / peak）・計測不能・結果/失敗の段階で子を捨てる・送信のコールバックのエラー・`send` の例外で切断・pid のある子の `'error'` | 拒否 → kill | exited（`'exit'` の後）／unconfirmed | exited／unconfirmed | 送った後なら true |
-| `discard`: 子が自分で落ちた（`'close'` の処理。ヒープ超過・終了コード・シグナル） | 拒否 | exited（すでに終了しているので即時） | exited | 送った後なら true（準備に失敗した子〔入力を送る前に落ちた〕は false） |
+| `discard`: 子が自分で落ちた（`'close'` の処理。ヒープ超過・終了コード・シグナル） | 拒否 | 子の `'exit'` の listener が残った孫へ SIGKILL を送り、グループが空になれば exited／残れば unconfirmed（`group_unconfirmed`）／グループ停止が使えない環境は unconfirmed（`group_unsupported`） | exited／unconfirmed | 送った後なら true（準備に失敗した子〔入力を送る前に落ちた〕は false） |
 | `discard`: 起動の時間切れ・ヒープ上限が効かない・ready の時点の計測不能・送信直前の計測不能（入力は送っていないが、その件のために子を kill した） | 拒否 → kill | exited／unconfirmed | exited／unconfirmed | false |
 | `replace`（送信直前に待機中の子が上限超過。件は新しい子へ移る） | まだ決着しない | （古い子の終了では通知しない。新しい子の結果で上のどれか） | — | — |
 | `close()` の実行中の件 | `task_closed` → kill | exited／unconfirmed | exited／unconfirmed | 送った後なら true |
@@ -791,11 +791,23 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 - 通知は `queueMicrotask` で配り、例外はプールの状態に影響させず `onEvent({ event: 'task_notify', reason: 'callback_threw' })` に残すだけ（通知は門ではない。例外で送信を止めない）。
 - 通知の関数が Promise（thenable）を返して拒否されても、同期の例外と同じ `callback_threw` を 1 回だけ残す（`then` の取得・呼び出しが投げる値も同じ。エラーの中身は記録しない）。プールは通知の完了を待たない（件の流れ・`close()` を通知の Promise に依存させない）。`onDispatch`・`onDisposition`・安全網の経路すべてで同じ。
 - 失敗の code から子の扱いを推測しない（`task_failed` は、結果の段階のメモリの確認で子を捨てる場合も、使い回す場合もある）。実際に捨てたかで決める。
-- 影響ゼロ: 2 つの関数をどちらも渡さない件には、マイクロタスク・`'exit'` の listener・タイマーを一切足さない（分岐は件に通知の関数があるかだけ）。確認のタイマーは unref（プロセスの終了を妨げない）。そのため、ほかに何もイベントループを保持していないプロセスでは、通知が届く前にプロセスが終わりうる（サーバーでは HTTP の待ち受けが保持する）。
+- 影響ゼロ（意図の変更あり）: 2 つの関数をどちらも渡さない件には、**通知のための**マイクロタスク・`'exit'` の listener・タイマーを足さない（件ごとの足し増しはゼロ。分岐は件に通知の関数があるかだけ）。ただしグループ停止のときは、`spawn` が子ごとに `'exit'` の listener を 1 つだけ付ける（通知の有無に関係なく。子が先に終わったあとの孫を止めるため。下の「子孫の停止」）。以前は「`'exit'` の listener を一切足さない」だったが、通知の無い件・待機中の子が落ちたときにも孫を残さないために、子ごとの 1 つへ変えた。試験「通知 18」は、子の起動を伴わない run で 0、子 1 体につきちょうど 1、グループ停止が無効なら 0 を固定する。確認のタイマーは unref（プロセスの終了を妨げない）。そのため、ほかに何もイベントループを保持していないプロセスでは、通知が届く前にプロセスが終わりうる（サーバーでは HTTP の待ち受けが保持する）。
 - `close()` は、通知の関数を渡した件の通知を配り終えてから戻る。通知の確認は `exitConfirmMs` が上限。ただし `close()` 自体は従来どおり子の `'close'` を上限なしで待つので、終わらない子や、標準エラーの pipe を持ち続ける子孫がいると戻らない（この通知の追加の範囲外の既存の挙動）。渡した件が無ければ従来と同じ。
 - 安全網（`unclassified`）は、試験用の `createTaskPoolForTest` だけが受け付ける `classify`（分類の経路を無効にする差し替え）で試す。製品の工場関数は渡さない。
 
-限界: `stopped` と `exited` が保証するのは**直接の子だけ**（子孫プロセス・GPU メモリ・その他の資源の解放は保証しない）。`retained` は「子が生きていて次の件に使われる」で、件の間に資源を持ち越さないことは保証しない（持ち越すランナーを結線するときは、件ごとに子を終了させる設計にして `exited` を待つ）。占有（`server/gen/occupancy.js`。別の枝）との結線、子孫の扱い（プロセスグループごと止めるか）、実機・実 GPU での確認は未着手。
+`stopped` の定義: `stopped: true` は「その件の入力を受け取った子と、その子のプロセスグループ（pgid = 子の pid）の全員が、この件のためにもう動かないとプールが確かめた」。確かめられないときは `stopped: false`（`unconfirmed`）。保証しないもの: `setsid` などでグループから出た子孫、GPU・ドライバの資源、外部への副作用。
+
+解放してよい条件（占有などの呼び出し側が使う前提の表）:
+
+| 通知 | 解放してよいか |
+|---|---|
+| `not_started`（子へ入力が渡る前に終わった） | 解放してよい |
+| `exited`（`stopped: true`） | 解放してよい |
+| `retained`（子を確かめた上で使い回す） | 解放してよい。ただし下の既知の制約のとおり孫は確かめていない |
+| `unconfirmed`（`stopped: false`。`exit_unconfirmed`・`group_unconfirmed`・`group_unsupported`・`unclassified`） | 保留（解放しない） |
+| 通知なし（関数を渡さない件） | 保留（確かめる手段が無い） |
+
+`retained` は孫を確かめていない（既知の制約。生成の経路は件ごとに子を捨てる設定を前提にする。次の段で対応）。`retained` は「子が生きていて次の件に使われる」で、件の間に資源を持ち越さないことは保証しない。占有（`server/gen/occupancy.js`。別の枝）との結線、実機・実 GPU での確認は未着手（未検証）。
 
 取り消し（`run` の `signal`。**実装・実物の子で試験済み・製品は未結線**）:
 
@@ -810,25 +822,26 @@ Phase 7B の占有（ローカル生成の「同時 1 件」を、子の終了�
 - listener: `{ once: true }` で付け、件が決着したら（どの経路でも）`removeEventListener`。同じ `signal` を複数の件で共有できる（実行中の件の取り消しで `pump` が、同じ signal で abort 済みの行列の件を取り出したときは、子を起動せず `not_started`〔phase `queued`〕で断る）。
 - `close()` との併用: 既存の保証のまま（各件ちょうど 1 回の通知、配り終えてから戻る）。close が先に拒否した件への abort は何もしない。
 - `onEvent`: `{ event: 'task_cancel', reason: 'cancelled', phase: 'queued' | 'starting' | 'running', id }`（通知の関数の有無に関わらず、取り消しが効いたときだけ）。
-- 保証しないこと: 止めるのは直接の子と、その子のプロセスグループに残る子孫（下の「子孫の停止」。Linux のみ。GPU メモリの解放は保証しない）。取り消しは子の SIGKILL なので、タスクの途中の副作用（書きかけの外部の資源）の後始末は無い。**自動の再実行はしない**（取り消した件を別の子で実行し直すことはない）。`retained` の件（結果が届いたあと）は取り消せない。
+- 保証しないこと: 止めるのは子と、その子のプロセスグループに残る子孫（下の「子孫の停止」。グループ停止が使えない環境では直接の子だけで、通知は `unconfirmed`・`group_unsupported`。GPU メモリの解放は保証しない）。取り消しは子の SIGKILL なので、タスクの途中の副作用（書きかけの外部の資源）の後始末は無い。**自動の再実行はしない**（取り消した件を別の子で実行し直すことはない）。`retained` の件（結果が届いたあと）は取り消せない。
 - 未結線・未検証: 製品（`server/gen/` など）は `signal` を渡さない。占有側が期待する意味（8.5〜8.7）との突き合わせ・実際の GPU の生成での確認・HTTP 応答での `task_cancelled` の扱い（499 を実際に返す経路）は未着手。試験: `test/task-cancel.test.js` 13 件。
 
 子孫の停止（プールの `killChild` / 通知の確認。**実装・実物の子と孫で試験済み・製品の生成のジョブへは未結線**。Linux（POSIX）が対象）:
 
-- 子の起動: `fork` に `detached: true` を付け、子を新しいセッション・プロセスグループの先頭にする（pgid = 子の pid。孫は子と同じグループに入る）。`unref` の扱い・IPC・stdio は従来のまま。win32 には負の pid へのシグナルが無いので、`usesProcessGroup(platform)` が false を返し、従来どおり直接の子だけ（`detached` も付けない）。製品の `createTaskPool` の既定は「グループで止める」。試験の `createTaskPoolForTest` は `killGroup: false` で従来の挙動に切り替えられ、`signalGroup(pid, signal)` で送信と存在確認を差し替えられる（製品の入口からは使えない）。
+- 子の起動: `fork` に `detached: true` を付け、子を新しいセッション・プロセスグループの先頭にする（pgid = 子の pid。孫は子と同じグループに入る）。`unref` の扱い・IPC・stdio は従来のまま。win32 には負の pid へのシグナルが無いので、`usesProcessGroup(platform)` が false を返し、従来どおり直接の子だけ（`detached` も付けず、子ごとの `'exit'` の listener も付けない）。この環境では、子が止まっても孫を確かめられないので、通知は `exited` ではなく `unconfirmed`・`stopped: false`・`reason: group_unsupported`（`exit` に子の終了を添える）。win32 での実機確認は未検証。製品の `createTaskPool` の既定は「グループで止める」。試験の `createTaskPoolForTest` は `killGroup: false` で従来の挙動に切り替えられ、`signalGroup(pid, signal)` で送信と存在確認を差し替えられる（製品の入口からは使えない）。
 - 止め方: 子を捨てる経路（時間切れ・取り消し・ヒープ／RSS 超過・close・送る前の取り替え）はすべて `kill()` を通り、`process.kill(-pid, 'SIGKILL')` でグループ全体へ送る。送信が例外（ESRCH・EPERM など）なら、直接の子への `SIGKILL` にフォールバックし、`onEvent` に `{ event: 'task_notify', reason: 'group_kill_failed', pid, code }` を残す。
-- pid の再利用の対策: 直接の子の終了（`exitCode` / `signalCode` が付く = 親が回収済み）を見たあとには、`-pid` へ `SIGKILL` を送らない。確認と送信は同じ同期の区間で行う（親が子の回収を知るのは `'exit'` のイベントだけで、その間に回収は進まない）。回収後に送ると、孫が全員いなくなったあと別のプロセスが同じ番号を得ていた場合に、無関係のグループを撃つ危険があるため。単体の子の回収では安全（「回収前に送る」順序）。まとめて回収されたとき（親が複数の終了を一度に回収する場合など）は、確認から送信までの間に理論上の窓が残る（従来の直接の `kill` と同じ）。回収後に行うのは存在確認（シグナル 0）だけ。
+- 子が先に終わった経路: `spawn` が子ごとに最初に付ける `'exit'` の listener の中（同じ同期の区間）で、`kill(-pid, 0)` が成功したときだけ続けて `kill(-pid, 'SIGKILL')` を送る。ESRCH・EPERM など失敗なら送らない。確認と送信のあいだに await・タイマー・他の処理を挟まない。`signalGroup` の差し替えを通る。SIGKILL の送信が失敗しても例外は外へ出さず、`group_kill_failed`（`phase: 'after_exit'`）を記録するだけ。通知の有無に関係なく動く（待機中の子が落ちたときも）。`kill()` が先に送った経路では、listener は残りのメンバー（ゾンビなど）へ重ねて送るだけで害は無い。
+- pid の再利用: 回収後の `-pid` に送るが、グループに 1 人でも残っていれば番号は再利用されない（存在確認が成功 = 残っている）。残る窓は、回収から確認までにグループが空になり、同じ番号が新しいグループの先頭に割り当てられた場合だけ（理論上。未実測）。`kill()`（捨てる経路）のほうは、`exitCode` / `signalCode` を見たあとには送らない（確認と送信は同じ同期の区間）。
 - 「止まった」の確認: 件ごとの通知の `exited` は、直接の子の `'exit'` に加え、`kill(-pid, 0)` が ESRCH（グループに生きているプロセスが無い）になってから。残っていれば `exitConfirmMs` の枠内で 20ms ごとに確かめ直し、過ぎたら `unconfirmed`（`stopped: false`、`child: 'unconfirmed'`）。`reason` は、直接の子が終了しないなら従来どおり `exit_unconfirmed`、直接の子は終了したがグループに残っているなら新しい `group_unconfirmed`（このとき `exit` に直接の子の終了を添える。任意の項目で、`stopped` の意味は変えない）。ゾンビ（終了して init などの回収待ち）も「残っている」と数える（`kill(-pid, 0)` は成功する）。EPERM など ESRCH 以外は残っているとして扱う（fail closed）。
 - 変えないこと: 子が自分で正常に終わる・使い回される（`retained`）経路、通知の形、既存の制限（ヒープ・RSS・時間・同時数）。自動の再実行はしない。
 - 保証しないこと（未対応）:
   - 件が終わっても子が使い回される（`retained`）とき、その件が起こした子孫が残っていても検出しない（`close()` や次の捨て方でグループごと止まるまで残る）。
-  - 子が自分で異常終了（`process.exit`・自分への SIGKILL・クラッシュ）したあとに残った孫は止めない（回収後に `-pid` へ送らない方針のため）。通知は `group_unconfirmed`（`stopped: false`）になる。
+  - 子が自分で異常終了（`process.exit`・自分への SIGKILL・ヒープ超過・外部の kill）したあとに残った孫は、上の listener が止める（実物で試験済み）。止まらなければ `group_unconfirmed`（`stopped: false`）。
   - 子の子孫が `setsid` / `detached` で別のグループに移った場合は、グループでは止まらない（確認もできない）。
   - 親プロセスが異常終了（SIGKILL など）したとき: 子は従来どおり IPC の切断と見張りで自分で終わるが、グループに送る者がいないので、**孫は残る**（従来も残った。子が親のグループから外れたので、端末の Ctrl-C のグループへの SIGINT も子へ届かなくなった点が変わる）。
   - GPU メモリの解放、cgroup・コンテナの制限による強制。
 - PID 名前空間（`unshare`）で実測: Node が PID 1 のとき、止めた孫がゾンビで残り `group_unconfirmed` が続く。孫を作らない現在の製品の子では `exited`。孫を作るタスクを結線する前に compose の `init: true`（または tini）が前提。実際の Docker では未検証。macOS など Linux 以外も未検証。
 - 通知の無い件（`onDispatch` / `onDisposition` を渡さない件）では、`close()` は孫の停止を待たない（SIGKILL を送って戻る。孫の消滅は少し遅れうる）。
-- 結線の前に決めること: 占有（`occupancy`）が `group_unconfirmed` をどう扱うか（再実行しない・占有を解放しない、など）。子が自分で終わった件の孫の扱い。コンテナの init の前提。試験: `test/task-descendants.test.js` 13 件（実物の子と孫。`test/task-descendants.fixture.js`）。
+- 結線の前に決めること: 占有（`occupancy`）が `group_unconfirmed` をどう扱うか（再実行しない・占有を解放しない、など）。コンテナの init の前提。実際の Docker・PID 1・macOS・Windows・GPU は未検証。試験: `test/task-descendants.test.js` 16 件（実物の子と孫。`test/task-descendants.fixture.js`）。
 
 未対応・結線の前に決めること:
 

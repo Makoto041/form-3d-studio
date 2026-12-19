@@ -28,10 +28,11 @@ jobs:
 
   e2e:
     # 【段階 2・集約】必須チェックの名前 e2e (a) / e2e (b) / e2e (c) を維持するための軽いジョブ。テストは走らせない
-    # （実体は下の e2e-shard。割り当ては scripts/e2e-group.js の SHARDS）。matrix は名前を出すためだけに残している。
-    # e2e-shard の全分割の総合結果（needs.e2e-shard.result）が success のときだけ成功。failure・cancelled・skipped は失敗にする。
-    # if: always() は、needs が失敗しても skipped にならず、判定が必ず走るようにするため。設計は docs/architecture.md の「e2e の CI の移行」。
-    needs: [e2e-shard]
+    # （実体は下の e2e-shard-s1〜s4。割り当ては scripts/e2e-group.js の SHARDS）。matrix は名前を出すためだけに残している。
+    # 4 つの分割ジョブの needs.<id>.result を 1 つずつ success と照合する（matrix の総合 result という文書に無い挙動には頼らない）。
+    # 1 つでも success 以外（failure・cancelled・skipped）なら失敗。if: always() は、needs が失敗しても skipped にならず判定が必ず走るため。
+    # 設計と公式文書の確認は docs/architecture.md の「e2e の CI の移行」。
+    needs: [e2e-shard-s1, e2e-shard-s2, e2e-shard-s3, e2e-shard-s4]
     if: always()
     strategy:
       fail-fast: false
@@ -40,20 +41,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     env:
-      RESULT: ${{ needs.e2e-shard.result }}
+      R1: ${{ needs.e2e-shard-s1.result }}
+      R2: ${{ needs.e2e-shard-s2.result }}
+      R3: ${{ needs.e2e-shard-s3.result }}
+      R4: ${{ needs.e2e-shard-s4.result }}
     steps:
-      - run: '[ "$RESULT" = success ]'
+      - run: '[ "$R1" = success ] && [ "$R2" = success ] && [ "$R3" = success ] && [ "$R4" = success ]'
 
-  # 【段階 2・実体】全件を 4 分割（scripts/e2e-group.js の SHARDS）で走らせる。
-  # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。サーバー版（e2e/flow.test.js）と、
-  # プレビュー版の静的な配信物（e2e/static.test.js）の両方を含む。どれかが落ちても、残りは最後まで走らせる（fail-fast: false）。
+  # 【段階 2・実体】全件を 4 つの独立したジョブ（SHARDS の s1〜s4）で走らせる。matrix にしないのは、集約が各ジョブの結果を個別に見るため。
+  # iPhone 相当の画面での通し確認（モックのみ。CI では実 API を呼ばない）。s2 に static（プレビュー版）、s3 に flow（サーバー版）などが入る。
   # ubuntu-latest は 2026-12 に 26.04 へ切り替わった。試験の判定（320px 幅の折り返し・重なり）はフォントの組に左右されるため、
-  # 合格を確かめた版（26.04）に固定する。
-  e2e-shard:
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [s1, s2, s3, s4]
+  # 合格を確かめた版（26.04）に固定する。Chromium と依存の準備は scripts/ci-browser-deps.sh（理由はその冒頭と docs/architecture.md）。
+  e2e-shard-s1:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -63,7 +62,44 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      # Chromium と依存（フォントなど）。apt の配布元を Ubuntu のものだけにし、時間の上限と 1 回のやり直しを付ける
-      # （理由は scripts/ci-browser-deps.sh の冒頭と docs/architecture.md）。
       - run: scripts/ci-browser-deps.sh
-      - run: node scripts/e2e-group.js ${{ matrix.shard }}
+      - run: node scripts/e2e-group.js s1
+
+  e2e-shard-s2:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: scripts/ci-browser-deps.sh
+      - run: node scripts/e2e-group.js s2
+
+  e2e-shard-s3:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: scripts/ci-browser-deps.sh
+      - run: node scripts/e2e-group.js s3
+
+  e2e-shard-s4:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: scripts/ci-browser-deps.sh
+      - run: node scripts/e2e-group.js s4

@@ -72,7 +72,7 @@ export function readUsage(u) {
 export async function createAnthropicProvider(ai, deps = {}) {
   let { client, errors } = deps;
   if (!client) {
-    const { default: Anthropic } = await import('@anthropic-ai/sdk');
+    const Anthropic = deps.Anthropic ?? (await import('@anthropic-ai/sdk')).default; // deps.Anthropic は試験が作るときの引数を確かめるための差し替え
     // タイムアウトは SDK に任せる（1 試行ごと）。再試行は SDK に任せず、下の generate が数える（帳簿が過小にならないよう、各試行の課金を数える必要があるため）。
     client = new Anthropic({ timeout: ai.timeoutMs, maxRetries: 0 });
     errors = defaultErrors(Anthropic);
@@ -126,6 +126,7 @@ export async function createAnthropicProvider(ai, deps = {}) {
       if (one === null) throw new Error('worst-case cost is not computable');
       let priorUsd = 0;
       const withPrior = (extra) => (priorUsd > 0 ? { ...extra, priorUsd } : extra);
+      // 429 は処理前に断られたので課金なし（予約額全体を記録する過大側の扱いが残るのは、最終の失敗が使用量不明のときだけ）。
       let response;
       let failed = false;
       let failure;
@@ -136,7 +137,10 @@ export async function createAnthropicProvider(ai, deps = {}) {
         } catch (error) {
           // 再試行するのは、接続エラー・時間切れ・429・408・409・5xx だけ（SDK の既定より広げない）。400 系・認証の失敗は再試行しない。
           const status = error?.status;
-          const retryable = is(error, 'Connection') || is(error, 'RateLimit') || status === 408 || status === 409 || status === 429 || (Number.isInteger(status) && status >= 500);
+          // サーバーが x-should-retry: false と返した失敗は再試行しない（SDK も従う。true で 4xx を再試行する側は取り入れない）。
+          const hint = error?.headers;
+          const noRetry = (typeof hint?.get === 'function' ? hint.get('x-should-retry') : hint?.['x-should-retry']) === 'false';
+          const retryable = !noRetry && (is(error, 'Connection') || is(error, 'RateLimit') || status === 408 || status === 409 || status === 429 || (Number.isInteger(status) && status >= 500));
           if (!retryable || attempt >= ai.maxRetries) { failed = true; failure = error; break; }
           if (!is(error, 'RateLimit') && status !== 429) priorUsd += one; // 429 は処理前に断られたので課金なし。それ以外は課金されたものとして数える
           await sleep(RETRY_DELAY_MS);

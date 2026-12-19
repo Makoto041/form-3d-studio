@@ -68,7 +68,7 @@ export function loadConfig(env = process.env) {
       price: priceInput === null || priceOutput === null ? null : { input: priceInput, output: priceOutput },
       maxOutputTokens: number(env, 'FORM_AI_MAX_OUTPUT_TOKENS', 4000, { min: 256, max: 16000, integer: true }),
       timeoutMs: number(env, 'FORM_AI_TIMEOUT_MS', 60000, { min: 1000, max: 300000, integer: true }),
-      maxRetries: number(env, 'FORM_AI_MAX_RETRIES', 1, { min: 0, max: 3, integer: true }),
+      maxRetries: number(env, 'FORM_AI_MAX_RETRIES', 0, { min: 0, max: 3, integer: true }),
       monthlyBudgetUsd: number(env, 'FORM_AI_MONTHLY_BUDGET_USD', 20, { min: 0, max: 1000 }),
       dailyRequestLimit: number(env, 'FORM_AI_DAILY_REQUEST_LIMIT', 100, { min: 0, max: 10000, integer: true }),
     },

@@ -892,8 +892,9 @@ test('現状: 余分な最上位の項目は黙って無視する（プランに
 // ================================================================ 再試行の帳簿（アダプタが試行を数える。SDK の再試行は 0）
 // 時間切れ・接続断の試行は、課金されたか分からないので 1 回の最大額で数える（推定）。使用量が読めた試行は実費。429 は課金なし。
 
+const RETRY1 = { ...REAL, FORM_AI_MAX_RETRIES: '1' }; // 既定は再試行なし（0）。再試行の試験は明示する
 /** 再試行の待ちを記録だけして飛ばす偽の sleep を差したアプリ。 */
-async function bootRetry(respond, env = REAL) {
+async function bootRetry(respond, env = RETRY1) {
   const ai = loadConfig(env).ai;
   const client = fakeClient(respond);
   const sleeps = [];
@@ -1093,11 +1094,24 @@ test('再試行の帳簿: x-should-retry: false の失敗は再試行しない�
 });
 
 test('再試行の帳簿: 再試行しても日次の回数は 1 リクエスト 1 回', async () => {
-  const { app, client } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); return okResponse(); }, { ...REAL, FORM_AI_DAILY_REQUEST_LIMIT: '1' });
+  const { app, client } = await bootRetry((params, n) => { if (n === 1) throw new FakeConnection('timeout'); return okResponse(); }, { ...RETRY1, FORM_AI_DAILY_REQUEST_LIMIT: '1' });
   try {
     assert.equal((await generate(app, { prompt: 'a' })).status, 200);
     assert.equal(client.calls.length, 2);
     assert.equal(app.budget.status().requestsToday, 1);
     assert.equal((await generate(app, { prompt: 'b' })).data.error.code, 'daily_limit');
+  } finally { await app.close(); }
+});
+
+test('再試行の帳簿: 既定（環境変数なし）は再試行しない。時間切れでも 1 回だけ呼び、予約 = 最大額 × 1、記録 = 最大額（estimated）、待ちなし', async () => {
+  assert.equal(loadConfig(REAL).ai.maxRetries, 0);
+  const { app, client, provider, sleeps } = await bootRetry(() => { throw new FakeConnection('timeout'); }, REAL);
+  try {
+    assert.equal((await generate(app, { prompt: 'a' })).data.error.code, 'ai_timeout');
+    assert.equal(client.calls.length, 1);
+    assert.equal(sleeps.length, 0);
+    assert.deepEqual(usageRows(app), [{ status: 'ai_timeout', input: 0, output: 0, cost: provider.worstCaseUsd(null), estimated: 1 }]);
+    const retry1 = await createAnthropicProvider(loadConfig(RETRY1).ai, { client: fakeClient(() => okResponse()), errors });
+    assert.equal(provider.worstCaseUsd(null) * 2, retry1.worstCaseUsd(null), '予約は最大額 × 1（再試行 1 の半分）');
   } finally { await app.close(); }
 });

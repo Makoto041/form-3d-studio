@@ -2,7 +2,7 @@
 // 目的: 時間切れ・取消のあとも、ランナーの終了が確認されるまで方式の占有を保ち、再並行実行を防ぐ（fail closed）。
 // 設計と結線の論点は docs/phase7b-local-gen.md 8 章。
 //
-// 状態: free → running（1 件だけ）→ 正常終了・失敗で free
+// 状態: free → running（1 件だけ）→ 正常終了・失敗の決着: settlesAfterExit を宣言した方式は free、宣言の無い方式（既定）は stopping（終了待ち）
 //       running → stopping（時間切れ・取消の要求。終了の確認まで占有を保つ）→ 終了の確認で free
 //       stopping → stuck（確認が期限内に取れない。後続を拒否し続ける。自動では free に戻さない）
 //       stuck → free は recover（証拠つきの明示の操作）だけ。
@@ -23,7 +23,8 @@
 
 export const OCCUPANCY_STATES = Object.freeze(['free', 'running', 'stopping', 'stuck']);
 export const OCCUPANCY_CODES = Object.freeze(['busy', 'stopping', 'stuck', 'unknown_job', 'not_stopping', 'not_stuck', 'not_empty', 'bad_input', 'limit']);
-export const EVIDENCE_KINDS = Object.freeze(['exit', 'settled', 'resource_released']);
+// not_started: ランナーを起動する前に失敗した（予約の拒否・DB の失敗など）という呼び出し側の申告。起動していないので終了を待つものが無い。
+export const EVIDENCE_KINDS = Object.freeze(['exit', 'settled', 'resource_released', 'not_started']);
 export const OUTCOMES = Object.freeze(['succeeded', 'failed']);
 export const SNAPSHOT_VERSION = 1;
 
@@ -128,9 +129,11 @@ export function createOccupancy({ now, limits = {} } = {}) {
 
 
     /**
-     * ランナーの Promise が決着した（正常終了・失敗）ときに返す。running なら free。
-     * stopping 中は、方式が settlesAfterExit を宣言しているときだけ「決着 = 終了の確認」として free にする。宣言が無ければ free にせず、
-     * 拒否コード stopping を返す（状態・期限はそのまま。履歴に settled_unconfirmed を残す）。終了の確認は confirmStopped で行う。
+     * ランナーの Promise が決着した（正常終了・失敗）ときに返す。**free にするのは、方式が settlesAfterExit を宣言しているときだけ**
+     * （running でも stopping でも「決着 = 終了の確認」として扱う）。宣言が無ければ、running でも free にせず stopping（決着済み・終了待ち）へ
+     * 移し、拒否コード stopping を返す（ok: false は「まだ解放していない」で、呼び出しの誤りではない。履歴に settled_unconfirmed と outcome を
+     * 残す。すでに stopping なら状態・期限はそのまま）。free にするのは confirmStopped（exit / resource_released）だけ。確認が期限内に
+     * 来なければ stuck。markTimedOut と release のどちらが先に届いても、終了の確認の前に次の取得は通らない。
      * stuck では解放しない（復旧は recover だけ）。
      */
     release(providerId, jobId, lease, outcome) {
@@ -140,7 +143,10 @@ export function createOccupancy({ now, limits = {} } = {}) {
       const { rec, at } = p;
       if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', view(rec));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
-      if (rec.state === 'stopping' && !rec.settlesAfterExit) {
+      if (!rec.settlesAfterExit) {
+        // 宣言の無い方式では、決着は終了の証拠にならない（running でも）。失敗・異常終了の検知・時間切れより先に届いた決着でも、
+        // ランナーはまだ動いているかもしれない（pool.js の discard は拒否 → kill の順）。占有を保ったまま終了の確認を待つ。
+        if (rec.state === 'running') { rec.state = 'stopping'; rec.since = at; rec.stopDeadline = at + cfg.stopConfirmMs; }
         log(rec, at, 'settled_unconfirmed', jobId, { outcome });
         return reply(false, 'stopping', view(rec));
       }
@@ -168,6 +174,7 @@ export function createOccupancy({ now, limits = {} } = {}) {
 
     /**
      * 終了の確認（子プロセスの exit・資源の解放。Promise の決着 settled は settlesAfterExit を宣言した方式だけ）。stopping → free。
+     * running 中の exit / resource_released も free にする（終了が決着より先に届いた場合。後から届く release は unknown_job になる）。
      * 宣言の無い方式に settled を渡すと bad_input（状態は変えない）。
      */
     confirmStopped(providerId, jobId, lease, evidence) {
@@ -177,9 +184,11 @@ export function createOccupancy({ now, limits = {} } = {}) {
       if (p.fail) return p.fail;
       const { rec, at } = p;
       if (mismatch(rec, jobId, lease)) return reply(false, 'unknown_job', view(rec));
-      if (rec.state === 'running') return reply(false, 'not_stopping', view(rec));
       if (rec.state === 'stuck') return reply(false, 'stuck', view(rec));
       if (e.kind === 'settled' && !rec.settlesAfterExit) return reply(false, 'bad_input', view(rec));
+      // running 中でも、exit / resource_released は受け付ける（終了が決着より先に届く順序。終了したものを占有し続けない）。
+      // settled は決着の届け先（release）で扱うので、running 中の確認としては受け付けない。
+      if (rec.state === 'running' && e.kind === 'settled') return reply(false, 'not_stopping', view(rec));
       log(rec, at, 'stopped', jobId, { evidence: e.kind, ...(e.detail ? { detail: e.detail } : {}) });
       toFree(rec, at);
       return reply(true, null, view(rec));

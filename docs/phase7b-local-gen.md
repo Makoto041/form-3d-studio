@@ -103,7 +103,7 @@
 `createOccupancy({ now, limits })`（`now()` はミリ秒を返す注入の時計。タイマーは持たず、操作のたびに期限を評価する。`limits`: `stopConfirmMs` 既定 30 秒・`historyMax` 既定 50・`maxProviders` 既定 64）。操作は例外を投げず（入力の getter・Proxy が投げた例外も）`{ ok, code?, state }` を返す。入力のオブジェクトは各キーを 1 回だけ読んだ写しを検査・使用する（検査と使用の間に getter で値を変えられない）。
 
 - `acquire(providerId, jobId, { settlesAfterExit? })` → 成功のとき **`lease`**（取得ごとに増える番号）を返す。以後の操作に渡す。
-- `release(providerId, jobId, lease, 'succeeded'|'failed')` / `markTimedOut(providerId, jobId, lease, { reason: 'timeout'|'cancel' })` / `confirmStopped(providerId, jobId, lease, { kind: 'exit'|'settled'|'resource_released', detail? })` / `recover(providerId, { confirmedBy, basis })`
+- `release(providerId, jobId, lease, 'succeeded'|'failed')` / `markTimedOut(providerId, jobId, lease, { reason: 'timeout'|'cancel' })` / `confirmStopped(providerId, jobId, lease, { kind: 'exit'|'settled'|'resource_released'|'not_started', detail? })`（`not_started` は「ランナーを起動する前に失敗した」という呼び出し側の申告） / `recover(providerId, { confirmedBy, basis })`
 - `state(providerId)` / `history(providerId)` / `snapshot()` / `restore(snapshot)` / `size()`
 - 拒否コード: `busy`・`stopping`・`stuck`・`unknown_job`（そのジョブ・その lease は占有していない）・`not_stopping`・`not_stuck`・`not_empty`（restore が記録の空でないとき）・`bad_input`・`limit`（方式の数の上限）。
 - **lease**: 遅れて届いた `release` / `markTimedOut` / `confirmStopped` が、同じ jobId を使い直した後のジョブに効かないようにする（lease が違えば `unknown_job`）。lease は `acquire` の結果から受け取り、そのジョブの操作にだけ渡す。jobId を使い直さない運用でも害はない（jobId の使い直しを禁じる前提を置かないために lease を入れた）。再起動で復元した stuck は lease を持たず、jobId だけで照合する（どの操作も stuck で拒否される）。
@@ -113,11 +113,13 @@
 | 状態＼操作 | acquire | release(J) | release(O) | markTimedOut(J) | confirmStopped(J, exit) | confirmStopped(J, settled) | recover |
 |---|---|---|---|---|---|---|---|
 | free | 成功 → running | unknown_job | unknown_job | unknown_job | unknown_job | unknown_job | not_stuck |
-| running | busy | 成功 → free | unknown_job | 成功 → stopping | not_stopping | not_stopping | not_stuck |
+| running | busy | **stopping（拒否。free にしない。stopping へ移して期限を置く）**。`settlesAfterExit` を宣言した取得だけ 成功 → free | unknown_job | 成功 → stopping | 成功 → free（終了が決着より先に届いた順序） | bad_input（宣言した方式は not_stopping。決着は release で扱う） | not_stuck |
 | stopping | stopping（拒否） | **stopping（拒否。free にしない。履歴に記録だけ残す。期限は延びない）** | unknown_job | 成功（冪等。期限は延びない） | 成功 → free | bad_input（`settlesAfterExit` を宣言した方式なら成功 → free） | not_stuck |
 | stuck | stuck（拒否） | stuck（拒否。解放しない） | unknown_job | stuck（拒否） | stuck（拒否） | stuck（拒否） | 成功 → free（記録つき） |
 
-- `release(J)` が stopping で成功 → free になるのは、その取得が `settlesAfterExit: true` を宣言したときだけ（表の既定は宣言なし）。
+- `release(J)` が成功 → free になるのは、running でも stopping でも、その取得が `settlesAfterExit: true` を宣言したときだけ（表の既定は宣言なし）。宣言なしの `release` の `ok: false, code: 'stopping'` は「まだ解放していない」で、呼び出しの誤りではない（outcome は履歴に残る）。
+- `release` と `markTimedOut` のどちらが先に届いても結果は同じ（stopping。期限は先に届いたほうの時刻から。後から届いたほうで延びない）。
+- ランナーを起動する前の失敗は `confirmStopped(J, { kind: 'not_started' })` で free（running・stopping のどちらでも）。
 - J の古い lease での `release` / `markTimedOut` / `confirmStopped` は、どの状態でも `unknown_job`（状態は変わらない）。
 - `stopping` に入ってから `stopConfirmMs` 経っても確認が無ければ `stuck`（自動）。時計が戻っても期限は早まらず、`stuck` は解けない。
 - 試験は、4 状態 × 13 操作（J と O の別・古い lease・settled を含む）の全 52 組を、表を試験の中に書いて照合する。
@@ -128,10 +130,18 @@
 
 **Promise の決着は終了の証拠にしない（既定）**。独立レビューの指摘で、初版は stopping 中の `release` を「決着 = 終了」として free にしていた。中止の信号で Promise を即座に拒否し、プロセスの終了は後から来るランナー（`early-settle` の模擬。`server/tasks/pool.js` の `discard` と同じ形）では、`markTimedOut` → finally の `release` で終了前に free になり、同時に 2 つ動いた（模擬で `maxActive` = 2 を再現）。そのため、stopping 中の `release` は free にしない（拒否コード `stopping`・状態と期限はそのまま・履歴に `settled_unconfirmed`）。free にするのは `confirmStopped` の証拠 `exit` / `resource_released` だけ。証拠 `settled` は、`acquire` のときに `settlesAfterExit: true`（「この方式では Promise の決着はランナーの終了より後にしか来ない」）を宣言した方式だけが使える（既定 false。誤って宣言すると終了前に free になるので、宣言は同一プロセス内で呼び出しが終わるまで資源を持つと確かめた方式に限る）。`hang` の模擬は中止の拒否と終了が同時なので宣言してよい形だが、**実ランナー（子プロセス）の `hang` ではない**ことに注意する（4 章）。
 
+**running 中の決着も終了の証拠にしない（独立 QA の P1-a / P1-b、7857269676 への修正）**。前の版は「stopping のときだけ」終了の証拠を求め、running 中の `release` は宣言なしでも free にしていた。これには 2 つの穴があった。
+- P1-a: 中止でない失敗（異常終了の検知・RSS 超過・起動の時間切れ）でも、`pool.js` の `discard` は「拒否 → kill」の順なので、決着が終了より先に届く。`acquire(j1)` → `release('failed')` → `acquire(j2)` が通っていた。
+- P1-b: 中止の listener の中で同期に拒否するランナー（または呼び出し側の race）では、`release` が `markTimedOut` より先に届き、free → 次の取得が通っていた（maxActive = 2）。
+
+修正後は、宣言の無い取得では **running でも stopping でも `release` は free にしない**。free にするのは `confirmStopped`（`exit` / `resource_released` / `not_started`）と `recover` だけ。成功の決着でも同じで、子プロセスのランナーは正常終了のたびに exit の確認が要る（8.5 の 3・5、8.7）。試験は P1-a の 3 手・P1-b の両方の順序・模擬ランナーでの同期の release・終了が先に届く順序を固定し、参照の模型とのファジング（2,000 回 × 100 操作）で「終了の確認の前に次の取得が通る」「宣言なしの release で free になる」が 0 件。
+
 ### 8.4 再起動
 
 永続化はこのモジュールではしない。`snapshot()`（JSON にできる写し。記録のある方式をすべて含む。lease は含めない）と `restore(snapshot)`（厳格な検証。失敗なら何も変えない）の形だけを実装した。**復元の規則: `running` / `stopping` だったものは、終了を確認できないので `stuck`（理由 `restart`）として復元する**。`free` はそのまま。`stuck` は理由を保つ。履歴は方式ごとに上限つきの輪で、記録は方式の数（上限 64）に比例するだけ。
 
+- **`restore` の結果（`ok`）を必ず確かめる。`ok: false` のまま生成を受け付けない（fail closed）**。失敗（`limit`: 設定の上限を下げた／`not_empty`: 先に acquire が走った／`bad_input`: 写しが壊れている）を無視して進むと、記録が空のまま＝全方式が free として動き、前回の stuck が消える。起動の順序は「restore → ok を確認 → 受け付け開始」に固定し、失敗時はローカル生成を使えない状態として本人に知らせる。
+- **running の取り残し**（呼び出し側が release も markTimedOut も呼ばずに落ちた）は、モジュールからは見分けられない。同じプロセスなら呼び出し側の時間切れが `markTimedOut` を呼ぶ（→ 確認が無ければ stuck → `recover`）。プロセスごと落ちた場合は再起動の復元で stuck になる。running に期限を置いて自動で stuck にする案は、正当に長い生成を止めるので採っていない（未決）。
 - **`restore` は起動時に 1 回だけ**。記録が空（一度も操作していない）のときだけ許し、それ以外は `not_empty` で何も変えない（running 中に空の写しで free に戻す・stuck 中に free の写しで stuck を消す、を防ぐ。stuck を解く経路は `recover` だけ）。検証に失敗したときは空のままなので、正しい写しで再試行できる。方式の数の上限は、各記録を解析する前に確かめる。
 - **永続化の結線は `recover` の経路と同時かその後にする**。先に永続化だけ入れると、生成中の再起動 1 回でローカル生成が恒久的に止まり（復元で stuck になる）、解く手段が無いので DB を手で直すしかなくなる。
 - **再起動の前に、実行中のジョブを待つ（drain）手順を推奨する**: 新規の受け付けを止め、実行中・stopping のジョブが終わる（free になる）のを待ってから止める。空いているとき（全方式が free）の正常な再起動は stuck にならない（free はそのまま復元される）。
@@ -141,8 +151,8 @@
 ### 8.5 結線するときの手順と論点（jobs.js の所有者向け。すべて未決を含む）
 
 1. `start` の「`running` 真偽値」の代わりに、生成の呼び出しの直前に `acquire(descriptor.id, jobId)`（返る `lease` を保持し、以後の `release` / `markTimedOut` / `confirmStopped` に渡す）。拒否は 429（`busy` / `stopping` / `stuck` に応じた利用者向けの文。`stuck` は「ローカル生成が使えない状態」）。**`jobId` は `acquire` の前に作る**（`randomUUID()` を `acquire` の前へ移す）。予約・ジョブの行を書く**前**に取る（拒否で何も書かない）。**未決**: 方式ごとの占有に変えると、現在の `running`（全方式で 1 件）の意味が変わる。全体で 1 件も残すか。
-2. **`acquire` の後、生成を呼ぶ前に失敗する経路すべてで `release(id, jobId, lease, 'failed')` する**。該当: 予約の 402/403（予算超過など）、見積もり使用済みの 409、ジョブの行の書き込みの失敗（DB エラー）、`generate` が**同期で**例外を投げる場合（Promise を返す前に投げると `.finally` が付かない）。手順どおりにしないと running が残り、その方式が恒久的に busy になる（モジュールは勝手に解かない）。実装の形の案: `try { ...予約・行の書き込み・generate の呼び出し... } catch (e) { release(..., 'failed'); throw e; }` と、`Promise.resolve().then(() => generate(...))` などで同期の例外も Promise の経路に乗せる。
-3. 正常終了・失敗は、provider の Promise の決着（`finally`）で `release`。これを `finish`（利用者への応答）とは**別の時点**にする: 時間切れで先に `finish` しても、`release` はランナーの決着まで行わない。**ただし stopping 中の `release` は free にしない（8.3）**。stopping のあとの free は `confirmStopped` だけ。
+2. **`acquire` の後、ランナーを起動する前に失敗する経路すべてで `confirmStopped(id, jobId, lease, { kind: 'not_started' })` する**（宣言の無い方式の `release` では free にならない。以下の文中の `release(..., 'failed')` はこの呼び出しに読み替える。`generate` を呼んだ後は使わない: 起動したかどうか分からないものを not_started と申告しない）。該当: 予約の 402/403（予算超過など）、見積もり使用済みの 409、ジョブの行の書き込みの失敗（DB エラー）、`generate` が**同期で**例外を投げる場合（Promise を返す前に投げると `.finally` が付かない）。手順どおりにしないと running が残り、その方式が恒久的に busy になる（モジュールは勝手に解かない）。実装の形の案: `try { ...予約・行の書き込み・generate の呼び出し... } catch (e) { release(..., 'failed'); throw e; }` と、`Promise.resolve().then(() => generate(...))` などで同期の例外も Promise の経路に乗せる。
+3. 正常終了・失敗は、provider の Promise の決着（`finally`）で `release`（outcome の記録。**宣言の無い方式ではこれだけでは free にならない**。続けて終了の確認を届ける: 8.7）。`release` と `markTimedOut` の順序は問わない（どちらが先でも終了前に次は通らない）ので、`AbortSignal.timeout` → race の形でもよい。これを `finish`（利用者への応答）とは**別の時点**にする: 時間切れで先に `finish` しても、`release` はランナーの決着まで行わない。**ただし stopping 中の `release` は free にしない（8.3）**。stopping のあとの free は `confirmStopped` だけ。
 4. 時間切れ・取消では、`finish` の直前に `markTimedOut`。
 5. 終了の確認の取り方（**未決**。実ランナーの形による）: 子プロセスなら `exit` イベント（`kind: 'exit'`。子孫・GPU メモリの回収を含めるか）、同一プロセス内で資源も呼び出しの間だけ持つ呼び出しなら、`acquire` で `settlesAfterExit: true` を宣言して Promise の決着。**中止の信号で Promise を先に拒否するランナーは宣言してはならない**。確認が無い場合（ハング）は `stopConfirmMs` で `stuck`。この秒数は実測で決める（**未決**）。
 6. 永続化（**未決**）: 保存先（SQLite の表か、既存の起動時の「中断」処理と同じ場所か）、書き込みのタイミング（`acquire` と状態変化のたびに同期で書かないと、保存前の異常終了で記憶が消える）、起動時に `restore` を 1 回呼ぶ位置（8.4。**`recover` の経路と同時かその後**）。保存できない場合の扱い（fail closed なら生成を拒否）も未決。`recover` と `restored_stuck` は輪とは別に DB の追記専用の表へ記録する（8.4）。
@@ -150,6 +160,17 @@
 8. 画面の表示（**未決**。DESIGN.md に従う）: `stopping`「停止を確認中」・`stuck`「ローカル生成を停止しています。ランナーの状態を確認してください」。有料の方式に誘導しない（有料へ自動で切り替えない）。
 9. 試験: 結線のとき、2 章・`p7b-local-sim.test.js` の現状固定の試験（同時に 2 つ動く）を `maxActive === 1`・429 の形に書き換える。足すべき試験: ① `acquire` の後の失敗のあとに次が成功する（予算超過・見積もり使用済み・DB 書き込みの失敗・`generate` の同期の例外のそれぞれ。running が残らない）、② `early-settle` のランナーで、時間切れのあと `release` だけでは次が 429、終了の確認のあとに通る、③ 確認が来なければ stuck。モジュールの試験（`test/gen-occupancy.test.js`）で先に固定してあるのは、`hang`・`crash`・`oom`・`corrupt`・`too-many-faces`・`extreme-size` の決着のあとに free になり次が通ること、`acquire` の後の失敗 → `release('failed')` → 次が通ること、`early-settle` の再入防止（いずれも模擬）。
 10. 取消（7 章）との関係: 取消は `markTimedOut(..., { reason: 'cancel' })` と同じ経路にできる。取消した利用者への応答は先に返しても、占有は終了の確認まで保つ。
+
+### 8.7 プールへの差分の提案（`server/tasks/pool.js` は実装セッションの所有。**この枝では変更していない**）
+
+いまのプールには、捨てた子の終了を件ごとに知らせる手段が無い（`discard` は `job.reject(error)` → `kill(worker)` の順で、`close` を待たない）。子プロセスのランナーをプール経由で動かすなら、次のどちらかが要る。独立 QA の再照合が済むまで結線しない。
+
+- **案 A（推奨。プールの外から見える契約を足すだけ）**: `run` の呼び出しごとに `onWorkerExit` を受け取り、その件を実行した子の `close` で 1 回だけ呼ぶ。
+  - 正常終了（子を使い回す）では、子は終了しないので `close` は来ない。この場合は「件の間、子が資源を持ち越さない」ことをランナーが保証するなら、決着の時点で `confirmStopped(kind: 'resource_released')` を呼び出し側が届ける。保証できないランナー（GPU メモリを持ち越すなど）は、1 件ごとに子を終了させる（使い回さない）設定にして `exit` を待つ。
+  - `discard` では、`worker.once('close', () => job.onWorkerExit?.({ code, signal }))` を kill の**前**に登録する（`slot.worker = null` にした後でも参照を持っているので登録できる）。拒否の順序（拒否 → kill）は変えなくてよい: 占有の側が、決着を終了の証拠にしないため。
+  - `kill` が失敗した・`close` が来ない場合は何も呼ばれない → 占有は `stopConfirmMs` で stuck になる（fail closed）。
+- **案 B**: `discard` を「kill → `close` を待つ → 拒否」の順に変える。決着が終了より後になるので `settlesAfterExit: true` を宣言できるが、`close` が来ないと件が決着しなくなり、既存のタスク（形の検査など）の時間切れの応答が遅れる。既存の利用者に影響するので勧めない。
+- どちらの案でも足す試験: ① 異常終了・RSS 超過・起動の時間切れ・件の時間切れのそれぞれで、`onWorkerExit` が拒否より**後**に 1 回だけ呼ばれる、② `close` が来ない子（kill に失敗する偽の子）では呼ばれない、③ 子孫プロセスが残る場合の扱い（未決: プロセスグループごと kill するか。8.6）。
 
 ### 8.6 未検証
 

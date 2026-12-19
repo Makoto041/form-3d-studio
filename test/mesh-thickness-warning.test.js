@@ -4,8 +4,10 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  THICKNESS_NOT_MEASURED_REASONS, THICKNESS_WARNING_CODES, THICKNESS_WARNING_ID, ceilTo, floorTo, thicknessWarning,
+  THICKNESS_NOT_MEASURED_LEADS, THICKNESS_NOT_MEASURED_REASONS, THICKNESS_WARNING_CODES, THICKNESS_WARNING_ID, THICKNESS_WARNING_LABEL,
+  THICKNESS_WARNING_MAX_LENGTH, ceilTo, floorTo, thicknessWarning,
 } from '../shared/mesh/thickness-warning.js';
+import { MESH_LIMITS } from '../shared/mesh/formats.js';
 import { THICKNESS_MAX_THIN_FACES, THICKNESS_UNVERIFIED, measureThickness } from '../shared/mesh/thickness.js';
 import { checkMesh } from '../shared/mesh/check.js';
 import { selfIntersections } from '../shared/mesh/intersect.js';
@@ -59,6 +61,14 @@ function fake(over = {}) {
 
 const MM_NUMBER = /\d\s*mm/;
 const GATE_KEYS = ['blocking', 'blocksExport', 'exportable', 'blocks', 'gate', 'block'];
+const SI_CAVEAT = '自己交差が無いことを確かめていないため、交差による見かけの薄さを含む可能性があります';
+/** 状態ごとに、文の先頭 40 字に入っていなければならない語（制約・打ち消し・警告）。 */
+const HEAD_WORDS = Object.freeze({
+  not_measured: [THICKNESS_NOT_MEASURED_LEADS.none, THICKNESS_NOT_MEASURED_LEADS.failed, THICKNESS_NOT_MEASURED_LEADS.unusable],
+  partial: ['一部しか測れていません'],
+  thin_found: ['の警告'],
+  none_found_in_sample: ['薄い所が無いことは確かめていません'],
+});
 const ASSURANCE = ['安全', '問題ありません', '問題はありません', '印刷できます', '印刷可能', '保証します', '保証されます', '十分', '合格', '大丈夫', '薄い所はありません', '薄い所が無い形'];
 
 /** どの状態の出力にも成り立つこと。 */
@@ -78,18 +88,35 @@ function assertCommon(w, label) {
     assert.equal(w.thin, null);
     assert.equal(w.complete, false);
     assert.ok(w.reasons.length > 0);
-    assert.ok(w.text.includes('測っていません'));
     assert.ok(w.text.includes('薄い所が無いことは確かめていません'));
   } else {
     assert.ok(w.text.includes('推定'), `${label}: 推定`);
     assert.ok(w.text.includes('見逃'), `${label}: 見逃し`);
     assert.ok(w.text.includes('印刷の保証ではありません'), `${label}: 印刷の保証ではない`);
-    assert.deepEqual(w.reasons, []);
+    // 自己交差を確かめていない thin_found だけが理由を持つ
+    if (w.code === 'thin_found' && w.reasons.length) {
+      assert.deepEqual(w.reasons.map((reason) => reason.code), ['self_intersection_unverified'], label);
+      assert.equal(w.complete, false, `${label}: 自己交差を確かめていなければ complete でない`);
+      assert.ok(w.text.includes(SI_CAVEAT), `${label}: 交差による見かけの薄さの注意`);
+    } else {
+      assert.deepEqual(w.reasons, []);
+      assert.equal(w.text.includes(SI_CAVEAT), false, label);
+    }
   }
+  // 文の先頭（40 字）に、状態ごとの制約・打ち消し・警告の語がある（2 行に切られても安心材料に読めない）
+  const head = w.text.slice(0, 40);
+  assert.ok(HEAD_WORDS[w.code].some((word) => head.includes(word)), `${label}: 先頭 40 字に ${HEAD_WORDS[w.code].join(' / ')}: ${head}`);
   if (w.code === 'thin_found') {
     assert.equal(w.level, 'warning');
     assert.ok(w.text.includes('鋭い角'), `${label}: 鋭い角の偽陽性の注意`);
     assert.ok(w.values.minMm < w.values.thresholdMm, `${label}: 表示の最小値 < 表示のしきい値`);
+  }
+  if (w.values) {
+    // 表示の厚みは実測より厚く見えない（切り捨て）。文の数値は values と同じ
+    for (const key of ['minMm', 'p05Mm', 'medianMm']) assert.ok(Number.isFinite(w.values[key]) && w.values[key] >= 0, `${label}: ${key}`);
+    assert.ok(w.text.includes(`約 ${w.values.minMm.toFixed(w.values.decimals)} mm`), `${label}: 文の最小値`);
+    assert.ok(w.text.includes(`しきい値 ${w.values.thresholdMm.toFixed(w.values.decimals)} mm`), `${label}: 文のしきい値`);
+    assert.equal(/e[+-]?\d/.test(w.text), false, `${label}: 指数表記を出さない`);
   }
   if (w.code === 'partial' || w.code === 'none_found_in_sample') {
     assert.equal(w.thin, null);
@@ -140,7 +167,8 @@ test('中空の箱（壁 2）: none_found_in_sample でも「見逃しがあり�
   assert.equal(w.code, 'none_found_in_sample');
   assert.equal(w.level, 'info');
   assert.ok(w.text.includes('見逃しがありえます'));
-  assert.ok(w.text.includes(`面 ${m.f.length} 枚すべての重心で調べました`));
+  assert.ok(w.text.includes(`面ごとに 1 点（重心）だけを調べた推定です。面 ${m.f.length} 枚の重心では`));
+  assert.equal(w.text.includes('すべて'), false, '全部を確かめたと読める言い方をしない');
   assert.equal(w.values.minMm, 2);
 });
 
@@ -241,7 +269,9 @@ test('自己交差: clear 以外（found・limited・invalid・unknown・無い�
   const plate = box([0, 0, 0], [50, 30, 2]);
   const r = measureThickness(plate);
   for (const si of ['found', 'limited', 'invalid', 'unknown', undefined, null, 42, { status: 'limited' }, { status: 'clear', count: 1 },
-    { status: 'clear', degenerate: 2 }, { status: 'clear', pairs: [[0, 1]] }, { status: 'found', count: 3 }]) {
+    { status: 'clear', degenerate: 2 }, { status: 'clear', pairs: [[0, 1]] }, { status: 'found', count: 3 },
+    { status: 'clear', limited: true }, { status: 'clear', count: 0, degenerate: 0, limited: true }, Object.create({ status: 'clear' }),
+    new String('clear')]) {
     const w = warn(r, { ...OK, selfIntersection: si }, `自己交差 ${JSON.stringify(si)}`);
     assert.equal(w.code, 'not_measured', JSON.stringify(si));
     assert.ok(w.reasons[0].code.startsWith('self_intersection_'));
@@ -458,4 +488,196 @@ test('関門にしない: level は info / warning だけ。issues に { id, lev
     assert.deepEqual(issues.filter((issue) => issue.level === 'error').map((issue) => issue.id), []);
     assert.ok(!('blocking' in w) && !('exportable' in w));
   }
+});
+
+// ---------------------------------------------------------------- 独立レビューの指摘（M1・M2・L1〜L5）
+
+test('M1: 欠けている前提が自己交差の未確認だけで thin があるときは thin_found（注意・complete: false・理由つき）。thin が無ければ not_measured', () => {
+  const plate = box([0, 0, 0], [50, 30, 0.3]);
+  const r = measureThickness(plate);
+  // 実際の自己交差の検査を上限で打ち切った要約（limited。既存の関門は warn で、書き出せる）
+  const limitedSummary = summarizeSelfIntersection(selfIntersections(plate, { workLimit: 1 }));
+  assert.equal(limitedSummary.status, 'limited');
+  for (const si of [limitedSummary, 'limited', 'invalid', 'unknown', undefined, { status: 'clear', limited: true }]) {
+    const w = warn(r, { ...OK, selfIntersection: si }, `thin + 自己交差 ${JSON.stringify(si)?.slice(0, 40)}`);
+    assert.equal(w.code, 'thin_found');
+    assert.equal(w.level, 'warning');
+    assert.equal(w.complete, false);
+    assert.deepEqual(w.reasons, [{ code: 'self_intersection_unverified', text: THICKNESS_NOT_MEASURED_REASONS.self_intersection_unverified }]);
+    assert.deepEqual(w.thin, { count: 4, faces: [0, 1, 2, 3], truncated: false });
+    assert.deepEqual(w.breakdown, []); // 面はすべて測れている。欠けているのは前提だけ
+    assert.ok(w.text.indexOf(SI_CAVEAT) < w.text.indexOf('鋭い角'), '交差の注意は鋭い角の注意より前');
+  }
+  // 自己交差が確かめてあれば理由なし・complete
+  assert.equal(thicknessWarning(r, OK).complete, true);
+  // thin が無いときは今どおり not_measured（「見つかりませんでした」を出さない）
+  const thick = box([0, 0, 0], [50, 30, 2]);
+  const none = warn(measureThickness(thick), { ...OK, selfIntersection: limitedSummary }, 'thin なし + limited');
+  assert.equal(none.code, 'not_measured');
+  assert.equal(none.text.includes('見つかりませんでした'), false);
+  // 交差あり（found）は thin があっても not_measured（既存の関門が error で止める）
+  for (const si of ['found', { status: 'found', count: 1 }, { status: 'limited', count: 2, limited: true }]) {
+    const w = warn(r, { ...OK, selfIntersection: si }, `thin + found ${JSON.stringify(si)}`);
+    assert.equal(w.code, 'not_measured');
+    assert.deepEqual(w.reasons.map((reason) => reason.code), ['self_intersection_found']);
+  }
+  // ほかの前提も欠けていれば今どおり not_measured（mm の数値を出さない。assertCommon が確かめる）
+  for (const over of [{ sized: false }, { watertight: false }, { oriented: false }, { closed: false }, { inverted: true }]) {
+    const w = warn(r, { ...OK, ...over, selfIntersection: 'limited' }, `thin + limited + ${JSON.stringify(over)}`);
+    assert.equal(w.code, 'not_measured', JSON.stringify(over));
+  }
+  // 結果の側に問題があれば not_measured
+  assert.equal(warn(fake({ min: 0.3, p05: 0.3, thinCount: 2, thinFaces: [0, 1], samples: 13 }), { ...OK, selfIntersection: 'limited' }, '食い違い + limited').code, 'not_measured');
+  // 一部しか測れていないうえに自己交差も未確認: 内訳と理由の両方を出す
+  const both = warn(measureThickness(plate, { maxSamples: 8 }), { ...OK, selfIntersection: 'limited' }, '間引き + limited');
+  assert.equal(both.code, 'thin_found');
+  assert.deepEqual(both.breakdown.map((item) => [item.code, item.count]), [['sampled_out', 4]]);
+  assert.deepEqual(both.reasons.map((reason) => reason.code), ['self_intersection_unverified']);
+});
+
+test('M1: 交差する形（重なった 2 つの箱）の実測。見かけの厚みは、和集合の実際の厚みより薄い側に出る（この例で）', () => {
+  const join = (a, b) => ({ v: [...a.v, ...b.v], f: [...a.f, ...b.f.map((t) => t.map((j) => j + a.v.length))] });
+  // A = [0,10]³ と B = [9.7,19.7]×[0,10]²（x 方向に 0.3 重なる）。和集合は 19.7 × 10 × 10 の直方体で、どの壁も厚さ 10 以上
+  const a = box([0, 0, 0], [10, 10, 10]);
+  const b = box([9.7, 0, 0], [10, 10, 10]);
+  const soup = join(a, b);
+  const r = measureThickness(soup);
+  assert.equal(r.status, 'measured');
+  assert.deepEqual([r.triangles, r.measured, r.misses, r.oblique, r.backfacing], [24, 20, 0, 0, 4]);
+  assert.ok(Math.abs(r.min - 0.3) < 1e-9, `min ${r.min}`);
+  assert.deepEqual([r.thinCount, r.thinFaces], [4, [6, 7, 22, 23]]); // A の x = 10 の面と B の x = 9.7 の面（どちらも和集合の内側の面）
+  assert.equal(r.max, 10);
+  // 同じ形を形状カーネルで 1 つの立体にしたもの: 最小 10、thin なし（見かけの 0.3 は交差によるもの）
+  const union = scope((track) => {
+    const { Manifold } = kernel();
+    return fromManifold(track(track(Manifold.cube([10, 10, 10])).add(track(track(Manifold.cube([10, 10, 10])).translate([9.7, 0, 0])))));
+  });
+  const u = measureThickness(union);
+  assert.deepEqual([u.thinCount, u.min], [0, 10]);
+  // 実際の文脈: checkMesh は閉じて向きもそろうと見るが、自己交差の検査が found → not_measured
+  const context = contextOf(soup);
+  assert.deepEqual([context.watertight, context.selfIntersection.status], [true, 'found']);
+  assert.equal(warn(r, context, '重なった箱・実際の文脈').code, 'not_measured');
+  // 自己交差の検査が打ち切られた（limited）と仮定すると thin_found になり、交差による見かけの薄さの注意が付く
+  const w = warn(r, { ...context, selfIntersection: 'limited' }, '重なった箱・limited と仮定');
+  assert.equal(w.code, 'thin_found');
+  assert.ok(w.text.includes(SI_CAVEAT));
+  // 斜めに重なる例: A = [0,10]³ と B = [5,15]³。和集合の厚みは 10 以上だが、見かけの最小は 5
+  const r2 = measureThickness(join(a, box([5, 5, 5], [10, 10, 10])));
+  assert.deepEqual([r2.min, r2.thinCount, r2.backfacing, r2.max], [5, 0, 2, 10]);
+});
+
+test('M2: 4 状態すべてで、文の先頭 40 字に制約・打ち消し・警告がある。「すべての重心」と言わない', () => {
+  const states = {
+    not_measured: thicknessWarning(null, OK),
+    partial: thicknessWarning(fake({ samples: 12, measured: 10, misses: 2, allMeasured: false }), OK),
+    thin_found: thicknessWarning(fake({ min: 0.3, p05: 0.3, thinCount: 2, thinFaces: [0, 1] }), OK),
+    none_found_in_sample: thicknessWarning(fake(), OK),
+  };
+  for (const [code, w] of Object.entries(states)) {
+    assert.equal(w.code, code);
+    assertCommon(w, code); // 先頭 40 字の語（HEAD_WORDS）を確かめる
+    assert.ok(w.text.startsWith(THICKNESS_WARNING_LABEL), code);
+    assert.equal(w.text.includes('すべて'), false, `${code}: すべて`);
+  }
+  // 打ち消しは「見つかりませんでした」より前
+  const none = states.none_found_in_sample.text;
+  assert.ok(none.indexOf('薄い所が無いことは確かめていません') < none.indexOf('見つかりませんでした'));
+  assert.ok(none.includes('面ごとに 1 点（重心）だけを調べた推定です'));
+  const partial = states.partial.text;
+  assert.ok(partial.indexOf('調べられなかった所に薄い所がある可能性があります') < partial.indexOf('見つかりませんでした'));
+  // 大きな数でも先頭 40 字に入る
+  const big = thicknessWarning(fake({ status: 'limited', limited: true, allMeasured: false, triangles: 400_000, tested: 400_000, maxSamples: 400_000, samples: 399_999, measured: 399_999 }), OK);
+  assertCommon(big, '大きな partial');
+  const bigThin = thicknessWarning(fake({ triangles: 400_000, tested: 400_000, samples: 400_000, measured: 400_000, maxSamples: 400_000, min: 0.1, p05: 0.1, thinCount: 399_999, thinFaces: [0] }), OK);
+  assertCommon(bigThin, '大きな thin');
+});
+
+test('L5: partial では、測れた割合（何枚のうち何枚）が先頭近く（60 字以内）に出る。30 万面のうち 1 面でも', () => {
+  for (const [triangles, measured] of [[300_000, 1], [400_000, 399_999], [12, 10]]) {
+    const w = warn(fake({ status: 'limited', limited: true, allMeasured: false, triangles, tested: triangles, maxSamples: triangles, samples: measured, measured }), OK, `${measured}/${triangles}`);
+    assert.equal(w.code, 'partial');
+    const ratio = `面 ${triangles.toLocaleString('en-US')} 枚のうち ${measured.toLocaleString('en-US')} 枚`;
+    const at = w.text.indexOf(ratio);
+    assert.ok(at >= 0 && at + ratio.length <= 60, `${ratio} at ${at}: ${w.text.slice(0, 70)}`);
+  }
+});
+
+test('L1: 自己交差の要約 {status: clear, limited: true} は確かめていない。文脈は自身のプロパティだけを読む', () => {
+  const r = fake();
+  assert.deepEqual(thicknessWarning(r, { ...OK, selfIntersection: { status: 'clear', limited: true } }).reasons.map((reason) => reason.code), ['self_intersection_unverified']);
+  // 継承したプロパティだけの文脈は、何も確かめていない
+  const inherited = warn(r, Object.create(OK), '継承した文脈');
+  assert.equal(inherited.code, 'not_measured');
+  assert.deepEqual(inherited.reasons.map((reason) => reason.code), ['unsized', 'not_watertight', 'self_intersection_unverified']);
+  // 自己交差の要約も、継承した status を読まない
+  const siInherited = warn(r, { ...OK, selfIntersection: Object.create({ status: 'clear', count: 0, degenerate: 0 }) }, '継承した要約');
+  assert.deepEqual(siInherited.reasons.map((reason) => reason.code), ['self_intersection_unverified']);
+  // 継承した limited: true は見ない（自身の status 'clear' だけで確かめたとみなす。要約は自身の limited を持つ）
+  const own = Object.assign(Object.create({ limited: true }), { status: 'clear', count: 0, degenerate: 0 });
+  assert.equal(warn(r, { ...OK, selfIntersection: own }, '自身の clear').code, 'none_found_in_sample');
+});
+
+test('L2: 長さの上限（座標の上限から導いた最大の距離）を超える値は inconsistent。上限ちょうどは使える', () => {
+  assert.equal(THICKNESS_WARNING_MAX_LENGTH, Math.ceil(2 * Math.sqrt(3) * MESH_LIMITS.maxAbs));
+  assert.ok(THICKNESS_WARNING_MAX_LENGTH < 1e21); // toFixed が指数表記にならない
+  for (const over of [
+    { min: 1.7e308, p05: 1.7e308, median: 1.7e308, threshold: 1e300 }, { min: 1e21, p05: 1e21, median: 1e21, threshold: 1e22, thinCount: 12, thinFaces: [0] },
+    { median: THICKNESS_WARNING_MAX_LENGTH + 1 }, { threshold: THICKNESS_WARNING_MAX_LENGTH + 1 }, { median: Number.MAX_VALUE },
+  ]) {
+    const w = warn(fake(over), OK, JSON.stringify(over));
+    assert.deepEqual(w.reasons.map((reason) => reason.code), ['inconsistent'], JSON.stringify(over));
+    assert.equal(w.text.includes('Infinity'), false);
+  }
+  const edge = warn(fake({ min: THICKNESS_WARNING_MAX_LENGTH, p05: THICKNESS_WARNING_MAX_LENGTH, median: THICKNESS_WARNING_MAX_LENGTH }), OK, '上限ちょうど');
+  assert.equal(edge.code, 'none_found_in_sample');
+  assert.ok(edge.text.includes(`約 ${THICKNESS_WARNING_MAX_LENGTH.toFixed(2)} mm`));
+  // 実際の形の最大の距離（座標の上限いっぱいの立方体の対角に近い長さ）は上限より小さい
+  const big = box([-1e6, -1e6, -1e6], [2e6, 2e6, 2e6]);
+  const r = measureThickness(big);
+  assert.equal(r.status, 'measured');
+  assert.ok(r.max <= THICKNESS_WARNING_MAX_LENGTH);
+  assert.equal(warn(r, OK, '座標の上限いっぱいの箱').code, 'none_found_in_sample');
+});
+
+test('L3: 4 桁で表せないしきい値でも、表示の厚みは実測以下。表示の文は実測から言えることだけ', () => {
+  // 0.12345: thin が無いときはしきい値を切り捨て（0.1234）。実測 0.12346 を 0.1235 と厚く見せない
+  const none = warn(fake({ threshold: 0.12345, min: 0.12346, p05: 0.12346 }), OK, '0.12345 none');
+  assert.deepEqual([none.values.thresholdMm, none.values.minMm, none.values.thresholdRounded], [0.1234, 0.1234, true]);
+  // thin があるときはしきい値を切り上げ（0.1235）、最小値は切り捨て
+  const thin = warn(fake({ threshold: 0.12345, min: 0.12341, p05: 0.12341, thinCount: 1, thinFaces: [0] }), OK, '0.12345 thin');
+  assert.deepEqual([thin.values.thresholdMm, thin.values.minMm], [0.1235, 0.1234]);
+  // 乱数ではない数列で、しきい値と最小値の組を広く確かめる
+  let s = 11;
+  const next = () => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return s / 2 ** 32; };
+  for (let i = 0; i < 3000; i++) {
+    const threshold = 0.0001 + next() * 5;
+    const min = threshold * (0.5 + next()); // しきい値の前後
+    const isThin = min < threshold;
+    const w = thicknessWarning(fake({ threshold, min, p05: min, median: Math.max(min, 10), thinCount: isThin ? 1 : 0, thinFaces: isThin ? [0] : [] }), OK);
+    const v = w.values;
+    assert.ok(v.minMm <= min, `表示の最小値 ≤ 実測 ${min}`);
+    if (isThin) assert.ok(v.thresholdMm >= threshold && v.minMm < v.thresholdMm, `thin ${threshold} ${min}`);
+    else assert.ok(v.thresholdMm <= threshold && v.minMm >= v.thresholdMm, `none ${threshold} ${min}`);
+  }
+});
+
+test('L4: not_measured の書き出しは事実に合わせる（測っていない / 測れていない / 結果を使えない）', () => {
+  const lead = (w) => w.text.slice(THICKNESS_WARNING_LABEL.length, w.text.indexOf('。'));
+  const cases = [
+    [null, OK, THICKNESS_NOT_MEASURED_LEADS.none],
+    [null, { ...OK, sized: false }, THICKNESS_NOT_MEASURED_LEADS.none],
+    [fake({ status: 'invalid', reason: { code: 'empty' } }), OK, THICKNESS_NOT_MEASURED_LEADS.failed],
+    [fake({ measured: 0, misses: 12, min: null, p05: null, median: null, allMeasured: false }), OK, THICKNESS_NOT_MEASURED_LEADS.failed],
+    [fake({ samples: 13 }), OK, THICKNESS_NOT_MEASURED_LEADS.unusable],
+    [fake({ status: 'ok' }), OK, THICKNESS_NOT_MEASURED_LEADS.unusable],
+    [fake(), { ...OK, sized: false }, THICKNESS_NOT_MEASURED_LEADS.unusable],
+    [fake(), { ...OK, selfIntersection: 'found' }, THICKNESS_NOT_MEASURED_LEADS.unusable],
+  ];
+  for (const [result, context, expected] of cases) {
+    const w = warn(result, context, expected);
+    assert.equal(lead(w), expected, w.text);
+  }
+  // 数が食い違う結果を「測っていません」と言わない
+  assert.equal(thicknessWarning(fake({ samples: 13 }), OK).text.includes('測っていません'), false);
 });

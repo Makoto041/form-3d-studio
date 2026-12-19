@@ -6,26 +6,34 @@
 //   - level は 'info' / 'warning' だけ（'error' を返さない）。blocking・exportable のような、関門が読むキーを持たない。
 //     assetReport の issues に { id, level, text } だけを写しても、blocking（level === 'error' の id）には載らない。
 //   - 必ず区別する 4 つの状態（code）:
-//       not_measured          測っていない・測れない（前提を満たさない・invalid・結果が読めない・食い違う・1 つも数えられない）。
-//                             mm の数値を一切出さない（values は null。単位の確定していない結果を mm として見せない）。
+//       not_measured          測っていない・測れない・結果を使えない（前提を満たさない・invalid・結果が読めない・食い違う・
+//                             1 つも数えられない）。mm の数値を一切出さない（values は null。単位の確定していない結果を mm として見せない）。
 //       partial               一部しか測れていない（上限で打ち切り・間引き・misses / oblique / backfacing・面積ゼロの面）で、
 //                             測れた範囲では thin が無い。調べられなかった数と理由の内訳（breakdown）を出す。
 //       thin_found            測れた範囲で、しきい値未満の点が見つかった（個数・最小値・しきい値・面の番号）。一部しか測れて
 //                             いないときも thin_found にし、complete: false と内訳を添える（見つかった thin を隠さない）。
+//                             欠けている前提が「自己交差を確かめていない」だけのときも thin_found にし、complete: false・
+//                             reasons に self_intersection_unverified・「交差による見かけの薄さを含む可能性」の注意を添える。
 //       none_found_in_sample  すべての面の重心で測れ、しきい値未満の点が無かった。それでも「薄い所が無い」とは言わない。
 //   - 文言はどの状態でも「推定」「見逃しがありうる」「印刷の保証ではない」を外さない。保証に読める語を使わない。
+//     文の先頭（40 字以内）に、制約・打ち消し・警告を置く（2 行に切られても安心材料に読めないように）。
 //
-// 数値の表示の丸め（values と文言で同じ値を使う）:
-//   - 桁数 decimals: しきい値がちょうど表せる最小の桁（2〜4。0.8 → 2）。表せないときは 4 桁で、しきい値は切り上げて表示する
-//     （thresholdRounded: true）。
-//   - 厚み（min・p05・median）は decimals の桁で切り捨てる（表示が実測より厚く見えないように）。四捨五入しない:
-//     0.796 は「0.79」で、「しきい値 0.80 未満」と矛盾しない。切り捨ては「表示の値 ≤ 実測」なので、thin_found では
-//     表示の最小値 < 表示のしきい値が必ず成り立つ。しきい値がちょうど表せるときは、none_found_in_sample / partial で
-//     表示の最小値 ≥ 表示のしきい値も成り立つ（表せないときは、表示の最小値を表示のしきい値で下から押さえる。差は 0.0001 mm 未満）。
+// 数値の表示の丸め（values と文言で同じ値を使う）。規則は「表示した文が、実測から必ず言えることだけになる」:
+//   - 桁数 decimals: しきい値がちょうど表せる最小の桁（2〜4。0.8 → 2）。
+//   - 厚み（min・p05・median）は decimals の桁で常に切り捨てる（表示 ≤ 実測。表示が実測より厚く見えない）。四捨五入しない:
+//     0.796 は「0.79」で、「しきい値 0.80 未満」と矛盾しない。
+//   - しきい値が 4 桁でも表せないとき（thresholdRounded: true）だけ、状態で丸める向きを変える。thin_found では切り上げ
+//     （「表示のしきい値未満の点がある」は実測から言える）、partial / none_found_in_sample では切り捨て（「表示のしきい値未満の点は
+//     無かった」は実測から言える）。どちらでも、thin_found で 表示の最小値 < 表示のしきい値、それ以外で 表示の最小値 ≥ 表示の
+//     しきい値が成り立つ（切り捨ては単調なので min ≥ threshold なら floor(min) ≥ floor(threshold)）。しきい値を常に切り上げると、
+//     thin の無い状態で「0.1235 mm 未満の点は無い」と言いながら実測 0.12346 の点があり、事実と違う文になる。
+//   - 長さ（しきい値・min・p05・median）が THICKNESS_WARNING_MAX_LENGTH を超える結果は inconsistent（下の注釈）。
 //
 // 入力は信用しない: 欠け・型違い・getter / Proxy の例外・数の食い違いでも例外を投げず、not_measured（理由つき）にする。
+// 文脈（context と、その selfIntersection の要約）は、そのオブジェクト自身のプロパティだけを読む（継承したものを使わない）。
 // 入力は書き換えない（結果は新しく作ったオブジェクトだけ）。thinFaces は先頭の THICKNESS_MAX_THIN_FACES 個だけ読む。
 
+import { MESH_LIMITS } from './formats.js';
 import { THICKNESS_MAX_ANGLE, THICKNESS_MAX_THIN_FACES, THICKNESS_MAX_TRIANGLES, THICKNESS_UNVERIFIED } from './thickness.js';
 
 /** 警告の id（assetReport の issues と同じ id / level / text の形で載せるときの id）。 */
@@ -35,6 +43,13 @@ export const THICKNESS_WARNING_LABEL = '肉厚（推定）';
 export const THICKNESS_WARNING_CODES = Object.freeze(['not_measured', 'partial', 'thin_found', 'none_found_in_sample']);
 /** 文言に載せる thin の面の番号の数（残りは「ほか N 個」。番号は thin.faces に最大 THICKNESS_MAX_THIN_FACES 個）。 */
 export const THICKNESS_WARNING_TEXT_FACES = 5;
+/**
+ * 長さ（mm）として受け取る最大の値。measureThickness は座標の絶対値が MESH_LIMITS.maxAbs を超える形を invalid にするので、
+ * 面の重心と当たった点はどちらも 1 辺 2 × maxAbs の立方体の中にあり、その距離は対角線 2√3 × maxAbs（約 346 万）を超えない。
+ * 浮動小数点の誤差の分だけ整数に切り上げる。これを超える長さ（とそれより大きいしきい値）は、改ざん・取り違えとみなして使わない
+ * （1e21 以上は toFixed が指数表記になり、1.7e308 の切り捨ては Infinity になる）。
+ */
+export const THICKNESS_WARNING_MAX_LENGTH = Math.ceil(2 * Math.sqrt(3) * MESH_LIMITS.maxAbs);
 
 /** not_measured の理由（reasons[].code）と文言。mm の数値を含めない。 */
 export const THICKNESS_NOT_MEASURED_REASONS = Object.freeze({
@@ -49,7 +64,7 @@ export const THICKNESS_NOT_MEASURED_REASONS = Object.freeze({
   unreadable: '肉厚の推定の結果を読めませんでした',
   unknown_status: '肉厚の推定の結果が、知らない状態です',
   invalid: '肉厚の推定が形のデータを読めませんでした',
-  inconsistent: '肉厚の推定の結果の数が食い違っているため、結果を使いません',
+  inconsistent: '肉厚の推定の結果の数・値が食い違っている、または範囲外です',
   none_measured: '面の重心から飛ばした半直線が、どれも厚みとして数えられませんでした',
 });
 /** invalid のとき、measureThickness の reason.code ごとの補足（知らないコードは補足なし）。 */
@@ -72,11 +87,14 @@ const MISSED = '（大きな三角形の細い縁、重心と重心の間の薄�
 const CAVEAT_ESTIMATE = `面の重心で調べた推定で、見逃しがありえます${MISSED}`;
 const CAVEAT_MORE = `面の重心で調べた推定のため、ほかにも薄い所を見逃している可能性があります${MISSED}`;
 const CAVEAT_PRINT = '印刷の保証ではありません';
+const CAVEAT_SELF_INTERSECTION = '自己交差が無いことを確かめていないため、交差による見かけの薄さを含む可能性があります';
 const CAVEAT_SHARP = '鋭い角（刃先・尖った先端・細い角の多い模様）の近くは、壁が薄くなくても薄い点として出ることがあります';
 
 const fmt = (n) => n.toLocaleString('en-US');
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0 && value <= THICKNESS_MAX_TRIANGLES;
-const isLength = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const isLength = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= THICKNESS_WARNING_MAX_LENGTH;
+/** 自身のプロパティだけを読む（継承したものは undefined）。 */
+const own = (object, key) => (Object.hasOwn(object, key) ? object[key] : undefined);
 
 /** x 以下で最大の、10^-d の倍数（を表す最も近い double）。浮動小数点の誤差で 1 つずれた分を直す。 */
 export function floorTo(x, d) {
@@ -104,20 +122,26 @@ function gridDecimals(threshold) {
 function readContext(context) {
   const reasons = [];
   const c = context !== null && typeof context === 'object' ? context : {};
-  if (c.sized !== true) reasons.push('unsized');
-  if (c.watertight !== true) reasons.push('not_watertight');
-  if (c.closed === false) reasons.push('not_closed');
-  if (c.oriented === false) reasons.push('not_oriented');
-  if (c.inverted === true || (typeof c.invertedShells === 'number' && c.invertedShells > 0)) reasons.push('inverted');
-  // 自己交差: 'clear' の文字列か、summarizeSelfIntersection の要約（status 'clear'・count 0・degenerate 0）だけを「確かめた」とする。
-  const si = c.selfIntersection;
+  const get = (key) => own(c, key);
+  if (get('sized') !== true) reasons.push('unsized');
+  if (get('watertight') !== true) reasons.push('not_watertight');
+  if (get('closed') === false) reasons.push('not_closed');
+  if (get('oriented') === false) reasons.push('not_oriented');
+  const invertedShells = get('invertedShells');
+  if (get('inverted') === true || (typeof invertedShells === 'number' && invertedShells > 0)) reasons.push('inverted');
+  // 自己交差: 'clear' の文字列か、summarizeSelfIntersection の要約（status 'clear'・count 0・degenerate 0・limited でない）だけを
+  // 「確かめた」とする。found 以外の確かめていない状態（limited・invalid・unknown・無い）は self_intersection_unverified。
+  const si = get('selfIntersection');
   let siStatus = 'unknown';
   if (typeof si === 'string') siStatus = si === 'clear' || si === 'found' ? si : 'unknown';
   else if (si !== null && typeof si === 'object') {
-    const count = si.count;
-    const found = si.status === 'found' || (typeof count === 'number' && count > 0) || (Array.isArray(si.pairs) && si.pairs.length > 0);
+    const status = own(si, 'status');
+    const count = own(si, 'count');
+    const degenerate = own(si, 'degenerate');
+    const pairs = own(si, 'pairs');
+    const found = status === 'found' || (typeof count === 'number' && count > 0) || (Array.isArray(pairs) && pairs.length > 0);
     if (found) siStatus = 'found';
-    else if (si.status === 'clear' && (si.count === undefined || si.count === 0) && (si.degenerate === undefined || si.degenerate === 0)) siStatus = 'clear';
+    else if (status === 'clear' && own(si, 'limited') !== true && (count === undefined || count === 0) && (degenerate === undefined || degenerate === 0)) siStatus = 'clear';
   }
   if (siStatus === 'found') reasons.push('self_intersection_found');
   else if (siStatus !== 'clear') reasons.push('self_intersection_unverified');
@@ -145,7 +169,7 @@ function readResult(result) {
   if (!counts.every((key) => isCount(r[key]))) return { problem: 'inconsistent' };
   if (r.samples !== r.measured + r.misses + r.oblique + r.backfacing) return { problem: 'inconsistent' };
   if (r.samples > r.tested || r.tested + r.degenerate !== r.triangles || r.thinCount > r.measured) return { problem: 'inconsistent' };
-  if (!(typeof r.threshold === 'number' && Number.isFinite(r.threshold) && r.threshold > 0)) return { problem: 'inconsistent' };
+  if (!(isLength(r.threshold) && r.threshold > 0)) return { problem: 'inconsistent' };
   // allMeasured は数から決まる値（thickness.js と同じ式）。食い違う結果は使わない。上限で打ち切った結果は、選んだ面を調べ終えていない
   // 間引きの上限（読めなければ null。間引きと打ち切りを分けられないだけで、結果は使う）
   const cap = r.maxSamples;
@@ -193,6 +217,17 @@ function breakdownOf(r) {
   return items.filter(([, count]) => count > 0).map(([code, count, text]) => ({ code, count, text }));
 }
 
+/**
+ * not_measured の文の書き出し（事実に合わせて分ける）。結果が無い → 測っていません。推定が形を読めなかった・1 つも数えられなかった
+ * → 測れていません。前提を満たさない・結果が読めない・食い違う・知らない状態 → 結果を使えません（測ったかどうかは問わない）。
+ */
+export const THICKNESS_NOT_MEASURED_LEADS = Object.freeze({ none: 'は測っていません', failed: 'は測れていません', unusable: 'の結果を使えません' });
+function notMeasuredLead(reasons) {
+  if (reasons.includes('no_result')) return THICKNESS_NOT_MEASURED_LEADS.none;
+  if (reasons.includes('invalid') || reasons.includes('none_measured')) return THICKNESS_NOT_MEASURED_LEADS.failed;
+  return THICKNESS_NOT_MEASURED_LEADS.unusable;
+}
+
 function notMeasured(reasons, { invalidCode = null, r = null } = {}) {
   const list = reasons.map((code) => ({
     code,
@@ -202,7 +237,7 @@ function notMeasured(reasons, { invalidCode = null, r = null } = {}) {
   const onlyNone = reasons.length === 1 && reasons[0] === 'none_measured' && r !== null;
   const breakdown = onlyNone ? breakdownOf(r) : [];
   const detail = breakdown.length ? `（内訳: ${breakdown.map((item) => item.text).join('、')}）` : '';
-  const text = `${THICKNESS_WARNING_LABEL}は測っていません。${list.map((item) => item.text).join('。')}${detail}。`
+  const text = `${THICKNESS_WARNING_LABEL}${notMeasuredLead(reasons)}。${list.map((item) => item.text).join('。')}${detail}。`
     + '薄い所が無いことは確かめていません（肉厚は未検証のままです）。';
   return {
     id: THICKNESS_WARNING_ID,
@@ -234,14 +269,16 @@ function coverageOf(r) {
  * 肉厚の推定の結果を、構造化した警告にする（書き出しを止める情報は返さない）。
  * @param {object} result measureThickness の戻り値
  * @param {{sized?: boolean, watertight?: boolean, closed?: boolean, oriented?: boolean, inverted?: boolean, invertedShells?: number | null,
- *   selfIntersection?: 'clear' | 'found' | 'limited' | 'invalid' | 'unknown' | {status: string, count?: number, degenerate?: number}}} context
+ *   selfIntersection?: 'clear' | 'found' | 'limited' | 'invalid' | 'unknown' | {status: string, count?: number, degenerate?: number, limited?: boolean}}} context
  *   前提。sized は assetReport の sized、watertight / closed / oriented / inverted / invertedShells は checkMesh の同名の値、
- *   selfIntersection は summarizeSelfIntersection の要約（report.selfIntersection）かその status。'clear' 以外は「確かめていない」。
+ *   selfIntersection は summarizeSelfIntersection の要約（report.selfIntersection）かその status。'clear'（要約なら limited でない）
+ *   以外は「確かめていない」。自身のプロパティだけを読む。
  * @returns {{
  *   id: string, label: string, level: 'info' | 'warning',
  *   code: 'not_measured' | 'partial' | 'thin_found' | 'none_found_in_sample', text: string,
  *   estimate: true, complete: boolean,
  *   reasons: Array<{code: string, text: string}>, invalidCode: string | null,
+ *     （reasons は not_measured の理由。thin_found で自己交差を確かめていないときだけ [self_intersection_unverified]。ほかは []）
  *   coverage: null | {triangles: number, tested: number, samples: number, measured: number, unmeasured: number,
  *     misses: number, oblique: number, backfacing: number, degenerate: number, limited: boolean},
  *   breakdown: Array<{code: 'work_limit' | 'sampled_out' | 'misses' | 'oblique' | 'backfacing' | 'degenerate', count: number, text: string}>,
@@ -264,30 +301,30 @@ export function thicknessWarning(result, context) {
     const all = [...reasons, read.problem];
     return notMeasured(all, { invalidCode: read.invalidCode ?? null, r: read.r ?? null });
   }
-  if (reasons.length) return notMeasured(reasons);
-
+  // 欠けている前提が「自己交差を確かめていない」だけで、薄い点が見つかっているときは、その薄い点を消さない（thin_found に注意を添える）。
+  // 交差あり（found）は既存の関門（mergeSelfIntersection）が error で書き出しを止めるので、not_measured のまま（docs の「前提の扱い」）。
   const r = read.r;
-  const complete = !r.limited && r.allMeasured === true && r.measured === r.samples && r.samples === r.tested && r.degenerate === 0;
-  const breakdown = complete ? [] : breakdownOf(r);
+  const siUnverifiedOnly = reasons.length === 1 && reasons[0] === 'self_intersection_unverified';
+  const thin = r.thinCount > 0;
+  if (reasons.length && !(siUnverifiedOnly && thin)) return notMeasured(reasons);
 
-  // 表示の丸め（上の説明）
+  // covered: 面積のある面すべての重心で厚みを数えられた。complete: そのうえ前提（自己交差なし）も確かめた
+  const covered = !r.limited && r.allMeasured === true && r.measured === r.samples && r.samples === r.tested && r.degenerate === 0;
+  const complete = covered && reasons.length === 0;
+  const breakdown = covered ? [] : breakdownOf(r);
+
+  // 表示の丸め（上の説明）: 厚みは常に切り捨て。表せないしきい値は、thin_found で切り上げ、ほかで切り捨て（文が実測から言えることになる向き）
   const grid = gridDecimals(r.threshold);
   const decimals = grid ?? 4;
-  const thresholdMm = grid === null ? ceilTo(r.threshold, decimals) : r.threshold;
-  const thin = r.thinCount > 0;
-  const floor = (x) => {
-    const value = floorTo(x, decimals);
-    return thin ? value : Math.max(value, thresholdMm); // thin が無いとき min ≥ threshold。表示でも下回らせない
-  };
+  const thresholdMm = grid !== null ? r.threshold : thin ? ceilTo(r.threshold, decimals) : floorTo(r.threshold, decimals);
   const values = {
     decimals, thresholdMm, thresholdRounded: grid === null,
-    minMm: floor(r.min), p05Mm: floor(r.p05), medianMm: floor(r.median),
+    minMm: floorTo(r.min, decimals), p05Mm: floorTo(r.p05, decimals), medianMm: floorTo(r.median, decimals),
   };
   const mm = (x) => `${x.toFixed(decimals)} mm`;
   const unmeasured = r.triangles - r.measured; // = 内訳の数の和（tested − samples + misses + oblique + backfacing + degenerate）
-  const scope = complete
-    ? `面 ${fmt(r.tested)} 枚すべての重心で調べました`
-    : `厚みを数えられたのは、面 ${fmt(r.triangles)} 枚のうち ${fmt(r.measured)} 枚の重心だけです（調べられなかった面 ${fmt(unmeasured)} 枚の内訳: ${breakdown.map((item) => item.text).join('、')}）`;
+  const ratio = `面 ${fmt(r.triangles)} 枚のうち ${fmt(r.measured)} 枚の重心だけ`;
+  const rest = `調べられなかった面 ${fmt(unmeasured)} 枚の内訳: ${breakdown.map((item) => item.text).join('、')}`;
 
   let code;
   let level;
@@ -296,20 +333,22 @@ export function thicknessWarning(result, context) {
     code = 'thin_found';
     level = 'warning';
     const shown = r.faces.slice(0, THICKNESS_WARNING_TEXT_FACES);
-    const rest = r.thinCount - shown.length;
-    const faces = shown.length ? `。面の番号 ${shown.join(', ')}${rest > 0 ? ` ほか ${fmt(rest)} 個` : ''}` : '';
-    text = `${THICKNESS_WARNING_LABEL}: しきい値 ${mm(thresholdMm)} 未満の点（面の重心）が ${fmt(r.thinCount)} 個見つかりました（調べた点の最小 約 ${mm(values.minMm)}${faces}）。`
-      + `${CAVEAT_SHARP}。${scope}。${CAVEAT_MORE}。${CAVEAT_PRINT}。`;
-  } else if (!complete) {
+    const more = r.thinCount - shown.length;
+    const faces = shown.length ? `。面の番号 ${shown.join(', ')}${more > 0 ? ` ほか ${fmt(more)} 個` : ''}` : '';
+    const scope = covered ? `面ごとに 1 点（重心）だけを、面 ${fmt(r.tested)} 枚で調べました` : `厚みを数えられたのは、${ratio}です（${rest}）`;
+    text = `${THICKNESS_WARNING_LABEL}の警告: しきい値 ${mm(thresholdMm)} 未満の点（面の重心）が ${fmt(r.thinCount)} 個見つかりました（調べた点の最小 約 ${mm(values.minMm)}${faces}）。`
+      + `${siUnverifiedOnly ? `${CAVEAT_SELF_INTERSECTION}。` : ''}${CAVEAT_SHARP}。${scope}。${CAVEAT_MORE}。${CAVEAT_PRINT}。`;
+  } else if (!covered) {
     code = 'partial';
     level = 'info';
-    text = `${THICKNESS_WARNING_LABEL}: ${scope}。その範囲では、しきい値 ${mm(thresholdMm)} 未満の点は見つかりませんでした（調べた点の最小 約 ${mm(values.minMm)}）が、`
-      + `調べられなかった所に薄い所がある可能性があります。${CAVEAT_ESTIMATE}。${CAVEAT_PRINT}。`;
+    text = `${THICKNESS_WARNING_LABEL}: 一部しか測れていません（${ratio}）。調べられなかった所に薄い所がある可能性があります（${rest}）。`
+      + `測れた範囲では、しきい値 ${mm(thresholdMm)} 未満の点は見つかりませんでした（調べた点の最小 約 ${mm(values.minMm)}）。${CAVEAT_ESTIMATE}。${CAVEAT_PRINT}。`;
   } else {
     code = 'none_found_in_sample';
     level = 'info';
-    text = `${THICKNESS_WARNING_LABEL}: ${scope}。調べた点では、しきい値 ${mm(thresholdMm)} 未満の点は見つかりませんでした（調べた点の最小 約 ${mm(values.minMm)}）。`
-      + `薄い所が無いことは確かめていません。${CAVEAT_ESTIMATE}。${CAVEAT_PRINT}。`;
+    text = `${THICKNESS_WARNING_LABEL}: 薄い所が無いことは確かめていません。面ごとに 1 点（重心）だけを調べた推定です。`
+      + `面 ${fmt(r.tested)} 枚の重心では、しきい値 ${mm(thresholdMm)} 未満の点は見つかりませんでした（調べた点の最小 約 ${mm(values.minMm)}）。`
+      + `見逃しがありえます${MISSED}。${CAVEAT_PRINT}。`;
   }
   return {
     id: THICKNESS_WARNING_ID,
@@ -319,7 +358,7 @@ export function thicknessWarning(result, context) {
     text,
     estimate: true,
     complete,
-    reasons: [],
+    reasons: reasons.map((code) => ({ code, text: THICKNESS_NOT_MEASURED_REASONS[code] })),
     invalidCode: null,
     coverage: coverageOf(r),
     breakdown,

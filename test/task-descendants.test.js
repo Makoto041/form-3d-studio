@@ -1,0 +1,248 @@
+// プールの子孫の停止。実物のプロセスで、時間切れ・取り消し・close のあとに、子の子（孫）までプロセスグループごと止まり、
+// 通知が exited（stopped: true）になることを確かめる。グループに残っているときは unconfirmed。製品の呼び出し元には未結線。
+// docs/architecture.md「子孫の停止」。Linux 前提（/proc を読む）。プラットフォームの分岐は usesProcessGroup を単体で試す。
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createTaskPool, createTaskPoolForTest, usesProcessGroup } from '../server/tasks/pool.js';
+
+const FIXTURE = new URL('./task-descendants.fixture.js', import.meta.url);
+const T = { timeout: 30000 };
+const dir = mkdtempSync(join(tmpdir(), 'desc-'));
+let seq = 0;
+const pidFile = () => join(dir, `g${seq++}`);
+const spawned = new Set(); // 後始末のために、起こした孫・子の pid を控える
+
+let hold = null;
+before(() => { hold = setInterval(() => {}, 1000); });
+after(async () => {
+  clearInterval(hold);
+  // 試験の後始末: 控えた孫・子を必ず SIGKILL し、残っていないことを確かめる。
+  for (const pid of spawned) { try { process.kill(pid, 'SIGKILL'); } catch { /* すでに無い */ } }
+  await waitUntil(() => [...spawned].every(dead), '孫・子の停止');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// /proc/<pid>/stat の状態文字（comm に ')' があっても最後の ')' の後ろを読む）。無ければ null。
+function procState(pid) {
+  try {
+    const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return text.slice(text.lastIndexOf(')') + 2).split(' ');
+  } catch { return null; }
+}
+// 孫が止まっている: プロセスが無い、または Z / X（死んでいて、init に回収されるのを待つだけ。kill(pid, 0) は成功するので /proc で見る）。
+const dead = (pid) => { const s = procState(pid); return s === null || s[0] === 'Z' || s[0] === 'X'; };
+const waitUntil = async (fn, label) => {
+  for (let i = 0; i < 1000; i++) { if (fn()) return; await new Promise((r) => setTimeout(r, 10)); }
+  assert.fail(`${label} が成り立たない`);
+};
+const readPid = async (path) => {
+  await waitUntil(() => { try { return readFileSync(path, 'utf8') !== ''; } catch { return false; } }, '孫の pid');
+  const pid = Number(readFileSync(path, 'utf8'));
+  spawned.add(pid);
+  return pid;
+};
+function recorder() {
+  let resolve;
+  const disposition = new Promise((r) => { resolve = r; });
+  const rec = { dispatched: null, disposition, opts: { onDispatch: (a) => { rec.dispatched = a; }, onDisposition: resolve } };
+  return rec;
+}
+const settled = (p) => p.then((value) => ({ value }), (error) => ({ error }));
+const make = (options = {}) => {
+  const events = [];
+  const pool = createTaskPoolForTest({ workerFile: FIXTURE, checkHeap: false, onEvent: (e) => events.push(e), ...options });
+  return { pool, events };
+};
+
+test('子孫 1: usesProcessGroup は win32 だけ false（分岐の関数を単体で）。製品の既定は platform に従う', () => {
+  assert.equal(usesProcessGroup('linux'), true);
+  assert.equal(usesProcessGroup('darwin'), true);
+  assert.equal(usesProcessGroup('freebsd'), true);
+  assert.equal(usesProcessGroup('win32'), false);
+  assert.equal(usesProcessGroup(), process.platform !== 'win32');
+  assert.doesNotThrow(() => createTaskPool({ size: 1 }).close());
+});
+
+test('子孫 2: 時間切れで孫まで止まる。子はグループの先頭（pgid = 子の pid）、孫は同じグループ。通知は exited・stopped: true', T, async () => {
+  const { pool } = make();
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 400, ...rec.opts }));
+    assert.equal(error.code, 'task_timeout');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.reason], ['exited', 'exited', true, null]);
+    assert.deepEqual(d.exit, { code: null, signal: 'SIGKILL' });
+    assert.ok(dead(g), '通知の時点で孫も止まっている（exited は孫の停止の確認のあと）');
+  } finally { await pool.close(); }
+});
+
+test('子孫 3: 孫は子と同じ新しいグループに入る（pgid は子の pid で、親のグループではない）', T, async () => {
+  const { pool } = make();
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const running = settled(pool.run('hang', { path }, { timeoutMs: 20000, ...rec.opts }));
+    const g = await readPid(path);
+    await waitUntil(() => rec.dispatched !== null, 'onDispatch');
+    const child = rec.dispatched.pid;
+    spawned.add(child);
+    assert.equal(procState(g)[2], String(child), '孫の pgid = 子の pid');
+    assert.equal(procState(child)[2], String(child), '子の pgid = 子の pid');
+    assert.notEqual(procState(process.pid)[2], String(child));
+    await pool.close();
+    await running;
+    await waitUntil(() => dead(g), '孫の停止'); // 通知を待たない経路（件の通知なし）は、SIGKILL の配達までの短い間を待つ
+  } finally { await pool.close(); }
+});
+
+test('子孫 4: 取り消し（実行中）で孫まで止まる。通知は exited・stopped: true', T, async () => {
+  const { pool } = make();
+  const path = pidFile();
+  const rec = recorder();
+  const ac = new AbortController();
+  try {
+    const running = settled(pool.run('hang', { path }, { signal: ac.signal, timeoutMs: 20000, ...rec.opts }));
+    const g = await readPid(path);
+    assert.ok(!dead(g), '取り消す前は孫が生きている');
+    ac.abort();
+    const { error } = await running;
+    assert.equal(error.code, 'task_cancelled');
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.dispatched], ['exited', 'exited', true, true]);
+    assert.ok(dead(g));
+  } finally { await pool.close(); }
+});
+
+test('子孫 5: close で孫まで止まる。実行中の件の通知は exited・stopped: true。待機中の子（使い回し中）の孫も止まる', T, async () => {
+  const { pool } = make({ size: 2 });
+  const running = pidFile();
+  const idle = pidFile();
+  const rec = recorder();
+  try {
+    const kept = await pool.run('grandchild', { path: idle }); // 完了して待機に戻る子（その件の孫が残る）
+    assert.ok(Number.isInteger(kept));
+    const gIdle = await readPid(idle);
+    const p = settled(pool.run('hang', { path: running }, { timeoutMs: 20000, ...rec.opts }));
+    const g = await readPid(running);
+    await pool.close();
+    const { error } = await p;
+    assert.equal(error.code, 'task_closed');
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped], ['exited', 'exited', true]);
+    assert.ok(dead(g), '実行中の件の孫');
+    await waitUntil(() => dead(gIdle), '待機中の子の孫（close は全ての子のグループを止める）'); // 通知の無い子は、SIGKILL の配達までの短い間を待つ
+  } finally { await pool.close(); }
+});
+
+test('子孫 6: 再現（修正前の挙動）: killGroup: false だと子は止まるが孫は残る。通知は従来どおり exited', T, async () => {
+  const { pool } = make({ killGroup: false });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 400, ...rec.opts }));
+    assert.equal(error.code, 'task_timeout');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped], ['exited', 'exited', true]);
+    assert.ok(!dead(g), '孫が残っている（これが直す対象の不具合）');
+    assert.notEqual(procState(g)[2], String(d.pid), '子はグループの先頭ではない');
+  } finally { await pool.close(); }
+});
+
+test('子孫 7: グループに残っているときは unconfirmed（reason: group_unconfirmed・stopped: false）。差し替えで固定', T, async () => {
+  const sent = [];
+  const signalGroup = (pid, signal) => {
+    sent.push(signal);
+    if (signal === 0) return; // いつまでも「グループに生きている」
+    process.kill(-pid, signal);
+  };
+  const { pool, events } = make({ signalGroup, exitConfirmMs: 300 });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped, d.reason], ['unconfirmed', 'unconfirmed', false, 'group_unconfirmed']);
+    assert.equal(d.outcome, 'task_timeout');
+    assert.ok(sent.includes('SIGKILL') && sent.includes(0));
+    assert.deepEqual(events.filter((e) => e.reason === 'exit_late'), []);
+  } finally { await pool.close(); }
+});
+
+test('子孫 8: 子の終了が確かめられないときは従来どおり exit_unconfirmed（group_unconfirmed と区別できる）', T, async () => {
+  const { pool } = make({ killChild: () => {}, exitConfirmMs: 300 });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    await settled(pool.run('hang', { path }, { timeoutMs: 200, ...rec.opts }));
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.stopped, d.reason], ['unconfirmed', false, 'exit_unconfirmed']);
+    process.kill(-d.pid, 'SIGKILL'); // 後始末（killChild を無効にしたので自分で止める）
+    await waitUntil(() => dead(g), '孫の停止');
+  } finally { await pool.close(); }
+});
+
+test('子孫 9: グループへの送信が失敗したら直接の子へ SIGKILL にフォールバックし、記録する（孫は残るので unconfirmed）', T, async () => {
+  const signalGroup = (pid, signal) => {
+    if (signal === 'SIGKILL') throw Object.assign(new Error('x'), { code: 'EPERM' });
+    process.kill(-pid, signal);
+  };
+  const { pool, events } = make({ signalGroup, exitConfirmMs: 400 });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('hang', { path }, { timeoutMs: 300, ...rec.opts }));
+    assert.equal(error.code, 'task_timeout');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual(d.exit, { code: null, signal: 'SIGKILL' }, '直接の子は止まった');
+    assert.deepEqual([d.kind, d.stopped, d.reason], ['unconfirmed', false, 'group_unconfirmed'], '孫が残るので exited と言わない');
+    assert.ok(!dead(g));
+    const notes = events.filter((e) => e.event === 'task_notify' && e.reason === 'group_kill_failed');
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].code, 'EPERM');
+  } finally { await pool.close(); }
+});
+
+test('子孫 10: 子が自分で終わったあと（回収後）は -pid へ SIGKILL を送らない（pid の再利用で無関係のグループを撃たない）。孫は止めず unconfirmed', T, async () => {
+  const sent = [];
+  const signalGroup = (pid, signal) => { sent.push([pid, signal]); process.kill(-pid, signal); };
+  const { pool } = make({ signalGroup, exitConfirmMs: 300 });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    const { error } = await settled(pool.run('crash', { path }, { ...rec.opts }));
+    assert.equal(error.code, 'task_crashed');
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.stopped, d.reason, d.exit.code], ['unconfirmed', false, 'group_unconfirmed', 3]);
+    assert.deepEqual(sent.filter(([, s]) => s !== 0), [], 'SIGKILL を送っていない');
+    assert.ok(sent.length > 0 && sent.every(([, s]) => s === 0), '送ったのは存在確認（0）だけ');
+    assert.ok(!dead(g), '孫は残る（未対応。docs/architecture.md「子孫の停止」）');
+  } finally { await pool.close(); }
+});
+
+test('子孫 11: 件が正常に終わった子の使い回し（retained）は変えない。件が起こした孫は検出せず、close で止まる', T, async () => {
+  const sent = [];
+  const signalGroup = (pid, signal) => { sent.push(signal); process.kill(-pid, signal); };
+  const { pool } = make({ signalGroup });
+  const path = pidFile();
+  const rec = recorder();
+  try {
+    await pool.run('grandchild', { path }, { ...rec.opts });
+    const g = await readPid(path);
+    const d = await rec.disposition;
+    assert.deepEqual([d.kind, d.child, d.stopped], ['retained', 'alive', true]);
+    assert.deepEqual(sent, [], 'retained では何も送らない');
+    assert.ok(!dead(g), '孫は残っている（検出しない。未対応）');
+    await pool.close();
+    await waitUntil(() => dead(g), '孫の停止（close が全ての子のグループを止める）');
+  } finally { await pool.close(); }
+});

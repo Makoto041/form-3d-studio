@@ -11,6 +11,17 @@ const POLL_NULL_GRACE = 3;
 // 猶予を使い切ったとき、子が 'dying'（終了したが片付け中）と確かめられれば、追加で待つ連続の回数（既定 100ms で約 2 秒）。生きて計測不能な子には与えない。
 const POLL_DYING_GRACE = 20;
 
+/**
+ * 子を自分のプロセスグループの先頭にして起動し、グループ全体（子と子孫）を止めるか（純粋な関数）。
+ * Linux などの POSIX は true。win32 には負の pid へのシグナルが無く、detached は別の意味（コンソールの切り離し）になるので false（従来どおり直接の子だけ）。
+ */
+export function usesProcessGroup(platform = process.platform) {
+  return platform !== 'win32';
+}
+
+// グループの確認の間隔。上限は exitConfirmMs の枠内（確認のタイマーが先に来れば unconfirmed）。
+const GROUP_POLL_MS = 20;
+
 const DEFAULT_WORKER = fileURLToPath(new URL('./worker.js', import.meta.url));
 
 const fail = (status, code, message) => new AppError(status, code, message);
@@ -83,13 +94,16 @@ function integer(name, value, min, max) {
  * @param {(event: object) => void} [options.onEvent] メモリの超過・計測不能などの内部の記録。既定は標準エラーに JSON 1 行。
  * @param {number} [options.exitConfirmMs] 件ごとの通知（run の onDisposition）で、捨てた子の終了を待つ上限（1000〜600000。既定 10000）。
  * 子のメモリを読めないとき（/proc が無いなど）は、常に実行しない（task_unlimited）。製品には解除が無い。
- * 限界: 停止は子だけで、子の子孫には及ばない（いまの worker は子孫を作らない）。
+ * 子は自分のプロセスグループの先頭として起動し（POSIX。win32 は従来どおり直接の子だけ）、止めるときはグループ全体に SIGKILL を送り、
+ * 件ごとの通知の確認は「子の 'exit' ＋ グループに生きているプロセスが残っていない」まで広げる（docs/architecture.md「子孫の停止」）。
+ * 限界: 件が終わっても子が使い回される（retained）経路で、その件が起こした子孫が残っていても検出しない。子が自分で異常終了したあとに残った子孫は止めない
+ * （終了後に -pid へ送ると pid の再利用で無関係のグループを撃つ危険があるため。確認は unconfirmed になる）。
  * 不正な値は TypeError / RangeError。
  */
 export function createTaskPool(options = {}) {
   if (options.rssUnmeasured !== undefined) throw new TypeError('rssUnmeasured という options は無い（製品のプールは、メモリを読めなければ常に実行しない）。');
   const { size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent, exitConfirmMs } = options;
-  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent, exitConfirmMs }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS, exitConfirmMin: 1000 });
+  return makePool({ size, timeoutMs, maxOldGenerationSizeMb, maxQueue, maxRssMb, rssPollMs, onEvent, exitConfirmMs }, { file: DEFAULT_WORKER, custom: false, checkHeap: true, startTimeoutMs: START_TIMEOUT_MS, exitConfirmMin: 1000, groupStop: usesProcessGroup() });
 }
 
 /**
@@ -98,15 +112,19 @@ export function createTaskPool(options = {}) {
  * checkHeap: false にすると、ヒープ上限が効いているかの確認（task_unlimited）を行わない。
  * startTimeoutMs は起動の知らせ（ready）を待つ上限（既定は製品と同じ）。
  * exitConfirmMs は 1 以上（製品は 1000 以上）。killChild は子を止める操作（worker → void）の差し替え（kill しても終了しない子を決定論的に作り、終了を確かめられない場合の通知を試すため）。classify は件の分類（awaitExit / retained / notStarted）を行うかの判定（job → boolean）の差し替え（false を返すと分類の経路を通らない件を作り、安全網の unconfirmed / unclassified を試すため。createTaskPool からは渡せない）。
+killGroup（boolean。既定は usesProcessGroup()）は、グループで止めるかの切り替え（false は従来の直接の子だけ。変異・退行の試験用）。signalGroup は (pid, signal) → void の差し替え（既定は process.kill(-pid, signal)。グループへの送信の失敗・「グループに残っている」を決定論的に作る）。
  * liveness は子の生死の判定（pid → 'dead' | 'dying' | 'alive'）の差し替え。isExited は子がすでに終了しているかの判定（worker → boolean。結果の段階の「終了済みなら拒否」を、処理順に頼らず決定論的に試すため）の差し替え。readMemory は子のメモリを読む関数（pid → {rssBytes, hwmBytes} | null）の差し替え。rssUnmeasured: 'allow-dev' は試験だけの解除（既定。/proc の無い開発機でも試験が動くように）。製品の createTaskPool には、この解除への経路が無い。
  */
-export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, classify, ...options } = {}) {
+export function createTaskPoolForTest({ workerFile, checkHeap = true, startTimeoutMs = START_TIMEOUT_MS, readMemory, liveness, isExited, killChild, classify, killGroup, signalGroup, ...options } = {}) {
   if (workerFile === undefined) throw new TypeError('workerFile が必要です。');
   const file = workerFile instanceof URL ? fileURLToPath(workerFile) : String(workerFile);
-  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, classify, exitConfirmMin: 1 });
+  return makePool({ rssUnmeasured: 'allow-dev', onEvent: () => {}, ...options }, { file, custom: true, checkHeap, startTimeoutMs, readMemory, liveness, isExited, killChild, classify, exitConfirmMin: 1, groupStop: killGroup === undefined ? usesProcessGroup() : killGroup === true, signalGroup });
 }
 
-function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = (w) => w.kill('SIGKILL'), classify = () => true }) {
+function defaultKill(w) { return w.kill('SIGKILL'); }
+
+function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfirmMin, readMemory = readProcMemory, liveness = procLiveness, isExited = (w) => w.exitCode !== null || w.signalCode !== null, killChild = defaultKill, classify = () => true, groupStop = false, signalGroup = (pid, signal) => process.kill(-pid, signal) }) {
+  if (typeof signalGroup !== 'function') throw new TypeError('signalGroup は関数にしてください。');
   const size = integer('size', options.size === undefined ? 1 : options.size, 1, 64);
   const timeoutMs = integer('timeoutMs', options.timeoutMs === undefined ? 30000 : options.timeoutMs, 1, MAX_TIMER_MS);
   const maxOldGenerationSizeMb = integer('maxOldGenerationSizeMb', options.maxOldGenerationSizeMb === undefined ? 256 : options.maxOldGenerationSizeMb, 16, 65536);
@@ -136,6 +154,9 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       env: {},
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       windowsHide: true,
+      // グループ停止のとき、子を新しいセッション・プロセスグループの先頭にする（setsid。pgid = 子の pid）。unref はしない（下の unref は従来どおり）。
+      // 副作用: 端末の Ctrl-C（フォアグラウンドのグループへの SIGINT）が子へ届かなくなる。親が落ちたときの子は、従来どおり IPC の切断と見張りで自分で終わる（子孫は残りうる）。
+      detached: groupStop,
     });
     alive.add(worker);
     let stderrTail = '';
@@ -278,21 +299,39 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
       return;
     }
     const pid = worker.pid;
-    if (worker.exitCode !== null || worker.signalCode !== null) {
-      report(job, 'exited', { child: 'exited', pid, exit: { code: worker.exitCode, signal: worker.signalCode } });
-      return;
-    }
-    job.waitingExit = true;
+    // 直接の子の終了を見たあと、グループ停止なら「グループに生きているプロセスが残っていない」まで確かめてから exited にする。
+    // 残っていれば exitConfirmMs の枠内で GROUP_POLL_MS ごとに確かめ直し、過ぎたら unconfirmed（reason: group_unconfirmed。stopped: false）。
+    // このあいだ -pid へ送るのはシグナル 0（存在確認）だけで、SIGKILL は送らない（子の回収後は pid が再利用されうる）。
     let late = false;
-    const timer = setTimeout(() => {
+    let childExited = worker.exitCode !== null || worker.signalCode !== null;
+    let exitInfo = childExited ? { code: worker.exitCode, signal: worker.signalCode } : null;
+    let timer = null;
+    let poll = null;
+    const settle = (code, signal) => {
+      if (!groupStop || groupGone(pid)) {
+        clearTimeout(timer);
+        report(job, 'exited', { child: 'exited', pid, exit: { code, signal } });
+        return;
+      }
+      poll = setTimeout(() => settle(code, signal), GROUP_POLL_MS);
+      poll.unref();
+    };
+    job.waitingExit = true;
+    timer = setTimeout(() => {
       late = true;
-      report(job, 'unconfirmed', { child: 'unconfirmed', pid, reason: 'exit_unconfirmed' });
+      clearTimeout(poll);
+      report(job, 'unconfirmed', { child: 'unconfirmed', pid, reason: childExited ? 'group_unconfirmed' : 'exit_unconfirmed', exit: exitInfo }); // 直接の子が終了済みなら、その終了も添える（任意。stopped は false のまま）
     }, exitConfirmMs);
     timer.unref();
+    if (childExited) {
+      settle(worker.exitCode, worker.signalCode);
+      return;
+    }
     worker.once('exit', (code, signal) => {
       if (late) { note({ reason: 'exit_late', pid }); return; }
-      clearTimeout(timer);
-      report(job, 'exited', { child: 'exited', pid, exit: { code, signal } });
+      childExited = true;
+      exitInfo = { code, signal };
+      settle(code, signal);
     });
   }
 
@@ -422,6 +461,29 @@ function makePool(options, { file, custom, checkHeap, startTimeoutMs, exitConfir
 
   function kill(worker) {
     try { killChild(worker); } catch { /* すでに終了 */ }
+  }
+
+  /**
+   * グループ停止の既定の killChild。子（pgid = 子の pid）のグループ全体へ SIGKILL。
+   * pid の再利用の対策: 子の終了（'exit'。親が回収済み）を見たあとには -pid へ送らない。
+   * exitCode / signalCode の確認と process.kill は同じ同期の区間で行う（親は 'exit' のイベントでしか回収を知らず、その間に回収は進まない）ので、
+   * 「確認した時点で回収前」なら送る時点でも子は pid を保持している（ゾンビでも pid・pgid は残る）。
+   * 送信に失敗（ESRCH・EPERM など）したら、直接の子への SIGKILL にフォールバックし、記録する。
+   */
+  function killGroupOf(worker) {
+    if (worker.pid === undefined || worker.exitCode !== null || worker.signalCode !== null) return;
+    try {
+      signalGroup(worker.pid, 'SIGKILL');
+    } catch (error) {
+      note({ reason: 'group_kill_failed', pid: worker.pid, code: error?.code ?? null });
+      worker.kill('SIGKILL');
+    }
+  }
+  if (groupStop && killChild === defaultKill) killChild = killGroupOf;
+
+  /** グループに生きているプロセス（ゾンビを含む。init が回収するまで）が無い。ESRCH だけを「無い」とする（EPERM・不明は fail closed）。 */
+  function groupGone(pid) {
+    try { signalGroup(pid, 0); return false; } catch (error) { return error?.code === 'ESRCH'; }
   }
 
   /** 異常のあった子を捨て（kill）、実行中の件を拒否する。補充は次の割り当てで行う。 */

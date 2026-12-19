@@ -19,6 +19,8 @@ import { ASSET_FORMAT, ASSET_VERSION, hasSizing, mergeSelfIntersection, summariz
 import { MESH_LIMITS } from '../../shared/mesh/formats.js';
 import { packMesh, unpackMesh } from '../../shared/mesh/pack.js';
 import { exportRefusal, ingestMesh } from '../../shared/mesh/pipeline.js';
+import { Budget, settleFailure } from '../budget.js';
+import { isSimulatedProvider } from './mock.js';
 import { runTask } from './tasks.js';
 import { assetToken } from './token.js';
 import { appendMeshVersion, assertNoOtherMeshWork, assertRestateCandidate, listMeshWorks, meshSnapshot, meshVersionView, meshWorkView, readMeshWork, readMeshWorkVersion } from './mesh-works.js';
@@ -32,8 +34,14 @@ export const APPROVER = /^[a-z][a-z0-9_-]{0,31}$/;
 /** 期限内で、まだ使っていない見積もりを持てる数（発行を繰り返しても表が溜まらない）。 */
 export const MAX_OPEN_QUOTES = 50;
 const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
-/** 模擬の帳簿で数える方式: 模擬の有料方式（mock・paid・外部へ送らない）。自己申告の mock だけでは足りない。 */
-const isSimulated = (descriptor) => descriptor.mock === true && descriptor.paid === true && descriptor.sendsDataOut === false;
+/**
+ * 模擬の帳簿で数える方式: 出自で決める（server/gen/mock.js の asSimulatedProvider を通した方式の入れ物だけ）。宣言の旗は、印の上の念のための確認。
+ * 旗の自己申告だけの方式（外から足したもの）は、何を宣言していても実の帳簿へ回る（起動時に拒否しないのは、実の帳簿が安全側の行き先だから）。
+ */
+const isSimulated = (provider) => {
+  const d = provider?.descriptor;
+  return isSimulatedProvider(provider) && d?.mock === true && d.paid === true && d.sendsDataOut === false;
+};
 /** 予約の側の停止の名前を、画面が扱う 1 つの語彙（over_budget / over_provider_cap / daily_limit / cost_unknown）にそろえる。 */
 const STOP_NAMES = Object.freeze({ budget_exceeded: 'over_budget', provider_cap_exceeded: 'over_provider_cap' });
 /**
@@ -104,6 +112,13 @@ export class GenJobs {
       throw new TypeError('GenJobs にはタスクのプール（run を持つもの）が必要です。重い形状処理を同じプロセスで実行する経路はありません。');
     }
     if (!Number.isInteger(gen?.quoteTtlSec) || gen.quoteTtlSec < 30 || gen.quoteTtlSec > 3600) throw new TypeError('gen.quoteTtlSec（見積もりの有効秒数。30〜3600 の整数）が必要です。');
+    // 帳簿の配線を構築時に照合する（取り違えは fail closed）。帳簿は Budget の実体だけ（同じ形を持つだけの別物は受け付けない）: 実の帳簿は usage、模擬の帳簿は sim_usage で、別の実体。どちらもこのジョブと同じ DB に書く。
+    if (!(budget instanceof Budget) || budget.simulated !== false || !budget.usesDb(db)) {
+      throw new TypeError('GenJobs の budget は、同じ DB の実際の AI 予算の帳簿（usage）でなければなりません。');
+    }
+    if (simBudget !== null && (!(simBudget instanceof Budget) || simBudget.simulated !== true || !simBudget.usesDb(db))) {
+      throw new TypeError('GenJobs の simBudget は、同じ DB の模擬の帳簿（sim_usage）でなければなりません。');
+    }
     Object.assign(this, { db, budget, simBudget, gen, printer, providers, tasks, now });
     this.pending = new Map(); // 実行中の組み立て・書き出し（キー → Promise）。同じキーは同時に 1 回だけ実行する
     this.recheckWanted = new Set(); // 実行中の組み立てに、やり直しを求める要求（recheck）が合流した組み立てのキー
@@ -126,12 +141,13 @@ export class GenJobs {
   }
 
   /**
-   * 有料の方式が使う帳簿。模擬の有料方式（mock && paid）は模擬の帳簿、それ以外は実際の予算。
+   * 有料の方式が使う帳簿。出自で決める: 登録口（asSimulatedProvider）を通した模擬の有料方式の入れ物は模擬の帳簿、それ以外は実際の予算。
+   * 宣言の旗（mock など）の自己申告だけでは模擬の帳簿に入らない（印の上で、旗がそろっていることも確かめる）。
    * 模擬の帳簿が渡されていないのに模擬の有料方式を使おうとしたら、実際の予算へ回さずに止める（fail closed）。
-   * 方式の自己申告 mock だけでは模擬の帳簿へ回さない: 外部へ送信しない（sendsDataOut === false）ことも要る（宣言の検証も mock && sendsDataOut を拒否する）。
+   * @param {{descriptor: object, generate?: Function}} provider 方式の入れ物（記述子だけでは出自が分からない）
    */
-  ledger(descriptor) {
-    if (!isSimulated(descriptor)) return this.budget;
+  ledger(provider) {
+    if (!isSimulated(provider)) return this.budget;
     if (!this.simBudget) throw new AppError(500, 'ledger_invalid', '模擬の帳簿が設定されていないため、模擬の有料方式は使えません。');
     return this.simBudget;
   }
@@ -142,9 +158,10 @@ export class GenJobs {
     const providerRemainingUsd = {};
     let simulated = null;
     let hasSimulated = false;
-    for (const descriptor of this.descriptors()) {
+    for (const provider of this.providers) {
+      const { descriptor } = provider;
       if (!descriptor.paid) continue;
-      const ledger = this.ledger(descriptor);
+      const ledger = this.ledger(provider);
       if (ledger === this.budget) {
         providerRemainingUsd[descriptor.id] = Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id));
         continue;
@@ -160,8 +177,11 @@ export class GenJobs {
         providerRemainingUsd[descriptor.id] = 0;
       }
     }
+    // 停止の印（実費の超過で立つ。残りの額とは別に出す。有料の予約・見積もりの拒否は、予約の側 = Budget.check が行う）。
     const view = { remainingUsd: status.remainingUsd, providerRemainingUsd };
+    if (this.budget.halted()) view.halted = true; // 停止していないときは項目を出さない（従来の形のまま）
     if (hasSimulated) Object.assign(view, { simulatedRemainingUsd: simulated?.remainingUsd ?? null, simulatedRequestsToday: simulated?.requestsToday ?? null, simulatedDailyLimit: simulated?.dailyRequestLimit ?? null });
+    if (hasSimulated && this.simBudget.halted()) view.simulatedHalted = true;
     return view;
   }
 
@@ -170,6 +190,19 @@ export class GenJobs {
     const intent = classifyIntent(prompt, { hasImage });
     const route = routeGeneration({ intent, hasImage, providers: this.descriptors(), budget: this.budgetView(), approval, preference });
     return { intent, route, providers: this.descriptors().map(describeProvider), intentBy: 'mock-rules' };
+  }
+
+  /**
+   * ジョブの行に記録された帳簿の種類が、いま書こうとしている帳簿（expected: 'usage' | 'sim_usage' | 無料なら null）と一致することを確かめる（fail closed）。
+   * 違う・行が無い・読めない値なら、帳簿に何も書かずに止める（LedgerMismatch。呼び出し側が未精算の印を立ててジョブを閉じる）。読み取り自体の失敗はそのまま投げる（同じ扱い）。
+   * 捕まえるのは「別の書き手が DB の行を書き換えた」場合。実行中の登録の変更は、比べる値が同じ実体から来るので検出しない。
+   * 有料のジョブでは、Budget.settle の within としてこの検査が精算と同じ BEGIN IMMEDIATE の中で動く（照合と精算の間の書き換えは入らない）。無料のジョブは精算が単独の INSERT で取引を持たないので、照合は書く直前の別の読み取り（その間の書き換えは防がない）。
+   */
+  #assertJobLedger(id, expected) {
+    const row = this.db.prepare('SELECT ledger FROM gen_jobs WHERE id = ?').get(id);
+    if (!row || row.ledger !== expected) {
+      throw new LedgerMismatch(500, 'ledger_invalid', 'ジョブの記録と帳簿が一致しないため、帳簿には書かずに止めました。');
+    }
   }
 
   #job(row) {
@@ -186,6 +219,9 @@ export class GenJobs {
       estimatedUsd: row.estimated_usd,
       costUsd: row.cost_usd,
       costEstimated: row.cost_estimated === 1,
+      // 費用を載せた帳簿（記録の列から。旗・登録からは計算しない）。見積もりの応答の ledger.kind と同じ語彙: 'real'（usage）| 'simulated'（sim_usage）| null。
+      // null = 予約・精算をしない（無料のジョブ）または不明（列が無かった時代の有料の行）。実の請求とは扱わない。DB の列の値（usage / sim_usage）は変えない。
+      ledger: row.ledger === 'usage' ? 'real' : row.ledger === 'sim_usage' ? 'simulated' : null,
       assetId: row.asset_id,
       note: row.note,
       error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
@@ -195,10 +231,10 @@ export class GenJobs {
   }
 
   /** 予約の側（Budget）の停止を、画面が扱う名前にそろえて返す（模擬の帳簿の文は、実際の AI 予算の文にしない）。AppError 以外はそのまま。 */
-  #stop(error, descriptor) {
+  #stop(error, provider) {
     if (!(error instanceof AppError)) return error;
     const code = STOP_NAMES[error.code] ?? error.code;
-    const simulated = isSimulated(descriptor);
+    const simulated = isSimulated(provider);
     if (code === 'over_budget' && simulated) return new AppError(error.status, code, '模擬の予算の上限に達するため、実行しませんでした。');
     if (code === 'daily_limit' && simulated) return new AppError(error.status, code, '本日の模擬の呼び出し上限に達しました。');
     return code === error.code ? error : new AppError(error.status, code, error.message);
@@ -230,8 +266,8 @@ export class GenJobs {
     }
     const cost = descriptor.costUsd;
     if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) throw new AppError(402, 'cost_unknown', '1 回あたりの費用が設定されていないため、使えません。');
-    const ledger = this.ledger(descriptor);
-    try { ledger.check(cost); } catch (error) { throw this.#stop(error, descriptor); } // 日次の回数・月の予算（書き込まない）
+    const ledger = this.ledger(provider);
+    try { ledger.check(cost); } catch (error) { throw this.#stop(error, provider); } // 日次の回数・月の予算（書き込まない）
 
     const now = this.now();
     const createdAt = now.toISOString();
@@ -242,8 +278,10 @@ export class GenJobs {
       this.db.prepare('DELETE FROM gen_quotes WHERE expires_at <= ?').run(createdAt);
       const open = this.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes q WHERE NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = q.id)').get().n;
       if (open >= MAX_OPEN_QUOTES) throw new AppError(429, 'too_many_quotes', '使っていない見積もりが多すぎます。しばらくしてからやり直してください。');
+      // 置き換え: 同じ主体の、ジョブが無く・取り消されておらず・まだ置き換えられていない見積もりを、新しい見積もりの発行と同じトランザクションで置き換える（使用済みは対象外）。
+      this.db.prepare('UPDATE gen_quotes SET superseded_at = ?, superseded_by = ? WHERE approver = ? AND voided_at IS NULL AND superseded_at IS NULL AND NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = gen_quotes.id)').run(createdAt, id, approver);
       this.db.prepare('INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, image_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(descriptor) ? 1 : 0, descriptor.sendsDataOut ? 1 : 0, createdAt, expiresAt);
+        .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(provider) ? 1 : 0, descriptor.sendsDataOut ? 1 : 0, createdAt, expiresAt);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -256,11 +294,11 @@ export class GenJobs {
       label: descriptor.label,
       estimatedUsd: cost,
       maxUsd: cost,
-      simulated: isSimulated(descriptor),
+      simulated: isSimulated(provider),
       sendsDataOut: descriptor.sendsDataOut,
       expiresAt,
       ledger: {
-        kind: isSimulated(descriptor) ? 'simulated' : 'real',
+        kind: isSimulated(provider) ? 'simulated' : 'real',
         monthRemainingUsd: status.remainingUsd,
         providerRemainingUsd: Math.max(0, this.gen.providerCapUsd - ledger.providerSpentUsd(descriptor.id)),
         requestsToday: status.requestsToday,
@@ -271,18 +309,21 @@ export class GenJobs {
 
   /**
    * 承認（approval.quoteId）が指す見積もりが、この依頼にそのまま使えるかを確かめる（読むだけ）。使えなければ何も書かずに AppError。
-   * 順序: 存在しない → 期限切れ → 使用済み → 内容の食い違い（方式・指示・参考画像・上限額・承認した主体・模擬か実か）。
+   * 順序: 存在しない → 期限切れ → 使用済み → 取り消し済み（quote_voided）→ 置き換え済み（quote_superseded）→ 内容の食い違い（方式・指示・参考画像・上限額・承認した主体・模擬か実か）。
+   * 主体の確認は最後なので、他人の見積もりでも期限切れ・使用済み・取り消し済み・置き換え済みの別は返る（認証を入れる前に直す: docs/architecture.md）。
    * 開始前の確認と、予約のトランザクションの中（within）の両方で呼ぶ（後者が確定の判定。同時に来たもう 1 つの承認に負けたら使用済みになる）。
    */
-  #checkQuote(approval, { descriptor, text, imageSha256, approver }) {
+  #checkQuote(approval, { provider, descriptor, text, imageSha256, approver }) {
     if (typeof approval?.quoteId !== 'string' || !QUOTE_ID.test(approval.quoteId)) throw new AppError(403, 'quote_invalid', '見積もりが見つかりません。費用を確かめ直してください。');
     const row = this.db.prepare('SELECT * FROM gen_quotes WHERE id = ?').get(approval.quoteId);
     if (!row) throw new AppError(403, 'quote_invalid', '見積もりが見つかりません。費用を確かめ直してください。');
     if (!(Date.parse(row.expires_at) > this.now().getTime())) throw new AppError(403, 'quote_expired', '見積もりの有効期限が切れました。費用を確かめ直してください。');
     if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE quote_id = ?').get(row.id)) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
+    if (row.voided_at !== null && row.voided_at !== undefined) throw new AppError(409, 'quote_voided', 'この見積もりは取り消されています。費用を確かめ直してください。');
+    if (row.superseded_at !== null && row.superseded_at !== undefined) throw new AppError(409, 'quote_superseded', 'この見積もりは、あとから出した別の見積もりに置き換えられました。費用を確かめ直してください。');
     const sound = Number.isFinite(row.estimated_usd) && row.estimated_usd > 0 && Number.isFinite(row.max_usd) && row.max_usd >= row.estimated_usd;
     if (!sound || row.provider !== descriptor.id || row.approver !== approver || row.prompt_sha256 !== sha256Hex(text) || (row.image_sha256 ?? null) !== imageSha256
-      || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(descriptor) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {
+      || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(provider) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {
       throw new AppError(403, 'quote_mismatch', '見積もりの内容と、実行しようとした依頼が一致しません。費用を確かめ直してください。');
     }
     return row;
@@ -306,6 +347,49 @@ export class GenJobs {
     }
     if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
     return this.#job(this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId));
+  }
+
+  /**
+   * 見積もりの取り消し（void）。利用者の明示的な書き込み（POST /api/gen/quotes/void）だけが呼ぶ。読むだけの照合（findApproved）は状態を変えない。
+   * 冪等キー・見積もり ID・主体の 3 つが、記録されたものと一致するときだけ、BEGIN IMMEDIATE の中で、ジョブの有無の確認と取り消しの印の書き込みを行う
+   * （start の予約も同じ BEGIN IMMEDIATE の中で見積もりを再確認するので、取り消しと開始はどちらか一方だけが成立する）。
+   * 取り消しは費用の予約・帳簿（usage / sim_usage）に触れない（予約はジョブの行と同じトランザクションでしか書かれないので、ジョブが無ければ予約も無い）。
+   *   - すでにジョブがある（同じ冪等キー・同じ見積もり）: 取り消さず、409 job_exists でそのジョブを extra.job に付けて返す（取り消しで隠さない）。
+   *   - 冪等キーと見積もりの組が合わないジョブがある（別のキーで使われた見積もり・別の見積もりで使われたキー）: 何も書かず 409 idempotency_conflict。
+   *   - 見積もりの行が無い（期限切れで消えた・存在しない）: 何も書かず 404 quote_invalid。「未実行」とは断定しない。
+   *   - 主体が違う: 何も書かず 403 quote_mismatch。
+   *   - すでに同じキーで取り消し済み: 何も書かず replayed: true（冪等）。別のキーでは 409 idempotency_conflict。
+   * 期限切れ（時計の上）でも、行が残っていれば取り消せる（時計の巻き戻しで再び有効に見えても使えないようにするため）。
+   * @returns {{voided: true, replayed: boolean}}
+   */
+  voidQuote({ idempotencyKey, quoteId, approver }) {
+    if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || typeof quoteId !== 'string' || !QUOTE_ID.test(quoteId)) {
+      throw new AppError(400, 'invalid_request', '取り消しには idempotencyKey（8〜64 文字の英数字・ハイフン・下線）と quoteId（見積もりの ID）が必要です。');
+    }
+    if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
+    const conflict = () => new AppError(409, 'idempotency_conflict', '冪等キーと見積もりの組み合わせが、記録と一致しません。何も変更していません。');
+    try { this.db.exec('BEGIN IMMEDIATE'); } catch (error) { throw busyDb(error); }
+    try {
+      const quote = this.db.prepare('SELECT * FROM gen_quotes WHERE id = ?').get(quoteId);
+      if (quote && quote.approver !== approver) throw new AppError(403, 'quote_mismatch', '見積もりを承認した主体と一致しません。何も変更していません。');
+      const job = this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId);
+      if (job) throw new AppError(409, 'job_exists', 'この見積もりではすでに実行が記録されているため、取り消せません。記録されている実行を示します。', { job: this.#job(job) });
+      if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE idempotency_key = ? OR quote_id = ?').get(idempotencyKey, quoteId)) throw conflict();
+      if (!quote) throw new AppError(404, 'quote_invalid', '見積もりが見つかりません。実行されたかどうかは、この応答からは分かりません。');
+      let replayed = false;
+      if (quote.voided_at !== null) {
+        if (quote.voided_key !== idempotencyKey) throw conflict();
+        replayed = true;
+      } else {
+        const { changes } = this.db.prepare('UPDATE gen_quotes SET voided_at = ?, voided_key = ? WHERE id = ? AND voided_at IS NULL').run(this.now().toISOString(), idempotencyKey, quoteId);
+        if (changes !== 1) throw new AppError(500, 'internal', '取り消しを記録できませんでした。何も変更していません。');
+      }
+      this.db.exec('COMMIT');
+      return { voided: true, replayed };
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 開始できていなければ何もしない */ }
+      throw error;
+    }
   }
 
   /**
@@ -340,7 +424,7 @@ export class GenJobs {
 
     let estimate = 0;
     let quote = null;
-    const binding = { descriptor, text, imageSha256, approver };
+    const binding = { provider, descriptor, text, imageSha256, approver };
     if (descriptor.paid) {
       // 有料の方式: この 1 回に対する承認（サーバーが発行した見積もりへの承認）が必須。規則はルーターと同じ関数で判定する。
       if (!validApproval(approval) || approval.providerId !== descriptor.id) {
@@ -358,11 +442,13 @@ export class GenJobs {
     this.running = true;
     try {
       // 呼ぶ前に、最大の費用を予約として書き込む（上限を超えるなら、ここで止まって何も呼ばない）。
-      const ledger = descriptor.paid ? this.ledger(descriptor) : this.budget;
+      const ledger = descriptor.paid ? this.ledger(provider) : this.budget;
       const id = randomUUID();
       const createdAt = this.now().toISOString();
-      const insertJob = () => this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at, quote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt, quote?.id ?? null);
+      // 帳簿の種類は、予約に使う Budget の実体の表の名前から取る（旗・登録の印からは書かない）。無料のジョブ（予約なし）は NULL。
+      const ledgerTable = descriptor.paid ? ledger.table : null;
+      const insertJob = () => this.db.prepare('INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, has_image, image_sha256, estimated_usd, cost_usd, cost_estimated, created_at, quote_id, ledger) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, idempotencyKey, descriptor.id, descriptor.tier, 'running', text, hasImage ? 1 : 0, imageSha256, estimate, estimate, descriptor.paid ? 1 : 0, createdAt, quote?.id ?? null, ledgerTable);
       let reservation = null;
       if (descriptor.paid) {
         try {
@@ -374,7 +460,7 @@ export class GenJobs {
         } catch (error) {
           // 同時に別の承認が同じ見積もりを使い切っていた（UNIQUE 違反）: 使用済み。予約は戻っている。
           if (!(error instanceof AppError) && /UNIQUE constraint failed: gen_jobs\.quote_id/.test(String(error?.message))) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
-          throw this.#stop(busyDb(error), descriptor);
+          throw this.#stop(busyDb(error), provider);
         }
       } else {
         insertJob();
@@ -385,9 +471,45 @@ export class GenJobs {
           .run(row.status, row.model, row.cost_usd, row.cost_estimated, row.asset_id, row.note, row.error_code, row.error_message, this.now().toISOString(), id);
         return { job: this.get(id), replayed: false };
       };
+      // 精算（または照合）が失敗したときの閉じ方（共通）。帳簿には書かない（有料なら予約額のまま残る）。ジョブを running のまま残さず failed で閉じる。
+      // ジョブの費用は「予約額と、有効な報告額（有限・非負。推定でないもの）の大きいほう」（無料のジョブは 0）。報告額が予約額を超えたら、報告された額・note に痕跡を残す。
+      // 閉じる書き込みも失敗したら、握りつぶさず元の例外を投げる。呼び出し元へは、内部の情報を含まない 503 settle_failed を返す。
+      const failClosed = (entry, errorCode, original) => {
+        const failure = settleFailure({ job: true });
+        const paid = reservation !== null;
+        const reportedUsd = !entry.estimated && typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd) && entry.costUsd >= 0 ? entry.costUsd : null;
+        const exceeded = paid && reportedUsd !== null && reportedUsd > estimate;
+        try {
+          ledger.withBusyRetry(() => finish({
+            status: 'failed', cost_usd: paid ? (exceeded ? reportedUsd : estimate) : 0, cost_estimated: paid && !exceeded ? 1 : 0,
+            note: exceeded ? '報告された費用が予約額を超えていました。帳簿の記録は確定していません。' : null,
+            error_code: errorCode, error_message: failure.message,
+          }));
+        } catch { throw original; } // 閉じられなければ、起動時に「中断」として閉じられる
+        throw failure;
+      };
+      // 照合の不一致: 行に書かれていた帳簿（相手側）も含め、実・模擬の両方に未精算の印を立てる（安全側。自動では消えない）。
+      const haltAllLedgers = () => { for (const b of [this.budget, this.simBudget]) b?.markUnsettled('ledger_invalid'); };
       const settle = (entry) => {
-        if (reservation !== null) ledger.settle(reservation, entry);
-        else this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+        if (reservation === null) {
+          // 無料のジョブ（予約なし）: 帳簿に書く前に照合する。不一致・読み取りの失敗は、書かずに止めてジョブを閉じ、実・模擬の帳簿に印を立てる。
+          // 帳簿への記録（INSERT）自体の失敗は、従来どおりそのまま投げる（精算失敗の扱いは有料のときだけ）。
+          try { this.#assertJobLedger(id, ledgerTable); } catch (error) {
+            haltAllLedgers();
+            failClosed(entry, 'ledger_invalid', error);
+          }
+          this.budget.record({ provider: descriptor.mock ? 'mock' : descriptor.id, model: entry.model ?? 'unknown', ...entry });
+          return;
+        }
+        try {
+          // 照合は精算と同じトランザクションの中（Budget.settle の within）。不一致・読み取りの失敗なら何も書かれず、この帳簿に未精算の印が立つ。
+          ledger.settle(reservation, { ...entry, ref: id }, { within: () => this.#assertJobLedger(id, ledgerTable) });
+        } catch (error) {
+          // 精算できなかった（帳簿には未精算の印が立っている。帳簿の行は予約額のまま残る）。
+          const mismatch = error instanceof LedgerMismatch;
+          if (mismatch) haltAllLedgers();
+          failClosed(entry, mismatch ? 'ledger_invalid' : settleFailure().code, error);
+        }
       };
 
       let result;
@@ -410,11 +532,15 @@ export class GenJobs {
       }
 
       // 成功の応答でも、実費が分からなければ見積もり額（最大）で記録する。見積もりを超える額は、見積もりの誤りとして記録に残す。
-      const actual = descriptor.paid && typeof result?.costUsd === 'number' && Number.isFinite(result.costUsd) && result.costUsd >= 0 ? result.costUsd : estimate;
-      const costEstimated = descriptor.paid && actual === estimate && !(typeof result?.costUsd === 'number');
+      // 「報告なし」（costUsd が無い・null。mock-ultra はこれ）は予約額・推定の印で記録し、止めない。
+      // 「報告が不正」（costUsd があるのに有限の非負の数でない）も予約額・推定の印で記録するが、帳簿は永続的に止める（Budget.settle が停止の印を書く）。
+      const reportedCost = result?.costUsd;
+      const validReport = typeof reportedCost === 'number' && Number.isFinite(reportedCost) && reportedCost >= 0;
+      const invalidReport = descriptor.paid && reportedCost !== undefined && reportedCost !== null && !validReport;
+      const actual = descriptor.paid && validReport ? reportedCost : estimate;
+      const costEstimated = descriptor.paid && !validReport;
       const model = typeof result?.model === 'string' && result.model ? result.model.slice(0, 80) : 'unknown';
-      settle({ model, costUsd: actual, estimated: costEstimated, status: 'ok' });
-      if (reservation !== null) ledger.setModel(reservation, model);
+      settle({ model, costUsd: invalidReport ? reportedCost : actual, estimated: costEstimated, status: 'ok' });
 
       // プロバイダーを呼んだ後の想定外の例外（子の結果の形の誤り・検証の失敗・保存の失敗など）で、ジョブを running のまま残さない。
       // 費用は記録済みなので、そのまま（二重にしない）。固定の文で failed にして、例外は投げ直す。
@@ -911,6 +1037,9 @@ export class GenJobs {
 }
 
 /** 組み立てで操作を適用できない（rejected）・元のファイルが読めない（broken）。PUT では 400、それ以外の経路では 500（内部の誤り）。 */
+/** ジョブの記録の帳簿と、いま書こうとする帳簿が一致しない（または行が無い）。呼び出し側が未精算の印を立てて閉じる。 */
+class LedgerMismatch extends AppError {}
+
 class BuildRefused extends Error {
   constructor(message) {
     super(message);

@@ -10,13 +10,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startTestApp, approve, runPaid, imageSha256Of, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs, MAX_OPEN_QUOTES, QUOTE_ID } from '../server/gen/jobs.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { toGlb } from '../shared/geometry/export.js';
-import { blobMesh } from '../server/gen/mock.js';
+import { asSimulatedProvider, blobMesh } from '../server/gen/mock.js';
 import { createGenProviders } from '../server/gen/registry.js';
 
 const key = (n) => `quote-key-${String(n).padStart(4, '0')}`;
@@ -40,7 +40,7 @@ function fake({ id = 'fake-sim', mock = true, costUsd = 0.5, generate, ...extra 
     descriptor: defineProvider({ id, tier: 'ultra', label: '有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd, available: true, mock, sendsDataOut: !mock, ...extra }),
     async generate(input) { p.calls += 1; return generate ? generate(input) : { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-1' }; },
   };
-  return p;
+  return mock ? asSimulatedProvider(p) : p; // 模擬の帳簿へ入れるには、旗ではなく登録口を通す
 }
 
 // 生成が一度も呼ばれない退行で無限に待たないよう、待ちに上限をつける。
@@ -149,7 +149,7 @@ test('内容の改変: 指示・画像・方式・上限額・承認した主体
   const sim = fake({ id: 'fake-sim' });
   const app = await startTestApp({ env: SIM, genProviders: [sim, other] });
   try {
-    const noImage = await approve(app, { prompt: PROMPT, providerId: 'mock-ultra' });
+    // 主体ごとに生きている未使用の見積もりは 1 件だけ（B）。画像つきの見積もりを先に確かめて使い、そのあとで画像なしの見積もりを取る
     const withImage = await approve(app, { prompt: PROMPT, providerId: 'mock-ultra', image: imgA });
     const attempt = (n, body) => post(app, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(n), ...body });
     const expectErr = async (n, body, status, code) => {
@@ -158,13 +158,17 @@ test('内容の改変: 指示・画像・方式・上限額・承認した主体
       assert.deepEqual(Object.keys(r.data.error).sort(), ['code', 'message']);
       assert.ok(!JSON.stringify(r.data).includes(sha(PROMPT)), '応答に識別を出さない');
     };
+    // 画像: 見積もりに無い画像・別の画像・画像の取り外し
+    await expectErr(4, { image: imgB, approval: withImage.approval }, 403, 'quote_mismatch');
+    await expectErr(5, { approval: withImage.approval }, 403, 'quote_mismatch');
+    assert.equal(count(app, 'gen_jobs') + count(app, 'sim_usage') + sim.calls + other.calls, 0, '何も書かず・呼ばない');
+    // どれも見積もりを使い切っていない: 正しい内容なら、そのまま通る（このあと画像なしの見積もりを取るので、先に使う）
+    assert.equal((await attempt(21, { image: imgA, approval: withImage.approval })).status, 201);
+    const noImage = await approve(app, { prompt: PROMPT, providerId: 'mock-ultra' });
     // 指示
     await expectErr(1, { prompt: '犬の置物', approval: noImage.approval }, 403, 'quote_mismatch');
     await expectErr(2, { prompt: `${PROMPT}。`, approval: noImage.approval }, 403, 'quote_mismatch');
-    // 画像: 見積もりに無い画像・別の画像・画像の取り外し
     await expectErr(3, { image: imgA, approval: noImage.approval }, 403, 'quote_mismatch');
-    await expectErr(4, { image: imgB, approval: withImage.approval }, 403, 'quote_mismatch');
-    await expectErr(5, { approval: withImage.approval }, 403, 'quote_mismatch');
     // 方式: 別の有料の方式（承認の方式も合わせても、見積もりの方式が違う）
     await expectErr(6, { providerId: 'fake-other', approval: { ...noImage.approval, providerId: 'fake-other' } }, 403, 'quote_mismatch');
     await expectErr(7, { providerId: 'fake-other', approval: noImage.approval }, 403, 'approval_required'); // 承認の方式が、要求の方式と違う
@@ -179,11 +183,9 @@ test('内容の改変: 指示・画像・方式・上限額・承認した主体
     for (const approver of ['someone', null, undefined]) {
       await assert.rejects(app.jobs.start({ prompt: PROMPT, image: null, providerId: 'mock-ultra', approval: noImage.approval, idempotencyKey: key(11), approver }), (e) => e.code === 'quote_mismatch', String(approver));
     }
-    assert.equal(count(app, 'gen_jobs') + count(app, 'sim_usage') + sim.calls + other.calls, 0, '何も書かず・呼ばない');
-    assert.deepEqual(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs WHERE quote_id IS NOT NULL').get().n, 0);
-    // どれも見積もりを使い切っていない: 正しい内容なら、そのまま通る
+    assert.equal(count(app, 'gen_jobs') + count(app, 'sim_usage') + sim.calls + other.calls, 2, '画像つきの 1 件（ジョブ 1・予約 1）だけ。ほかは何も書かず・呼ばない');
+    assert.deepEqual(app.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs WHERE quote_id IS NOT NULL').get().n, 1);
     assert.equal((await attempt(20, { approval: noImage.approval })).status, 201);
-    assert.equal((await attempt(21, { image: imgA, approval: withImage.approval })).status, 201);
   } finally { await app.close(); }
 });
 
@@ -319,9 +321,9 @@ test('予算不足・日次超過: 発行の時点でも、承認の時点でも
   const at = { value: new Date('2026-12-12T23:58:00.000Z') };
   const daily = await startTestApp({ env: { ...SIM, FORM_GEN_ULTRA_MOCK_COST_USD: '0.01', FORM_GEN_SIM_DAILY_LIMIT: '1' }, now: () => at.value });
   try {
-    const q1 = await approve(daily, { prompt: PROMPT, providerId: 'mock-ultra' });
-    const q2 = await approve(daily, { prompt: PROMPT, providerId: 'mock-ultra' }); // 1 回目の実行の前に取った見積もり
-    assert.equal((await post(daily, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(1), approval: q1.approval })).status, 201);
+    const q2 = await approve(daily, { prompt: PROMPT, providerId: 'mock-ultra' }); // 実行の前に取った見積もり（主体ごとに生きているのは 1 件だけ）
+    // 別の呼び出し（予約を直接）で日次の回数を使い切る
+    daily.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.01 });
     // 日次の回数に達した後は、新しい見積もりを出さない（発行の時点で止まる。予約は書かない）
     const issue = await daily.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' });
     assert.deepEqual([issue.status, issue.data.error.code], [429, 'daily_limit']);
@@ -329,21 +331,25 @@ test('予算不足・日次超過: 発行の時点でも、承認の時点でも
     const stopped = await post(daily, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(2), approval: q2.approval });
     assert.deepEqual([stopped.status, stopped.data.error.code], [429, 'daily_limit']);
     assert.match(stopped.data.error.message, /模擬/, '模擬の帳簿の文（実際の AI 予算の文にしない）');
-    assert.deepEqual([count(daily, 'gen_jobs'), count(daily, 'sim_usage')], [1, 1]);
+    assert.deepEqual([count(daily, 'gen_jobs'), count(daily, 'sim_usage')], [0, 1]);
     assert.equal(daily.db.prepare('SELECT COUNT(*) AS n FROM gen_jobs WHERE quote_id = ?').get(q2.approval.quoteId).n, 0);
     // 日が変われば、同じ見積もりが（期限内なら）使える
     at.value = new Date('2026-12-13T00:01:00.000Z');
     assert.equal((await post(daily, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(3), approval: q2.approval })).status, 201);
   } finally { await daily.close(); }
-  // 承認の時点: 3 つ取って 2 つ使うと、3 つ目は予算不足（月 $0.8・1 回 $0.4）
+  // 承認の時点: 2 つ取って使うと、3 つ目は予算不足（月 $0.8・1 回 $0.4）
   const tight = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    const qs = [await approve(tight, { prompt: PROMPT, providerId: 'mock-ultra' }), await approve(tight, { prompt: PROMPT, providerId: 'mock-ultra' }), await approve(tight, { prompt: PROMPT, providerId: 'mock-ultra' })];
-    for (const [i, q] of qs.slice(0, 2).entries()) assert.equal((await post(tight, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(i + 1), approval: q.approval })).status, 201);
-    const third = await post(tight, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(3), approval: qs[2].approval });
+    // 主体ごとに生きている見積もりは 1 件だけ（B）。1 件目を取って使い、2 件目を取ったあとで、別の予約が残りを使い切る
+    const qs = [];
+    const q1 = await approve(tight, { prompt: PROMPT, providerId: 'mock-ultra' });
+    assert.equal((await post(tight, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(1), approval: q1.approval })).status, 201);
+    qs.push(q1, await approve(tight, { prompt: PROMPT, providerId: 'mock-ultra' }), null);
+    tight.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.4 });
+    const third = await post(tight, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(2), approval: qs[1].approval });
     assert.deepEqual([third.status, third.data.error.code], [402, 'over_budget']);
     assert.match(third.data.error.message, /模擬/);
-    assert.deepEqual([count(tight, 'gen_jobs'), count(tight, 'sim_usage')], [2, 2]);
+    assert.deepEqual([count(tight, 'gen_jobs'), count(tight, 'sim_usage')], [1, 2], '1 件は実行、1 件は別の予約');
   } finally { await tight.close(); }
   // 実の帳簿の日次（実の方式の偽物）。発行の時点で止まる。模擬の方式は影響を受けない
   const realApp = await startTestApp({ env: { ...SIM, FORM_AI_DAILY_REQUEST_LIMIT: '1' }, genProviders: [fake({ id: 'fake-real', mock: false })] });
@@ -366,24 +372,22 @@ test('停止の名前: 予約の側の budget_exceeded / provider_cap_exceeded �
   for (const [env, code, status, providerId] of cases) {
     const app = await startTestApp({ env });
     try {
-      const first = await approve(app, { prompt: PROMPT, providerId });
-      const second = await approve(app, { prompt: PROMPT, providerId });
-      assert.equal((await post(app, { prompt: PROMPT, providerId, idempotencyKey: key(1), approval: first.approval })).status, 201);
+      const first = await approve(app, { prompt: PROMPT, providerId }); // 主体ごとに生きている見積もりは 1 件だけ（B）。確認の後に別の予約が上限を使い切った状況を作る
+      app.simBudget.reserve({ provider: providerId, model: 'x', worstCaseUsd: 0.4 });
       app.jobs.budgetView = stale;
-      const r = await post(app, { prompt: PROMPT, providerId, idempotencyKey: key(2), approval: second.approval });
+      const r = await post(app, { prompt: PROMPT, providerId, idempotencyKey: key(2), approval: first.approval });
       assert.deepEqual([r.status, r.data.error.code], [status, code]);
-      assert.equal(count(app, 'gen_jobs'), 1);
-      assert.equal(count(app, 'sim_usage'), 1);
+      assert.equal(count(app, 'gen_jobs'), 0);
+      assert.equal(count(app, 'sim_usage'), 1, '別の予約だけ（この要求は予約しない）');
     } finally { await app.close(); }
   }
   // 実の帳簿（実の方式の偽物）の名前も同じ語彙にそろう。文は実際の AI 予算の文のまま
   const app = await startTestApp({ env: { FORM_AI_MONTHLY_BUDGET_USD: '0.7' }, genProviders: [fake({ id: 'fake-real', mock: false })] });
   try {
     const first = await approve(app, { prompt: PROMPT, providerId: 'fake-real' });
-    const second = await approve(app, { prompt: PROMPT, providerId: 'fake-real' });
-    assert.equal((await post(app, { prompt: PROMPT, providerId: 'fake-real', idempotencyKey: key(1), approval: first.approval })).status, 201);
+    app.budget.reserve({ provider: 'fake-real', model: 'x', worstCaseUsd: 0.5 }); // 確認の後に、別の予約が残りを使い切った状況（主体ごとに生きている見積もりは 1 件だけ）
     app.jobs.budgetView = () => ({ remainingUsd: 100, providerRemainingUsd: {} });
-    const r = await post(app, { prompt: PROMPT, providerId: 'fake-real', idempotencyKey: key(2), approval: second.approval });
+    const r = await post(app, { prompt: PROMPT, providerId: 'fake-real', idempotencyKey: key(2), approval: first.approval });
     assert.deepEqual([r.status, r.data.error.code], [402, 'over_budget']);
     assert.match(r.data.error.message, /AI 予算/);
   } finally { await app.close(); }
@@ -550,15 +554,17 @@ test('掃除と上限: 期限切れの見積もりは発行のたびに消える
     for (let i = 0; i < 3; i += 1) assert.equal((await app.call('POST', '/api/gen/quotes', { prompt: `${PROMPT}${i}`, providerId: 'mock-ultra' })).status, 201);
     assert.equal(count(app, 'gen_quotes'), 3);
     at = new Date('2026-12-12T10:10:01.000Z'); // 3 件とも期限切れ（既定 600 秒）
-    const fresh = await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' });
-    assert.equal(fresh.status, 201);
-    assert.deepEqual(app.db.prepare('SELECT id FROM gen_quotes').all().map((r) => r.id), [fresh.data.quote.id], '期限切れは消え、新しいものだけ残る');
-    // 上限
-    for (let i = 1; i < MAX_OPEN_QUOTES; i += 1) assert.equal((await app.call('POST', '/api/gen/quotes', { prompt: `${PROMPT}${i}`, providerId: 'mock-ultra' })).status, 201);
+    const first = await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' });
+    assert.equal(first.status, 201);
+    assert.deepEqual(app.db.prepare('SELECT id FROM gen_quotes').all().map((r) => r.id), [first.data.quote.id], '期限切れは消え、新しいものだけ残る');
+    // 上限（置き換え済みの見積もりも期限まで未使用の枠に数える。生きているのは最後の 1 件だけ）
+    let fresh = first;
+    for (let i = 1; i < MAX_OPEN_QUOTES; i += 1) { fresh = await app.call('POST', '/api/gen/quotes', { prompt: i === MAX_OPEN_QUOTES - 1 ? PROMPT : `${PROMPT}${i}`, providerId: 'mock-ultra' }); assert.equal(fresh.status, 201); }
     assert.equal(count(app, 'gen_quotes'), MAX_OPEN_QUOTES);
     const over = await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' });
     assert.deepEqual([over.status, over.data.error.code], [429, 'too_many_quotes']);
     assert.equal(count(app, 'gen_quotes'), MAX_OPEN_QUOTES, '拒否では増えない');
+    assert.equal(app.db.prepare('SELECT superseded_at FROM gen_quotes WHERE id = ?').get(fresh.data.quote.id).superseded_at, null, '拒否された発行は、生きている見積もりを置き換えない');
     // 1 つ使うと空く（使った見積もりは「未使用」に数えない）
     assert.equal((await post(app, { prompt: PROMPT, providerId: 'mock-ultra', idempotencyKey: key(1), approval: { quoteId: fresh.data.quote.id, providerId: 'mock-ultra', maxUsd: 0.4 } })).status, 201);
     assert.equal((await app.call('POST', '/api/gen/quotes', { prompt: PROMPT, providerId: 'mock-ultra' })).status, 201);
@@ -579,12 +585,12 @@ test('移行 8: 版 7 の DB（見積もりの表も quote_id も無い）を開
   const file = path.join(dir, 'v7.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; PRAGMA user_version = 7;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; ALTER TABLE sim_usage DROP COLUMN holder; PRAGMA user_version = 7;');
     db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, status, prompt, created_at) VALUES ('old', 'old-key-0001', 'mock-creative', 'creative', 'succeeded', 'p', 't')").run();
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.deepEqual({ ...re.prepare("SELECT id, status, quote_id FROM gen_jobs WHERE id = 'old'").get() }, { id: 'old', status: 'succeeded', quote_id: null });
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
       assert.ok(re.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gen_jobs_quote'").get());

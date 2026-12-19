@@ -16,7 +16,7 @@ import { spawnSync } from 'node:child_process';
 import { inlineTasks, startTestApp } from './helpers.js';
 import { AppError } from '../server/errors.js';
 import { FAILURE_MEMORY_ENTRIES, GenJobs, readConfirmed } from '../server/gen/jobs.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { startServer } from '../server/index.js';
 import { loadConfig } from '../server/config.js';
 import { selfIntersections } from '../shared/mesh/intersect.js';
@@ -476,12 +476,12 @@ test('決定 5: DB の移行: 確定版の列が無かった DB（user_version 3
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; ALTER TABLE mesh_assets DROP COLUMN confirmed_json; PRAGMA user_version = 3;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; ALTER TABLE mesh_assets DROP COLUMN confirmed_json; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; PRAGMA user_version = 3;');
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('s', 'stl', x'00', 't')").run();
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     db.close();
     const reopened = openDb(file);
-    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 8);
+    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.equal(reopened.prepare("SELECT confirmed_json FROM mesh_assets WHERE id = 'a'").get().confirmed_json, null);
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

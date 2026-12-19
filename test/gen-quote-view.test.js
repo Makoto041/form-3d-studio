@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
-import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, reconcileOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, reconcileOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT, HALT_TEXT } from '../web/js/gen.js';
 
 const PROMPT = '猫の置物を作って';
 const AT = new Date('2026-12-12T10:00:00.000Z');
@@ -154,7 +154,7 @@ test('サーバーの文: U+2060〜2064・U+FEFF・U+061C・U+180E も空白に�
 });
 
 test('失敗の分け方: 承認が使えない → 見積もり直す / 上限・回数 → 停止 / 通信断・混雑 → 同じ承認で / 未知の code は同じキーにしない', () => {
-  for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_mismatch', 'over_approved']) {
+  for (const code of ['quote_invalid', 'quote_expired', 'quote_used', 'quote_superseded', 'quote_mismatch', 'over_approved']) {
     assert.equal(retryKind(code), 'requote', code);
     assert.equal(keyAfterFailure(code, 'g-key12345'), null, `${code}: キーを引き継がない`);
     const view = paidFailureView(code, 'サーバーの文');
@@ -276,7 +276,7 @@ test('未確定の分け方（paidOutcome）: ジョブの決着・承認の 4xx
   // サーバーが決着を返した（失敗したジョブ・ジョブを書く前の判定での拒否）
   assert.equal(paidOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved');
   assert.equal(paidOutcome({ code: 'timeout', status: 0, fromJob: true }), 'resolved', 'ジョブ由来は code にかかわらず決着');
-  for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
+  for (const [code, status] of [['quote_expired', 403], ['quote_used', 409], ['quote_superseded', 409], ['quote_mismatch', 403], ['over_approved', 403], ['over_budget', 402], ['daily_limit', 429], ['invalid_request', 400], ['idempotency_conflict', 409]]) {
     assert.equal(paidOutcome({ code, status }), 'resolved', code);
   }
   // ジョブの行を書く前にサーバーが返す 4xx の code だけが決着（server/app.js・image.js・gen/api.js・jobs.js の start を読んで確かめた一覧）
@@ -340,4 +340,18 @@ test('照合の分け方（reconcileOutcome）: 404 no_job だけが未実行。
   assert.equal(reconcileOutcome({ code: 'no_job', status: 404, stage: 'preview' }), 'unknown', 'プレビューの失敗は、no_job でも未実行にしない');
   assert.equal(reconcileOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved', '失敗したジョブを受け取った');
   assert.equal(reconcileOutcome(), 'unknown');
+});
+
+test('停止の分類: budget_halted・budget_unsettled は stop（再試行なし）で、ジョブを書く前に断られた 402 として決着する。文は「上限に達した」と言わない', () => {
+  for (const code of ['budget_halted', 'budget_unsettled']) {
+    assert.equal(retryKind(code), 'stop', code);
+    assert.equal(retryKind(code, { paid: true }), 'stop', code);
+    assert.equal(keyAfterFailure(code, 'g-key12345'), null, code);
+    assert.equal(paidOutcome({ code, status: 402 }), 'resolved', `${code}: REFUSED_BEFORE_JOB に入っている`);
+    const view = paidFailureView(code, 'サーバーの文');
+    assert.deepEqual([view.stop, view.run, view.state], [true, null, 'unavailable-stop'], code);
+    assert.equal(view.stopLine, `${HALT_TEXT}サーバーの文`, code);
+    assert.equal(paidFailureView(code, '').text, `${HALT_TEXT}\n${QUOTE_FREE_HINT}`, code);
+    assert.doesNotMatch(view.stopLine + paidFailureView(code, '').text + HALT_TEXT, /上限に達/, `${code}: 上限に達したとは言わない`);
+  }
 });

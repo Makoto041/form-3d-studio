@@ -759,17 +759,23 @@ test('利用量: 予約なしの記録（record）も負・NaN を DB に入れ�
   } finally { await app.close(); }
 });
 
-test('利用量: 精算（settle）に負・NaN の費用が来ても DB に入れず、予約の最大額を残して estimated にする', async () => {
-  const app = await startTestApp({ env: REAL, provider: await createAnthropicProvider(loadConfig(REAL).ai, { client: fakeClient(() => okResponse()), errors }) });
-  try {
-    for (const bad of [-1, NaN, Infinity, '5', null]) {
+test('利用量: 精算（settle）に負・NaN の費用が来ても DB に入れず、予約の最大額を残して estimated にし、帳簿を止める（invalid_cost）', async () => {
+  // 積み重ね側（job-ledger-column）の仕組みに一本化: 読めない実費は予約額のまま推定で記録し、帳簿を永続的に止める。止まったので 1 件ごとに新しいアプリで確かめる。
+  for (const bad of [-1, NaN, Infinity, '5', null]) {
+    const app = await startTestApp({ env: REAL, provider: await createAnthropicProvider(loadConfig(REAL).ai, { client: fakeClient(() => okResponse()), errors }) });
+    try {
       const id = app.budget.reserve({ provider: 'anthropic', model: 'm', worstCaseUsd: 0.5 });
       app.budget.settle(id, { costUsd: bad, status: 'x' });
       assert.deepEqual({ ...app.db.prepare('SELECT cost_usd AS cost, estimated FROM usage WHERE id = ?').get(id) }, { cost: 0.5, estimated: 1 }, String(bad));
-    }
+      assert.equal(app.budget.halted()?.reason, 'invalid_cost', String(bad));
+    } finally { await app.close(); }
+  }
+  const app = await startTestApp({ env: REAL, provider: await createAnthropicProvider(loadConfig(REAL).ai, { client: fakeClient(() => okResponse()), errors }) });
+  try {
     const id = app.budget.reserve({ provider: 'anthropic', model: 'm', worstCaseUsd: 0.5 });
     app.budget.settle(id, { inputTokens: -3, outputTokens: 1, costUsd: 0.1, status: 'x' });
-    assert.equal(app.db.prepare('SELECT cost_usd AS cost FROM usage WHERE id = ?').get(id).cost, 0.5);
+    assert.deepEqual({ ...app.db.prepare('SELECT input_tokens AS i, cost_usd AS cost, estimated FROM usage WHERE id = ?').get(id) }, { i: 0, cost: 0.5, estimated: 1 });
+    assert.equal(app.budget.halted()?.reason, 'invalid_cost');
   } finally { await app.close(); }
 });
 

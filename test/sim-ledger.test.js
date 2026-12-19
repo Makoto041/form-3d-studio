@@ -5,13 +5,13 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { startTestApp, approve, runPaid } from './helpers.js';
+import { startTestApp, approve, runPaid, inlineTasks } from './helpers.js';
 import { loadConfig } from '../server/config.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { Budget, LEDGER_TABLES } from '../server/budget.js';
 import { GenJobs } from '../server/gen/jobs.js';
 import { createGenProviders } from '../server/gen/registry.js';
-import { createMockPaidProvider } from '../server/gen/mock.js';
+import { asSimulatedProvider, createMockPaidProvider } from '../server/gen/mock.js';
 import { AppError } from '../server/errors.js';
 import { defineProvider } from '../shared/gen/providers.js';
 import { paidBlocker } from '../shared/gen/router.js';
@@ -32,7 +32,7 @@ function fakeSim({ id = 'fake-sim', costUsd = 0.5, generate } = {}) {
     descriptor: defineProvider({ id, tier: 'ultra', label: '模擬の有料（偽物）', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd, available: true, mock: true, sendsDataOut: false }),
     async generate(input) { p.calls += 1; return generate ? generate(input) : { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'fake-sim-1' }; },
   };
-  return p;
+  return asSimulatedProvider(p);
 }
 /** 実際の有料方式を装う偽物（mock でない → 実際の予算）。 */
 function fakeReal({ costUsd = 0.5 } = {}) {
@@ -148,13 +148,64 @@ test('同時の予約: 上限を超えて予約されない（Budget の層・HT
     assert.ok(results.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'budget_exceeded'));
     assert.equal(ledger(app).status().spentUsd, 0.8);
   } finally { await app.close(); }
+  // HTTP の層（主体は 1 つ = owner）: 主体ごとに生きている見積もりは 1 件。5 件の見積もりを先に出すと、生きているのは最後に発行された 1 件だけなので、
+  // 5 件を同時に開始しても 201 は 1 件まで、残りは 409 quote_superseded（呼び出しも予約も無い）。使用は月の上限を超えない。
+  // 月の上限そのもの（成功ちょうど 2 件・残りは 402）は、主体を分けた次の試験が別接続で確かめる。
   const http = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    const rs = await Promise.all([1, 2, 3, 4, 5].map((n) => go(http, n)));
-    assert.ok(rs.filter((r) => r.status === 201).length <= 2);
-    assert.ok(rs.every((r) => [201, 429, 402].includes(r.status)));
+    const approvals = [];
+    for (let i = 0; i < 5; i += 1) approvals.push((await approve(http, { providerId: 'mock-ultra' })).approval);
+    const rs = await Promise.all(approvals.map((approval, i) => http.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-ultra', idempotencyKey: key(i + 1), approval })));
+    assert.equal(rs.filter((r) => r.status === 201).length, 1, JSON.stringify(rs.map((r) => r.status)));
+    assert.deepEqual(rs.filter((r) => r.status !== 201).map((r) => [r.status, r.data.error.code]), Array(4).fill([409, 'quote_superseded']));
+    assert.equal(approvals.findIndex((_, i) => rs[i].status === 201), 4, '生きている見積もりは最後に発行した 1 件');
     assert.ok(http.simBudget.status().spentUsd <= 0.8);
+    assert.deepEqual([rows(http, 'sim_usage').length, http.simBudget.status().spentUsd, rowCount(http, 'gen_jobs')], [1, 0.4, 1]);
   } finally { await http.close(); }
+});
+
+test('同時の予約（別接続の GenJobs 5 つ・別々の主体）: 月の上限 $0.80・1 回 $0.40 なら、成功はちょうど 2 件で、残り 3 件は 402 over_budget。使用はちょうど $0.80', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-sim-multi-'));
+  const file = path.join(dir, 'multi.sqlite');
+  const releases = [];
+  let calls = 0;
+  // 遅い偽物: 呼ばれたら、試験が放すまで終わらない（予約を持ったまま同時に並ぶ）。通信しない
+  const slow = fakeSim({ costUsd: 0.4, generate: () => { calls += 1; return new Promise((resolve) => { releases.push(() => resolve({ bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'slow-1' })); }); } });
+  const config = loadConfig({ FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' });
+  const dbs = [1, 2, 3, 4, 5].map(() => openDb(file)); // 同じ DB ファイルへの別接続（接続ごとに Budget・GenJobs。running の直列化は接続の中だけ）
+  let pending = [];
+  try {
+    const jobs = dbs.map((db) => new GenJobs({
+      db, budget: new Budget(db, config.ai),
+      simBudget: new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, undefined, { table: LEDGER_TABLES.simulated }),
+      gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, [slow]), tasks: inlineTasks({}),
+    }));
+    // 主体を分けるので、見積もりは互いを置き換えない。5 件とも、発行の時点では月の残りに収まる
+    const quotes = jobs.map((j, i) => j.quote({ prompt: '猫の置物', providerId: 'fake-sim', approver: `p${i + 1}` }));
+    assert.equal(dbs[0].prepare('SELECT COUNT(*) AS n FROM gen_quotes WHERE superseded_at IS NULL').get().n, 5);
+    const outcomes = [];
+    pending = jobs.map((j, i) => j.start({ prompt: '猫の置物', image: null, providerId: 'fake-sim', approval: { quoteId: quotes[i].id, providerId: 'fake-sim', maxUsd: quotes[i].maxUsd }, idempotencyKey: key(i + 1), approver: `p${i + 1}` })
+      .then((r) => outcomes.push({ ok: true, r }), (e) => outcomes.push({ ok: false, status: e.status, code: e.code })));
+    // 上限で拒まれた 3 件が決着し、予約を取った 2 件が呼び出しの途中で待つまで待つ（固定の待ち時間にしない）
+    const deadline = Date.now() + 5000;
+    while ((outcomes.length < 3 || releases.length < 2) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual([outcomes.length, releases.length], [3, 2], '拒否 3・呼び出し中 2');
+    assert.deepEqual(outcomes.map((o) => [o.ok, o.status, o.code]), Array(3).fill([false, 402, 'over_budget']));
+    assert.deepEqual([dbs[0].prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, dbs[0].prepare('SELECT COALESCE(SUM(cost_usd), 0) AS s FROM sim_usage').get().s], [2, 0.8], '予約は 2 件・$0.80（呼び出しの途中でも上限まで）');
+    releases.forEach((release) => release());
+    await Promise.all(pending);
+    assert.deepEqual([outcomes.filter((o) => o.ok).length, outcomes.filter((o) => !o.ok && o.status === 402 && o.code === 'over_budget').length], [2, 3]);
+    assert.ok(outcomes.filter((o) => o.ok).every((o) => o.r.job.status === 'succeeded'));
+    assert.equal(calls, 2, '拒否された 3 件は呼び出さない');
+    const used = dbs[0].prepare('SELECT COUNT(*) AS n, SUM(cost_usd) AS s FROM sim_usage').get();
+    assert.deepEqual([used.n, used.s, dbs[0].prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n], [2, 0.8, 2]);
+    assert.equal(new Budget(dbs[0], { monthlyBudgetUsd: 0.8, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated }).status().spentUsd, 0.8);
+  } finally {
+    releases.forEach((release) => release()); // 途中で落ちても、待っている呼び出しを残さない
+    await Promise.allSettled(pending);
+    dbs.forEach((db) => db.close());
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('失敗・取消: 課金なしと明示された失敗は予約が戻る。不明な失敗・時間切れは最大額のまま（過小に数えない）', async () => {
@@ -324,19 +375,19 @@ test('移行: 版 6 の DB を開くと sim_usage ができ、既存の行は変
   const file = path.join(dir, 'old.sqlite');
   try {
     const db = openDb(file);
-    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; PRAGMA user_version = 6;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; PRAGMA user_version = 6;');
     db.prepare("INSERT INTO usage (at, provider, model, input_tokens, output_tokens, cost_usd, estimated, status) VALUES ('2026-12-01T00:00:00.000Z', 'anthropic', 'm', 1, 2, 0.5, 0, 'ok')").run();
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM gen_quotes').get().n, 0);
       assert.equal(re.prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, 0);
       assert.deepEqual(re.prepare('SELECT provider, cost_usd FROM usage').all().map((r) => ({ ...r })), [{ provider: 'anthropic', cost_usd: 0.5 }]);
       re.close();
     }
     const newer = openDb(file);
-    newer.exec('PRAGMA user_version = 9');
+    newer.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
     newer.close();
     assert.throws(() => openDb(file), /新しい/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -373,13 +424,21 @@ test('mock は外部へ送らない方式だけ: mock && sendsDataOut は宣言�
   assert.doesNotThrow(() => defineProvider({ ...base, id: 'ok-real', mock: false, sendsDataOut: true }));
   const app = await startTestApp({ env: SIM });
   try {
-    const ledgerOf = (d) => app.jobs.ledger(d);
-    assert.equal(ledgerOf({ mock: true, paid: true, sendsDataOut: false }), app.simBudget);
-    // 検証をすり抜けた記述（直接作った・自己申告）は、模擬の帳簿へ回さない（実の帳簿＝実の上限・停止の判定に回る）
-    assert.equal(ledgerOf({ mock: true, paid: true, sendsDataOut: true }), app.budget);
-    assert.equal(ledgerOf({ mock: true, paid: true }), app.budget);
-    assert.equal(ledgerOf({ mock: 'true', paid: true, sendsDataOut: false }), app.budget);
-    assert.equal(ledgerOf({ mock: false, paid: true, sendsDataOut: false }), app.budget);
+    // 模擬の帳簿へ入るのは、登録口（asSimulatedProvider）を通した方式だけ。旗だけの記述子・登録していない方式は実の帳簿
+    const entry = (d) => ({ descriptor: d, generate: async () => ({}) });
+    const flags = { mock: true, paid: true, sendsDataOut: false };
+    assert.equal(app.jobs.ledger(asSimulatedProvider(entry(flags))), app.simBudget);
+    assert.equal(app.jobs.ledger(entry(flags)), app.budget, '旗がそろっていても、登録していなければ実の帳簿');
+    assert.equal(app.jobs.ledger(flags), app.budget, '記述子だけを渡しても実の帳簿');
+    // 登録後に宣言が変わって旗がそろわなくなった入れ物も、模擬の帳簿へは回さない（実の帳簿＝実の上限・停止の判定に回る）
+    for (const bad of [{ ...flags, sendsDataOut: true }, { mock: true, paid: true }, { ...flags, mock: 'true' }, { ...flags, mock: false }, { ...flags, paid: false }]) {
+      const registered = asSimulatedProvider(entry(flags));
+      registered.descriptor = bad;
+      assert.equal(app.jobs.ledger(registered), app.budget, JSON.stringify(bad));
+    }
+    // 登録口は旗がそろわない方式を拒否する
+    for (const bad of [{ ...flags, sendsDataOut: true }, { mock: true, paid: true }, { ...flags, mock: false }, { ...flags, paid: false }]) assert.throws(() => asSimulatedProvider(entry(bad)), /模擬の有料方式は/);
+    assert.throws(() => asSimulatedProvider({ descriptor: flags }), /模擬の有料方式は/, 'generate が無い');
   } finally { await app.close(); }
   // 判定側も === true（truthy な自己申告で模擬の残りを使わない）
   const truthy = { ...defineProvider({ ...base, id: 'real-y', mock: false, sendsDataOut: true }), mock: 'yes' };
@@ -398,4 +457,122 @@ test('方式ごとの上限（providerCapUsd）は模擬の帳簿にも効く: �
     assert.throws(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.4, providerCapUsd: 0.5 }), (e) => e.code === 'provider_cap_exceeded');
     assert.equal(rows(app, 'sim_usage').length, 1);
   } finally { await app.close(); }
+});
+
+// ---- 振り分けは出自で決まる（自己申告の旗では模擬の帳簿に入らない）・名前の予約
+const rowCount = (app, table) => app.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+const flagOnly = (id) => ({
+  calls: 0,
+  descriptor: defineProvider({ id, tier: 'ultra', label: '旗だけの偽物', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.5, available: true, mock: true, sendsDataOut: false }),
+  async generate() { return { bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'flag-1' }; },
+});
+
+test('出自: 旗だけの有料の模擬方式（mock・paid・sendsDataOut:false・未登録）は、本番の配線（createGenProviders）で起動時に拒否される。無料の mock は対象外', () => {
+  const gen = loadConfig({}).gen;
+  assert.throws(() => createGenProviders(gen, [flagOnly('flag-only')]), /asSimulatedProvider を通していません/);
+  assert.throws(() => createGenProviders({ ...gen, ultra: 'mock' }, [flagOnly('flag-only')]), /asSimulatedProvider を通していません/, '組み込みと併存しても同じ');
+  assert.doesNotThrow(() => createGenProviders(gen, [asSimulatedProvider(flagOnly('flag-only'))]));
+});
+
+// 配線（createGenProviders）を通さずに GenJobs へ直接渡す: 振り分けが旗でなく出自で決まることを、配線の拒否とは独立に固定する。
+// 実の帳簿の予算だけを変えて、旗だけの方式が模擬の帳簿（残り $2）へ回れば結果が変わる構成。
+function directJobs(monthly) {
+  const config = loadConfig({ FORM_GEN_ULTRA: 'mock', FORM_AI_MONTHLY_BUDGET_USD: monthly });
+  const db = openDb(':memory:');
+  const budget = new Budget(db, config.ai);
+  const simBudget = new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, undefined, { table: LEDGER_TABLES.simulated });
+  const flag = flagOnly('flag-only');
+  const jobs = new GenJobs({ db, budget, simBudget, gen: config.gen, printer: config.printer, providers: [...createGenProviders(config.gen), flag], tasks: inlineTasks({}) });
+  return { db, jobs, flag };
+}
+const n = (db, table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+
+test('出自（配線を通さない）: 旗だけの外部方式が組み込みの模擬方式と併存しても、見積もりと予約は実の帳簿を使う（実の予算が足りれば実行でき、足りなければ見積もりで止まる）', async () => {
+  const ok = directJobs('5');
+  try {
+    const quote = ok.jobs.quote({ prompt: '猫の置物', providerId: 'flag-only', approver: 'owner' });
+    assert.deepEqual([quote.simulated, quote.ledger.kind], [false, 'real']);
+    assert.equal(ok.db.prepare('SELECT simulated FROM gen_quotes').get().simulated, 0);
+    const done = await ok.jobs.start({ prompt: '猫の置物', image: null, providerId: 'flag-only', approval: { quoteId: quote.id, providerId: 'flag-only', maxUsd: quote.maxUsd }, idempotencyKey: key(1), approver: 'owner' });
+    assert.equal(done.job.status, 'succeeded');
+    assert.deepEqual([ok.db.prepare("SELECT COUNT(*) AS n FROM usage WHERE provider = 'flag-only'").get().n, n(ok.db, 'sim_usage')], [1, 0], 'usage に 1 行、sim_usage は 0 行');
+    // 組み込みの模擬方式は、同じ構成でも模擬の帳簿
+    const sq = ok.jobs.quote({ prompt: '猫の置物', providerId: 'mock-ultra', approver: 'owner' });
+    assert.deepEqual([sq.simulated, sq.ledger.kind], [true, 'simulated']);
+  } finally { ok.db.close(); }
+  const tight = directJobs('0.3'); // 実の予算 0.3 < 費用 0.5（模擬の残り $2 には収まる）
+  try {
+    assert.throws(() => tight.jobs.quote({ prompt: '猫の置物', providerId: 'flag-only', approver: 'owner' }), (e) => e instanceof AppError && e.status === 402 && e.code === 'over_budget');
+    assert.deepEqual([n(tight.db, 'gen_quotes'), n(tight.db, 'sim_usage'), n(tight.db, 'usage')], [0, 0, 0]);
+  } finally { tight.db.close(); }
+});
+
+test('出自: 登録口を通した方式は、宣言を差し替えても同じ入れ物なら模擬の帳簿のまま。入れ物を作り直して旗だけにすれば実の帳簿', async () => {
+  const sim = fakeSim();
+  const app = await startTestApp({ genProviders: [sim] });
+  try {
+    const entry = app.jobs.providers.find((e) => e.descriptor.id === 'fake-sim');
+    assert.equal(app.jobs.ledger(entry), app.simBudget);
+    entry.descriptor = defineProvider({ ...entry.descriptor, id: 'fake-sim', costUsd: 0.3, tier: 'ultra', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: true, available: true, mock: true, sendsDataOut: false });
+    assert.equal(app.jobs.ledger(entry), app.simBudget, '同じ入れ物なら印は保たれる');
+    assert.equal(app.jobs.ledger({ descriptor: entry.descriptor, generate: entry.generate }), app.budget, '入れ物を作り直せば印は無い');
+  } finally { await app.close(); }
+});
+
+test('名前の予約: id mock / mock- で始まる id は、mock は外から使えない。mock- は登録口を通した方式だけ。起動時に拒否される', () => {
+  const gen = loadConfig({}).gen;
+  const free = (id, extra = {}) => ({ descriptor: defineProvider({ id, tier: 'creative', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: false, costUsd: 0, available: true, ...extra }), generate: async () => ({}) });
+  const paid = (id) => ({ descriptor: defineProvider({ id, tier: 'ultra', label: 'x', output: 'mesh', accepts: { text: true, image: true }, paid: true, costUsd: 0.4, available: true, mock: true, sendsDataOut: false }), generate: async () => ({}) });
+  for (const id of ['mock', 'mock-x', 'mock-ultra2']) {
+    assert.throws(() => createGenProviders(gen, [free(id)]), /予約されています/, `無料: ${id}`);
+    assert.throws(() => createGenProviders(gen, [paid(id)]), /予約されています/, `旗だけの有料: ${id}`);
+    if (id === 'mock') assert.throws(() => createGenProviders(gen, [asSimulatedProvider(paid(id))]), /予約されています/, '登録しても id mock は使えない');
+    else assert.doesNotThrow(() => createGenProviders(gen, [asSimulatedProvider(paid(id))]), `登録口を通した方式は使える: ${id}`);
+  }
+  assert.doesNotThrow(() => createGenProviders(gen, [free('mockery'), free('my-mock')]), 'mock- で始まらない名前は予約の対象外');
+  // 組み込みは今までどおり
+  assert.deepEqual(createGenProviders({ ...gen, creative: 'mock', ultra: 'mock' }).map((e) => e.descriptor.id), ['precision', 'mock-creative', 'mock-ultra']);
+});
+
+test('名前の予約: id mock の有料方式は、旗だけでも登録しても拒否される（実の集計の除外に漏れる行は作れない）。reserve も provider mock を拒否する', async () => {
+  const gen = loadConfig({}).gen;
+  assert.throws(() => createGenProviders(gen, [flagOnly('mock')]), /予約されています/);
+  assert.throws(() => createGenProviders(gen, [asSimulatedProvider(flagOnly('mock'))]), /予約されています/);
+  const app = await startTestApp({ env: SIM });
+  try {
+    for (const ledger of [app.budget, app.simBudget]) {
+      assert.throws(() => ledger.reserve({ provider: 'mock', model: 'x', worstCaseUsd: 0.1 }), (e) => e instanceof AppError && e.code === 'ledger_invalid');
+    }
+    assert.deepEqual([rowCount(app, 'usage'), rowCount(app, 'sim_usage')], [0, 0]);
+    assert.doesNotThrow(() => app.simBudget.reserve({ provider: 'mock-ultra', model: 'x', worstCaseUsd: 0.1 }));
+  } finally { await app.close(); }
+});
+
+test('帳簿の配線の照合: 実と模擬の取り違え・同じ実体・別の DB の帳簿は、GenJobs の構築で拒否する（fail closed）', async () => {
+  const app = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' } });
+  const other = await startTestApp({ env: { FORM_GEN_ULTRA: 'mock' } });
+  try {
+    const { db, budget, config } = app;
+    const base = { db, gen: config.gen, printer: config.printer, providers: app.jobs.providers, tasks: inlineTasks() };
+    const sim = new Budget(db, { monthlyBudgetUsd: 2, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated });
+    assert.doesNotThrow(() => new GenJobs({ ...base, budget, simBudget: sim }));
+    assert.doesNotThrow(() => new GenJobs({ ...base, budget }), '模擬の帳簿なしは従来どおり構築できる（模擬の有料方式は使う時点で止まる）');
+    const otherSim = new Budget(other.db, { monthlyBudgetUsd: 2, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated });
+    const wrong = [
+      ['実の帳簿の位置に模擬の帳簿', { budget: sim, simBudget: sim }],
+      ['実の帳簿の位置に模擬の帳簿（模擬なし）', { budget: sim }],
+      ['模擬の帳簿の位置に実の帳簿（同じ実体）', { budget, simBudget: budget }],
+      ['模擬の帳簿の位置に、別の実体の実の帳簿', { budget, simBudget: new Budget(db, config.ai) }],
+      ['別の DB の実の帳簿', { budget: other.budget, simBudget: sim }],
+      ['別の DB の模擬の帳簿', { budget, simBudget: otherSim }],
+      ['帳簿でないもの', { budget: { simulated: false }, simBudget: sim }],
+      ['実の帳簿なし', { budget: null, simBudget: sim }],
+      ['模擬の帳簿が帳簿でない', { budget, simBudget: { simulated: true } }],
+      // 同じ形（simulated と usesDb）を持つだけの、Budget でないもの。実・模擬のどちらの位置でも拒否する
+      ['実の帳簿と同じ形の別物', { budget: { simulated: false, usesDb: () => true }, simBudget: sim }],
+      ['模擬の帳簿と同じ形の別物', { budget, simBudget: { simulated: true, usesDb: () => true } }],
+      ['実の帳簿を写しただけの別物', { budget: Object.assign(Object.create(null), { simulated: false, usesDb: (d) => d === db, status: () => budget.status() }), simBudget: sim }],
+    ];
+    for (const [label, ledgers] of wrong) assert.throws(() => new GenJobs({ ...base, ...ledgers }), TypeError, label);
+  } finally { await app.close(); await other.close(); }
 });

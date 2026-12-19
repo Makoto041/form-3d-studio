@@ -132,6 +132,60 @@ const MIGRATIONS = [
      expires_at TEXT NOT NULL
    );
    CREATE INDEX gen_quotes_expires ON gen_quotes(expires_at);`,
+  // 見積もりの取り消し（void。利用者の明示的な POST /api/gen/quotes/void だけが書く）。取り消した時刻と、取り消しに使った冪等キーを持つ。
+  // どちらも NULL = 取り消していない（既存の行はそのまま読める）。取り消した見積もりは、承認（start）の照合で quote_voided として拒否する。
+  // 取り消しと開始の排他は、どちらも BEGIN IMMEDIATE の中で「ジョブの有無」「取り消しの印」を確かめて書くことで決まる（server/gen/jobs.js）。
+  `ALTER TABLE gen_quotes ADD COLUMN voided_at TEXT;
+   ALTER TABLE gen_quotes ADD COLUMN voided_key TEXT;`,
+  // 見積もりの置き換え（supersede。FORM-PREAPI-APPROVAL-01 の B）。主体ごとに、生きている未使用の見積もりは 1 件だけ。新しい見積もりの発行は、同じ主体の
+  // 古い（ジョブが無く・取り消されておらず・まだ置き換えられていない）見積もりに、置き換えた時刻と置き換えた見積もりの ID を書く（同じトランザクション）。
+  // 取り消し（voided_*。利用者が明示した操作）とは別の列にして、利用者に「取り消した」と「置き換えられた」を区別して伝える。どちらも NULL = 置き換えられていない（既存の行はそのまま読める）。
+  `ALTER TABLE gen_quotes ADD COLUMN superseded_at TEXT;
+   ALTER TABLE gen_quotes ADD COLUMN superseded_by TEXT;`,
+  // 実費の超過（overrun。FORM-PREAPI-APPROVAL-01 の D）。精算（settle）で実費が予約額を超えたとき、超過の記録（ledger_overruns）と
+  // 永続的な停止の印（ledger_halts。帳簿ごとに最大 1 行）を、精算の UPDATE と同じトランザクションで書く（server/budget.js）。
+  // 停止の理由（reason）: 'overrun' = 実費が予約額を超えた（overrun_id が超過の記録を指す）/ 'invalid_cost' = プロバイダーが費用を報告したが読めない値だった
+  // （文字列・NaN・負・無限。予約額のまま推定で記録し、超過の記録は書かない = overrun_id は NULL）。
+  // 停止の印は自動では消さない（月が変わっても、再起動しても残る）。解除する手段はまだ無い（本人判断待ち。docs/architecture.md）。
+  // 帳簿の名前は表の名前（usage = 実際の AI 予算 / sim_usage = 模擬）。既存の表・行は変えない。
+  `CREATE TABLE ledger_overruns (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     ledger TEXT NOT NULL CHECK (ledger IN ('usage', 'sim_usage')),
+     usage_id INTEGER NOT NULL,
+     ref TEXT,
+     provider TEXT NOT NULL,
+     reserved_usd REAL NOT NULL,
+     actual_usd REAL NOT NULL CHECK (actual_usd > reserved_usd),
+     at TEXT NOT NULL
+   );
+   CREATE TABLE ledger_halts (
+     ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
+     overrun_id INTEGER REFERENCES ledger_overruns(id),
+     reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost')),
+     at TEXT NOT NULL,
+     CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
+   );`,
+  // 未精算の予約の残骸（FORM-PREAPI-D-UNSETTLED-01）。予約の行に持ち主の印（holder: 予約したプロセスの起動ごとの乱数。server/budget.js）を足し、
+  // 停止の理由に 'unsettled_reservation'（起動時の照合で、生存中と区別できない reserved の行を見つけた。overrun_id は NULL）を足す。
+  // CHECK は変えられないので ledger_halts は作り直す（既存の停止の行はそのまま写す）。既存の予約の行の holder は NULL = 生存中と区別できない
+  // （旧版の DB に reserved が残っていれば、起動時の照合で停止になる）。精算済みの行は変えない。
+  `ALTER TABLE usage ADD COLUMN holder TEXT;
+   ALTER TABLE sim_usage ADD COLUMN holder TEXT;
+   CREATE TABLE ledger_halts_v12 (
+     ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
+     overrun_id INTEGER REFERENCES ledger_overruns(id),
+     reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost', 'unsettled_reservation')),
+     at TEXT NOT NULL,
+     CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
+   );
+   INSERT INTO ledger_halts_v12 (ledger, overrun_id, reason, at) SELECT ledger, overrun_id, reason, at FROM ledger_halts;
+   DROP TABLE ledger_halts;
+   ALTER TABLE ledger_halts_v12 RENAME TO ledger_halts;`,
+  // ジョブの記録に「どの帳簿に載せたか」を持つ（gen_jobs.ledger）。有料のジョブの予約と同じトランザクションで、予約に使った Budget の表の名前を書く
+  // （プロバイダーの旗や登録の印からは書かない）。値は 'usage'（実際の AI 予算）| 'sim_usage'（模擬）| NULL。
+  // NULL は「予約・精算をしない」（無料のジョブ。費用 0 の記録は usage に入る）と「不明」（この列が無かった時代の行。既存の行はそのまま）の両方で、記録だけでは区別しない
+  // （有料かどうかは estimated_usd > 0 で分かる。有料なのに NULL なら、帳簿は不明として扱い、実の請求とは表示しない）。
+  `ALTER TABLE gen_jobs ADD COLUMN ledger TEXT CHECK (ledger IN ('usage', 'sim_usage'));`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

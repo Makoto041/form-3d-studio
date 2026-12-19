@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inlineTasks, startTestApp } from './helpers.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { AppError } from '../server/errors.js';
 import { selfIntersections } from '../shared/mesh/intersect.js';
 
@@ -125,14 +125,14 @@ test('移行: 索引が無かった DB（user_version 4）を開くと索引が�
   const index = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'mesh_assets_updated'").all().length;
   try {
     const db = openDb(file);
-    db.exec('DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; DROP INDEX mesh_assets_updated; PRAGMA user_version = 4;');
+    db.exec('ALTER TABLE gen_jobs DROP COLUMN ledger; DROP INDEX gen_jobs_quote; ALTER TABLE gen_jobs DROP COLUMN quote_id; DROP TABLE gen_quotes; DROP TABLE sim_usage; DROP TABLE mesh_versions; ALTER TABLE works DROP COLUMN content; DROP INDEX mesh_assets_updated; DROP TABLE ledger_halts; DROP TABLE ledger_overruns; ALTER TABLE usage DROP COLUMN holder; PRAGMA user_version = 4;');
     db.prepare("INSERT INTO mesh_originals (sha256, format, data, created_at) VALUES ('s', 'stl', x'00', 't')").run();
     db.prepare("INSERT INTO mesh_assets (id, original_sha256, doc_json, created_at, updated_at) VALUES ('a', 's', '{}', 't', 't')").run();
     assert.equal(index(db), 0);
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(index(reopened), 1);
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 1);
       reopened.close();

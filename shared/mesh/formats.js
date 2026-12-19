@@ -6,6 +6,7 @@
 // - GLB は「既定の形」（アニメーションを再生しない静止した形）を読む。基底の POSITION と違う形になる機能は、反映するか拒否する:
 //   モーフは既定の重みで反映し、スキン・GPU インスタンス化・必須の拡張（圧縮・量子化など）・疎なアクセサは拒否する。
 // - 大きさ・頂点数・面数・座標の範囲・入れ子の深さに上限を置き、超えたら全体を拒否する（一部だけ読んで続けない）。
+//   GLB は同じデータを何度も参照できるので、読む量（頂点・面の頂点の指定・モーフの差分・プリミティブ）は延べで数える。
 // - 数値はすべて有限であること。オフセットと長さは、読む前に必ずバッファの範囲と照合する。
 // - 出力はアプリ共通のメッシュ {v: [[x,y,z]], f: [[a,b,c]]}（同じ位置の頂点は 1 つにまとめる。Z が上）。
 // 単位は分からない（生成モデルの出力は、たいてい 1 前後に正規化された無次元の大きさ）。mm への換算は asset.js の操作で行う。
@@ -26,6 +27,12 @@ export const MESH_LIMITS = Object.freeze({
   maxJsonBytes: 2 * 1024 * 1024,
   maxNodes: 4096,
   maxDepth: 32,
+  // GLB のプリミティブ（面の集まり）の数。同じメッシュを置くノードごとに数える（延べ）。ふつうのファイルは材質ごとに 1 つで、
+  // ノード 1 つあたり数個。ノードの上限 4,096 に対して 1 ノードあたり 4 つまでの余裕をとる。読み取り以外の手間（検査・ループ）を抑える。
+  maxPrimitives: 16_384,
+  // GLB のモーフターゲット（＝既定の重み）の数。表情などの変形でも数十〜数百（スキンのあるものはそもそも読まない）。
+  // ターゲットはプリミティブごとに確かめるので、手間はプリミティブの延べ × この数で抑えられる。
+  maxMorphTargets: 1024,
   maxAbs: 1e6, // 座標の絶対値の上限（単位は不明だが、これを超える値は壊れたデータとみなす）
   // OBJ の面 1 つの頂点数の上限。多角形の分割（耳切り法）は頂点数の 2〜3 乗に比例するので、ここで計算量を抑える。
   maxFaceVertices: 64,
@@ -247,14 +254,21 @@ function parseObj(text, limits) {
     // 継続行は v / f で始まる行（読む行）だけに効かせる。コメントなどの行末の \（Windows のパスなど）が、次の行を飲み込まない。
     if (head !== 118 && head !== 102) continue;
     let continued = false;
-    while (row.endsWith('\\')) {
+    if (row.endsWith('\\')) {
+      // 継続した行は、物理的な行（行末の \ を除く）を集めて最後に 1 回だけつなぐ。つなぎながら末尾を調べ直すと、
+      // 継続行の数の 2 乗の手間になる。つないだ文字列の末尾は、最後に読んだ行の末尾と同じなので、調べるのは最後の行だけでよい。
       continued = true;
-      row = row.slice(0, -1);
-      // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
-      if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
-      row = `${row} ${nextRow()}`;
+      const pieces = [];
+      let piece = row;
+      while (piece.endsWith('\\')) {
+        pieces.push(piece.slice(0, -1));
+        // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
+        if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
+        piece = nextRow();
+      }
+      pieces.push(piece);
+      row = pieces.join(' ').trim();
     }
-    if (continued) row = row.trim();
     if (row.length === 1) bad('malformed', `OBJ の ${line} 行目に値がありません。`);
     // v / f の後に空白（タブなど）が続く行だけを読む。vn・vt・vp・fo などは 2 文字目が空白でないので読まない。
     const second = row.charCodeAt(1);
@@ -407,11 +421,31 @@ function parseGlb(bytes, limits) {
   // 既定の重みは node.weights、無ければ mesh.weights、どちらも無ければすべて 0（基底の形のまま）。
   // 重みがすべて 0 なら、ターゲットは読まない（読めない形式のターゲットがあっても、基底の形を読めばよい）。
   // 0 でない重みがあるのに差分を読めない（疎なアクセサ・float 以外の量子化など）ときは、accessor() が全体を拒否する。
+  // 読む量の上限（延べ）。同じアクセサ・同じメッシュは、参照するプリミティブ・ノードごとに読むので、参照ごとに数える。
+  // 三角形の上限（maxTriangles）から決める（新しい定数を足さない）:
+  // - 位置: どの頂点も面に使われるなら、プリミティブの頂点数は面の数の 3 倍以下（添字の無い三角形でちょうど 3 倍）。
+  //   面の数の合計は maxTriangles までなので、延べ 3 × maxTriangles を超えるのは、面に使われない頂点を大量に読ませるものだけ。
+  // - 面の頂点の指定（添字。添字の無いものは頂点の並び）: 三角形の並び（mode 4）でちょうど 3 × 面の数。帯・扇は
+  //   面 1 つあたり 1 つ＋始まりの 2 つと帯のつなぎ目の分で、ふつうは 3 倍より少ない。つなぎ目（面積の無い三角形）は
+  //   三角形の上限に数えないので、ここで数えないと上限なく読める。
+  // - モーフの差分（重みが 0 でないターゲット）: 位置と同じ数まで（ふつうは 0 でない既定の重みは少数）。
+  // 超えたら、そのプリミティブを読み始める前に（配列を確保する前に）全体を拒否する。
+  const maxReads = 3 * limits.maxTriangles;
+  const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0 };
+  const REPEATED = '（同じデータを複数の箇所から参照するものは、参照ごとに数えます）';
+  const spend = (key, amount, message) => {
+    reads[key] += amount;
+    if (reads[key] > maxReads) bad('too_complex', `${message}${REPEATED}。`);
+  };
+
   let morphed = 0;
   const morphWeights = (node, mesh) => {
     const weights = node.weights ?? mesh.weights;
     if (weights === undefined) return null;
-    if (!Array.isArray(weights) || weights.some((w) => typeof w !== 'number' || !Number.isFinite(w))) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
+    if (!Array.isArray(weights)) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
+    // 重みの並びはノードごとに調べるので、長さを先に抑える（同じ mesh.weights を多数のノードが使う）
+    if (weights.length > limits.maxMorphTargets) bad('too_complex', 'モーフターゲット（形の変形）が多すぎます。');
+    if (weights.some((w) => typeof w !== 'number' || !Number.isFinite(w))) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
     return weights.some((w) => w !== 0) ? weights : null;
   };
   const morphDeltas = (primitive, weights, count) => {
@@ -426,6 +460,8 @@ function parseGlb(bytes, limits) {
       if (delta.count !== count) bad('malformed', 'glTF のモーフターゲットの頂点数が、元の頂点数と合いません。');
       deltas.push([weights[k], delta]);
     });
+    // ここまでは範囲の照合だけで、差分はまだ読んでいない。頂点の無い差分も、照合の手間として 1 つに数える。
+    spend('deltas', Math.max(count, 1) * deltas.length, '読み取るモーフの差分が多すぎます');
     if (deltas.length) morphed += 1;
     return deltas;
   };
@@ -452,6 +488,9 @@ function parseGlb(bytes, limits) {
       if (!isObject(mesh) || !Array.isArray(mesh.primitives)) bad('malformed', 'glTF のメッシュが不正です。');
       const weights = morphWeights(node, mesh);
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
+      // 点・線（読まずに通知するもの）も数える。並びを 1 つも調べる前に断る。
+      reads.primitives += mesh.primitives.length;
+      if (reads.primitives > limits.maxPrimitives) bad('too_complex', 'プリミティブ（面の集まり）が多すぎます。');
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
         // 0〜3 は点・線（面でないので読まない）、4 は三角形、5 は三角形の帯、6 は三角形の扇。それ以外は glTF に無い。
@@ -459,6 +498,7 @@ function parseGlb(bytes, limits) {
         if (mode > 6) bad('malformed', 'glTF のプリミティブの種類（mode）が不正です。');
         if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
+        spend('positions', position.count, '読み取る頂点が多すぎます');
         const deltas = morphDeltas(primitive, weights, position.count);
         const ids = new Array(position.count);
         for (let i = 0; i < position.count; i++) {
@@ -478,6 +518,7 @@ function parseGlb(bytes, limits) {
         }
         const indices = primitive.indices === undefined ? null : accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]);
         const count = indices ? indices.count : position.count;
+        spend('corners', count, '読み取る面の頂点の指定が多すぎます');
         const vertex = (i) => {
           const id = indices ? indices.read(i, 0) : i;
           if (id >= position.count) bad('index_out_of_range', '面が、存在しない頂点を参照しています。');

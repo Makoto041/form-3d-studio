@@ -165,6 +165,22 @@ const MIGRATIONS = [
      at TEXT NOT NULL,
      CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
    );`,
+  // 未精算の予約の残骸（FORM-PREAPI-D-UNSETTLED-01）。予約の行に持ち主の印（holder: 予約したプロセスの起動ごとの乱数。server/budget.js）を足し、
+  // 停止の理由に 'unsettled_reservation'（起動時の照合で、生存中と区別できない reserved の行を見つけた。overrun_id は NULL）を足す。
+  // CHECK は変えられないので ledger_halts は作り直す（既存の停止の行はそのまま写す）。既存の予約の行の holder は NULL = 生存中と区別できない
+  // （旧版の DB に reserved が残っていれば、起動時の照合で停止になる）。精算済みの行は変えない。
+  `ALTER TABLE usage ADD COLUMN holder TEXT;
+   ALTER TABLE sim_usage ADD COLUMN holder TEXT;
+   CREATE TABLE ledger_halts_v12 (
+     ledger TEXT PRIMARY KEY CHECK (ledger IN ('usage', 'sim_usage')),
+     overrun_id INTEGER REFERENCES ledger_overruns(id),
+     reason TEXT NOT NULL CHECK (reason IN ('overrun', 'invalid_cost', 'unsettled_reservation')),
+     at TEXT NOT NULL,
+     CHECK ((reason = 'overrun') = (overrun_id IS NOT NULL))
+   );
+   INSERT INTO ledger_halts_v12 (ledger, overrun_id, reason, at) SELECT ledger, overrun_id, reason, at FROM ledger_halts;
+   DROP TABLE ledger_halts;
+   ALTER TABLE ledger_halts_v12 RENAME TO ledger_halts;`,
 ];
 
 /** このコードが対応する DB の版（移行の数）。これより新しい DB は開かない。 */

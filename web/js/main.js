@@ -1321,6 +1321,7 @@ async function attachFile(file) {
 }
 
 // どの終わり方（成功・形が変わらない・適用されない・失敗・オフライン・中断）でも、開いている見比べの表示を更新する。
+let sendBasis = null; // 返答待ちの要求が基準にしている { work, spec }（保存が自動の名前を置き換えたとき追従させる）
 async function sendPrompt(text) {
   try { return await sendPromptInner(text); } finally { compareHold = false; compare?.refresh(); }
 }
@@ -1350,6 +1351,7 @@ async function sendPromptInner(text) {
   let usedLocal = false; // サーバーに届かず、端末内で処理した（画像は送っていない）
   // 返答は「送信した時点の作品と設計」に対するもの。待つ間に作品を開き直したり設計を変えたりした場合は適用しない。
   const basis = { work: state.work, spec: state.spec };
+  sendBasis = basis;
   const pending = { role: 'pending', text: '考えています…' };
   state.messages.push(pending);
   renderMessages();
@@ -1389,6 +1391,7 @@ async function sendPromptInner(text) {
     }
   }
   clearInterval(timer);
+  if (sendBasis === basis) sendBasis = null;
   sendingAttachment = null;
   const released = Boolean(attachment) && state.attachment !== attachment; // 待つ間に外された（URL は解放済み）。見比べには残さない
   pendingRequest = null;
@@ -1507,6 +1510,31 @@ function openOutput() {
   $('output').showModal();
 }
 
+// 保存の応答が失われた（通信断・時間切れ・500/502 など）とき、サーバーに書かれたかどうかは分からない。
+// 成功とも失敗とも言い切らず、作品を読み直して、送った内容と同じ版があれば「保存された」と確定する（自動の再送はしない）。
+const saveOutcomeUnknown = (error) => error instanceof ApiError && (error.code === 'offline' || error.code === 'timeout' || error.status >= 500);
+const canonicalJson = (value) => JSON.stringify(value, (key, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
+let unsureSave = null; // 結果が分からないままの保存 { work, workId, preSeq, spec, startedAt, known }。次の保存の前に、まず読み直して確かめる
+/** 読み直した結果: 見つかった作品 / null（読めたが無い。遅れて書かれる場合は残る）/ undefined（読み直せなかった） */
+async function findSavedVersion({ workId, preSeq, spec, startedAt, known }) {
+  try {
+    if (workId) {
+      const { work } = await api.getWork(workId);
+      return work.versions.some((v) => v.seq > preSeq && canonicalJson(v.spec) === canonicalJson(spec)) ? work : null;
+    }
+    const { works } = await api.listWorks();
+    for (const entry of works) {
+      if (known.has(entry.id) || entry.name !== spec.name || entry.versionCount !== 1 || Date.parse(entry.createdAt) < startedAt - 60000) continue;
+      const { work } = await api.getWork(entry.id);
+      if (work.versions.length === 1 && canonicalJson(work.versions[0].spec) === canonicalJson(spec)) return work;
+    }
+    return null;
+  } catch {
+    return undefined;
+  }
+}
+const unsureText = (error) => `${error.message}\n保存の結果を確認できませんでした。サーバーに書かれている場合があります。\n編集内容はこの端末に下書きとして残っています。もう一度保存する前に、作品の一覧に同じ名前の作品や新しい版がないか確かめてください。`;
+
 async function save() {
   if (state.saving || state.exporting) return; // 二重の保存・書き出し中の保存を防ぐ
   if (state.work.id && !isDirty()) { renderOutput(); return; }
@@ -1521,8 +1549,38 @@ async function save() {
   try {
     // 名前を付けていない作品は、いま見出しに出ている呼び名で保存する（履歴には積まない）。
     const spec = isAutoNamed(state.spec) ? { ...state.spec, name: displayTitle(state.spec) } : state.spec;
+    let work = null;
     const version = { spec, source: state.pendingAi ? 'ai' : state.lastSource, prompt: state.pendingAi?.prompt ?? null, reply: state.pendingAi?.reply ?? null };
-    const { work } = state.work.id ? await api.addVersion(state.work.id, version) : await api.createWork(version);
+    const attempt = { workId: state.work.id, preSeq: latestSeq() ?? 0, spec, startedAt: Date.now(), known: new Set((state.catalog ?? []).map((entry) => entry.id)) };
+    // 前回の結果が分からないままなら、送り直す前に読み直す（書かれていたら、二重に保存しない）
+    if (unsureSave && unsureSave.work === startWork) {
+      const earlier = unsureSave;
+      const found = await findSavedVersion(earlier);
+      if (found === undefined) throw Object.assign(new ApiError('offline', 'サーバーに接続できません。'), { unsure: true });
+      unsureSave = null;
+      if (found && canonicalJson(earlier.spec) === canonicalJson(spec)) {
+        // 同じ内容がすでに書かれていた: そのまま採用する
+        work = found;
+      } else if (found) {
+        // 前の内容は書かれていた。今回の内容は、その作品の次の版として保存する
+        Object.assign(startWork, { id: found.id, versions: found.versions });
+        attempt.workId = found.id;
+        attempt.preSeq = found.versions[0]?.seq ?? 0;
+      }
+    }
+    if (!work) {
+      try {
+        ({ work } = attempt.workId ? await api.addVersion(attempt.workId, version) : await api.createWork(version));
+      } catch (error) {
+        if (!saveOutcomeUnknown(error)) throw error;
+        const found = await findSavedVersion(attempt);
+        if (!found) {
+          unsureSave = { ...attempt, work: startWork };
+          throw Object.assign(error, { unsure: true });
+        }
+        work = found;
+      }
+    }
     // 保存した版の情報は、保存を始めた作品の入れ物（履歴のスナップショットも共有する）へ書く。savedJson は保存した内容。
     Object.assign(startWork, { id: work.id, versions: work.versions, savedJson: JSON.stringify(spec) });
     if (state.catalog && !state.catalog.some((entry) => entry.id === work.id)) state.catalog.push({ id: work.id, createdAt: work.createdAt });
@@ -1531,6 +1589,8 @@ async function save() {
       // 同じ作品のまま。待つ間に設計が変わっていれば、いまの設計は書き戻さず、未保存（dirty）のまま残す。
       if (state.spec === startSpec) {
         state.spec = spec; // 自動の名前を呼び名で置いた分だけ。変わっていないときだけ反映する
+        // 返答待ちの基準も同じ置き換えに追従させる（名前だけの見かけの変更で、有効な返答を捨てない。実際の編集・作品の切り替えは従来どおり捨てる）
+        if (sendBasis && sendBasis.work === startWork && sendBasis.spec === startSpec) sendBasis.spec = spec;
         state.lastSource = 'manual';
       }
       if (state.pendingAi === startPending) state.pendingAi = null; // 待つ間に新しく適用された AI の記録は残す
@@ -1553,6 +1613,11 @@ async function save() {
       if (sameWork) saveNote = { kind: 'error', text: '保存先の作品が見つかりません。下の保存ボタンをもう一度押すと、新しい作品として保存します。' };
       else lostPrevious();
       render();
+    } else if (error?.unsure) {
+      // 書かれたかどうか分からない: 失敗とも成功とも言わない。下書きは残し、送り直す前に読み直して確かめる
+      if (error.code === 'offline') { state.online = false; renderHeader(); }
+      if (sameWork) saveNote = { kind: 'error', text: unsureText(error) };
+      else toast('前の作品の保存の結果を確認できませんでした。作品の一覧で確かめてください。', 'error');
     } else if (error instanceof ApiError && error.code === 'offline') {
       state.online = false;
       if (sameWork) saveNote = { kind: 'error', text: 'サーバーに接続できないため、保存できませんでした。\n編集内容はこの端末に下書きとして残っています。接続後にもう一度保存してください。' };

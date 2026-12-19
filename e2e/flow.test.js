@@ -492,7 +492,7 @@ test('エラーと復旧: サーバーに届かなくても端末内で解釈を
     await page.locator('#save').tap();
     // 失敗の理由と次の手は、消えない場所（保存ボタンのすぐ上）に出る。色だけでなく「エラー」の札でも示す
     await page.waitForSelector('#output-status[role=alert]');
-    assert.match(await page.locator('#output-status').innerText(), /エラー[\s\S]*接続できない[\s\S]*下書き[\s\S]*もう一度保存/);
+    assert.match(await page.locator('#output-status').innerText(), /エラー[\s\S]*接続できません[\s\S]*結果を確認できませんでした[\s\S]*下書き[\s\S]*もう一度保存/);
     assert.equal((await formState(page)).workId, null);
     assert.equal(await page.locator('#save').isEnabled(), true);
 

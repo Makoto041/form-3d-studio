@@ -377,7 +377,7 @@ test('h3. 版の追加の応答（500）を待つ間に別の作品 E を開く�
     const before = await formState(page);
     assert.equal(before.workId, idE);
     release();
-    await waitToast(page, /前の作品を保存できませんでした/);
+    await waitToast(page, /前の作品の保存の結果を確認できませんでした/);
     await settled(page);
     assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/, '失敗として知らせる');
     const state = await formState(page);
@@ -402,7 +402,7 @@ test('h4. 新規保存の応答（500）を待つ間に「新しい作品」を�
     const before = await formState(page);
     assert.equal(before.workId, null);
     release();
-    await waitToast(page, /前の作品を保存できませんでした/);
+    await waitToast(page, /前の作品の保存の結果を確認できませんでした/);
     await settled(page);
     assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/);
     assert.deepEqual(core(await formState(page)), core(before), '新しい作品の画面の状態は変わらない');
@@ -432,7 +432,7 @@ test('h5. 新規保存の応答（500）を待つ間に作品 D を開く。D �
     const before = await formState(page);
     assert.equal(before.workId, idD);
     release();
-    await waitToast(page, /前の作品を保存できませんでした/);
+    await waitToast(page, /前の作品の保存の結果を確認できませんでした/);
     await settled(page);
     assert.match(await page.locator('#toast').getAttribute('class'), /\berror\b/);
     assert.deepEqual(core(await formState(page)), core(before), 'D の画面の状態は変わらない');
@@ -446,5 +446,38 @@ test('h5. 新規保存の応答（500）を待つ間に作品 D を開く。D �
     assert.deepEqual((await serverWork(idD)).versions.map((v) => [v.seq, v.spec.name]), [[2, 'H5 D edited'], [1, 'H5 作品 D']]);
     assert.deepEqual(diff(base, await snapshot()).added, [], 'D の保存で、新しい作品は増えない');
     assert.deepEqual(unexpected(problems), []);
+  } finally { await context.close(); }
+});
+
+test('h6. 保存の応答が失われ、読み直しも通じない（結果不明）。成功とも失敗とも言わず、次の保存の前に読み直して、書かれていれば二重に保存しない（Issue #62 P2）', async () => {
+  const { context, page, problems } = await openApp();
+  try {
+    const name = `H6 ${Date.now().toString(36)}`;
+    await rename(page, name);
+    const before = (await snapshot()).size;
+    let dropped = false;
+    let readsBlocked = true;
+    await page.route(SAVE_URL, async (route) => {
+      if (route.request().method() === 'POST' && !dropped) { dropped = true; await route.fetch(); return route.abort('connectionreset'); } // 書かれる。応答だけ落ちる
+      if (route.request().method() === 'GET' && readsBlocked) return route.abort('connectionreset');
+      return route.continue();
+    });
+    await page.route('**/api/works', async (route) => (route.request().method() === 'GET' && readsBlocked ? route.abort('connectionreset') : route.fallback()));
+    await page.locator('#open-output').tap();
+    await page.locator('#save').tap();
+    await waitStatus(page, /結果を確認できませんでした/);
+    const status = await page.locator('#output-status').innerText();
+    assert.doesNotMatch(status, /保存できませんでした|保存に失敗/, '書かれているかもしれないので、失敗と言い切らない');
+    assert.match(status, /下書きとして残っています/);
+    assert.equal((await formState(page)).workId, null);
+    assert.equal((await formState(page)).dirty, true);
+    assert.equal((await snapshot()).size, before + 1, 'サーバーには書かれている');
+    // 読み直せるようになってから保存し直す: 書かれていたものを採用し、新しい作品は増えない
+    readsBlocked = false;
+    await page.locator('#save').tap();
+    await page.waitForFunction(() => window.__form.state().workId !== null && !window.__form.state().dirty);
+    assert.equal((await snapshot()).size, before + 1, '二重に保存されない');
+    assert.match(await page.locator('#output-status').innerText(), /v1 として保存しました/);
+    assert.deepEqual(problems.filter((p) => !/ERR_|Failed to load resource/.test(p)), []);
   } finally { await context.close(); }
 });

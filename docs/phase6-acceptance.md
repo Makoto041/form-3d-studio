@@ -1,6 +1,6 @@
 # Phase 6（モック段階）受入メモ
 
-対象: main 0f1a25f ＋ `claude/p6-gate-synthetic`（`test/p6-gate-synthetic.test.js`）＋ `claude/p6-egress-limits-tests`（`test/no-egress.test.js`、`test/gen-tasks-http.test.js` の取り込み上限の境界）。作成日 2026-12-19。
+対象: main a5162ce（作成時は 0f1a25f。その後 #89 の統合を取り込み）＋ `claude/p6-gate-synthetic`（`test/p6-gate-synthetic.test.js`）＋ `claude/p6-egress-limits-tests`（`test/no-egress.test.js`、`test/gen-tasks-http.test.js` の取り込み上限の境界）。作成日 2026-12-19。
 **このメモは PM の合否判定の材料で、受入済みの宣言ではない。** 判定: ○=証跡あり／△=一部／環境待ち。件数・CI の結果はこの文書に転記しない（PR・CI を参照）。ROADMAP.md 30 行目の要求を 19 項目に分けた。
 
 | # | 項目 | 判定 | 証跡（ファイル・節） | 未検証・残り |

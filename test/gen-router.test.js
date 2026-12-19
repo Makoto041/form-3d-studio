@@ -66,6 +66,7 @@ test('プロバイダーの宣言: 層と費用の食い違いを起動時に止
     { tier: 'creative', paid: false, costUsd: 0.1 },
     { tier: 'precision', output: 'mesh', paid: false, costUsd: 0 },
     { tier: 'creative', output: 'design', paid: false, costUsd: 0 },
+    { tier: 'ultra', paid: true, costUsd: 0 }, // 有料なのに費用 0 は宣言できない（未定なら null）
     { tier: 'ultra', paid: true, costUsd: -1 },
     { tier: 'ultra', paid: true, costUsd: Infinity },
     { tier: 'ultra', paid: true, costUsd: 0.5, available: 'yes' },

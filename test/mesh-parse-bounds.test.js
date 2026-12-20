@@ -359,3 +359,44 @@ test('上限（OBJ）: 継続行をつなぐ手間は、ファイルの大きさ
   assert.equal(String.prototype.slice.name, 'slice');
   assert.equal(String.prototype.endsWith.name, 'endsWith');
 });
+
+
+/** 型つき配列の並び（1 つずつバッファビューにする）と、アクセサ・メッシュ・ノードから GLB を組み立てる。 */
+function packGlb({ arrays, accessors, meshes, nodes }) {
+  const views = [];
+  let length = 0;
+  for (const array of arrays) {
+    views.push({ buffer: 0, byteOffset: length, byteLength: array.byteLength });
+    length += Math.ceil(array.byteLength / 4) * 4;
+  }
+  const bin = new Uint8Array(length);
+  arrays.forEach((array, i) => bin.set(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), views[i].byteOffset));
+  return glb({ asset: { version: '2.0' }, buffers: [{ byteLength: length }], bufferViews: views, accessors, meshes, nodes }, bin);
+}
+
+test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使うプリミティブでも、モーフのターゲットが違えば、それぞれのモーフをかける', () => {
+  // 位置（三角形 1 枚）と差分 2 つ（+x・+y）。プリミティブ a は差分 1、b は差分 2（どちらもターゲットの 0 番目）。
+  // c と d は、同じ差分のアクセサをターゲットの 0 番目・1 番目に置く（重み 1 と 0.5 で、かかる量が違う）。
+  const bytes = packGlb({
+    arrays: [new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([10, 0, 0, 10, 0, 0, 10, 0, 0]), new Float32Array([0, 10, 0, 0, 10, 0, 0, 10, 0])],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC3' },
+    ],
+    meshes: [
+      { primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }] }, { attributes: { POSITION: 0 }, targets: [{ POSITION: 2 }] }], weights: [1] },
+      { primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }, {}] }, { attributes: { POSITION: 0 }, targets: [{}, { POSITION: 1 }] }], weights: [1, 0.5] },
+    ],
+    nodes: [{ mesh: 0 }, { mesh: 1, translation: [0, 0, 100] }],
+  });
+  const { mesh } = parseMesh(bytes);
+  const corners = mesh.f.map((face) => face.map((i) => mesh.v[i]));
+  // glTF の (x, y, z) はアプリの (x, -z, y)
+  assert.deepEqual(corners, [
+    [[10, 0, 0], [11, 0, 0], [10, 0, 1]], // a: +x 10
+    [[0, 0, 10], [1, 0, 10], [0, 0, 11]], // b: +y 10
+    [[10, -100, 0], [11, -100, 0], [10, -100, 1]], // c: 0 番目、重み 1
+    [[5, -100, 0], [6, -100, 0], [5, -100, 1]], // d: 1 番目、重み 0.5
+  ]);
+});

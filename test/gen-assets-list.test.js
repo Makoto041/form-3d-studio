@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inlineTasks, startTestApp } from './helpers.js';
-import { openDb } from '../server/db.js';
+import { openDb, SCHEMA_VERSION } from '../server/db.js';
 import { AppError } from '../server/errors.js';
 import { selfIntersections } from '../shared/mesh/intersect.js';
 
@@ -132,7 +132,7 @@ test('移行: 索引が無かった DB（user_version 4）を開くと索引が�
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const reopened = openDb(file);
-      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, 8);
+      assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
       assert.equal(index(reopened), 1);
       assert.equal(reopened.prepare('SELECT COUNT(*) AS n FROM mesh_assets').get().n, 1);
       reopened.close();

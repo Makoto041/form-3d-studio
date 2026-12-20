@@ -6,12 +6,14 @@
 // 3a: 未結線（製品のどこからも import しない）。
 // 3b: 入力ファイルの受け渡し（in/）、出力の読み取り（out/<outputName>）、メモリの補助監視、作業ディレクトリの削除、残骸の一覧。
 //   - 出力は不信入力のまま返す（bytes）。中身（GLB として正しいか）は検査しない。呼び出し側の既存の不信入力の検査に渡すこと。
+//   - 出力の読み取りは outputReadMs（既定 10 秒）の期限つき。ジョブのディレクトリと out/ は作成直後の (dev, ino) と照合してから読む・消す。
 //   - メモリ監視（maxRssMb）は補助であって強制の上限ではない。定期の測定のあいだの急な確保・グループを抜けた子孫・/proc を読めない環境では
 //     効かない。本当の上限は cgroup など外側の仕組みで掛ける（実 Docker・cgroup は未検証）。
 import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdir, lstat, open, rm, readdir } from 'node:fs/promises';
-import { readdirSync, readFileSync, constants as fsc } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, constants as fsc } from 'node:fs';
 import path from 'node:path';
+import { types } from 'node:util';
 import { AppError } from '../errors.js';
 import { readProcMemory } from '../tasks/procmem.js';
 
@@ -26,7 +28,10 @@ const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_RSS_POLL_MS = 250;
 const MB = 1024 * 1024;
 const MAX_INPUT_FILES = 64;
-const FILE_NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/; // 先頭は . にしない
+const FILE_NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/; // 先頭は . にしない（outputName 用）
+const INPUT_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/; // 入力の名前は先頭を . と - にしない（オプションに読まれない）
+const DEFAULT_OUTPUT_READ_MS = 10000;
+const MAX_LEFTOVERS = 1000;
 
 // message は固定の日本語。command・パス・子の stderr・例外の文は入れない。
 const ERRORS = {
@@ -44,8 +49,8 @@ const CONFIG_ERROR = 'ローカル生成ランナーの設定が正しくあり�
 function checkConfig(config) {
   const bad = () => { throw new Error(CONFIG_ERROR); };
   if (!config || typeof config !== 'object' || Array.isArray(config)) bad();
-  const { command, args, workRoot, env = {}, timeoutMs, stopConfirmMs, outputName, maxRssMb, removeWorkDir = false } = config;
-  const { maxInputBytes = DEFAULT_MAX_INPUT_BYTES, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, rssPollMs = DEFAULT_RSS_POLL_MS } = config;
+  const { command, args, workRoot, env = {}, timeoutMs, stopConfirmMs, outputName, maxRssMb, removeWorkDir = false, requireRssMonitor = false } = config;
+  const { maxInputBytes = DEFAULT_MAX_INPUT_BYTES, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, rssPollMs = DEFAULT_RSS_POLL_MS, outputReadMs = DEFAULT_OUTPUT_READ_MS } = config;
   if (typeof command !== 'string' || !path.isAbsolute(command) || command.includes('\0')) bad();
   if (!Array.isArray(args) || args.some((a) => typeof a !== 'string' || a.includes('\0'))) bad();
   if (typeof workRoot !== 'string' || !path.isAbsolute(workRoot) || workRoot.includes('\0')) bad();
@@ -62,8 +67,10 @@ function checkConfig(config) {
   // maxRssMb 未指定ならメモリの監視なし。
   if (maxRssMb !== undefined && (!Number.isInteger(maxRssMb) || maxRssMb < 64 || maxRssMb > 65536)) bad();
   if (!Number.isInteger(rssPollMs) || rssPollMs < 10 || rssPollMs > 60000) bad();
+  if (!Number.isInteger(outputReadMs) || outputReadMs < 10 || outputReadMs > 600000) bad();
+  if (typeof requireRssMonitor !== 'boolean') bad();
   if (typeof removeWorkDir !== 'boolean') bad(); // 既定 false（作業ディレクトリを残す）。true で、確認済みの停止のあとに消す
-  return { command, args: [...args], workRoot: path.resolve(workRoot), env: { ...env }, timeoutMs, stopConfirmMs, outputName, maxInputBytes, maxOutputBytes, maxRssMb, rssPollMs, removeWorkDir };
+  return { command, args: [...args], workRoot: path.resolve(workRoot), env: { ...env }, timeoutMs, stopConfirmMs, outputName, maxInputBytes, maxOutputBytes, maxRssMb, rssPollMs, outputReadMs, requireRssMonitor, removeWorkDir };
 }
 
 function defaultSignalGroup(pgid, sig) { process.kill(-pgid, sig); }
@@ -88,36 +95,59 @@ function procAvailableDefault() {
   try { readFileSync('/proc/self/stat'); return true; } catch { return false; }
 }
 
-/** files の検証。通れば { name, data（コピー） } の配列、だめなら null。 */
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+const ownData = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && 'value' in d ? d : null; };
+
+/**
+ * files の検証。通れば { name, data（コピー）} の配列、だめなら null。
+ * 呼び出し側の getter・差し替えた iterator・偽の length を信用しない: 配列は length を一度読んで添字で回し、
+ * 各要素は自分のデータプロパティだけを一度ずつ読んでローカルの値で検査・コピーする。
+ */
 function checkFiles(files, maxInputBytes) {
   if (files === undefined) return [];
-  if (!Array.isArray(files) || files.length > MAX_INPUT_FILES) return null;
-  const seen = new Set();
-  const out = [];
-  let total = 0;
-  for (const f of files) {
-    if (!f || typeof f !== 'object' || Array.isArray(f)) return null;
-    const keys = Object.keys(f);
-    if (keys.length !== 2 || !keys.includes('name') || !keys.includes('data')) return null;
-    if (typeof f.name !== 'string' || !FILE_NAME_RE.test(f.name) || !(f.data instanceof Uint8Array)) return null;
-    const key = f.name.toLowerCase(); // 大文字小文字を区別しない保存先でも重ならないように
-    if (seen.has(key)) return null;
-    seen.add(key);
-    total += f.data.byteLength;
-    if (total > maxInputBytes) return null;
-    out.push({ name: f.name, data: new Uint8Array(f.data) });
-  }
-  return out;
+  try {
+    if (!Array.isArray(files) || types.isProxy(files)) return null;
+    const len = files.length;
+    if (!Number.isInteger(len) || len < 0 || len > MAX_INPUT_FILES) return null;
+    const seen = new Set();
+    const out = [];
+    let total = 0;
+    for (let i = 0; i < len; i++) {
+      const slot = ownData(files, String(i));
+      const f = slot ? slot.value : null;
+      if (!f || typeof f !== 'object' || Array.isArray(f) || types.isProxy(f)) return null;
+      const proto = Object.getPrototypeOf(f);
+      if (proto !== Object.prototype && proto !== null) return null;
+      const keys = Reflect.ownKeys(f);
+      if (keys.length !== 2 || !keys.includes('name') || !keys.includes('data')) return null;
+      const nameD = ownData(f, 'name');
+      const dataD = ownData(f, 'data');
+      if (!nameD || !dataD) return null;
+      const name = nameD.value;
+      const data = dataD.value;
+      if (typeof name !== 'string' || !INPUT_NAME_RE.test(name) || !(data instanceof Uint8Array) || types.isProxy(data)) return null;
+      const key = name.toLowerCase(); // 大文字小文字を区別しない保存先でも重ならないように
+      if (seen.has(key)) return null;
+      seen.add(key);
+      total += typedArrayByteLength.call(data);
+      if (total > maxInputBytes) return null;
+      out.push({ name, data: new Uint8Array(data) });
+    }
+    return out;
+  } catch { return null; }
 }
 
 const isSignal = (s) => !!s && typeof s === 'object' && typeof s.aborted === 'boolean'
   && typeof s.addEventListener === 'function' && typeof s.removeEventListener === 'function';
 
-/** 試験専用の入口（spawn・signalGroup・now・readGroupRss・procAvailable を差し替える）。製品から import しない。 */
-export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGroup = defaultSignalGroup, now = Date.now, readGroupRss = procGroupRss, procAvailable = procAvailableDefault } = {}) {
+/** 試験専用の入口（spawn・signalGroup・now・readGroupRss・procAvailable・openOutput を差し替える）。製品から import しない。 */
+export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGroup = defaultSignalGroup, now = Date.now, readGroupRss = procGroupRss, procAvailable = procAvailableDefault, openOutput = (f, flags) => open(f, flags) } = {}) {
   const cfg = checkConfig(config);
   // 読み取り専用の能力。rssMonitor は「maxRssMb を設定し、かつ /proc を読める」ときだけ true（Linux 以外では監視なしで動く）。
   const capabilities = Object.freeze({ rssMonitor: cfg.maxRssMb !== undefined && !!procAvailable() });
+  // maxRssMb を設定したのに監視できない環境を、設定で拒否できる（結線のときは true を勧める）。
+  if (cfg.requireRssMonitor && cfg.maxRssMb !== undefined && !capabilities.rssMonitor) throw new Error(CONFIG_ERROR);
+  const procFd = existsSync('/proc/self/fd'); // あれば、出力は記録した out/ の fd を起点に開く
   let cleanupFailures = 0;
   let active = null; // { stop(reason), disposition, unconfirmed?, bg? }。unconfirmed のあいだは確認できるまで解放しない
   let closed = false;
@@ -134,41 +164,87 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     try { signalGroup(pid, 'SIGKILL'); } catch { /* すでに空、または権限なし（あとの確認で判定する） */ }
   }
 
-  /** 作業ディレクトリの削除。rm recursive はリンクを辿らず（リンク自体を消す）、失敗は計数に残す（握りつぶさない）。 */
-  async function removeDir(dir) {
+  /** ディレクトリの (dev, ino) を lstat で記録する（リンクは拒否）。 */
+  async function recordDir(p) {
+    const st = await lstat(p, { bigint: true });
+    if (!st.isDirectory()) throw new Error('not a directory');
+    return { dev: st.dev, ino: st.ino };
+  }
+  /** ジョブのディレクトリと out/（と in/）が、リンクでないディレクトリで、作成直後に記録したものと同じか。 */
+  async function sameDirs(dir, ids) {
+    if (!ids.job) return false;
+    const list = [[dir, ids.job], [path.join(dir, 'out'), ids.out], [path.join(dir, 'in'), ids.in]];
+    for (const [p, rec] of list) {
+      if (!rec) continue; // まだ作っていない（作成の途中の失敗）
+      try {
+        const st = await lstat(p, { bigint: true });
+        if (!st.isDirectory() || st.dev !== rec.dev || st.ino !== rec.ino) return false;
+      } catch { return false; }
+    }
+    return true;
+  }
+
+  /**
+   * 作業ディレクトリの削除。消す前に、記録した (dev, ino) と同じディレクトリか確かめ、違えば消さず cleanupFailures に数える。
+   * rm recursive はリンクを辿らない（リンク自体を消す）。失敗は計数に残す（握りつぶさない）。
+   * 限界: 確認と rm の間の差し替えは、別セッションへ抜けた子孫がいると防げない（コンテナ単位の停止に置き換えるまで）。
+   */
+  async function removeDir(dir, ids) {
     if (!cfg.removeWorkDir || !dir) return;
     try {
-      const st = await lstat(dir);
-      if (!st.isDirectory()) throw new Error('not a directory');
+      if (!(await sameDirs(dir, ids))) throw new Error('changed');
       await rm(dir, { recursive: true });
     } catch { cleanupFailures++; }
   }
 
-  /** out/<outputName> を読む。読む前（lstat）と開いた後（fstat）の両方で、通常ファイル・nlink 1・大きさの範囲を確かめる。中身は検査しない。 */
-  async function readOutput(dir) {
+  /**
+   * out/<outputName> を読む。全体（lstat から読み終わりまで）に outputReadMs の期限を置き、超えたら gen_invalid_output。
+   * 読む前にジョブのディレクトリと out/ の同一性を確かめ、out/ は記録と同じものを fd で開いて、その fd を起点にファイルを開く
+   * （/proc が無ければパスで開き、開いたあとの fstat と、読み終えたあとの同一性の再確認で補う）。
+   * ファイルは O_NONBLOCK で開き（FIFO で止まらない）、開いたあとの fstat で通常ファイル・nlink 1・大きさの範囲を確かめる。中身は検査しない。
+   */
+  async function readOutput(dir, ids) {
     const bad = ERRORS.invalidOutput;
     const okStat = (st) => st.isFile() && st.nlink === 1 && st.size >= 1 && st.size <= cfg.maxOutputBytes;
-    try {
-      const outDir = path.join(dir, 'out');
-      const ds = await lstat(outDir);
-      if (!ds.isDirectory() || ds.isSymbolicLink()) throw bad();
-      const file = path.join(outDir, cfg.outputName);
-      const before = await lstat(file);
-      if (!okStat(before)) throw bad();
-      const fh = await open(file, fsc.O_RDONLY | fsc.O_NOFOLLOW);
+    const state = { abandoned: false };
+    const live = () => { if (state.abandoned) throw bad(); };
+    const work = (async () => {
+      let dh = null;
+      let fh = null;
       try {
+        if (!(await sameDirs(dir, ids))) throw bad();
+        const outDir = path.join(dir, 'out');
+        dh = await open(outDir, fsc.O_RDONLY | fsc.O_DIRECTORY | fsc.O_NOFOLLOW);
+        const dst = await dh.stat({ bigint: true });
+        if (!dst.isDirectory() || dst.dev !== ids.out.dev || dst.ino !== ids.out.ino) throw bad();
+        live();
+        const file = path.join(procFd ? `/proc/self/fd/${dh.fd}` : outDir, cfg.outputName);
+        const before = await lstat(file);
+        if (!okStat(before)) throw bad();
+        live();
+        fh = await openOutput(file, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
+        live();
         const st = await fh.stat();
         if (!okStat(st) || st.ino !== before.ino || st.dev !== before.dev) throw bad();
         const bytes = new Uint8Array(st.size);
         let got = 0;
         while (got < bytes.length) {
+          live();
           const { bytesRead } = await fh.read(bytes, got, bytes.length - got, got);
           if (bytesRead === 0) throw bad();
           got += bytesRead;
         }
+        if (!procFd && !(await sameDirs(dir, ids))) throw bad();
         return bytes;
-      } finally { await fh.close().catch(() => {}); }
-    } catch { throw bad(); }
+      } finally {
+        await fh?.close().catch(() => {});
+        await dh?.close().catch(() => {});
+      }
+    })();
+    work.catch(() => {}); // 期限で見限ったあとの失敗・遅れた完了は捨てる（fd は上の finally で閉じる）
+    let timer;
+    const expired = new Promise((_, reject) => { timer = setTimeout(() => { state.abandoned = true; reject(bad()); }, cfg.outputReadMs); });
+    try { return await Promise.race([work, expired]); } catch { throw bad(); } finally { clearTimeout(timer); }
   }
 
   /** どんな入力でも同期で投げない。 */
@@ -232,6 +308,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     let rssTimer = null;
     let cwd = null;
     let created = false; // 自分が作ったジョブのディレクトリか（既存のものは消さない）
+    const ids = {}; // 作成直後に記録した job・out・in の (dev, ino)
 
     /** 確認できなかった。枠は持ったまま、裏で 'exit' とグループが空の両方を確かめ、確かめられたら枠を解放する。 */
     function startBackground() {
@@ -243,7 +320,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       bg.done = (async () => {
         while (!stopped) {
           if (exitInfo && groupEmpty(pid)) {
-            if (created) await removeDir(cwd); // 裏の確認ができたあとに消す（枠の解放より前）
+            if (created) await removeDir(cwd, ids); // 裏の確認ができたあとに消す（枠の解放より前）
             if (active === entry) active = null;
             return;
           }
@@ -260,18 +337,19 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         await mkdir(cfg.workRoot, { recursive: true, mode: 0o700 });
         await mkdir(cwd, { mode: 0o700 }); // 既存（ディレクトリ・リンクを含む）は EEXIST で失敗させる
         created = true;
-        const st = await lstat(cwd);
-        if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('not a directory');
+        ids.job = await recordDir(cwd); // 作成直後に記録（リンク・ディレクトリでないものは拒否）
       } catch {
         cleanupSignal();
-        if (created) await removeDir(cwd);
+        if (created) await removeDir(cwd, ids);
         return notStarted('workdir_failed', ERRORS.failed());
       }
       try {
         await mkdir(path.join(cwd, 'out'), { mode: 0o700 });
+        ids.out = await recordDir(path.join(cwd, 'out'));
         if (files.length > 0) {
           const inDir = path.join(cwd, 'in');
           await mkdir(inDir, { mode: 0o700 });
+          ids.in = await recordDir(inDir);
           for (const f of files) {
             const fh = await open(path.join(inDir, f.name), 'wx', 0o600);
             try { await fh.writeFile(f.data); } finally { await fh.close(); }
@@ -279,12 +357,12 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         }
       } catch {
         cleanupSignal();
-        await removeDir(cwd);
+        await removeDir(cwd, ids);
         return notStarted('input_failed', ERRORS.failed());
       }
       if (earlyStop) {
         cleanupSignal();
-        await removeDir(cwd);
+        await removeDir(cwd, ids);
         return notStarted('aborted_before_start', earlyStop === 'closed' ? ERRORS.closed() : ERRORS.cancelled());
       }
 
@@ -293,7 +371,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         child = spawn(cfg.command, cfg.args, { shell: false, detached: true, env: cfg.env, cwd, stdio: ['ignore', 'ignore', 'ignore'] });
       } catch {
         cleanupSignal();
-        await removeDir(cwd);
+        await removeDir(cwd, ids);
         return notStarted('spawn_failed', ERRORS.failed());
       }
 
@@ -304,7 +382,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         if (pid !== null) return;
         cleanupSignal();
         onExitWaiter();
-        removeDir(cwd).then(() => notStarted('spawn_failed', ERRORS.failed()));
+        removeDir(cwd, ids).then(() => notStarted('spawn_failed', ERRORS.failed()));
       });
       if (pid === null) return; // 'error' を待つ（ENOENT など）
       child.once('exit', (code, sig) => { exitInfo = { code, signal: sig }; onExitWaiter(); });
@@ -367,10 +445,10 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       // 出力は、確認済み・code 0・残りなしのときだけ読む。
       let value = { exit: exitInfo };
       if (!error && cfg.outputName !== undefined) {
-        try { value = { exit: exitInfo, bytes: await readOutput(cwd) }; } catch (e) { error = e; }
+        try { value = { exit: exitInfo, bytes: await readOutput(cwd, ids) }; } catch (e) { error = e; }
       }
       if (!confirmed) startBackground();
-      else await removeDir(cwd); // 確認済みのときだけ、読み終えたあとに消す。unconfirmed は裏の確認のあと
+      else await removeDir(cwd, ids); // 確認済みのときだけ、読み終えたあとに消す。unconfirmed は裏の確認のあと
       if (error) finish(disp, { ok: false, error }, !confirmed);
       else finish(disp, { ok: true, value });
     })().catch(() => {
@@ -379,7 +457,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       if (timer) clearTimeout(timer);
       if (rssTimer) clearInterval(rssTimer);
       if (finished) return;
-      if (pid === null) { (created ? removeDir(cwd) : Promise.resolve()).then(() => notStarted('internal', ERRORS.failed())); return; }
+      if (pid === null) { (created ? removeDir(cwd, ids) : Promise.resolve()).then(() => notStarted('internal', ERRORS.failed())); return; }
       killGroup(pid);
       startBackground();
       finish({ kind: 'unconfirmed', stopped: false, pid, exit: exitInfo, reason: 'internal' }, { ok: false, error: ERRORS.failed() }, true);
@@ -400,9 +478,16 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     if (cur.bg) { cur.bg.stop(); await cur.bg.done; }
   }
 
-  /** workRoot の直下の名前の一覧を返すだけ（消さない。消すかは呼び出し側が決める）。無ければ空。 */
+  /**
+   * workRoot の直下の名前のうち jobId の形に合うものだけを、最大 1000 件（名前順）返す。消さない（消すかは呼び出し側が決める）。
+   * 合わなかった名前の数を skipped、1000 件で打ち切ったかを truncated で返す。無ければ空。
+   */
   async function listLeftovers() {
-    try { return (await readdir(cfg.workRoot)).sort(); } catch { return []; }
+    try {
+      const all = (await readdir(cfg.workRoot)).sort();
+      const fit = all.filter((n) => JOB_ID_RE.test(n));
+      return { names: fit.slice(0, MAX_LEFTOVERS), skipped: all.length - fit.length, truncated: fit.length > MAX_LEFTOVERS };
+    } catch { return { names: [], skipped: 0, truncated: false }; }
   }
   const stats = () => Object.freeze({ cleanupFailures });
 

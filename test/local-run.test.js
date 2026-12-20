@@ -1,10 +1,10 @@
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, renameSync, readlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, execFileSync } from 'node:child_process';
 import { createLocalRunner, createLocalRunnerForTest } from '../server/gen/local-run.js';
 
 const FIXTURE = fileURLToPath(new URL('./local-run.fixture.js', import.meta.url));
@@ -393,7 +393,7 @@ test('3b 入力: 不正な name・重複・上限超過・型違いは起動し�
   const { r } = make('echo', { ...OUT, maxInputBytes: 4 });
   const d = (n, x = 'a') => ({ name: n, data: U8(x) });
   const cases = [
-    [d('../x')], [d('.hidden')], [d('a/b')], [d('')], [d('a b')], [d('x'.repeat(65))], [d('a\0b')],
+    [d('../x')], [d('.hidden')], [d('-rf')], [d('-')], [d('a/b')], [d('')], [d('a b')], [d('x'.repeat(65))], [d('a\0b')],
     [d('a'), d('a')], [d('A'), d('a')], [d('a', 'abc'), d('b', 'de')],
     [{ name: 'a', data: 'str' }], [{ name: 'a', data: [1] }], [{ name: 5, data: U8('a') }], [{ name: 'a' }],
     [{ name: 'a', data: U8('a'), extra: 1 }], [null], 'x', {}, [d('a')].concat(Array.from({ length: 64 }, (_, i) => d('f' + i, ''))),
@@ -491,10 +491,14 @@ test('3b メモリ: 孫の分も合計に入る（子は小さく、孫が大き
   assert.equal(alive(gpid), false);
 });
 
-test('3b メモリ: 上限内なら止めない。maxRssMb 未指定なら監視なし', async () => {
-  const a = make('ok', { maxRssMb: 4096, rssPollMs: 20 });
+test('3b メモリ: 上限内なら止めない（小さく確保したまま終わらない子は gen_timeout で終わる）。maxRssMb 未指定なら監視なし', async () => {
+  const a = make('mem', { extra: 10, maxRssMb: 4096, rssPollMs: 20, timeoutMs: 800, stopConfirmMs: 5000 });
   assert.equal(a.r.capabilities.rssMonitor, true);
-  await a.r.run({ jobId: 'm3' }).result;
+  const h = a.r.run({ jobId: 'm3' });
+  assert.equal((await rejection(h.result)).code, 'gen_timeout'); // gen_out_of_memory ではない
+  const d = await h.disposition;
+  assert.equal(d.reason, 'timeout'); assert.equal(d.stopped, true);
+  pids.add(Number(await waitFile(a.out + '.pid')));
   const b = make('ok');
   assert.equal(b.r.capabilities.rssMonitor, false);
   assert.ok(Object.isFrozen(b.r.capabilities));
@@ -592,20 +596,167 @@ test('3b 残骸: listLeftovers は名前を返すだけで、作成時にも何�
   writeFileSync(path.join(work, 'old-1', 'f'), 'x');
   mkdirSync(path.join(work, 'old-0'));
   const { r } = make('ok', { workRoot: work, removeWorkDir: true });
-  assert.deepEqual(await r.listLeftovers(), ['old-0', 'old-1']);
+  assert.deepEqual(await r.listLeftovers(), { names: ['old-0', 'old-1'], skipped: 0, truncated: false });
   await r.run({ jobId: 'new-1' }).result;
-  assert.deepEqual(await r.listLeftovers(), ['old-0', 'old-1']); // 自分のものは消え、残骸はそのまま
+  assert.deepEqual(await r.listLeftovers(), { names: ['old-0', 'old-1'], skipped: 0, truncated: false }); // 自分のものは消え、残骸はそのまま
   assert.equal(existsSync(path.join(work, 'old-1', 'f')), true);
   const none = make('ok', { workRoot: path.join(root, 'nonexistent') });
-  assert.deepEqual(await none.r.listLeftovers(), []);
+  assert.deepEqual(await none.r.listLeftovers(), { names: [], skipped: 0, truncated: false });
+});
+
+test('P3-4: listLeftovers は jobId の形の名前だけを最大 1000 件返し、合わなかった数と打ち切りを返す', async () => {
+  const work = path.join(root, 'left2');
+  mkdirSync(work, { recursive: true });
+  for (let i = 0; i < 1003; i++) writeFileSync(path.join(work, `j${String(i).padStart(4, '0')}`), '');
+  for (const bad of ['has space', 'a.b', '日本語', 'x'.repeat(65)]) writeFileSync(path.join(work, bad), '');
+  const { r } = make('ok', { workRoot: work });
+  const l = await r.listLeftovers();
+  assert.equal(l.names.length, 1000); assert.equal(l.names[0], 'j0000'); assert.equal(l.names[999], 'j0999');
+  assert.equal(l.skipped, 4); assert.equal(l.truncated, true);
 });
 
 test('3b 設定: 新しい項目の誤りは固定の文言で投げる', () => {
   const ok = { command: process.execPath, args: [], workRoot: root, timeoutMs: 100, stopConfirmMs: 100 };
   assert.doesNotThrow(() => createLocalRunner({ ...ok, outputName: 'model.glb', maxRssMb: 64, rssPollMs: 10, maxInputBytes: 1, maxOutputBytes: 1, removeWorkDir: true }));
-  for (const bad of [{ outputName: '../x' }, { outputName: '.x' }, { outputName: 5 }, { maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { maxInputBytes: 0 }, { maxOutputBytes: 2 ** 40 }, { removeWorkDir: 'yes' }]) {
+  for (const bad of [{ outputName: '../x' }, { outputName: '.x' }, { outputName: 5 }, { maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { maxInputBytes: 0 }, { maxOutputBytes: 2 ** 40 }, { removeWorkDir: 'yes' }, { outputReadMs: 9 }, { outputReadMs: 1.5 }, { requireRssMonitor: 'yes' }]) {
     assert.throws(() => createLocalRunner({ ...ok, ...bad }), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
   }
+});
+
+test('P3-2: requireRssMonitor は、maxRssMb を設定したのに監視できないとき作成時に設定エラー（既定は監視なしで動く）', () => {
+  const ok = { command: process.execPath, args: [], workRoot: root, timeoutMs: 100, stopConfirmMs: 100 };
+  const noProc = { procAvailable: () => false };
+  assert.doesNotThrow(() => createLocalRunnerForTest({ ...ok, maxRssMb: 64 }, noProc)); // 既定 false
+  assert.throws(() => createLocalRunnerForTest({ ...ok, maxRssMb: 64, requireRssMonitor: true }, noProc), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
+  assert.doesNotThrow(() => createLocalRunnerForTest({ ...ok, maxRssMb: 64, requireRssMonitor: true }, { procAvailable: () => true }));
+  assert.doesNotThrow(() => createLocalRunnerForTest({ ...ok, requireRssMonitor: true }, noProc)); // maxRssMb が無ければ対象外
+});
+
+// ---- 独立レビューの修正: FIFO・ディレクトリの同一性・入力のすり替え ----
+const mkfifo = (p) => execFileSync('mkfifo', [p]);
+
+test('P1-1: 出力が FIFO でも期限内に gen_invalid_output。次の run が通る（lstat で弾く経路）', async () => {
+  const { r } = make('ok', { ...OUT, outputReadMs: 2000 }, {
+    spawn: (cmd, args, o) => { mkfifo(path.join(o.cwd, 'out', 'model.glb')); return nodeSpawn(cmd, args, o); },
+  });
+  const h = r.run({ jobId: 'fifo-1' });
+  assert.equal((await rejection(h.result)).code, 'gen_invalid_output');
+  assert.equal((await h.disposition).kind, 'exited');
+  const n = make('echo', OUT);
+  assert.equal(Buffer.from((await n.r.run({ jobId: 'fifo-1b', files: [{ name: 'a', data: U8('z') }] }).result).bytes).toString(), 'z');
+});
+
+test('P1-1: lstat のあと open の直前に FIFO へ差し替えられても、O_NONBLOCK で止まらず gen_invalid_output（mkfifo を使う）', async () => {
+  const t0 = Date.now();
+  const { r } = make('echo', { ...OUT, outputReadMs: 5000 }, {
+    openOutput: async (f, flags) => { // /proc/self/fd/<n>/ は mkfifo の子から見えないので、実パスに直す
+      const real = path.join(readlinkSync(path.dirname(f)), path.basename(f));
+      rmSync(real); mkfifo(real); return (await import('node:fs/promises')).open(f, flags); },
+  });
+  const h = r.run({ jobId: 'fifo-2', files: [{ name: 'a', data: U8('x') }] });
+  assert.equal((await rejection(h.result)).code, 'gen_invalid_output');
+  assert.equal((await h.disposition).kind, 'exited');
+  assert.ok(Date.now() - t0 < 4000, '期限より前に拒否される（open で止まらない）');
+  assert.ok(existsSync(path.join(job('fifo-2'), 'out', 'model.glb')));
+});
+
+test('P1-1: open が終わらなくても（差し替え）outputReadMs で gen_invalid_output。枠は残らず次の run が通る。タイマー・fd は片付く', async () => {
+  let release;
+  const never = new Promise((_, rej) => { release = rej; });
+  const { r } = make('echo', { ...OUT, outputReadMs: 150 }, { openOutput: () => never });
+  const h = r.run({ jobId: 'stuck-1', files: [{ name: 'a', data: U8('x') }] });
+  const t0 = Date.now();
+  const e = await rejection(h.result);
+  assert.equal(e.code, 'gen_invalid_output'); assert.equal(e.status, 502);
+  assert.ok(Date.now() - t0 < 3000);
+  const d = await h.disposition;
+  assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true);
+  release(new Error('end')); // 遅れて終わっても何も起きない
+  const n = make('echo', OUT);
+  assert.equal((await n.r.run({ jobId: 'stuck-2', files: [{ name: 'a', data: U8('y') }] }).result).bytes.length, 1);
+  // 同じ runner でも次が通る（枠が残らない）
+  const again = make('ok', { ...OUT, outputReadMs: 150 }, { openOutput: () => never });
+  await rejection(again.r.run({ jobId: 'stuck-3' }).result);
+  await rejection(again.r.run({ jobId: 'stuck-4' }).result);
+});
+
+test('P2-1: ジョブのディレクトリが外へのリンクに差し替えられても、外を読まない（gen_invalid_output）', async () => {
+  const outside = path.join(root, 'swap-outside');
+  const { r } = make('swap-read', { ...OUT, extra: outside, removeWorkDir: true });
+  const h = r.run({ jobId: 'sw-1' });
+  const e = await rejection(h.result);
+  assert.equal(e.code, 'gen_invalid_output');
+  assert.ok(!JSON.stringify(e).includes('OUTSIDE-SECRET'));
+  assert.equal((await h.disposition).kind, 'exited');
+  assert.equal(readFileSync(path.join(outside, 'out', 'model.glb'), 'utf8'), 'OUTSIDE-SECRET'); // 外は消えない
+  assert.equal(r.stats().cleanupFailures, 1); // 差し替えられたので消さない
+  assert.ok(existsSync(job('sw-1')));
+});
+
+test('P2-2: 別のディレクトリを自分の名前へ rename されても、消さない（cleanupFailures に数える）', async () => {
+  const victim = path.join(root, 'work', 'old-1');
+  mkdirSync(victim, { recursive: true });
+  writeFileSync(path.join(victim, 'precious'), 'p');
+  const { r } = make('swap-dir', { extra: victim, removeWorkDir: true });
+  const h = r.run({ jobId: 'sw-2' });
+  await h.result;
+  assert.equal((await h.disposition).kind, 'exited');
+  assert.equal(readFileSync(path.join(job('sw-2'), 'precious'), 'utf8'), 'p'); // 入れ替わったディレクトリは残る
+  assert.equal(r.stats().cleanupFailures, 1);
+});
+
+test('P2-1: out/ だけ別のディレクトリ（同じ名前）に差し替えられても読まない・消さない', async () => {
+  const { r } = make('ok', { ...OUT, removeWorkDir: true }, {
+    spawn: (cmd, args, o) => {
+      const c = nodeSpawn(cmd, args, o);
+      c.on('exit', () => { // 新しいものを先に作ってから入れ替える（古いものが残るので inode は再利用されない）
+        mkdirSync(path.join(o.cwd, 'out2')); writeFileSync(path.join(o.cwd, 'out2', 'model.glb'), 'abc');
+        renameSync(path.join(o.cwd, 'out'), path.join(o.cwd, 'out-old')); renameSync(path.join(o.cwd, 'out2'), path.join(o.cwd, 'out'));
+      });
+      return c;
+    },
+  });
+  assert.equal((await rejection(r.run({ jobId: 'sw-3' }).result)).code, 'gen_invalid_output');
+  assert.equal(r.stats().cleanupFailures, 1);
+  assert.ok(existsSync(job('sw-3')));
+});
+
+test('P2-3: files の getter の name・data、Symbol.iterator を差し替えた配列、length を偽る配列もどきは起動しない', async () => {
+  const { r } = make('echo', { ...OUT, maxInputBytes: 16 });
+  let n = 0;
+  const getName = { get name() { return ++n <= 3 ? 'ok.txt' : '../../escaped.txt'; }, data: U8('A') };
+  let m = 0;
+  const getData = { name: 'big', get data() { return ++m <= 2 ? new Uint8Array(1) : new Uint8Array(1024); } };
+  const iter = [{ name: 'a', data: U8('A') }];
+  iter[Symbol.iterator] = function* () { yield { name: '../evil', data: U8('E') }; };
+  const fake = { length: 1, 0: { name: 'a', data: U8('A') } };
+  const getterSlot = [];
+  Object.defineProperty(getterSlot, '0', { get() { return { name: 'a', data: U8('A') }; }, enumerable: true });
+  const symKey = { name: 'a', data: U8('A'), [Symbol('s')]: 1 };
+  const proto = Object.create({ inherited: 1 }, { name: { value: 'a', enumerable: true }, data: { value: U8('A'), enumerable: true } });
+  const proxied = new Proxy({ name: 'a', data: U8('A') }, {});
+  const subclass = [{ name: 'a', data: new (class X extends Uint8Array { get byteLength() { return 0; } })(1024) }];
+  const cases = [[getName], [getData], fake, getterSlot, [symKey], [proto], [proxied], subclass];
+  let i = 0;
+  for (const files of cases) {
+    const id = `ts-${i++}`;
+    const h = r.run({ jobId: id, files });
+    const e = await rejection(h.result);
+    assert.equal(e.code, 'gen_failed', `case ${i}`);
+    assert.equal((await h.disposition).kind, 'not_started', `case ${i}`);
+    assert.equal(existsSync(job(id)), false, `case ${i}`);
+  }
+  assert.equal(n, 0); assert.equal(m, 0); // getter は呼ばれない
+  assert.equal(existsSync(path.join(root, 'work', 'escaped.txt')), false);
+  // Symbol.iterator を差し替えた配列は、iterator を使わないので影響されない（添字で読んだ要素だけが書かれる）
+  const hi = r.run({ jobId: 'ts-iter', files: iter });
+  await hi.result;
+  assert.deepEqual(readdirSync(path.join(job('ts-iter'), 'in')), ['a']);
+  // 正しい入力は、ローカルにコピーした値で書かれる（呼び出し側が後から書き換えても影響しない）
+  const src = U8('QQ');
+  const h = r.run({ jobId: 'ts-ok', files: [{ name: 'a', data: src }] });
+  src[0] = 0;
+  assert.equal(Buffer.from((await h.result).bytes).toString(), 'QQ');
 });
 
 test('製品のコードから local-run.js が import されていない', () => {

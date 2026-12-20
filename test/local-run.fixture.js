@@ -1,12 +1,14 @@
 // local-run.test.js 用の擬似ランナー。node test/local-run.fixture.js <mode> <outFile>
 // mode: ok / hang / grandchild-hang / grandchild-leave / grandchild-escape（新しいセッションの孫を残して終わる）/ fail
 import { spawn } from 'node:child_process';
-import { writeFileSync, readFileSync, readdirSync, statSync, mkdirSync, symlinkSync, linkSync } from 'node:fs';
+import { writeFileSync, readFileSync, readdirSync, statSync, mkdirSync, symlinkSync, linkSync, renameSync } from 'node:fs';
 
 // 追加の mode（3b。cwd がジョブのディレクトリ）:
 //   echo: in/ のファイルを名前順に連結して out/model.glb に書く。in/ の各ファイルのモードを out + '.modes' に書く
 //   out-empty / out-big（150 バイト）/ out-link（out/model.glb が外へのリンク）/ out-dir / out-hard（nlink 2）
 //   out-hang: 出力を書いてから止まらない。out-leave: 出力を書いて孫を残して終わる
+//   swap-read: 外（<extra>）に out/model.glb を作り、自分のジョブのディレクトリを外へのリンクに差し替えて終わる
+//   swap-dir: 別の既存ディレクトリ（<extra>）を自分のジョブのディレクトリの場所へ移して終わる
 //   mem: <MB> を確保して触れてから止まらない（pid を out + '.pid' に書く）。mem-grandchild: 自分は小さく、孫が <MB> を確保する
 const [mode, out, extra] = process.argv.slice(2);
 const MB = 1024 * 1024;
@@ -52,5 +54,18 @@ else if (mode === 'out-leave') {
   writeFileSync(out + '.gpid', String(gc.pid));
   writeFileSync(out + '.pid', String(process.pid));
   hang();
+}
+else if (mode === 'swap-read') {
+  mkdirSync(extra + '/out', { recursive: true });
+  writeFileSync(extra + '/out/model.glb', 'OUTSIDE-SECRET');
+  const cwd = process.cwd();
+  renameSync(cwd, cwd + '-moved');
+  symlinkSync(extra, cwd);
+  process.exit(0);
+} else if (mode === 'swap-dir') {
+  const cwd = process.cwd();
+  renameSync(cwd, cwd + '-moved');
+  renameSync(extra, cwd);
+  process.exit(0);
 }
 else process.exit(9);

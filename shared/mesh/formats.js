@@ -6,7 +6,7 @@
 // - GLB は「既定の形」（アニメーションを再生しない静止した形）を読む。基底の POSITION と違う形になる機能は、反映するか拒否する:
 //   モーフは既定の重みで反映し、スキン・GPU インスタンス化・必須の拡張（圧縮・量子化など）・疎なアクセサは拒否する。
 // - 大きさ・頂点数・面数・座標の範囲・入れ子の深さに上限を置き、超えたら全体を拒否する（一部だけ読んで続けない）。
-//   GLB は同じデータを何度も参照できるので、読む量（頂点・面の頂点の指定・モーフの差分・プリミティブ）は延べで数える。
+//   GLB は同じデータを何度も参照できるので、読む量（頂点のデータ・面の頂点の指定・モーフの差分・プリミティブ）そのものに上限を置く。
 // - 数値はすべて有限であること。オフセットと長さは、読む前に必ずバッファの範囲と照合する。
 // - 出力はアプリ共通のメッシュ {v: [[x,y,z]], f: [[a,b,c]]}（同じ位置の頂点は 1 つにまとめる。Z が上）。
 // 単位は分からない（生成モデルの出力は、たいてい 1 前後に正規化された無次元の大きさ）。mm への換算は asset.js の操作で行う。
@@ -421,22 +421,39 @@ function parseGlb(bytes, limits) {
   // 既定の重みは node.weights、無ければ mesh.weights、どちらも無ければすべて 0（基底の形のまま）。
   // 重みがすべて 0 なら、ターゲットは読まない（読めない形式のターゲットがあっても、基底の形を読めばよい）。
   // 0 でない重みがあるのに差分を読めない（疎なアクセサ・float 以外の量子化など）ときは、accessor() が全体を拒否する。
-  // 読む量の上限（延べ）。同じアクセサ・同じメッシュは、参照するプリミティブ・ノードごとに読むので、参照ごとに数える。
-  // 三角形の上限（maxTriangles）から決める（新しい定数を足さない）:
-  // - 位置: どの頂点も面に使われるなら、プリミティブの頂点数は面の数の 3 倍以下（添字の無い三角形でちょうど 3 倍）。
-  //   面の数の合計は maxTriangles までなので、延べ 3 × maxTriangles を超えるのは、面に使われない頂点を大量に読ませるものだけ。
-  // - 面の頂点の指定（添字。添字の無いものは頂点の並び）: 三角形の並び（mode 4）でちょうど 3 × 面の数。帯・扇は
-  //   面 1 つあたり 1 つ＋始まりの 2 つと帯のつなぎ目の分で、ふつうは 3 倍より少ない。つなぎ目（面積の無い三角形）は
-  //   三角形の上限に数えないので、ここで数えないと上限なく読める。
-  // - モーフの差分（重みが 0 でないターゲット）: 位置と同じ数まで（ふつうは 0 でない既定の重みは少数）。
-  // 超えたら、そのプリミティブを読み始める前に（配列を確保する前に）全体を拒否する。
+  // 読む量の上限。同じアクセサ・同じメッシュを多数のプリミティブ・ノードから参照できるので、読む量そのものを数える。
+  // 上限はどれも 3 × 三角形の上限（maxTriangles）から決める（新しい定数を足さない）。超えたら、そのプリミティブの配列を
+  // 読み始める前に全体を拒否する。ただし三角形の上限も超えるものは、従来どおり「三角形が多すぎます」で断る（overflow）。
+  // - 頂点のデータ（positions。位置のアクセサ）: 初めて使うアクセサの頂点数を 1 回だけ数える（同じアクセサは何度使っても 1 回）。
+  //   どの頂点も面に使われるなら、頂点の数は面の数の 3 倍以下。超えるのは、面に使われない頂点を大量に含むものだけ。
+  // - 面の頂点の指定（corners。添字。添字の無いものは頂点の並び）: 参照ごとに数える（延べ）。三角形の並び（mode 4）で
+  //   ちょうど 3 × 面の数。帯・扇のつなぎ目（面積の無い三角形）は三角形の上限に数えないので、ここで数えないと上限なく読める。
+  // - モーフの差分（deltas）: 初めて使う差分のアクセサの頂点数（1 回だけ）＋ 0 でない重みのターゲットの照合（プリミティブごと）
+  //   ＋ 面が参照する頂点だけを変換するときの差分の足し合わせ（下の lazy）。
+  // 頂点の変換（位置＋モーフ＋ノードの変換）は、ノードごとに次のどちらかで行う:
+  // - すべて変換する（full）: 従来どおり、アクセサのすべての頂点を変換する（使われない頂点も範囲を検査し、
+  //   「使われない頂点」の数に入る）。延べ（ノードごと）の変換が 3 × maxTriangles に収まる間はこちら。
+  // - 参照された頂点だけ変換する（lazy）: 延べが収まらなくなったノードから。1 つの頂点のデータを多数のノード・メッシュが
+  //   添字の範囲だけを分けて使う書き出し（正当）では、ノードごとに全頂点を変換すると「頂点数 × ノード数」の手間になる。
+  //   変換の手間は面の頂点の指定（corners）の延べで抑えられる。数値の有限性はアクセサごとに 1 回だけ生の値で確かめる。
+  //   形（面と、面が使う頂点の位置）は full と同じ。違うのは、使われない頂点（そのノードの面が参照しない頂点）を
+  //   そのノードの変換で検査しないことと、それを「使われない頂点」の数に入れないことだけ。
   const maxReads = 3 * limits.maxTriangles;
-  const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0 };
+  const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0, fullPositions: 0, fullDeltas: 0 };
   const REPEATED = '（同じデータを複数の箇所から参照するものは、参照ごとに数えます）';
-  const spend = (key, amount, message) => {
-    reads[key] += amount;
-    if (reads[key] > maxReads) bad('too_complex', `${message}${REPEATED}。`);
+  const tooManyTriangles = () => bad('too_many_triangles', `三角形が多すぎます（上限 ${limits.maxTriangles.toLocaleString('en-US')}）。`);
+  /** 読む量の上限を超えたとき。三角形の上限も超えるもの（triangles() が数を返す）は、三角形の上限で断る。 */
+  const overflow = (message, triangles) => {
+    if (out.f.length + triangles() > limits.maxTriangles) tooManyTriangles();
+    bad('too_complex', message);
   };
+  const spend = (key, amount, message, triangles) => {
+    reads[key] += amount;
+    if (reads[key] > maxReads) overflow(message, triangles);
+  };
+  const seenPositions = new Set(); // 頂点の数を数えた位置のアクセサ
+  const seenDeltas = new Set(); // 頂点の数を数えた差分のアクセサ
+  const finite = new Set(); // すべての値が有限と分かったアクセサ（すべて変換した・生の値を確かめた）
 
   let morphed = 0;
   const morphWeights = (node, mesh) => {
@@ -458,8 +475,8 @@ function parseGlb(bytes, limits) {
       if (weights[k] === 0 || target.POSITION === undefined) return;
       const delta = accessor(target.POSITION, 'VEC3', [5126]);
       if (delta.count !== count) bad('malformed', 'glTF のモーフターゲットの頂点数が、元の頂点数と合いません。');
-      // 3 つ目は、同じ読み取りを使い回すための目印（何番目のターゲットが、どのアクセサを使うか）
-      deltas.push([weights[k], delta, `${k}:${target.POSITION}`]);
+      // 3 つ目は、同じ読み取りを使い回すための目印（何番目のターゲットが、どのアクセサを使うか）。4 つ目はアクセサの番号。
+      deltas.push([weights[k], delta, `${k}:${target.POSITION}`, target.POSITION]);
     });
     // ここまでは範囲の照合だけで、差分はまだ読んでいない（数えるのは呼び出し側。読むかどうかで数え方が変わる）
     if (deltas.length) morphed += 1;
@@ -467,34 +484,67 @@ function parseGlb(bytes, limits) {
   };
 
   const out = builder(limits);
-  /** プリミティブの位置を読み、モーフとノードの変換をかけて、まとめた後の頂点の番号の並びを返す。 */
-  const readVertices = (position, deltas, world) => {
-    const ids = new Array(position.count);
-    for (let i = 0; i < position.count; i++) {
-      let x = position.read(i, 0);
-      let y = position.read(i, 1);
-      let z = position.read(i, 2);
-      for (const [w, delta] of deltas) {
-        x += w * delta.read(i, 0);
-        y += w * delta.read(i, 1);
-        z += w * delta.read(i, 2);
-      }
-      const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
-      const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
-      const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
-      // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
-      ids[i] = out.point(wx, -wz, wy);
+  /** 頂点 i の位置を読み、モーフとノードの変換をかけて、まとめた後の頂点の番号を返す。 */
+  const convert = (position, deltas, world, i) => {
+    let x = position.read(i, 0);
+    let y = position.read(i, 1);
+    let z = position.read(i, 2);
+    for (const [w, delta] of deltas) {
+      x += w * delta.read(i, 0);
+      y += w * delta.read(i, 1);
+      z += w * delta.read(i, 2);
     }
-    return ids;
+    const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+    const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
+    const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+    // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
+    return out.point(wx, -wz, wy);
+  };
+  /** アクセサの生の値がすべて有限か（lazy のとき。使われない頂点の NaN なども、すべて変換したときと同じく拒否する）。 */
+  const checkFinite = (index, data) => {
+    if (finite.has(index)) return;
+    for (let i = 0; i < data.count; i++) {
+      for (let k = 0; k < 3; k++) if (!Number.isFinite(data.read(i, k))) bad('not_finite', '座標に数値でない値（NaN・無限大）が含まれています。');
+    }
+    finite.add(index);
+  };
+  /**
+   * 読まずに分かる三角形の数（三角形の並びは添字の数の 1/3、添字の無い帯・扇は頂点の数 − 2）。分からないものは 0。
+   * 添字のある帯・扇は、つなぎ目（同じ頂点を 2 回使う面積の無い三角形）を数えないので、添字を読まないと分からない。
+   */
+  const knownTriangles = (mode, indices, count) => (mode === 4 ? (count % 3 === 0 ? count / 3 : 0) : indices ? 0 : Math.max(count - 2, 0));
+  /** 添字のある帯・扇の三角形の数（つなぎ目を除く）。読む量の上限を超えて断るときに 1 回だけ使う（手間はこの添字の数まで）。 */
+  const stripTriangles = (indices, count, strip) => {
+    if (count < 3) return 0;
+    let n = 0;
+    const first = indices.read(0, 0); // 扇の中心
+    let a = first;
+    let b = indices.read(1, 0);
+    for (let t = 0; t + 2 < count; t++) {
+      const c = indices.read(t + 2, 0);
+      const p = strip ? a : first; // 帯は (t, t+1, t+2)、扇は (t+1, t+2, 0)。並びの入れ替えは、面積が無いかの判定に関係しない
+      if (p !== b && b !== c && c !== p) n += 1;
+      a = b;
+      b = c;
+    }
+    return n;
+  };
+  /** 添字のアクセサ（無ければ null）。形式が不正なら undefined（拒否は従来どおりの順で、下の本来の呼び出しが行う）。 */
+  const peekIndices = (primitive) => {
+    if (primitive.indices === undefined) return null;
+    try { return accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]); } catch (error) {
+      if (error instanceof MeshInputError) return undefined;
+      throw error;
+    }
   };
   let skipped = 0;
   let stitches = 0;
   const visited = new Set();
   // 読み取りの使い回し（ノードごと）: 材質ごとにプリミティブを分けるファイルは、位置のアクセサ 1 つを共有し、添字だけを分ける。
   // 同じノード（＝同じ変換・同じモーフの重み）の中で、位置のアクセサと重みが 0 でないターゲットの組が同じなら、
-  // 読んだ結果（まとめた後の頂点の番号）は同じになるので、読むのも延べに数えるのも 1 回にする。
-  // 結果は読み直したときと同じ（同じ位置は builder が同じ番号にまとめ、新しい頂点は増えない）。
-  // ノードが違えば変換が違うので読み直し、延べにも数える（同じメッシュを多数のノードに置くものは、置いた数だけ数える）。
+  // 変換した結果（まとめた後の頂点の番号）は同じになるので、変換するのも延べに数えるのも 1 回にする。
+  // 結果は変換し直したときと同じ（同じ位置は builder が同じ番号にまとめ、新しい頂点は増えない）。
+  // ノードが違えば変換が違うので変換し直す（すべて変換するか、参照された頂点だけを変換するかは、上の full / lazy）。
   const walk = (index, parent, depth) => {
     if (depth > limits.maxDepth) bad('too_complex', 'ノードの入れ子が深すぎます。');
     const node = nodes[uint(index)];
@@ -514,9 +564,23 @@ function parseGlb(bytes, limits) {
       const weights = morphWeights(node, mesh);
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
       // 点・線（読まずに通知するもの）も数える。並びを 1 つも調べる前に断る。
+      // このメッシュの読まずに分かる三角形だけで三角形の上限を超えるなら、三角形の上限で断る（手間はこのメッシュのプリミティブの数まで）。
       const readCache = new Map();
       reads.primitives += mesh.primitives.length;
-      if (reads.primitives > limits.maxPrimitives) bad('too_complex', 'プリミティブ（面の集まり）が多すぎます。');
+      if (reads.primitives > limits.maxPrimitives) {
+        overflow('プリミティブ（面の集まり）が多すぎます。', () => mesh.primitives.reduce((sum, primitive) => {
+          try {
+            const mode = uint(primitive.mode, 4);
+            if (mode < 4 || mode > 6) return sum;
+            const indices = peekIndices(primitive);
+            if (indices === undefined) return sum;
+            return sum + knownTriangles(mode, indices, indices ? indices.count : accessor(primitive.attributes.POSITION, 'VEC3', [5126]).count);
+          } catch (error) {
+            if (error instanceof MeshInputError || error instanceof TypeError) return sum;
+            throw error;
+          }
+        }, 0));
+      }
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
         // 0〜3 は点・線（面でないので読まない）、4 は三角形、5 は三角形の帯、6 は三角形の扇。それ以外は glTF に無い。
@@ -525,21 +589,62 @@ function parseGlb(bytes, limits) {
         if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
         const deltas = morphDeltas(primitive, weights, position.count);
+        // ここから下で配列を読む前に、三角形の数と読む量を確かめる。添字の形式が不正なものは、従来どおり位置を変換した後に断る。
+        const peeked = peekIndices(primitive);
+        const corners = peeked === undefined ? 0 : peeked ? peeked.count : position.count;
+        // 1. 三角形の上限（読まずに数が分かるもの）。読む量の上限より先に確かめる（どちらも超えるなら、三角形の上限の文で断る）。
+        if (peeked !== undefined && out.f.length + knownTriangles(mode, peeked, corners) > limits.maxTriangles) tooManyTriangles();
+        const triangles = () => (peeked !== undefined && peeked && mode !== 4 ? stripTriangles(peeked, corners, mode === 5) : knownTriangles(mode, peeked, corners));
+        // 2. 読む量の上限
         const key = [primitive.attributes.POSITION, ...deltas.map((d) => d[2])].join(',');
-        let ids = readCache.get(key);
-        if (ids) {
-          // 使い回すときも、ターゲットの照合（上の morphDeltas）は毎回するので、その手間はターゲット 1 つにつき 1 と数える
-          spend('deltas', deltas.length, '読み取るモーフの差分が多すぎます');
-        } else {
-          spend('positions', position.count, '読み取る頂点が多すぎます');
-          // 頂点の無い差分も、照合の手間として 1 つに数える
-          spend('deltas', Math.max(position.count, 1) * deltas.length, '読み取るモーフの差分が多すぎます');
-          ids = readVertices(position, deltas, world);
-          readCache.set(key, ids);
+        let entry = readCache.get(key);
+        const full = !entry && reads.fullPositions + position.count <= maxReads && reads.fullDeltas + position.count * deltas.length <= maxReads;
+        const lazy = entry ? !entry.ids : !full;
+        const DELTAS = `読み取るモーフの差分が多すぎます${REPEATED}。`;
+        spend('deltas', deltas.length, DELTAS, triangles); // ターゲットの照合（上の morphDeltas）は、使い回すときも毎回する
+        if (!seenPositions.has(primitive.attributes.POSITION)) {
+          seenPositions.add(primitive.attributes.POSITION);
+          spend('positions', position.count, '頂点のデータが多すぎます（どの面にも使われない頂点を大量に含むものは読みません）。', triangles);
         }
+        for (const [, delta, , target] of deltas) {
+          if (seenDeltas.has(target)) continue;
+          seenDeltas.add(target);
+          spend('deltas', delta.count, DELTAS, triangles);
+        }
+        // lazy で新しく変換する頂点は、このプリミティブの面の頂点の指定の数まで
+        if (lazy) spend('deltas', Math.min(corners, position.count) * deltas.length, DELTAS, triangles);
+        spend('corners', corners, `読み取る面の頂点の指定が多すぎます${REPEATED}。`, triangles);
+        // 3. 頂点の変換
+        if (!entry) {
+          if (full) {
+            reads.fullPositions += position.count;
+            reads.fullDeltas += position.count * deltas.length;
+            const ids = new Array(position.count);
+            for (let i = 0; i < position.count; i++) ids[i] = convert(position, deltas, world, i);
+            // すべて変換できた（有限でない値があれば convert が断っている）
+            finite.add(primitive.attributes.POSITION);
+            for (const [, , , target] of deltas) finite.add(target);
+            entry = { ids };
+          } else {
+            entry = { lazy: new Map() };
+          }
+          readCache.set(key, entry);
+        }
+        if (entry.lazy) {
+          checkFinite(primitive.attributes.POSITION, position);
+          for (const [, delta, , target] of deltas) checkFinite(target, delta);
+        }
+        const { ids, lazy: converted } = entry;
+        const idOf = ids ? (i) => ids[i] : (i) => {
+          let id = converted.get(i);
+          if (id === undefined) {
+            id = convert(position, deltas, world, i);
+            converted.set(i, id);
+          }
+          return id;
+        };
         const indices = primitive.indices === undefined ? null : accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]);
         const count = indices ? indices.count : position.count;
-        spend('corners', count, '読み取る面の頂点の指定が多すぎます');
         const vertex = (i) => {
           const id = indices ? indices.read(i, 0) : i;
           if (id >= position.count) bad('index_out_of_range', '面が、存在しない頂点を参照しています。');
@@ -548,8 +653,8 @@ function parseGlb(bytes, limits) {
         if (mode === 4) {
           if (count % 3 !== 0) bad('malformed', '三角形の頂点の数が 3 の倍数ではありません。');
           for (let i = 0; i < count; i += 3) {
-            if (mirrored) out.triangle(ids[vertex(i)], ids[vertex(i + 2)], ids[vertex(i + 1)]);
-            else out.triangle(ids[vertex(i)], ids[vertex(i + 1)], ids[vertex(i + 2)]);
+            if (mirrored) out.triangle(idOf(vertex(i)), idOf(vertex(i + 2)), idOf(vertex(i + 1)));
+            else out.triangle(idOf(vertex(i)), idOf(vertex(i + 1)), idOf(vertex(i + 2)));
           }
           continue;
         }
@@ -573,8 +678,8 @@ function parseGlb(bytes, limits) {
           }
           y = z;
           if (p === q || q === r || r === p) stitches += 1;
-          else if (mirrored) out.triangle(ids[p], ids[r], ids[q]);
-          else out.triangle(ids[p], ids[q], ids[r]);
+          else if (mirrored) out.triangle(idOf(p), idOf(r), idOf(q));
+          else out.triangle(idOf(p), idOf(q), idOf(r));
         }
       }
     }

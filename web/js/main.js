@@ -32,7 +32,7 @@ import { changeText, describeChanges } from './changes.js';
 import { createCompare, makeImageResult } from './compare.js';
 import { STALE_DIMS_TEXT, createMeshOps, dockParts, sizeText as sizingText, stageLabel } from './mesh-ops.js';
 import { createAssetList } from './asset-list.js';
-import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
+import { TEXT as MESH_WORKS_TEXT, SAVE_TEXT_SET, saveOutcome, assetFailureText, badDataText, findWorkFor, BROKEN_HEAD_TEXT, headState, historyView, leaveText, loadWorkById, mismatchNote, openFailureText, readRestateOffer, readMeshVersions, readMeshWork, readMeshWorkList, readSaved, renderMeshWorkRows, RESTATE_TEXT, restateReread, staleNotice, restateMarkOutcome, restateSavedText, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, leaveNoticeKind, foreignCheckTarget, foreignCheckSend, foreignCheckResult, restateView, saveFailure, saveStanding, saveView, savedText, verifiedText, workContext, workFromRaw, workNote } from './mesh-works.js';
 import { GEN_STATIC_NOTE, STAGE_SUBTITLE_SHORT, createGenSheet, dockStatusParts, genLinkOffered, resultCostLine, sizeLine, stageSubtitle } from './gen.js';
 
 const DRAFT_KEY = 'form-studio-draft-v2';
@@ -2275,9 +2275,11 @@ function leaveGenResult({ quiet = false } = {}) {
   if (!genShown) return;
   const restateUnsure = meshOps?.saveUnsureRestate?.() ?? null; // 表示中の資産の最後の未確定の印が再保存か（どの保存の話かを通知で言う）
   const unread = meshOps?.saveTargetUnread?.() ?? false; // 保存先の読み込みに失敗したまま
+  const checkingSame = meshOps?.sameChecking?.() ?? false; // 「いまの確認結果と同じか確かめる」の途中で離れた（版は作らない要求。結果は分からない）
   const lost = quiet ? '' : meshOps?.takeLost?.() ?? ''; // quiet（通知を出さない）では取り出さない（次に見える機会まで残す）
   const unsure = meshOps?.saveUnsure() ?? null; // 保存の途中で離れた: 保存できたか分からない（「保存していません」と言い切らない）
   meshOps?.close({ force: true });
+  if (!quiet) meshOps?.sameForget?.(); // 「確かめている途中」は設計に戻る通知で 1 回伝えたら忘れる（同じ結果を見せ直して戻っても繰り返さない）
   const { view, labels, opener, shown } = genShown;
   genShown = null;
   delete $('app').dataset.gen;
@@ -2294,9 +2296,10 @@ function leaveGenResult({ quiet = false } = {}) {
     const head = '設計に戻りました。';
     // 再保存の印の注意があっても、未保存の変更の通知（最新の版のあとの変更）を隠さない
     const changed = shown?.work && workNote(shown.work, shown?.token ?? null)?.kind === 'changed' ? `v${shown.work.seq} のあとの変更は作品に入っていません。` : '';
-    let text = unsure ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : unread ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveText(shown?.work, shown?.token ?? null);
+    const leaveKind = leaveNoticeKind({ unsure, unread, checkingSame }); // 保存の不確かさ → 保存先を読めていない → 確かめている途中 → 通常
+    let text = leaveKind === 'unsure' ? `${head}${unsure === 'unsure' ? (restateUnsure ? `${leftRestateText(restateUnsure, shown?.work)}${changed}` : SAVE_TEXT_SET.leftUnsure) : SAVE_TEXT_SET.closedWhileSaving}` : leaveKind === 'unread' ? `${head}${SAVE_TEXT_SET.leftUnread}` : leaveKind === 'same' ? `${head}${RESTATE_TEXT.sameLeft}${changed}` : leaveText(shown?.work, shown?.token ?? null);
     if (lost) text = `${head}${lost}${text.slice(head.length)}`;
-    toast(text, unsure || unread || lost ? 'caution' : 'info');
+    toast(text, unsure || unread || lost || checkingSame ? 'caution' : 'info');
   };
   const target = { note: $('note-action'), menu: $('open-menu') }[opener];
   (target?.isConnected && target.offsetParent ? target : $('prompt')).focus({ preventScroll: true });
@@ -2564,7 +2567,7 @@ async function start() {
     onShown: repaintGenResult,
     workNote: (shown) => workNote(shown?.work, shown?.token ?? null),
     history: (shown, token, name) => historyView(shown?.work, token, name),
-    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, RESTATE_TEXT, staleNotice },
+    works: { view: saveView, standing: saveStanding, context: workContext, readSaved, failure: saveFailure, outcome: saveOutcome, findFor: findWorkFor, loadById: loadWorkById, savedText, verifiedText, SAVE_TEXT_SET, BROKEN_HEAD_TEXT, headState, mismatchNote, workFromRaw, readRestateOffer, restateView, restateSavedText, restateReread, restateMarkOutcome, restatePending, restateVerifiable, restateVerifyResult, restateVerifySend, leaveNoticeKind, foreignCheckTarget, foreignCheckSend, foreignCheckResult, RESTATE_TEXT, staleNotice },
     notify: (text, kind) => toast(text, kind),
     confirm: confirmDialog,
     reopenable: () => assetListOffered(),

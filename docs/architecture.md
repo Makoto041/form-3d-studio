@@ -812,6 +812,41 @@ main の CI の e2e が外部要因で 2 回成立しなかった。1 回目は�
 
 未検証（CI でしか確かめられない）: 実ランナーでの異常系すべて（成功経路以外。伏せる処理が実際の apt の出力でも効くことを含む）、apt の sources の解析器・ミラー一覧の読み込みが、区切り文字を含む特殊な文字列をどう扱うか（確認側は `/` を要求して拒否するだけで、apt 側の挙動は確かめていない。「確認できた取得先はすべて Ubuntu」は、この拒否の範囲で成り立つ）、取得先の確認がランナー（ミラー一覧 `apt-mirrors.txt` 経由）の `--print-uris` の出力を想定どおり読めて成功経路を壊さないこと、異常時（時間切れ・後始末の失敗・2 回目の失敗・意図外の取得先）の挙動（`test/ci-browser-deps.test.js` が PATH 先頭のスタブで終了コードと呼び出し回数を確かめるまで。実ランナーでは誘発していない）、`ubuntu-26.04` のラベルでジョブが割り当てられること、Ubuntu のみの配布元の指定が 26.04 のイメージで効くこと（手元では Debian で `apt-get update --print-uris` により配布元の絞り込みだけを確認）、再配分後の組ごとの所要。測り方: 次の数回の main / PR の e2e で、準備の手順の所要（ログの `scripts/ci-browser-deps.sh` の区間）と各組の所要（`duration_ms`）を記録し、a・b の差と、ジョブの上限までの余裕を見る。
 
+### e2e の CI の移行（3 組 → 4 分割。案・PM の判断済みの方針。段階 1・2 を実装）
+
+目的: 通しテストの最長ジョブを短くし、10 分の上限（`timeout-minutes: 10`）に余裕を持たせる。条件は、切替のどの時点でも、全件の失敗が既存の必須ゲート（`test`, `e2e (a)`, `e2e (b)`, `e2e (c)`）を止めること。ブランチ保護は変えない（変えられない）。テスト件数・失敗の判定・10 分の上限は変えない。定期実行から CI は起動しない（`on:` は push（main）と pull_request のまま）。「先に 4 組へ振り分け、`e2e (d)` を後で必須化」は、その間 d が失敗しても必須ゲートを通れるので採らない。
+
+**段階 1（実装済み。比較）**: `GROUPS`（a/b/c、ジョブ `e2e (a|b|c)`）は変えず、全件を検査し続ける。別経路として `SHARDS`（s1〜s4）を `scripts/e2e-group.js` に足し、別のジョブ `e2e-shard (s1〜s4)`（必須ではない。同じ ubuntu-26.04・同じ準備・`timeout-minutes: 10`・`fail-fast: false`）で同じ全件を走らせる。同一コミット・同じテスト集合・同じ環境で、3 組と 4 分割の所要を比べられる。割り当ては、手元の記録から求めた推定（s1 235 / s2 243 / s3 225 / s4 216 秒。3 組は 301 / 372 / 313 秒）。CI での実測はまだない。`test/e2e-groups.test.js` が、SHARDS と GROUPS が同じ全ファイルを欠落・重複なく覆うことを確かめる。
+- 費用: 段階 1 の間は e2e の実行時間が増える（全件を 2 回走らせるので、約 2 倍弱）。Public リポジトリの標準ランナーだが、請求の有無は断定しない（本人の確認が要る）。
+
+**段階 2（実装済み。この枝）**: 保護を変えずに済む形。実体は 4 つの独立したジョブ `e2e-shard-s1`〜`e2e-shard-s4`（`SHARDS` の s1〜s4。matrix にしない。手順は重複する。必須ではない名前）だけ。段階 1 のジョブ名 `e2e-shard (s1)` などからは変わった（必須ではないので保護には影響しない）。既存の必須の名前 `e2e (a)`, `e2e (b)`, `e2e (c)` は、ジョブ `e2e`（matrix `group: [a, b, c]`。段階 1 と同じ構造）を集約ジョブにした。`needs: [e2e-shard-s1, …, e2e-shard-s4]`・`if: always()`、テストは走らせず checkout も npm もなし（`ubuntu-latest`、`timeout-minutes: 2`）。判定は 4 つの `needs.<id>.result` を env（R1〜R4）に 1 つずつ渡し、`[ "$R1" = success ] && … && [ "$R4" = success ]` の 1 行で照合する。1 つでも success 以外（failure・cancelled・skipped・空）なら失敗。`test/e2e-groups.test.js` が、ci.yml からこの行を取り出して、全部 success → 0、どの位置の 1 つが failure / cancelled / skipped / 空でも 1、を実行して確かめる。needs が SHARDS の全キーと 1 対 1 であることも検査する（分割を足して needs に入れ忘れると落ちる）。ジョブ名の一覧（展開後）: `test`, `e2e (a)`, `e2e (b)`, `e2e (c)`, `e2e-shard-s1`〜`e2e-shard-s4`。
+
+`GROUPS`（a/b/c）は互換用に残した（`node scripts/e2e-group.js a|b|c` は手元でそのまま動く。`npm run e2e` は全件で無関係）。CI は走らせない。
+
+**公式文書の確認（docs.github.com、2026-12-19 取得）と、文書に無い挙動に頼らない設計**:
+- `needs.<job>.result` の値は success / failure / cancelled / skipped（contexts の needs 節。https://docs.github.com/en/actions/reference/workflows-and-actions/contexts）。**matrix ジョブの全組み合わせを 1 つの result にどうまとめるかは、文書に記述が無い。** そのため分割を matrix にせず、4 つの明示のジョブにして、集約が各 result を個別に見る形にした（文書に無い挙動には頼らない）。
+- `always()`: 「ステップを常に実行し、取り消されたときも true を返す」（expressions。https://docs.github.com/en/actions/reference/workflows-and-actions/expressions）。「ジョブが失敗または skipped になると、それを needs するジョブはすべて skipped になる」（using jobs in a workflow）。
+- 必須チェック（troubleshooting required status checks の "Handling skipped but required checks"）: 条件で skipped のジョブは "Success" と報告される。失敗したジョブに依存するジョブは skipped になり、マージを止めないことがある。修正例は「必須チェックが他のジョブに依存するときは always() を needs と併用する」。この設計はその修正例に沿う。
+- matrix のチェック名の形式 `job (value)` は文書に記述が無い。ただし現行の必須 3 件が同じ構造で実際にその名前で出ている実績はある。
+- 料金: 「標準の GitHub ホストランナーの利用は無料」「パブリックリポジトリでは」、「大きいランナーはパブリックリポジトリでも課金される」（about billing for GitHub Actions）。引用にとどめる。**請求の最終確認は本人**。
+
+必須ゲート（`e2e (a|b|c)`）の判定:
+
+| 状況 | 段階 1 | 段階 2（この枝） |
+|---|---|---|
+| 全分割が成功 | a/b/c が成功 | 4 つとも success → 集約が成功 |
+| s4 だけが失敗 | 本当の失敗は a/b/c が落ちて止まる。s4 だけ落ちるのは食い違いで、必須ゲートは通る | R4=failure → 集約が失敗。必須の `e2e (a|b|c)` が止まる |
+| 分割が取り消し | a/b/c も取り消される | R=cancelled → 失敗（always() の記述から集約は実行される見込み。実地では未確認） |
+| 分割が skipped | 該当なし | R=skipped → 失敗 |
+| 集約ジョブ自体が skipped | 該当なし | `if: always()` で通常は起きない |
+
+戻し方: 段階 2 の PR を revert するだけで段階 1 に戻る。ブランチ保護の設定は一度も変えないので、戻すときも本人の操作は要らない。
+
+残る未検証（段階 2 の PR の CI で確かめる）:
+- 集約ジョブの名前が、必須の名前 `e2e (a)`・`e2e (b)`・`e2e (c)` と一致して出ること（構造は同じだが、文書に記述が無い）。
+- needs 先が cancelled のときの集約ジョブの実行（always() の記述から実行される見込み。実地では未確認）。
+- 4 分割の CI での実測の所要（3 組との比較）。
+
 ## 既知の弱点
 
 - version 1 の実効肉厚は一次近似（面の傾きからの推定）。version 2 は表面の標本点からの実測だが、全面の厳密な最小値ではない。自己交差の検査器は外部メッシュの書き出しの関門にだけ使い、設計モデルには使っていない（設計モデルの自己交差は未検証のまま）。

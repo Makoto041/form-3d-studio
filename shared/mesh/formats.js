@@ -447,7 +447,8 @@ function parseGlb(bytes, limits) {
   //   ノードごとに全頂点を変換すると「頂点数 × ノード数」の手間になるため。単独のアクセサでも、2 回目の変換（同じノードで
   //   モーフのターゲットの組が違うもの）と、すべて変換すると延べに収まらないものはこちら。
   //   変換するのは面が使う頂点だけ（同じ組・同じ変換の値で 1 回。変換の値が同じノードは使い回す）で、プリミティブを読む前に、
-  //   その面の頂点の指定の数（アクセサの頂点数が少なければそちら）が延べに収まることを確かめる。
+  //   その面の頂点の指定の数（その組と変換の値でまだ変換していない頂点の数が少なければそちら）が延べに収まることを確かめる
+  //   （使い回すときに、変換済みの頂点を二重に数えない）。
   //   検査は full と同じに保つ（使われない頂点も、そのノードの変換をかけた座標で、有限であることと範囲を確かめる）:
   //   アクセサの生の値を 1 回だけ走査して、有限か・各座標の最小と最大（箱）を覚える。組ごと・変換の値ごとに、箱（モーフは差分の箱を
   //   重みで足した、安全側の箱）の 8 隅を変換し、丸めの余裕を見ても範囲内なら、すべての頂点が範囲内（アフィン変換の各座標の最大・最小は
@@ -748,7 +749,9 @@ function parseGlb(bytes, limits) {
           spend('deltas', delta.count, DELTAS, triangles);
         }
         // 頂点の変換の延べ（full と lazy で 1 つ）。full は単独のアクセサの最初の変換で、すべて変換しても延べに収まるときだけ。
-        // lazy で新しく変換する頂点は、このプリミティブの面の頂点の指定の数（とアクセサの頂点の数の小さい方）まで。
+        // lazy で新しく変換する頂点は、このプリミティブの面の頂点の指定の数と、この組と変換の値でまだ変換していない頂点の数
+        // （アクセサの頂点の数 − 使い回す表で変換済みの数 entry.size）の小さい方まで。変換済みの頂点は表から引くだけで変換しないので、
+        // 同じ組と変換の値を使い回すノード・プリミティブで、変換済みの頂点を二重に予約しない（予約は実際に行う変換の上界のまま）。
         // ここでは収まることを確かめるだけで、延べに足すのは実際に変換した数（同じ頂点を参照する面が多くても 1 回）。
         const full = !entry && !sharedPositions.has(source) && !fullyConverted.has(source)
           && reads.converted + position.count <= maxReads && reads.convertedDeltas + position.count * deltas.length <= maxReads;
@@ -757,7 +760,7 @@ function parseGlb(bytes, limits) {
         // 生の値の走査（と検査）は、変換する頂点が延べに収まると分かってから行う。
         let checking = 0;
         if (entry ? !entry.ids : !full) {
-          const reserve = Math.min(corners, position.count);
+          const reserve = Math.min(corners, position.count - (entry ? entry.size : 0));
           if (reads.converted + reserve > maxReads) overflow(`読み取る頂点が多すぎます${REPEATED}。`, triangles);
           if (reads.convertedDeltas + reserve * deltas.length > maxReads) overflow(DELTAS, triangles);
           if (!entry && !withinRange(source, position, deltas, world)) {

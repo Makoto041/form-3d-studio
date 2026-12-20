@@ -771,6 +771,109 @@ test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使�
   assert.equal(read.calls, 3 * 6 + (3 * 3 + 3 * 3) + 3 * 6); // c の変換・位置と差分の走査（d の範囲の確認）・d の変換
 });
 
+/**
+ * 頂点 vertices 個（互いに違う位置。3 つずつ面積のある三角形）・添字なしの三角形の並び・モーフのターゲット targets 個（重み 0.5。
+ * 差分は k 番目が一様に (k + 1) / 8）のメッシュ 1 つを、nodes に置く GLB。アクセサ: 0 = 位置、1〜targets = 差分。
+ */
+function morphSharedGlb(vertices, targets, nodes) {
+  const positions = new Float32Array(vertices * 3);
+  for (let v = 0; v < vertices; v++) {
+    const j = Math.floor(v / 3);
+    positions.set([[j, 0, 0], [j + 0.5, 1, 0], [j, 0, 1]][v % 3], v * 3);
+  }
+  const deltas = Array.from({ length: targets }, (_, k) => new Float32Array(vertices * 3).fill((k + 1) / 8));
+  return packGlb({
+    arrays: [positions, ...deltas],
+    accessors: [positions, ...deltas].map((_, a) => ({ bufferView: a, componentType: 5126, count: vertices, type: 'VEC3' })),
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, targets: deltas.map((_, k) => ({ POSITION: k + 1 })) }], weights: Array(targets).fill(0.5) }],
+    nodes,
+  });
+}
+
+test('上限（GLB）: 同じ組と変換の値で変換を使い回すノードは、変換済みの頂点を延べに予約し直さない（変換や重みが違えば、今までどおり数える）', () => {
+  const DELTAS = { code: 'too_complex', message: '読み取るモーフの差分が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。' };
+  const VERTICES = { code: 'too_complex', message: '読み取る頂点が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。' };
+  // モーフ: 頂点 30・ターゲット 8・三角形 10 枚のメッシュを、変換の同じ 2 つのノードに置く。三角形の上限 100 → 延べ 300。
+  // 最初のノードで全頂点を変換し、差分の延べは 30 × 8 = 240。2 つ目は全頂点が変換済み（使い回す）なので、変換も予約もしない
+  // （以前は 2 つ目でも 240 を予約し、480 > 300 で too_complex にしていた。実際の差分の延べは 240 のまま）。
+  const limits = { maxTriangles: 100 };
+  const same = morphSharedGlb(30, 8, [{ mesh: 0 }, { mesh: 0 }]);
+  const read = countReads('getFloat32', () => countVertices(() => parseMesh(same, { limits })));
+  assert.equal(read.result.result.mesh.f.length, 20);
+  // 位置と差分の生の値の走査（範囲の確認）30 × 3 × 9 と、1 つ目のノードの変換 30 × 3 × 9。2 つ目のノードは読まない。
+  assert.equal(read.calls, 2 * 30 * 3 * 9);
+  assert.equal(read.result.created, 30);
+  // 共有をなくしたもの（すべて変換する）と同じ（すべての頂点を参照するので、通知まで同じ）
+  assertSameAsUnshared(read.result.result, parseMesh(unshare(same), { limits: { maxTriangles: 1000 } }), { uncounted: false });
+  // 変換の値が違う・重みが違うノードは、変換し直すので延べに数える（240 + 240 > 300）
+  assert.deepEqual(failure(() => parseMesh(morphSharedGlb(30, 8, [{ mesh: 0 }, { mesh: 0, translation: [1, 0, 0] }]), { limits })), DELTAS);
+  assert.deepEqual(failure(() => parseMesh(morphSharedGlb(30, 8, [{ mesh: 0 }, { mesh: 0, weights: Array(8).fill(0.25) }]), { limits })), DELTAS);
+
+  // モーフなし（位置の変換の延べ）: 単独の B（頂点 150、面 1 枚。すべて変換する）を先に読み、共有の A（頂点 90、添字なしの三角形 30 枚）を
+  // 変換の同じ 2 つのノードに置く。延べ 150 + 90 = 240。2 つ目のノードは使い回すので 90 を予約し直さない（以前は 330 > 300 で too_complex）。
+  const plain = (second) => {
+    const b = new Float32Array(150 * 3).map((_, i) => i);
+    b.set([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const a = new Float32Array(90 * 3);
+    for (let v = 0; v < 90; v++) a.set([[1000 + v, 0, 0], [1000 + v, 1, 0], [1000 + v, 0, 1]][v % 3], v * 3);
+    return packGlb({
+      arrays: [b, a, new Uint16Array([0, 1, 2, 0])],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 150, type: 'VEC3' },
+        { bufferView: 1, componentType: 5126, count: 90, type: 'VEC3' },
+        { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+      ],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 2 }] }, { primitives: [{ attributes: { POSITION: 1 } }] }],
+      nodes: [{ mesh: 0 }, { mesh: 1 }, { mesh: 1, ...second }],
+    });
+  };
+  const reused = countReads('getFloat32', () => countVertices(() => parseMesh(plain({}), { limits })));
+  assert.equal(reused.result.result.mesh.f.length, 61);
+  assert.equal(reused.calls, 150 * 3 + 90 * 3 + 90 * 3); // B の変換・A の走査・A の変換（1 回）
+  assert.equal(reused.result.created, 240);
+  assertSameAsUnshared(reused.result.result, parseMesh(unshare(plain({})), { limits: { maxTriangles: 1000 } }), { uncounted: false });
+  assert.deepEqual(failure(() => parseMesh(plain({ translation: [0, 0, 1] }), { limits })), VERTICES);
+  // 変換の値が違っても、延べに収まる上限なら読む（予約は実際の変換の数: 150 + 90 + 90 = 330）
+  assert.equal(parseMesh(plain({ translation: [0, 0, 1] }), { limits: { maxTriangles: 110 } }).mesh.f.length, 61);
+
+  // 使い回す組でも、まだ変換していない頂点を新しく参照するなら、その分は予約する（変換の延べの上界 3 × 三角形の上限は崩さない）。
+  // B（頂点 6、面 1 枚。すべて変換）、共有の A（頂点 6）を恒等のノード n1 が [0, 1, 2]、ずらしたノード n2 が [0, 1, 2]、恒等のノード n3 が
+  // [3, 4, 5] で使う。n3 は n1 の組を使い回すが、3 頂点は未変換。延べ 6 + 3 + 3 + 3 = 15。
+  const partial = packGlb({
+    arrays: [new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 5, 5, 6, 6, 6, 7, 7, 7]), new Float32Array([100, 0, 0, 101, 0, 0, 100, 1, 0, 200, 0, 0, 201, 0, 0, 200, 0, 1]), new Uint16Array([0, 1, 2, 3, 4, 5])],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+      { bufferView: 2, byteOffset: 6, componentType: 5123, count: 3, type: 'SCALAR' },
+    ],
+    meshes: [
+      { primitives: [{ attributes: { POSITION: 0 }, indices: 2 }] },
+      { primitives: [{ attributes: { POSITION: 1 }, indices: 2 }] },
+      { primitives: [{ attributes: { POSITION: 1 }, indices: 3 }] },
+    ],
+    nodes: [{ mesh: 0 }, { mesh: 1 }, { mesh: 1, translation: [0, 0, 50] }, { mesh: 2 }],
+  });
+  const fits = countVertices(() => parseMesh(partial, { limits: { maxTriangles: 5 } })); // 延べ 15
+  assert.deepEqual([fits.result.mesh.f.length, fits.created], [4, 15]);
+  assert.deepEqual(fits.result.mesh, parseMesh(unshare(partial)).mesh);
+  // 三角形の上限 4 → 延べ 12。n3 の 3 頂点を変換すると 15 になるので、変換する前に断る
+  const over = countVertices(() => failure(() => parseMesh(partial, { limits: { maxTriangles: 4 } })));
+  assert.deepEqual(over.result, VERTICES);
+  assert.ok(over.created <= 12, `作った頂点 ${over.created}`);
+});
+
+test('上限（GLB）: 既定の上限で、頂点 90,000・ターゲット 8・三角形 30,000 枚のメッシュを変換の同じ 2 つのノードに置いたものは読む', () => {
+  assert.equal(MESH_LIMITS.maxTriangles, 400_000); // 延べ 1,200,000。差分の延べは 90,000 × 8 = 720,000（使い回すノードで予約し直すと 1,440,000）
+  const same = morphSharedGlb(90_000, 8, [{ mesh: 0 }, { mesh: 0 }]);
+  const { created, result } = countVertices(() => parseMesh(same));
+  assert.equal(result.mesh.f.length, 60_000);
+  assert.equal(created, 90_000);
+  assert.deepEqual(result.mesh, parseMesh(unshare(same), { limits: { maxTriangles: 500_000 } }).mesh);
+  // 変換の値が違うノードは変換し直すので、差分の延べ 1,440,000 で too_complex
+  assert.equal(code(() => parseMesh(morphSharedGlb(90_000, 8, [{ mesh: 0 }, { mesh: 0, translation: [1, 0, 0] }]))), 'too_complex');
+});
+
 test('上限（GLB）: ノードの数・入れ子の深さは、上限ちょうどは読み、超えたら固定の文で拒否する。循環・重複の参照も拒否する', () => {
   const chain = (length) => Array.from({ length }, (_, i) => (i < length - 1 ? { children: [i + 1] } : { mesh: 0 }));
   // 深さ 0〜32 の 33 段はちょうど、34 段は超える

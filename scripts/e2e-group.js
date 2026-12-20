@@ -18,12 +18,13 @@
 // 準備のやり直し（scripts/ci-browser-deps.sh。準備全体の上限は約 7 分 10 秒、内訳はスクリプトの冒頭）は、この見込みに含まない。
 // e2e/ にテストのファイルを足したら、ここのどれかの組に入れる。入れ忘れは test/e2e-groups.test.js が落として知らせる。
 // gen-provenance（来歴の再表示。4 件）は CI での実測がまだなく、手元で単独 69 秒（実測、1 回）。3 組にした直後の CI の実測（1 回。試験の段の秒: a 266 / b 411 / c 377）で最小だった a に入れた（a は 127 件。足したあとの CI の所要は未計測）。
+// gen-mesh-restate-3（foreign のあとの「同じか確かめる」。FS1〜FS19、21 本の実行。手元では未計測で、CI の実測はまだない）は、restate-2（226 秒・49 件）に足すと 1 本の上限の目安（355 秒）に近づくため別のファイルにし、見込みが最小の a に入れた（a は 267 秒の見込みで、足した分の所要は未計測）。
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const GROUPS = Object.freeze({
-  a: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-approval-2.test.js', 'e2e/save-race.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/discard-race.test.js', 'e2e/gen-provenance.test.js']),
+  a: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-approval-2.test.js', 'e2e/save-race.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/discard-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/gen-mesh-restate-3.test.js']),
   b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-save-2.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-assets-list.test.js', 'e2e/gen-accept.test.js']),
   c: Object.freeze(['e2e/gen-approval.test.js', 'e2e/gen-mesh-restate-2.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/open-race.test.js']),
 });

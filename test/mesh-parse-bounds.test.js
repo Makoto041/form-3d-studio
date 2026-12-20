@@ -2,14 +2,15 @@
 // - GLB: 同じデータを多くのプリミティブ・ノードから参照しても、読む量（頂点のデータ・面の頂点の指定・モーフの差分）を数え、
 //   上限を超えるものは、そのプリミティブを読み始める前に拒否する。プリミティブの延べの数・モーフの重みの数にも上限を置く。
 //   1 つの頂点のデータを多数のノードが添字の範囲だけ分けて使う正当なものは、ノードの数によらず読む（形・拒否・通知は、共有をなくして
-//   すべて変換したもの〔unshare〕と同じ）。頂点の変換は、すべて変換するものと参照された頂点だけを変換するものを合わせて 1 つの延べで数える。
+//   すべて変換したもの〔unshare〕と同じ。ただし面が参照する頂点だけを変換して、参照されない頂点が残るものは、「使われない頂点」の通知に
+//   数を示さない〔延べになり、ファイルにある頂点の数を超えうるため〕）。頂点の変換は、すべて変換するものと参照された頂点だけを変換するものを合わせて 1 つの延べで数える。
 //   三角形の上限を超えると分かるもの（読まずに数が分かる三角形。読む量の上限に当たったときはファイル全体のまだ読んでいない分も足す）は、
 //   読む量の上限より先に、三角形の上限で断る。
 // - OBJ: 行末の \ による継続行が多くても、読む手間は行の数に比例する（結果は継続しない書き方と同じ）。
 // 時間は環境に依存するので判定に使わない。読み取りの呼び出し回数と、拒否の種類・文で確かめる。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MESH_LIMITS, MeshInputError, parseMesh } from '../shared/mesh/formats.js';
+import { MESH_LIMITS, MeshInputError, UNUSED_VERTICES_UNCOUNTED, parseMesh } from '../shared/mesh/formats.js';
 
 const encode = (text) => new TextEncoder().encode(text);
 const failure = (fn) => {
@@ -113,6 +114,29 @@ function unshare(bytes) {
   });
 }
 
+const COUNTED_UNUSED = /^どの面にも使われていない頂点 \d+ 個は読み込みませんでした。$/;
+
+/**
+ * 共有したままのもの（actual）が、共有をなくしてすべて変換したもの（reference）と同じに読めること。
+ * 形（mesh）と形式は常にそのまま比べる。通知も比べるが、uncounted のとき（actual で、面が参照する頂点だけを変換し、参照されない頂点が残るもの）は
+ * 「使われない頂点」の通知だけが違う: actual は数を示さない文、reference は数つきの文（すべて変換して数えた数）。
+ * そのときは、reference の数つきの文（ちょうど 1 つあること）を数を示さない文に置き換えてから比べる（外すのはその文の数だけ。他の通知と順はそのまま）。
+ * uncounted でないときは、通知も含めて deepEqual（数つきの文は main と同じ数）。
+ */
+function assertSameAsUnshared(actual, reference, { uncounted, message } = {}) {
+  assert.equal(typeof uncounted, 'boolean', 'uncounted を明示する');
+  assert.deepEqual(actual.mesh, reference.mesh, message);
+  assert.equal(actual.format, reference.format, message);
+  if (!uncounted) {
+    assert.deepEqual(actual, reference, message);
+    assert.ok(!actual.notes.includes(UNUSED_VERTICES_UNCOUNTED), message);
+    return;
+  }
+  assert.equal(reference.notes.filter((note) => COUNTED_UNUSED.test(note)).length, 1, `基準に数つきの文がある ${JSON.stringify(reference.notes)}`);
+  assert.deepEqual(actual.notes, reference.notes.map((note) => (COUNTED_UNUSED.test(note) ? UNUSED_VERTICES_UNCOUNTED : note)), message);
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(reference).sort(), message);
+}
+
 /** fn の間に、読み取りが作った出力前の頂点（位置でまとめる表に新しく入れた頂点）の数。変換の延べの上界を確かめる。 */
 function countVertices(fn) {
   const original = Map.prototype.set;
@@ -142,7 +166,7 @@ function rewrite(bytes, edit) {
 }
 const withAccessor = (bytes, extra) => rewrite(bytes, (json) => { json.accessors.push(extra); });
 
-test('上限（GLB）: 位置のデータは 1 回だけ数える。複数のノードが使う位置のデータは、最初から面が参照する頂点だけを変換する（形・通知はすべて変換したときと同じ）', () => {
+test('上限（GLB）: 位置のデータは 1 回だけ数える。複数のノードが使う位置のデータは、最初から面が参照する頂点だけを変換する（形はすべて変換したときと同じ。使われない頂点の数は示さない）', () => {
   // 三角形の上限 4 → 延べの上限は 3 × 4 = 12。位置 6 個（互いに違う位置）のメッシュを、変換の違う 3 つのノードに置く。
   const limits = { maxTriangles: 4 };
   const nodes = [{ mesh: 0 }, { mesh: 0, translation: [10, 0, 0] }, { mesh: 0, translation: [20, 0, 0] }];
@@ -151,10 +175,12 @@ test('上限（GLB）: 位置のデータは 1 回だけ数える。複数のノ
   const lazy = countReads('getFloat32', () => parseMesh(bytes, { limits }));
   assert.equal(lazy.result.mesh.f.length, 3);
   assert.equal(lazy.calls, 6 * 3 + 3 * 3 * 3);
-  // 共有をなくしたもの（すべて変換する。以前の読み方）と、形も「使われない頂点」の数（ノードごとに 3 個）も同じ
+  // 共有をなくしたもの（すべて変換する。以前の読み方）と形は同じ。「使われない頂点」は、基準ではノードごとに 3 個の延べ 9 個。
+  // 共有したままのものは参照されない頂点を作らないので、数を示さない文になる。
   const reference = parseMesh(unshare(bytes), { limits: { maxTriangles: 100 } });
-  assert.deepEqual(lazy.result, reference);
+  assertSameAsUnshared(lazy.result, reference, { uncounted: true });
   assert.deepEqual(reference.notes, ['どの面にも使われていない頂点 9 個は読み込みませんでした。']);
+  assert.deepEqual(lazy.result.notes, [UNUSED_VERTICES_UNCOUNTED]);
   // 1 つのノードだけが使う位置のデータは、従来どおりすべて変換する（使われない頂点も変換して数える）
   const single = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 6, primitives: [triangle], distinct: true }), { limits }));
   assert.equal(single.calls, 6 * 3);
@@ -175,13 +201,15 @@ test('上限（GLB）: 同じ位置のデータを、1 つのノードの多数�
   assert.equal(one.result.mesh.f.length, 1);
   assert.equal(one.calls, 100 * 3);
   // 多数のノード: 生の値を 1 回だけ走査し、面が参照する頂点だけを変換する（変換の値が同じノードは、変換も使い回す）。
-  // 上限がなければ 4,000 × 100 × 3 回より多く読む。結果は、共有をなくしたもの（すべて変換する）と、使われない頂点の数まで同じ。
+  // 上限がなければ 4,000 × 100 × 3 回より多く読む。結果は、共有をなくしたもの（すべて変換する）と形が同じ。
+  // 基準は使われない頂点 97 個（4,000 ノードは恒等で重なってまとまる）。共有したままのものは数を示さない。
   const meshes = [{ primitives: [empty] }, { primitives: [triangle] }];
   const bytes = sharedGlb({ vertices: 100, meshes, nodes: placed(4000), distinct: true });
   const many = countReads('getFloat32', () => parseMesh(bytes, { limits }));
   assert.equal(many.calls, 100 * 3 + 3 * 3);
-  assert.deepEqual(many.result, parseMesh(unshare(bytes), { limits: { maxTriangles: 200_000 } }));
-  assert.deepEqual(many.result.notes, ['どの面にも使われていない頂点 97 個は読み込みませんでした。']);
+  const reference = parseMesh(unshare(bytes), { limits: { maxTriangles: 200_000 } });
+  assertSameAsUnshared(many.result, reference, { uncounted: true });
+  assert.deepEqual(reference.notes, ['どの面にも使われていない頂点 97 個は読み込みませんでした。']);
 });
 
 test('上限（GLB）: 既定の上限（三角形 40 万 → 延べ 120 万頂点）でも、多数のノードが使う位置のデータは、ノードの数によらない読む量で読む', () => {
@@ -230,11 +258,13 @@ test('上限（GLB）: 変換の延べは 1 つ。すべて変換すると収ま
   assert.deepEqual(failure(() => parseMesh(build([0, 1, 1]), { limits })), {
     code: 'too_complex', message: '読み取る頂点が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。',
   });
-  // B を先に読むと 6。A はすべて変換すると 15 で収まらないので、参照する 3 頂点だけを変換する（延べ 9）。形も通知も、すべて変換したものと同じ。
+  // B を先に読むと 6。A はすべて変換すると 15 で収まらないので、参照する 3 頂点だけを変換する（延べ 9）。形は、すべて変換したものと同じ。
+  // 通知: すべて変換したものは使われない頂点 6 個。参照する頂点だけを変換したものは、数を示さない。
   const late = countVertices(() => parseMesh(build([1, 1, 0]), { limits }));
   assert.equal(late.created, 9);
-  assert.deepEqual(late.result, parseMesh(unshare(build([1, 1, 0]))));
-  assert.deepEqual(late.result.notes, ['どの面にも使われていない頂点 6 個は読み込みませんでした。']);
+  const reference = parseMesh(unshare(build([1, 1, 0])));
+  assertSameAsUnshared(late.result, reference, { uncounted: true });
+  assert.deepEqual(reference.notes, ['どの面にも使われていない頂点 6 個は読み込みませんでした。']);
 });
 
 /**
@@ -294,13 +324,15 @@ test('上限（GLB）: 位置を共有し添字だけを分ける正当なファ
   const large = { maxTriangles: 100_000 }; // 共有をなくしたもの（unshare）を、すべての頂点を変換して読む
   assert.equal(parseMesh(materialSplitGlb(110, 4, 1, 100), { limits }).mesh.f.length, 100);
   // 4 つのノード: すべて変換すると延べ 48,400 で上限を超えるが、面が参照する頂点だけを変換するので読む。
-  // 形も「使われない頂点」の数（ノードごとの、頂点の数 − そのノードの面が使う頂点の数）も、共有をなくしてすべて変換したものと同じ。
+  // 形は、共有をなくしてすべて変換したものと同じ。基準の「使われない頂点」の数は、ノードごとの（頂点の数 − そのノードの面が使う頂点の数）の延べ。
+  // 共有したままのものは、参照されない頂点を作らないので数を示さない。
   const lazy = parseMesh(materialSplitGlb(110, 4, 4, 100), { limits });
   const full = parseMesh(unshare(materialSplitGlb(110, 4, 4, 100)), { limits: large });
-  assert.deepEqual(lazy, full);
+  assertSameAsUnshared(lazy, full, { uncounted: true });
   assert.equal(lazy.mesh.f.length, 400);
   const used = lazy.mesh.v.length / 4; // ノードは 1,000 ずつ離して置くので、重ならない
-  assert.deepEqual(lazy.notes, [`どの面にも使われていない頂点 ${4 * (12_100 - used)} 個は読み込みませんでした。`]);
+  assert.deepEqual(full.notes, [`どの面にも使われていない頂点 ${4 * (12_100 - used)} 個は読み込みませんでした。`]);
+  assert.deepEqual(lazy.notes, [UNUSED_VERTICES_UNCOUNTED]);
 });
 
 test('上限（GLB）: 面の頂点の指定（添字）も延べで数える。帯をつなぐ面積の無い三角形も含め、超えたら（三角形の数を確かめる 1 回を除き）添字を読まずに拒否する', () => {
@@ -556,16 +588,19 @@ test('上限（GLB）: 1 つの頂点のデータを多数のノードが添字�
   assert.equal(read.result.mesh.f.length, 79_202);
   // 生の値の走査 1 回（4 万頂点）と、面が参照する頂点（変換が恒等で同じなので、ノードをまたいで使い回す。合わせて 4 万）
   assert.equal(read.calls, 2 * 40_000 * 3);
-  // 共有をなくしてすべて変換したもの（上限を大きくして読む）と、使われない頂点の数の通知まで含めて同じ（恒等なので重なってまとまる）
-  assert.deepEqual(read.result, parseMesh(unshare(bytes), { limits: { maxTriangles: 1_000_000 } }));
-  // ノードごとに違う変換（平行移動・鏡映）: 形も通知も、共有をなくしてすべて変換したものと同じ
+  // 共有をなくしてすべて変換したもの（上限を大きくして読む）と、通知まで含めて同じ（変換が恒等で同じなので組は 1 つで、すべての頂点が
+  // 面に参照される。参照されない頂点が残らないので、数を示す文の条件のまま。ここでは使われない頂点が無く、通知も無い）
+  const unshared = parseMesh(unshare(bytes), { limits: { maxTriangles: 1_000_000 } });
+  assertSameAsUnshared(read.result, unshared, { uncounted: false });
+  assert.deepEqual(read.result.notes, []);
+  // ノードごとに違う変換（平行移動・鏡映）: 形は、共有をなくしてすべて変換したものと同じ。ノードごとに使わない頂点が残るので、数を示さない
   const placed = splitNodesGlb(30, 12, (n) => ({ translation: [n * 100, 0, 0], ...(n % 2 ? { scale: [1, 1, -1] } : {}) }));
   const limits = { maxTriangles: 2 * 29 * 29 }; // 延べ 5,046 頂点（すべて変換すると 12 × 900 = 10,800）
   const lazy = parseMesh(placed, { limits });
   const full = parseMesh(unshare(placed), { limits: { maxTriangles: 100_000 } });
   assert.equal(lazy.mesh.f.length, 2 * 29 * 29);
-  assert.deepEqual(lazy, full);
-  assert.ok(lazy.notes.length === 1 && lazy.notes[0].includes('使われていない頂点'), JSON.stringify(lazy.notes));
+  assertSameAsUnshared(lazy, full, { uncounted: true });
+  assert.deepEqual(lazy.notes, [UNUSED_VERTICES_UNCOUNTED]);
 });
 
 test('上限（GLB）: 面が参照する頂点だけを変換する（共有される）位置のデータでも、使われない頂点の NaN・無限大（位置・モーフの差分）は拒否する', () => {
@@ -601,7 +636,7 @@ test('上限（GLB）: 面が参照する頂点だけを変換する（共有さ
     const scanned = where === 'delta' ? 2 * 4 * 3 : 4 * 3; // mesh 1 のアクセサ（位置・差分）の、生の値の走査（1 回）
     const converted = where === 'delta' ? 3 * 6 : 3 * 3; // ノードごとに、参照された 3 頂点の変換（差分があれば差分も読む）
     assert.equal(ok.calls, 6 * 3 + scanned + 2 * converted, where);
-    assert.deepEqual(ok.result, parseMesh(unshare(build(0, where)), { limits: { maxTriangles: 100 } }), where);
+    assertSameAsUnshared(ok.result, parseMesh(unshare(build(0, where)), { limits: { maxTriangles: 100 } }), { uncounted: true, message: where });
     for (const value of [NaN, Infinity, -Infinity]) {
       assert.deepEqual(failure(() => parseMesh(build(value, where), { limits })), notFinite, `${where} ${value}`);
       // 共有をなくしてすべて変換したものも同じ文で拒否する
@@ -640,12 +675,12 @@ test('上限（GLB）: 面が参照する頂点だけを変換する位置のデ
   const ok = countReads('getFloat32', () => parseMesh(inside));
   assert.equal(ok.result.mesh.f.length, 2);
   assert.equal(ok.calls, 4 * 3 + 2 * 3 * 3);
-  assert.deepEqual(ok.result, parseMesh(unshare(inside)));
+  assertSameAsUnshared(ok.result, parseMesh(unshare(inside)), { uncounted: true });
   // モーフの差分で、使われない頂点だけが範囲外になるもの（位置 900,000 ＋ 差分 200,000）。差分が負なら範囲内で読む。
   const morph = (dx) => rangeGlb([[900_000, 0, 0]], [{}, { translation: [0, 0, 5] }], [dx, 0, 0]);
   assert.deepEqual(failure(() => parseMesh(morph(200_000))), outOfRange);
   assert.deepEqual(failure(() => parseMesh(unshare(morph(200_000)))), outOfRange);
-  assert.deepEqual(parseMesh(morph(-200_000)), parseMesh(unshare(morph(-200_000))));
+  assertSameAsUnshared(parseMesh(morph(-200_000)), parseMesh(unshare(morph(-200_000))), { uncounted: true });
 });
 
 test('上限（GLB）: 座標の範囲を箱の隅で言えないときだけ、すべての頂点を検査する（頂点は作らない）。その延べが上限を超えるものは too_complex', () => {
@@ -658,7 +693,7 @@ test('上限（GLB）: 座標の範囲を箱の隅で言えないときだけ、
   const read = countReads('getFloat32', () => parseMesh(bytes));
   assert.equal(read.result.mesh.f.length, 2);
   assert.equal(read.calls, 5 * 3 + 5 * 3 + 2 * 3 * 3);
-  assert.deepEqual(read.result, parseMesh(unshare(bytes)));
+  assertSameAsUnshared(read.result, parseMesh(unshare(bytes)), { uncounted: true });
   // 検査は頂点を作らない変換として、変換の延べ（3 × 三角形の上限）に数える。恒等のノードの変換 3 ＋ 回したノードごとに検査 5 ＋ 変換 3。
   // 三角形の上限 10 → 30: 回したノード 3 つ（27）は読み、4 つ目は変換 3 なら収まる（30）が、検査 5 を足すと超えるので、検査の前に断る。
   const many = (n) => rangeGlb(far, [{}, ...Array.from({ length: n }, (_, k) => turn(k))]);
@@ -667,7 +702,7 @@ test('上限（GLB）: 座標の範囲を箱の隅で言えないときだけ、
     code: 'too_complex', message: '座標の範囲を確かめる頂点が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。',
   });
   // 上限を大きくすれば、共有をなくしてすべて変換したものと同じに読む
-  assert.deepEqual(parseMesh(many(4)), parseMesh(unshare(many(4))));
+  assertSameAsUnshared(parseMesh(many(4)), parseMesh(unshare(many(4))), { uncounted: true });
 });
 
 test('上限（GLB）: 面が参照する頂点だけを変換するとき、同じ頂点は 1 回だけ変換し、変換の値が同じノードは変換を使い回す', () => {
@@ -678,7 +713,7 @@ test('上限（GLB）: 面が参照する頂点だけを変換するとき、同
   const once = countReads('getFloat32', () => parseMesh(repeated, { limits: { maxTriangles: 12 } }));
   assert.equal(once.result.mesh.f.length, 12);
   assert.equal(once.calls, 12 * 3 + 3 * 3);
-  assert.deepEqual(once.result, parseMesh(unshare(repeated), { limits: { maxTriangles: 100 } }));
+  assertSameAsUnshared(once.result, parseMesh(unshare(repeated), { limits: { maxTriangles: 100 } }), { uncounted: true });
   // モーフの差分も同じ: 位置 6 個・差分 6 個（重み 1）・三角形の上限 4（延べ 12）。3 つのノード（変換が違う）で共有するので、
   // 位置と差分の生の値を 1 回ずつ走査し、ノードごとに参照する 3 頂点だけを変換する（位置と差分を読む）。
   const morph = packGlb({
@@ -731,7 +766,8 @@ test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使�
   // 共有をなくしてすべて変換したものと同じ
   const single = rewrite(bytes, (json) => { json.nodes = [{ mesh: 1 }]; });
   const read = countReads('getFloat32', () => parseMesh(single));
-  assert.deepEqual(read.result, parseMesh(unshare(single)));
+  // （d は参照する頂点だけを変換するが、すべての頂点を参照するので、通知まで同じ。数を示す文の条件のまま）
+  assertSameAsUnshared(read.result, parseMesh(unshare(single)), { uncounted: false });
   assert.equal(read.calls, 3 * 6 + (3 * 3 + 3 * 3) + 3 * 6); // c の変換・位置と差分の走査（d の範囲の確認）・d の変換
 });
 
@@ -822,4 +858,50 @@ test('上限（OBJ）: 継続行をつなぐ手間は、ファイルの大きさ
   }
   assert.equal(String.prototype.slice.name, 'slice');
   assert.equal(String.prototype.endsWith.name, 'endsWith');
+});
+
+test('上限（GLB）: 「使われない頂点」の通知は、正確に数えられるときだけ数を示す（面が参照する頂点だけを変換して、参照されない頂点が残るときは数を示さない）', () => {
+  // A = 位置 6 個（面は先頭 3 頂点の 1 枚。互いに違う位置）を 1 つのノードだけが使う（単独 → すべて変換）。
+  // B = 位置 3 個（面 1 枚、すべての頂点を使う）を変換の違う 2 つのノードが使う（共有 → 面が参照する頂点だけを変換）。
+  // C = 位置 4 個（面 1 枚、4 つ目は使わない）を変換の違う 2 つのノードが使う（共有）。
+  const tri = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+  const build = (meshes, nodes) => packGlb({
+    arrays: [new Float32Array([...tri, 5, 5, 5, 6, 6, 6, 7, 7, 7]), new Float32Array(tri), new Float32Array([...tri, 3, 3, 3]), new Uint16Array([0, 1, 2, 0])],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 2, componentType: 5126, count: 4, type: 'VEC3' },
+      { bufferView: 3, componentType: 5123, count: 3, type: 'SCALAR' },
+    ],
+    meshes: meshes.map((position) => ({ primitives: [{ attributes: { POSITION: position }, indices: 3 }] })),
+    nodes: nodes.map((mesh, n) => ({ mesh, translation: [n * 100, 0, 0] })),
+  });
+  // 1. すべて変換したもの（A）だけ: 数つき（main と同じ文・同じ数）
+  const onlyA = build([0], [0]);
+  assert.deepEqual(parseMesh(onlyA).notes, ['どの面にも使われていない頂点 3 個は読み込みませんでした。']);
+  // 2. 参照する頂点だけを変換したもの（B）が、すべての頂点を参照した: 作った頂点はすべて変換したときと同じなので、数は正確（A の 3 個）。
+  //    共有をなくしてすべて変換したものと、通知まで同じ。
+  const withB = build([0, 1], [0, 1, 1]);
+  const exact = parseMesh(withB);
+  assert.deepEqual(exact.notes, ['どの面にも使われていない頂点 3 個は読み込みませんでした。']);
+  assertSameAsUnshared(exact, parseMesh(unshare(withB)), { uncounted: false });
+  // 使われない頂点が無ければ、通知も無い（B だけ）
+  assert.deepEqual(parseMesh(build([1], [0, 0])).notes, []);
+  // 3. 参照する頂点だけを変換したもの（C）に、参照されない頂点が残る: 数を示さない（A のすべて変換した 3 個があっても、数は示さない）。
+  //    基準（共有をなくしてすべて変換）は 3 ＋ 1 × 2 ノード = 5 個。形は同じ。
+  const withC = build([0, 2], [0, 1, 1]);
+  const uncounted = parseMesh(withC);
+  assert.deepEqual(uncounted.notes, [UNUSED_VERTICES_UNCOUNTED]);
+  const reference = parseMesh(unshare(withC));
+  assert.deepEqual(reference.notes, ['どの面にも使われていない頂点 5 個は読み込みませんでした。']);
+  assertSameAsUnshared(uncounted, reference, { uncounted: true });
+  // C だけ（すべて変換したものに使われない頂点が無くても）: 数を示さない
+  assert.deepEqual(parseMesh(build([2], [0, 0])).notes, [UNUSED_VERTICES_UNCOUNTED]);
+  // 既定の上限で、1 つの頂点のデータを多数のノードが分けて使うもの: 数を示すと、ファイルにある頂点の数（600,000）を超える延べになる
+  // （4,000 ノード × 597 個 ≒ 239 万）。通知は数を示さない文 1 つだけ（数字を含まない）。
+  const spread = sharedGlb({ vertices: 600_000, meshes: [{ primitives: [triangle] }], nodes: Array.from({ length: 4000 }, (_, n) => ({ mesh: 0, translation: [n, 0, 0] })) });
+  const wide = parseMesh(spread);
+  assert.equal(wide.mesh.f.length, 4000);
+  assert.deepEqual(wide.notes, [UNUSED_VERTICES_UNCOUNTED]);
+  assert.ok(!/\d/.test(UNUSED_VERTICES_UNCOUNTED));
 });

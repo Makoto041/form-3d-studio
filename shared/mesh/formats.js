@@ -454,7 +454,7 @@ function parseGlb(bytes, limits) {
   //   箱の隅でとる）。言えないとき（有限でない値がある・隅が範囲を超える）だけ、すべての頂点を変換して検査する（頂点は作らない。
   //   full と同じ順に調べるので、同じ文で断る）。この検査は頂点を作らない変換として、変換の延べ（converted）に数える。
   //   形（面と、面が使う頂点の位置）と、拒否する入力（読む量の上限による too_complex を除く）は full と同じ。
-  //   違うのは「使われない頂点」の数え方（下の unreferenced）だけ。
+  //   違うのは「使われない頂点」の通知だけ（参照されない頂点が残ると数を示さない。下の unreferenced と parseMesh）。
   const maxReads = 3 * limits.maxTriangles;
   const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0, converted: 0, convertedDeltas: 0 };
   const REPEATED = '（同じデータを複数の箇所から参照するものは、参照ごとに数えます）';
@@ -877,10 +877,9 @@ function parseGlb(bytes, limits) {
   }
   ({ known: fileKnown, shared: sharedPositions } = survey());
   for (const root of roots) walk(root, IDENTITY, 0);
-  // 「使われない頂点」の数: すべて変換したもの（full）と同じ数え方に近づける。full は、組ごと・変換の値ごとにすべての頂点を作り、
-  // どの面にも使われない頂点を数える（同じ位置の頂点はまとめてから数える）。lazy は使われない頂点を作らないので、
-  // 組と変換の値ごとに（頂点の数 − 面が参照した相異なる頂点の数）を足す。full と違うのは、変換した位置が他の頂点と
-  // 一致する（まとめられる）使われない頂点も数えることだけ。手間は組の数（プリミティブの延べ以下）。
+  // lazy で参照されなかった頂点: 組と変換の値ごとの（頂点の数 − 面が参照した相異なる頂点の数）の合計。0 でなければ、作らなかった
+  // 使われない頂点がある（作っていないので、他の頂点とまとめた後の数は分からない。組と変換ごとの延べで、ファイルにある頂点の数を超えうる）。
+  // parseMesh は、これが 0 でないとき「使われない頂点」の通知に数を示さない。手間は組の数（プリミティブの延べ以下）。
   let unreferenced = 0;
   for (const entry of cache.values()) if (!entry.ids) unreferenced += entry.count - entry.size;
   return { ...out, skipped, stitches, morphed, unreferenced };
@@ -900,6 +899,9 @@ export function detectMeshFormat(bytes) {
   if (/^(?:\s*#[^\n]*\n|\s*\n)*\s*(?:v|vn|vt|o|g|mtllib|usemtl|s)\s/.test(head)) return 'obj';
   return null;
 }
+
+/** 使われていない頂点の数を正確に数えられないとき（GLB で面が参照する頂点だけを読んだもの）の通知。 */
+export const UNUSED_VERTICES_UNCOUNTED = 'どの面にも使われていない頂点は読み込みませんでした（面が使う頂点だけを読んだため、数は示しません）。';
 
 /** 面が参照していない頂点を除き、面の添字を詰め直す（面の順序と向きは変えない）。 */
 function dropUnusedVertices(v, f) {
@@ -948,9 +950,12 @@ export function parseMesh(bytes, { limits: overrides = {} } = {}) {
   if (built.morphed) notes.push(`モーフ（形の変形）を、ファイルに書かれた既定の重みで反映して読み込みました（${built.morphed} 個の面の集まり）。`);
   if (built.stitches) notes.push(`三角形の帯・扇の中の、同じ頂点を 2 回使う面積の無い三角形 ${built.stitches} 個（帯をつなぐためのもの）は読み込みませんでした。`);
   // どの面にも使われていない頂点は捨てる。残すと外寸に数えられ、大きさ・置き方・加工の位置が実際の形とずれる。
-  // GLB で複数の箇所から参照される頂点のデータは、面が使う頂点だけを読む。読まなかった（どの面からも参照されない）頂点の数も足す。
+  // 数は、すべての頂点を変換して作り、まとめてから面に使われない頂点を数えたもの（mesh.dropped）だけが正確（main と同じ数）。
+  // GLB で面が参照する頂点だけを変換したもの（lazy）に参照されない頂点が残ると（built.unreferenced > 0）、その頂点は作っていないので
+  // まとめられず、組と変換ごとの延べになる（ファイルにある頂点の数を超えうる）。そのときは数を示さない文にする。
+  // lazy でもすべての頂点が参照されたなら（unreferenced = 0）、作った頂点の集まりはすべて変換したときと同じなので、数は正確。
   const mesh = dropUnusedVertices(built.v, built.f);
-  const unused = mesh.dropped + (built.unreferenced ?? 0);
-  if (unused) notes.push(`どの面にも使われていない頂点 ${unused} 個は読み込みませんでした。`);
+  if (built.unreferenced) notes.push(UNUSED_VERTICES_UNCOUNTED);
+  else if (mesh.dropped) notes.push(`どの面にも使われていない頂点 ${mesh.dropped} 個は読み込みませんでした。`);
   return { mesh: { v: mesh.v, f: mesh.f }, format: detected === 'stl-ascii' ? 'stl' : detected, notes };
 }

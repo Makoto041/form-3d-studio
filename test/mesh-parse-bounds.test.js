@@ -2,7 +2,8 @@
 // - GLB: 同じデータを多くのプリミティブ・ノードから参照しても、読む量（頂点のデータ・面の頂点の指定・モーフの差分）を数え、
 //   上限を超えるものは、そのプリミティブを読み始める前に拒否する。プリミティブの延べの数・モーフの重みの数にも上限を置く。
 //   1 つの頂点のデータを多数のノードが添字の範囲だけ分けて使う正当なものは、ノードの数によらず読む（形はすべて変換したときと同じ）。
-//   三角形の上限を超えるものは、読む量の上限より先に、三角形の上限で断る。
+//   三角形の上限を超えると分かるもの（読まずに数が分かる三角形。読む量の上限に当たったときはファイル全体のまだ読んでいない分も足す）は、
+//   読む量の上限より先に、三角形の上限で断る。
 // - OBJ: 行末の \ による継続行が多くても、読む手間は行の数に比例する（結果は継続しない書き方と同じ）。
 // 時間は環境に依存するので判定に使わない。読み取りの呼び出し回数と、拒否の種類・文で確かめる。
 import test from 'node:test';
@@ -369,6 +370,67 @@ test('上限（GLB）: 既定の上限で、三角形 400,001 枚（添字あり
 });
 
 /**
+ * 位置のアクセサ 1 つ（vertices 個。頂点 3 つで三角形 1 枚）を、添字の範囲（三角形の番号 [from, to)）で分けて使う GLB。
+ * layout = 'primitives' は 1 つのノードの 1 つのメッシュのプリミティブに、'nodes' はノードごとのメッシュに分ける。
+ * first を渡すと、先頭に別の位置のアクセサ（first 枚の三角形。すべての頂点を面に使う）のプリミティブ・ノードを置く。
+ * アクセサ: 0 = 位置、1 = 添字（全部）、2〜 = 範囲ごとの添字、最後 = first の位置。
+ */
+function rangesGlb(vertices, ranges, layout, first = 0) {
+  const all = vertices + 3 * first;
+  const accessors = [
+    { bufferView: 0, componentType: 5126, count: vertices, type: 'VEC3' },
+    { bufferView: 1, componentType: 5125, count: vertices, type: 'SCALAR' },
+    ...ranges.map(([from, to]) => ({ bufferView: 1, byteOffset: from * 12, componentType: 5125, count: (to - from) * 3, type: 'SCALAR' })),
+  ];
+  const parts = ranges.map((_, p) => ({ attributes: { POSITION: 0 }, indices: p + 2 }));
+  if (first) {
+    accessors.push({ bufferView: 0, byteOffset: vertices * 12, componentType: 5126, count: 3 * first, type: 'VEC3' });
+    parts.unshift({ attributes: { POSITION: accessors.length - 1 } });
+  }
+  const meshes = layout === 'nodes' ? parts.map((primitive) => ({ primitives: [primitive] })) : [{ primitives: parts }];
+  return packGlb({
+    arrays: [new Float32Array(3 * all).map((_, i) => i % 7), new Uint32Array(vertices).map((_, i) => i)],
+    accessors,
+    meshes,
+    nodes: meshes.map((_, n) => ({ mesh: n })),
+  });
+}
+
+test('上限（GLB）: 位置のアクセサ 1 つを複数のプリミティブ・ノードが添字の範囲で分けて使い、三角形の合計が上限を超えるものは、位置の上限に当たっても三角形の上限で断る', () => {
+  const tooMany = { code: 'too_many_triangles', message: '三角形が多すぎます（上限 4）。' };
+  const unused = { code: 'too_complex', message: '頂点のデータが多すぎます（どの面にも使われない頂点を大量に含むものは読みません）。' };
+  const limits = { maxTriangles: 4 }; // 位置の上限は 12 頂点
+  for (const layout of ['primitives', 'nodes']) {
+    // 頂点 15・三角形 5（2 枚 ＋ 3 枚）。1 つ目のプリミティブで位置の上限に当たるが、三角形の大半は 2 つ目にある。何も読まずに断る。
+    const over = countReads('getFloat32', () => failure(() => parseMesh(rangesGlb(15, [[0, 2], [2, 5]], layout), { limits })));
+    assert.deepEqual([over.result, over.calls], [tooMany, 0], layout);
+    assert.deepEqual(failure(() => parseMesh(rangesGlb(15, [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]], layout), { limits })), tooMany, layout);
+    // ちょうど（頂点 12・三角形 4）は読む。三角形 4 枚のまま使われない頂点を足したもの（頂点 15）は、従来どおり使われない頂点で断る。
+    assert.equal(parseMesh(rangesGlb(12, [[0, 2], [2, 4]], layout), { limits }).mesh.f.length, 4, layout);
+    assert.deepEqual(failure(() => parseMesh(rangesGlb(15, [[0, 2], [2, 4]], layout), { limits })), unused, layout);
+    // 読み終えたプリミティブ（別の位置のアクセサで 1 枚。位置 3 を数える）の三角形は、二重に数えない:
+    // 1 ＋ 3 = 4 枚は、位置の延べ 3 ＋ 13 = 16 で使われない頂点として断り、1 ＋ 3 ＋ 1 = 5 枚は三角形の上限で断る。
+    assert.deepEqual(failure(() => parseMesh(rangesGlb(13, [[0, 3]], layout, 1), { limits })), unused, layout);
+    const after = countReads('getFloat32', () => failure(() => parseMesh(rangesGlb(13, [[0, 3], [3, 4]], layout, 1), { limits })));
+    assert.deepEqual([after.result, after.calls], [tooMany, 3 * 3], layout); // 先頭の 1 枚（3 頂点）だけを読んだ
+  }
+  // 同じメッシュを複数のノードに置くものは、ノードごとに数える（2 枚のメッシュ × 3 ノード = 6 枚）
+  const placedTwice = rewrite(rangesGlb(15, [[0, 2]], 'primitives'), (json) => { json.nodes = [{ mesh: 0 }, { mesh: 0 }, { mesh: 0 }]; });
+  assert.deepEqual(failure(() => parseMesh(placedTwice, { limits })), tooMany);
+});
+
+test('上限（GLB）: 既定の上限で、頂点 1,200,003・三角形 400,001 枚を 2 つのプリミティブ・8 つのノードに分けたものは、位置を読まずに三角形の上限で断る', () => {
+  const tooMany = { code: 'too_many_triangles', message: '三角形が多すぎます（上限 400,000）。' };
+  const n = MESH_LIMITS.maxTriangles + 1;
+  const half = Math.ceil(n / 2);
+  const two = countReads('getFloat32', () => failure(() => parseMesh(rangesGlb(3 * n, [[0, half], [half, n]], 'primitives'))));
+  assert.deepEqual([two.result, two.calls], [tooMany, 0]);
+  const ranges = Array.from({ length: 8 }, (_, p) => [Math.floor((p * n) / 8), Math.floor(((p + 1) * n) / 8)]);
+  const eight = countReads('getFloat32', () => failure(() => parseMesh(rangesGlb(3 * n, ranges, 'nodes'))));
+  assert.deepEqual([eight.result, eight.calls], [tooMany, 0]);
+});
+
+/**
  * 1 つの位置のアクセサ（g × g の格子）を、parts 個のメッシュ（ノード 1 つに 1 つ）が添字の範囲だけ分けて使う GLB（正当な書き方）。
  * place を渡すと、ノード n にその変換を付ける。
  */
@@ -453,6 +515,32 @@ test('上限（GLB）: 面が参照する頂点だけを変換するノードで
       assert.deepEqual(failure(() => parseMesh(build(value, where), { limits: { maxTriangles: 100 } })), notFinite, `${where} ${value}`);
     }
   }
+});
+
+test('上限（GLB）: 面が参照する頂点だけを変換するとき、同じ頂点は 1 回だけ変換し、すべて変換したアクセサ（位置・差分）の有限性は確かめ直さない', () => {
+  // 位置 12 個・三角形の上限 12（延べ 36）: 3 ノードまではすべて変換し、4 つ目は参照する頂点だけ。
+  // 4 つ目のノードの面は同じ 3 頂点を 9 回参照する。変換するのは 3 頂点（9 回変換すると 27 回読む）。
+  const indices = [0, 1, 2, 1, 2, 0, 2, 0, 1];
+  const repeated = sharedGlb({ vertices: 12, indices, primitives: [triangle], nodes: placed(4, false) });
+  const once = countReads('getFloat32', () => parseMesh(repeated, { limits: { maxTriangles: 12 } }));
+  assert.equal(once.result.mesh.f.length, 12);
+  assert.equal(once.calls, 3 * 12 * 3 + 3 * 3); // 位置は 3 ノードで有限と分かっているので、生の値は確かめ直さない
+  assert.deepEqual(once.result, parseMesh(repeated, { limits: { maxTriangles: 100 } }));
+  // モーフの差分も同じ: 位置 6 個・差分 6 個（重み 1）・三角形の上限 4（延べ 12）。2 ノードまではすべて変換し（位置と差分を読む）、
+  // 3 つ目のノードは参照する 3 頂点だけ。差分のアクセサは、すべて変換したときに有限と分かっているので、生の値を確かめ直さない。
+  const morph = packGlb({
+    arrays: [new Float32Array(18).map((_, i) => i % 5), new Float32Array(18).fill(0.5), new Uint16Array([0, 1, 2, 0])],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: 6, type: 'VEC3' },
+      { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 2, targets: [{ POSITION: 1 }] }], weights: [1] }],
+    nodes: [{ mesh: 0 }, { mesh: 0, translation: [10, 0, 0] }, { mesh: 0, translation: [20, 0, 0] }],
+  });
+  const lazy = countReads('getFloat32', () => parseMesh(morph, { limits: { maxTriangles: 4 } }));
+  assert.equal(lazy.calls, 2 * 6 * 6 + 3 * 6);
+  assert.deepEqual(lazy.result.mesh, parseMesh(morph, { limits: { maxTriangles: 100 } }).mesh);
 });
 
 test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使うプリミティブでも、モーフのターゲットが違えば、それぞれのモーフをかける', () => {

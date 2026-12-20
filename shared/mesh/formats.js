@@ -423,9 +423,11 @@ function parseGlb(bytes, limits) {
   // 0 でない重みがあるのに差分を読めない（疎なアクセサ・float 以外の量子化など）ときは、accessor() が全体を拒否する。
   // 読む量の上限。同じアクセサ・同じメッシュを多数のプリミティブ・ノードから参照できるので、読む量そのものを数える。
   // 上限はどれも 3 × 三角形の上限（maxTriangles）から決める（新しい定数を足さない）。超えたら、そのプリミティブの配列を
-  // 読み始める前に全体を拒否する。ただし三角形の上限も超えるものは、従来どおり「三角形が多すぎます」で断る（overflow）。
+  // 読み始める前に全体を拒否する。ただし三角形の上限も超えると分かるもの（読み終えた三角形 ＋ ファイル全体のまだ読んでいない
+  // プリミティブの読まずに分かる三角形。下の triangles）は、従来どおり「三角形が多すぎます」で断る（overflow）。
   // - 頂点のデータ（positions。位置のアクセサ）: 初めて使うアクセサの頂点数を 1 回だけ数える（同じアクセサは何度使っても 1 回）。
-  //   どの頂点も面に使われるなら、頂点の数は面の数の 3 倍以下。超えるのは、面に使われない頂点を大量に含むものだけ。
+  //   どの頂点も面に使われるなら、頂点の数は（ファイル全体の）面の数の 3 倍以下。三角形の上限内で超えるのは、
+  //   面に使われない頂点を大量に含むもの。
   // - 面の頂点の指定（corners。添字。添字の無いものは頂点の並び）: 参照ごとに数える（延べ）。三角形の並び（mode 4）で
   //   ちょうど 3 × 面の数。帯・扇のつなぎ目（面積の無い三角形）は三角形の上限に数えないので、ここで数えないと上限なく読める。
   // - モーフの差分（deltas）: 初めて使う差分のアクセサの頂点数（1 回だけ）＋ 0 でない重みのターゲットの照合（プリミティブごと）
@@ -442,7 +444,7 @@ function parseGlb(bytes, limits) {
   const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0, fullPositions: 0, fullDeltas: 0 };
   const REPEATED = '（同じデータを複数の箇所から参照するものは、参照ごとに数えます）';
   const tooManyTriangles = () => bad('too_many_triangles', `三角形が多すぎます（上限 ${limits.maxTriangles.toLocaleString('en-US')}）。`);
-  /** 読む量の上限を超えたとき。三角形の上限も超えるもの（triangles() が数を返す）は、三角形の上限で断る。 */
+  /** 読む量の上限を超えたとき。三角形の上限も超えるもの（triangles() が、まだ out.f に入っていない三角形の数を返す）は、三角形の上限で断る。 */
   const overflow = (message, triangles) => {
     if (out.f.length + triangles() > limits.maxTriangles) tooManyTriangles();
     bad('too_complex', message);
@@ -537,6 +539,50 @@ function parseGlb(bytes, limits) {
       throw error;
     }
   };
+  /** プリミティブの読まずに分かる三角形の数（点・線、読めない・不正なものは 0。拒否は従来どおりの順で、本来の読み取りが行う）。 */
+  const knownOf = (primitive) => {
+    try {
+      const mode = uint(primitive.mode, 4);
+      if (mode < 4 || mode > 6) return 0;
+      const indices = peekIndices(primitive);
+      if (indices === undefined) return 0;
+      return knownTriangles(mode, indices, indices ? indices.count : accessor(primitive.attributes.POSITION, 'VEC3', [5126]).count);
+    } catch (error) {
+      if (error instanceof MeshInputError || error instanceof TypeError) return 0;
+      throw error;
+    }
+  };
+  /**
+   * ファイル全体（シーンから辿る各ノードのメッシュの各プリミティブ。同じメッシュはノードごと）の、読まずに分かる三角形の合計。
+   * 読む量の上限で断るときに 1 回だけ数える（位置のアクセサ 1 つを多数のプリミティブ・ノードが添字の範囲で分けて使うものは、
+   * 位置の上限に当たった時点では、三角形の多くがまだ読んでいないプリミティブにある）。手間はノードの数（各ノード 1 回）と、
+   * プリミティブの延べの上限（超えた分は数えない）と、JSON の大きさで抑える。辿れないもの・不正なものは数えない（下界）。
+   */
+  let fileKnown = null;
+  const knownInFile = () => {
+    if (fileKnown !== null) return fileKnown;
+    let sum = 0;
+    let counted = 0;
+    const seen = new Set();
+    const visit = (index, depth) => {
+      if (depth > limits.maxDepth || counted > limits.maxPrimitives || !Number.isInteger(index) || seen.has(index)) return;
+      seen.add(index);
+      const node = nodes[index];
+      if (!isObject(node)) return;
+      const mesh = Number.isInteger(node.mesh) ? meshes[node.mesh] : undefined;
+      if (isObject(mesh) && Array.isArray(mesh.primitives)) {
+        for (const primitive of mesh.primitives) {
+          if (++counted > limits.maxPrimitives) return;
+          sum += knownOf(primitive);
+        }
+      }
+      if (Array.isArray(node.children)) for (const child of node.children) visit(child, depth + 1);
+    };
+    for (const root of roots) visit(root, 0);
+    fileKnown = sum;
+    return sum;
+  };
+  let processedKnown = 0; // 読み終えた（out.f に入れた）プリミティブの、読まずに分かる三角形の合計（knownInFile と同じ数え方）
   let skipped = 0;
   let stitches = 0;
   const visited = new Set();
@@ -568,18 +614,7 @@ function parseGlb(bytes, limits) {
       const readCache = new Map();
       reads.primitives += mesh.primitives.length;
       if (reads.primitives > limits.maxPrimitives) {
-        overflow('プリミティブ（面の集まり）が多すぎます。', () => mesh.primitives.reduce((sum, primitive) => {
-          try {
-            const mode = uint(primitive.mode, 4);
-            if (mode < 4 || mode > 6) return sum;
-            const indices = peekIndices(primitive);
-            if (indices === undefined) return sum;
-            return sum + knownTriangles(mode, indices, indices ? indices.count : accessor(primitive.attributes.POSITION, 'VEC3', [5126]).count);
-          } catch (error) {
-            if (error instanceof MeshInputError || error instanceof TypeError) return sum;
-            throw error;
-          }
-        }, 0));
+        overflow('プリミティブ（面の集まり）が多すぎます。', () => mesh.primitives.reduce((sum, primitive) => sum + knownOf(primitive), 0));
       }
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
@@ -593,8 +628,15 @@ function parseGlb(bytes, limits) {
         const peeked = peekIndices(primitive);
         const corners = peeked === undefined ? 0 : peeked ? peeked.count : position.count;
         // 1. 三角形の上限（読まずに数が分かるもの）。読む量の上限より先に確かめる（どちらも超えるなら、三角形の上限の文で断る）。
-        if (peeked !== undefined && out.f.length + knownTriangles(mode, peeked, corners) > limits.maxTriangles) tooManyTriangles();
-        const triangles = () => (peeked !== undefined && peeked && mode !== 4 ? stripTriangles(peeked, corners, mode === 5) : knownTriangles(mode, peeked, corners));
+        const known = peeked === undefined ? 0 : knownTriangles(mode, peeked, corners);
+        if (out.f.length + known > limits.maxTriangles) tooManyTriangles();
+        // 読む量の上限で断るときの三角形の数: 読み終えたもの（out.f）＋ このプリミティブ（添字のある帯・扇は添字を 1 回読んで数える）
+        // ＋ まだ読んでいない他のプリミティブの読まずに分かる数（ファイル全体の合計から、読み終えた分とこのプリミティブの分を除く）。
+        const triangles = () => {
+          const rest = Math.max(knownInFile() - processedKnown - known, 0);
+          if (out.f.length + rest > limits.maxTriangles) return rest; // 他だけで超える（このプリミティブの添字は読まない）
+          return rest + (peeked !== undefined && peeked && mode !== 4 ? stripTriangles(peeked, corners, mode === 5) : known);
+        };
         // 2. 読む量の上限
         const key = [primitive.attributes.POSITION, ...deltas.map((d) => d[2])].join(',');
         let entry = readCache.get(key);
@@ -614,6 +656,7 @@ function parseGlb(bytes, limits) {
         // lazy で新しく変換する頂点は、このプリミティブの面の頂点の指定の数まで
         if (lazy) spend('deltas', Math.min(corners, position.count) * deltas.length, DELTAS, triangles);
         spend('corners', corners, `読み取る面の頂点の指定が多すぎます${REPEATED}。`, triangles);
+        processedKnown += known; // ここから下は読む量の上限で断らない（このプリミティブの三角形は out.f に入る）
         // 3. 頂点の変換
         if (!entry) {
           if (full) {

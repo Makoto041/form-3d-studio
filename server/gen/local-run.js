@@ -1,13 +1,18 @@
 // ローカル生成ランナー（外部プログラム）を直接の子として起動し、時間切れ・取り消し・close で止め、止まったことを確かめる監督。
+// stopped:true は「直接の子の終了と、そのプロセスグループが空になったこと」を確かめた、という意味で、子孫全体が止まった保証ではない
+// （setsid などでグループを抜けた子孫は止められず、検知もできない）。確かめられるかは init がゾンビを回収するかによる
+// （コンテナでは init が要る。無ければ unconfirmed になる見込み。実 Docker では未検証）。
+// unconfirmed のあとは、裏で確認を続け、確認できるまで次の run を起動しない（gen_unconfirmed）。
 // 3a: 未結線（製品のどこからも import しない）。出力の読み取り・作業ディレクトリの削除・資源の上限は次の段（3b 以降）。
 import { spawn as nodeSpawn } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from '../errors.js';
 
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const POLL_MS = 10;
+const POLL_MS = 10; // 停止確認（前面）の間隔
+const BG_POLL_MS = 250; // unconfirmed のあとの裏の確認の間隔
 const MAX_MS = 24 * 60 * 60 * 1000;
 
 // message は固定の日本語。command・パス・子の stderr・例外の文は入れない。
@@ -15,6 +20,8 @@ const ERRORS = {
   timeout: () => new AppError(504, 'gen_timeout', '生成に時間がかかりすぎたため、中止しました。'),
   cancelled: () => new AppError(409, 'gen_cancelled', '生成を取り消しました。'),
   failed: () => new AppError(502, 'gen_failed', '生成に失敗しました。'),
+  closed: () => new AppError(503, 'gen_closed', '処理の受付を終了しています。'),
+  unconfirmed: () => new AppError(503, 'gen_unconfirmed', '前の生成の停止を確かめられていないため、いまは新しい生成を始められません。'),
   busy: () => new AppError(503, 'gen_busy', '別の生成を実行中です。しばらくしてからやり直してください。'),
 };
 const CONFIG_ERROR = 'ローカル生成ランナーの設定が正しくありません。';
@@ -38,13 +45,16 @@ function checkConfig(config) {
 
 function defaultSignalGroup(pgid, sig) { process.kill(-pgid, sig); }
 
+const isSignal = (s) => !!s && typeof s === 'object' && typeof s.aborted === 'boolean'
+  && typeof s.addEventListener === 'function' && typeof s.removeEventListener === 'function';
+
 /** 試験専用の入口（spawn・signalGroup・now を差し替える）。製品から import しない。 */
 export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGroup = defaultSignalGroup, now = Date.now } = {}) {
   const cfg = checkConfig(config);
-  let active = null; // { stop(reason), disposition }
+  let active = null; // { stop(reason), disposition, unconfirmed?, bg? }。unconfirmed のあいだは確認できるまで解放しない
   let closed = false;
 
-  // 停止確認の待ち（stopConfirmMs で必ず終わる短いタイマー）は unref しない。unref すると、子が消えた後にイベントループが空になり確認が終わらない。
+  // 前面の停止確認の待ち（stopConfirmMs で必ず終わる短いタイマー）は unref しない。unref すると、子が消えた後にイベントループが空になり確認が終わらない。
   const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
   const frozen = (d) => Object.freeze({ pid: null, exit: null, reason: null, ...d });
 
@@ -56,7 +66,8 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     try { signalGroup(pid, 'SIGKILL'); } catch { /* すでに空、または権限なし（あとの確認で判定する） */ }
   }
 
-  function run(input, { signal, onStarted } = {}) {
+  /** どんな入力でも同期で投げない。 */
+  function run(input, opts) {
     let settleResult;
     let settleDisp;
     const result = new Promise((resolve, reject) => { settleResult = { resolve, reject }; });
@@ -64,42 +75,84 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     result.catch(() => {}); // 誰も待たなくても unhandledRejection にしない
 
     let finished = false;
-    const finish = (disp, outcome) => {
+    const entry = { stop: () => {}, disposition, unconfirmed: false, bg: null };
+    // keepActive: unconfirmed のとき枠を解放せず、裏の確認が終わるまで持つ。
+    const finish = (disp, outcome, keepActive = false) => {
       if (finished) return;
       finished = true;
-      if (active === entry) active = null;
+      if (!keepActive && active === entry) active = null;
       settleDisp(frozen(disp));
       if (outcome.ok) settleResult.resolve(outcome.value); else settleResult.reject(outcome.error);
     };
-    const entry = { stop: () => {}, disposition };
-
     const notStarted = (reason, error) => finish({ kind: 'not_started', stopped: true, reason }, { ok: false, error });
+    const handle = { result, disposition };
 
-    const jobId = input && typeof input === 'object' ? input.jobId : undefined;
-    if (closed) { notStarted('closed', ERRORS.cancelled()); return { result, disposition }; }
-    if (active) { notStarted('busy', ERRORS.busy()); return { result, disposition }; }
-    if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) { notStarted('invalid_job_id', ERRORS.failed()); return { result, disposition }; }
-    if (signal?.aborted) { notStarted('aborted_before_start', ERRORS.cancelled()); return { result, disposition }; }
+    let jobId;
+    let signal;
+    let onStarted;
+    let signalOk = true;
+    try {
+      jobId = input && typeof input === 'object' ? input.jobId : undefined;
+      const o = opts && typeof opts === 'object' ? opts : {};
+      signal = o.signal;
+      onStarted = o.onStarted;
+      if (signal !== undefined && !isSignal(signal)) signalOk = false;
+    } catch { signalOk = false; }
+
+    if (closed) { notStarted('closed', ERRORS.closed()); return handle; }
+    if (active?.unconfirmed) { notStarted('unconfirmed', ERRORS.unconfirmed()); return handle; }
+    if (active) { notStarted('busy', ERRORS.busy()); return handle; }
+    if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId) || jobId === '.' || jobId === '..') { notStarted('invalid_job_id', ERRORS.failed()); return handle; }
+    if (!signalOk) { notStarted('invalid_signal', ERRORS.failed()); return handle; }
+    try { if (signal?.aborted) { notStarted('aborted_before_start', ERRORS.cancelled()); return handle; } } catch { notStarted('invalid_signal', ERRORS.failed()); return handle; }
 
     active = entry;
     let stopReason = null;
     let earlyStop = null;
     entry.stop = (reason) => { earlyStop ??= reason; };
     const onAbort = () => entry.stop('cancelled');
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const cleanupSignal = () => signal?.removeEventListener('abort', onAbort);
+    const cleanupSignal = () => { try { signal?.removeEventListener('abort', onAbort); } catch { /* 無視 */ } };
+    try { signal?.addEventListener('abort', onAbort, { once: true }); } catch {
+      notStarted('invalid_signal', ERRORS.failed());
+      return handle;
+    }
+
+    // 内側と、想定外の失敗の経路で共有する状態。
+    let pid = null;
+    let exitInfo = null;
+    let timer = null;
+
+    /** 確認できなかった。枠は持ったまま、裏で 'exit' とグループが空の両方を確かめ、確かめられたら枠を解放する。 */
+    function startBackground() {
+      entry.unconfirmed = true;
+      if (closed) return; // close のあとは確認を続けない
+      let stopped = false;
+      let wake = null;
+      const bg = { stop() { stopped = true; wake?.(); }, done: null };
+      bg.done = (async () => {
+        while (!stopped) {
+          if (exitInfo && groupEmpty(pid)) { if (active === entry) active = null; return; }
+          killGroup(pid);
+          await new Promise((resolve) => { wake = resolve; setTimeout(resolve, BG_POLL_MS).unref(); });
+        }
+      })().catch(() => {});
+      entry.bg = bg;
+    }
 
     (async () => {
       const cwd = path.join(cfg.workRoot, jobId);
       try {
-        await mkdir(cwd, { recursive: true, mode: 0o700 });
+        await mkdir(cfg.workRoot, { recursive: true, mode: 0o700 });
+        await mkdir(cwd, { mode: 0o700 }); // 既存（ディレクトリ・リンクを含む）は EEXIST で失敗させる
+        const st = await lstat(cwd);
+        if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('not a directory');
       } catch {
         cleanupSignal();
         return notStarted('workdir_failed', ERRORS.failed());
       }
       if (earlyStop) {
         cleanupSignal();
-        return notStarted('aborted_before_start', ERRORS.cancelled());
+        return notStarted('aborted_before_start', earlyStop === 'closed' ? ERRORS.closed() : ERRORS.cancelled());
       }
 
       let child;
@@ -110,9 +163,8 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         return notStarted('spawn_failed', ERRORS.failed());
       }
 
-      let exitInfo = null;
       let onExitWaiter = null;
-      const pid = Number.isInteger(child?.pid) ? child.pid : null;
+      pid = Number.isInteger(child?.pid) ? child.pid : null;
       const exited = new Promise((resolve) => { onExitWaiter = resolve; });
       child.on('error', () => { if (pid === null) { cleanupSignal(); notStarted('spawn_failed', ERRORS.failed()); onExitWaiter(); } });
       if (pid === null) return; // 'error' を待つ（ENOENT など）
@@ -120,7 +172,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
 
       try { onStarted?.({ pid }); } catch { /* 監督を壊さない */ }
 
-      let timer = null;
       let stopping = false;
       const stop = (reason) => {
         if (stopping) return;
@@ -144,39 +195,50 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       // 'exit' 後にグループが残っていれば止める。止める判定の期限は stopConfirmMs。
       const deadline = now() + cfg.stopConfirmMs;
       if (!stopping && !groupEmpty(pid)) { stopping = true; stopReason = stopReason ?? 'residue'; }
+      let lastKill = now();
       if (stopping) killGroup(pid);
 
       let confirmed = false;
       for (;;) {
         if (exitInfo && groupEmpty(pid)) { confirmed = true; break; }
         if (now() >= deadline) break;
-        if (stopping) killGroup(pid);
-        await Promise.race([exited, sleep(POLL_MS)]);
-        if (exitInfo) await sleep(0);
+        if (stopping && now() - lastKill >= 100) { killGroup(pid); lastKill = now(); }
+        await (exitInfo ? sleep(POLL_MS) : Promise.race([exited, sleep(POLL_MS)]));
       }
 
       const disp = { kind: confirmed ? 'exited' : 'unconfirmed', stopped: confirmed, pid, exit: exitInfo, reason: stopReason };
       let error = null;
       if (stopReason === 'timeout') error = ERRORS.timeout();
-      else if (stopReason === 'cancelled' || stopReason === 'closed') error = ERRORS.cancelled();
-      else if (!exitInfo || exitInfo.code !== 0) error = ERRORS.failed();
-      if (error) finish(disp, { ok: false, error });
+      else if (stopReason === 'cancelled') error = ERRORS.cancelled();
+      else if (stopReason === 'closed') error = ERRORS.closed();
+      else if (!confirmed || stopReason === 'residue' || !exitInfo || exitInfo.code !== 0) error = ERRORS.failed();
+      if (!confirmed) startBackground();
+      if (error) finish(disp, { ok: false, error }, !confirmed);
       else finish(disp, { ok: true, value: { exit: exitInfo } });
     })().catch(() => {
-      // 想定外の失敗でも disposition は 1 回だけ解決する（起動済みかは分からないので unconfirmed）。
+      // 想定外の失敗。起動済み（pid が分かる）なら止めてから unconfirmed にして裏で確認する。起動していなければ not_started。
       cleanupSignal();
-      finish({ kind: 'unconfirmed', stopped: false, reason: 'internal' }, { ok: false, error: ERRORS.failed() });
+      if (timer) clearTimeout(timer);
+      if (finished) return;
+      if (pid === null) { notStarted('internal', ERRORS.failed()); return; }
+      killGroup(pid);
+      startBackground();
+      finish({ kind: 'unconfirmed', stopped: false, pid, exit: exitInfo, reason: 'internal' }, { ok: false, error: ERRORS.failed() }, true);
     });
 
-    return { result, disposition };
+    return handle;
   }
 
   async function close() {
     closed = true;
     const cur = active;
     if (!cur) return;
-    cur.stop('closed');
-    await cur.disposition;
+    if (!cur.unconfirmed) {
+      cur.stop('closed');
+      await cur.disposition;
+    }
+    // 裏の確認は止めて戻る（確認できていなくても永久には待たない）。
+    if (cur.bg) { cur.bg.stop(); await cur.bg.done; }
   }
 
   return { run, close };

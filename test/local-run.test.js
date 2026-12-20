@@ -1,9 +1,10 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { createLocalRunner, createLocalRunnerForTest } from '../server/gen/local-run.js';
 
 const FIXTURE = fileURLToPath(new URL('./local-run.fixture.js', import.meta.url));
@@ -79,11 +80,13 @@ test('時間切れ: gen_timeout、pid が消える', async () => {
   assert.equal(e.code, 'gen_timeout'); assert.equal(e.status, 504);
   const d = await h.disposition;
   assert.equal(d.stopped, true); assert.equal(d.kind, 'exited'); assert.equal(d.reason, 'timeout');
-  assert.equal(alive(Number(readFileSync(out + '.pid', 'utf8'))), false);
+  const tpid = Number(readFileSync(out + '.pid', 'utf8'));
+  pids.add(tpid);
+  assert.equal(alive(tpid), false);
 });
 
 test('取り消し: gen_cancelled、孫も消える', async () => {
-  const { r, out } = make('grandchild-hang');
+  const { r, out } = make('grandchild-hang', { stopConfirmMs: 10000 });
   const ac = new AbortController();
   const h = r.run({ jobId: 'c1' }, { signal: ac.signal });
   const gpid = Number(await waitFile(out + '.gpid'));
@@ -97,18 +100,19 @@ test('取り消し: gen_cancelled、孫も消える', async () => {
   assert.equal(alive(pid), false); assert.equal(alive(gpid), false);
 });
 
-test('孫を残して自分は終わる: グループが止められ stopped:true', async () => {
-  const { r, out } = make('grandchild-leave');
+test('孫を残して自分は終わる: グループは止まり stopped:true だが、結果は拒否（出力が不完全かもしれない）', async () => {
+  const { r, out } = make('grandchild-leave', { stopConfirmMs: 10000 });
   const h = r.run({ jobId: 'g1' });
-  await h.result; // 自分は 0 終了
+  assert.equal((await rejection(h.result)).code, 'gen_failed'); // 自分は 0 終了でも拒否
   const d = await h.disposition;
-  assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true);
+  assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true); assert.equal(d.reason, 'residue');
+  assert.deepEqual(d.exit, { code: 0, signal: null });
   const gpid = Number(readFileSync(out + '.gpid', 'utf8'));
   pids.add(gpid);
   assert.equal(alive(gpid), false);
 });
 
-test('止まらない signalGroup: unconfirmed・stopped:false', async () => {
+test('止まらない signalGroup: unconfirmed・stopped:false、disposition は 1 回だけ解決', async () => {
   const { r, out } = make('hang', { timeoutMs: 200, stopConfirmMs: 300 }, { signalGroup: () => {} });
   const h = r.run({ jobId: 'u1' });
   const pid = Number(await waitFile(out + '.pid'));
@@ -117,7 +121,171 @@ test('止まらない signalGroup: unconfirmed・stopped:false', async () => {
   assert.equal(e.code, 'gen_timeout');
   const d = await h.disposition;
   assert.equal(d.kind, 'unconfirmed'); assert.equal(d.stopped, false);
-  assert.equal(await Promise.race([h.disposition, sleep(50)]) === d, true);
+  assert.ok(Object.isFrozen(d));
+  assert.equal(await h.disposition, d); // 同じ値のまま
+});
+
+// 子とグループの実際の停止を許すかを切り替えられる signalGroup（止まらない状態の再現）
+function gate() {
+  const g = { real: false, calls: 0 };
+  g.fn = (pgid, sig) => { g.calls++; if (g.real) process.kill(-pgid, sig); };
+  return g;
+}
+async function startedWithin(r, prefix, ms) {
+  for (let i = 0, t = Date.now(); Date.now() - t < ms; i++) {
+    let pid = null;
+    const h = r.run({ jobId: `${prefix}${i}` }, { onStarted: (x) => { pid = x.pid; } });
+    h.result.catch(() => {});
+    const d = await h.disposition.catch(() => null);
+    if (pid !== null) return pid;
+    assert.equal(d?.kind, 'not_started');
+    await sleep(100);
+  }
+  return null;
+}
+
+test('P2-1: unconfirmed のあとは次を起動せず gen_unconfirmed。確認できると次が通る', async () => {
+  const g = gate();
+  const { r, out } = make('hang', { timeoutMs: 200, stopConfirmMs: 300 }, { signalGroup: g.fn });
+  const h1 = r.run({ jobId: 'p1' });
+  const pid = Number(await waitFile(out + '.pid'));
+  pids.add(pid);
+  await rejection(h1.result);
+  assert.equal((await h1.disposition).kind, 'unconfirmed');
+  let started = 0;
+  const h2 = r.run({ jobId: 'p2' }, { onStarted: () => { started++; } });
+  const e = await rejection(h2.result);
+  assert.equal(e.code, 'gen_unconfirmed'); assert.equal(e.status, 503);
+  assert.equal((await h2.disposition).kind, 'not_started');
+  assert.equal(started, 0);
+  assert.equal(existsSync(path.join(root, 'work', 'p2')), false);
+  assert.equal(alive(pid), true); // 前の子はまだ残っている
+  g.real = true; // 止められるようになる。裏の確認が子を止め、枠が空く
+  const next = await startedWithin(r, 'p3-', 5000);
+  assert.ok(next !== null, '確認できたあとは次が起動する');
+  pids.add(next);
+  assert.equal(alive(pid), false);
+});
+
+test('P2-1: close は裏の確認を止めて、永久に待たずに戻る', async () => {
+  const g = gate();
+  const { r, out } = make('hang', { timeoutMs: 100, stopConfirmMs: 200 }, { signalGroup: g.fn });
+  const h = r.run({ jobId: 'cl1' });
+  pids.add(Number(await waitFile(out + '.pid')));
+  await rejection(h.result);
+  assert.equal((await h.disposition).kind, 'unconfirmed');
+  const t = Date.now();
+  await r.close();
+  assert.ok(Date.now() - t < 1000);
+  const n = g.calls;
+  await sleep(600);
+  assert.equal(g.calls, n, 'close のあとは確認の呼び出しが止まっている');
+});
+
+test('P2-1: EPERM を投げる signalGroup は unconfirmed（成功も拒否）', async () => {
+  const eperm = () => { throw Object.assign(new Error('x'), { code: 'EPERM' }); };
+  const ok = make('ok', { stopConfirmMs: 200 }, { signalGroup: eperm });
+  const h = ok.r.run({ jobId: 'ep1' });
+  assert.equal((await rejection(h.result)).code, 'gen_failed');
+  const d = await h.disposition;
+  assert.equal(d.kind, 'unconfirmed'); assert.equal(d.stopped, false);
+  const e2 = (await rejection(ok.r.run({ jobId: 'ep2' }).result)).code;
+  assert.equal(e2, 'gen_unconfirmed');
+});
+
+test('P2-2: 確認できない成功（code 0・グループの残りを確かめられない）は拒否', async () => {
+  const { r } = make('ok', { stopConfirmMs: 200 }, { signalGroup: () => {} });
+  const h = r.run({ jobId: 'nc1' });
+  assert.equal((await rejection(h.result)).code, 'gen_failed');
+  const d = await h.disposition;
+  assert.equal(d.kind, 'unconfirmed'); assert.equal(d.stopped, false); assert.equal(d.reason, 'residue');
+});
+
+test('想定外の内部失敗: 起動済みなら止めて unconfirmed、確認できたら枠が空く', async () => {
+  const { r, out } = make('hang', { timeoutMs: 200 }, { now: () => { throw new Error('boom'); } });
+  const h = r.run({ jobId: 'in1' });
+  const pid = Number(await waitFile(out + '.pid'));
+  pids.add(pid);
+  const e = await rejection(h.result);
+  assert.equal(e.code, 'gen_failed');
+  const d = await h.disposition;
+  assert.equal(d.kind, 'unconfirmed'); assert.equal(d.reason, 'internal'); assert.equal(d.pid, pid);
+  for (let i = 0; i < 100 && alive(pid); i++) await sleep(20);
+  assert.equal(alive(pid), false); // killGroup 済み
+  const next = await startedWithin(r, 'in2-', 5000); // 裏の確認で枠が空き、次が起動する
+  assert.ok(next !== null);
+  pids.add(next);
+});
+
+test('spawn が同期で投げる: not_started・gen_failed。枠は塞がらない', async () => {
+  const { r } = make('ok', {}, { spawn: () => { throw new Error('x'); } });
+  for (const id of ['sp1', 'sp2']) {
+    const h = r.run({ jobId: id });
+    assert.equal((await rejection(h.result)).code, 'gen_failed');
+    const d = await h.disposition;
+    assert.equal(d.kind, 'not_started'); assert.equal(d.reason, 'spawn_failed');
+  }
+});
+
+test('mkdir の途中の abort: 起動しない', async () => {
+  let spawned = 0;
+  const { r } = make('ok', {}, { spawn: (...a) => { spawned++; return nodeSpawn(...a); } });
+  const ac = new AbortController();
+  const h = r.run({ jobId: 'ab1' }, { signal: ac.signal });
+  ac.abort(); // run の同期の部分が終わった直後（作業ディレクトリの作成の前後）
+  assert.equal((await rejection(h.result)).code, 'gen_cancelled');
+  assert.equal((await h.disposition).kind, 'not_started');
+  assert.equal(spawned, 0);
+});
+
+test('既存のディレクトリ・リンクの jobId は起動しない', async () => {
+  const work = path.join(root, 'work');
+  mkdirSync(path.join(work, 'dir1'), { recursive: true });
+  const outside = path.join(root, 'outside');
+  mkdirSync(outside);
+  symlinkSync(outside, path.join(work, 'link1'));
+  const { r } = make('ok');
+  for (const id of ['dir1', 'link1']) {
+    let started = 0;
+    const h = r.run({ jobId: id }, { onStarted: () => { started++; } });
+    assert.equal((await rejection(h.result)).code, 'gen_failed');
+    const d = await h.disposition;
+    assert.equal(d.kind, 'not_started'); assert.equal(d.reason, 'workdir_failed');
+    assert.equal(started, 0);
+  }
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test('不正な signal・opts は同期で投げず、枠も塞がない', async () => {
+  const { r } = make('ok');
+  for (const sig of [{ aborted: false }, 5, null, 'x', { aborted: false, addEventListener() {} }]) {
+    let h;
+    assert.doesNotThrow(() => { h = r.run({ jobId: 'sg1' }, { signal: sig }); });
+    assert.equal((await rejection(h.result)).code, 'gen_failed');
+    assert.equal((await h.disposition).kind, 'not_started');
+  }
+  for (const o of [null, 5, 'x']) {
+    assert.doesNotThrow(() => r.run({ jobId: 'sg2' }, o));
+    await sleep(0);
+  }
+  for (const inp of [null, 5, undefined, { get jobId() { throw new Error('x'); } }]) {
+    let h;
+    assert.doesNotThrow(() => { h = r.run(inp); });
+    await rejection(h.result);
+  }
+  await r.close();
+  await r.run({ jobId: 'sg3' }).result.catch(() => {});
+});
+
+test('限界を固定: 新しいセッションへ抜けた子孫がいても stopped:true になる（既知の限界）', async () => {
+  const { r, out } = make('grandchild-escape', { stopConfirmMs: 10000 });
+  const h = r.run({ jobId: 'es1' });
+  await h.result.catch(() => {});
+  const d = await h.disposition;
+  const gpid = Number(await waitFile(out + '.gpid'));
+  pids.add(gpid); // 必ず止める
+  assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true);
+  assert.equal(alive(gpid), true); // 検知も停止もできていない
 });
 
 test('起動失敗: gen_failed、not_started、文言にパスが出ない', async () => {
@@ -144,7 +312,7 @@ test('2 件目は busy で起動しない', async () => {
   assert.equal(existsSync(path.join(root, 'work', 'b2')), false);
   await r.close();
   assert.equal((await h1.disposition).stopped, true);
-  await rejection(h1.result);
+  assert.equal((await rejection(h1.result)).code, 'gen_closed');
 });
 
 test('終わったあとは次の run ができる', async () => {
@@ -164,18 +332,19 @@ test('起動前に中断済みなら not_started', async () => {
 
 test('jobId の検証', async () => {
   const { r } = make('ok');
-  for (const bad of ['../x', 'a/b', '', 'a b', 'x'.repeat(65), 5, undefined]) {
+  for (const bad of ['../x', '.', '..', 'a/b', '', 'a b', 'x'.repeat(65), 5, undefined]) {
     const h = r.run({ jobId: bad });
     assert.equal((await rejection(h.result)).code, 'gen_failed');
     assert.equal((await h.disposition).kind, 'not_started');
   }
 });
 
-test('close のあとの run は not_started', async () => {
+test('close のあとの run は not_started・gen_closed（503）', async () => {
   const { r } = make('ok');
   await r.close();
   const h = r.run({ jobId: 'z1' });
-  await rejection(h.result);
+  const e = await rejection(h.result);
+  assert.equal(e.code, 'gen_closed'); assert.equal(e.status, 503);
   assert.equal((await h.disposition).kind, 'not_started');
 });
 

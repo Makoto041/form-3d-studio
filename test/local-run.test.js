@@ -1,3 +1,4 @@
+import { open as fsOpenFile } from 'node:fs/promises';
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, renameSync, readlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
@@ -675,9 +676,38 @@ test('P1-1: open が終わらなくても（差し替え）outputReadMs で gen_
   const n = make('echo', OUT);
   assert.equal((await n.r.run({ jobId: 'stuck-2', files: [{ name: 'a', data: U8('y') }] }).result).bytes.length, 1);
   // 同じ runner でも次が通る（枠が残らない）
-  const again = make('ok', { ...OUT, outputReadMs: 150 }, { openOutput: () => never });
-  await rejection(again.r.run({ jobId: 'stuck-3' }).result);
-  await rejection(again.r.run({ jobId: 'stuck-4' }).result);
+  let calls = 0;
+  const again = make('echo', { ...OUT, outputReadMs: 150 }, { openOutput: (f, flags) => (++calls === 1 ? never : fsOpenFile(f, flags)) });
+  const e3 = await rejection(again.r.run({ jobId: 'stuck-3', files: [{ name: 'a', data: U8('p') }] }).result);
+  assert.equal(e3.code, 'gen_invalid_output');
+  // 2 回目は gen_busy ではなく、起動して出力まで読める
+  assert.equal((await again.r.run({ jobId: 'stuck-4', files: [{ name: 'a', data: U8('q') }] }).result).bytes.length, 1);
+});
+
+test('確認の後（出力の読み取り中）の close は、空だと確かめたグループへ信号を送らない', async () => {
+  const sent = [];
+  let runner;
+  const hooks = {
+    signalGroup: (pid, sig) => { sent.push(sig); process.kill(-pid, sig); },
+    openOutput: async (f, flags) => { sent.length = 0; const closing = runner.close(); const fh = await fsOpenFile(f, flags); closing.catch(() => {}); return fh; },
+  };
+  runner = make('echo', OUT, hooks).r;
+  const h = runner.run({ jobId: 'late-close', files: [{ name: 'a', data: U8('z') }] });
+  assert.equal((await h.result).bytes.length, 1);
+  assert.equal((await h.disposition).stopped, true);
+  assert.equal(sent.filter((s) => s === 'SIGKILL').length, 0);
+});
+
+test('onStarted が拒否する Promise を返しても、未処理の拒否にならない', async () => {
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const { r } = make('ok');
+    await r.run({ jobId: 'async-cb' }, { onStarted: async () => { throw new Error('x'); } }).result;
+    await new Promise((res) => setTimeout(res, 50));
+    assert.equal(unhandled, 0);
+  } finally { process.off('unhandledRejection', onUnhandled); }
 });
 
 test('P2-1: ジョブのディレクトリが外へのリンクに差し替えられても、外を読まない（gen_invalid_output）', async () => {

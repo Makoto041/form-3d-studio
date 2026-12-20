@@ -98,6 +98,8 @@ test('照合に使う 3 つの一致: 見積もり ID の不一致・形式違�
     const mismatch = await app.call('POST', VOID, voidBody(a.quote));
     assert.deepEqual([mismatch.status, mismatch.data.error.code], [403, 'quote_mismatch']);
     app.db.prepare("UPDATE gen_quotes SET approver = 'owner' WHERE id = ?").run(a.quote.id);
+    // 試験の前提: a と b を同時に持つ（b の発行で a は置き換えられている。ここでは取り消しの照合だけを見るので、置き換えの印を外して a を実行できる状態にする）
+    app.db.prepare('UPDATE gen_quotes SET superseded_at = NULL, superseded_by = NULL WHERE id = ?').run(a.quote.id);
     // 冪等キーの不一致: a は key(1) で実行済み。b を同じ key(1) で取り消そうとしても、別の見積もりで使われたキーなので拒否
     assert.equal((await app.call('POST', '/api/gen/jobs', { prompt: PROMPT, providerId: 'fake-sim', idempotencyKey: key(1), approval: a.approval })).status, 201);
     const jobsBefore = count(app.db, 'gen_jobs');
@@ -271,7 +273,7 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
   const file = path.join(dir, 'v8.sqlite');
   try {
     const db = openDb(file);
-    db.exec('ALTER TABLE gen_quotes DROP COLUMN voided_at; ALTER TABLE gen_quotes DROP COLUMN voided_key; PRAGMA user_version = 8;');
+    db.exec('ALTER TABLE gen_quotes DROP COLUMN voided_at; ALTER TABLE gen_quotes DROP COLUMN voided_key; ALTER TABLE gen_quotes DROP COLUMN superseded_at; ALTER TABLE gen_quotes DROP COLUMN superseded_by; PRAGMA user_version = 8;');
     const quoteId = `qt_${'D'.repeat(43)}`;
     db.prepare("INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, 'mock-ultra', 'owner', ?, 0.4, 0.4, 1, 0, 't', '2999-01-01T00:00:00.000Z')").run(quoteId, 'a'.repeat(64));
     db.prepare("INSERT INTO gen_jobs (id, idempotency_key, provider, tier, model, status, prompt, has_image, estimated_usd, cost_usd, cost_estimated, note, created_at, finished_at, quote_id) VALUES ('job_v8', ?, 'mock-ultra', 'ultra', 'm', 'succeeded', ?, 0, 0.4, 0.4, 1, 'n', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z', ?)").run(key(8), PROMPT, quoteId);
@@ -280,7 +282,7 @@ test('移行 9: 版 8 の DB（取り消しの列が無い）を開くと列が�
     db.close();
     for (let i = 0; i < 2; i += 1) {
       const re = openDb(file);
-      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 9);
+      assert.equal(re.prepare('PRAGMA user_version').get().user_version, 10);
       assert.deepEqual({ ...re.prepare('SELECT provider, approver, max_usd, voided_at, voided_key FROM gen_quotes').get() }, { provider: 'mock-ultra', approver: 'owner', max_usd: 0.4, voided_at: null, voided_key: null });
       assert.equal(rows(re), before, '見積もりとジョブの既存の列は移行の前後で一致する');
       assert.equal(count(re, 'gen_jobs'), 1);

@@ -7,7 +7,7 @@
 //   POST /api/gen/quotes/void            見積もりの取り消し（本文 { idempotencyKey, quoteId }。利用者の明示的な書き込み。冪等キー・見積もり ID・主体が一致するときだけ、BEGIN IMMEDIATE の中で取り消す。200 { voided: true, replayed }。
 //                                        すでにジョブがあれば 409 job_exists と { job }（取り消しで隠さない）。エラー: 400 invalid_request / 403 quote_mismatch / 404 quote_invalid〔未実行とは断定しない〕/ 409 idempotency_conflict・job_exists / 503 busy_db）
 //   POST /api/gen/jobs                   自由造形の生成を 1 回実行する（有料の方式は、その 1 回の承認が必須。承認は { quoteId, providerId, maxUsd }。
-//                                        エラー: 403 approval_required・quote_invalid・quote_expired・quote_mismatch / 409 quote_used・quote_voided / 402 over_budget・over_provider_cap・cost_unknown / 403 over_approved / 429 daily_limit・busy）
+//                                        エラー: 403 approval_required・quote_invalid・quote_expired・quote_mismatch / 409 quote_used・quote_voided・quote_superseded / 402 over_budget・over_provider_cap・cost_unknown / 403 over_approved / 429 daily_limit・busy）
 //   GET  /api/gen/jobs?idempotencyKey=K&quoteId=Q  承認つきの実行の照合（読むだけ。書き込み・組み立て・検査をしない）。両方が一致するジョブを { job }（GET /jobs/:id と同じ形）で返す。
 //                                        無ければ 404 no_job（その承認での実行は記録されていない）。クエリはこの 2 つを 1 つずつだけ（未知・重複・形式違いは 400）
 //   GET  /api/gen/jobs/:id               ジョブの状態と費用

@@ -259,6 +259,8 @@ export class GenJobs {
       this.db.prepare('DELETE FROM gen_quotes WHERE expires_at <= ?').run(createdAt);
       const open = this.db.prepare('SELECT COUNT(*) AS n FROM gen_quotes q WHERE NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = q.id)').get().n;
       if (open >= MAX_OPEN_QUOTES) throw new AppError(429, 'too_many_quotes', '使っていない見積もりが多すぎます。しばらくしてからやり直してください。');
+      // 置き換え: 同じ主体の、ジョブが無く・取り消されておらず・まだ置き換えられていない見積もりを、新しい見積もりの発行と同じトランザクションで置き換える（使用済みは対象外）。
+      this.db.prepare('UPDATE gen_quotes SET superseded_at = ?, superseded_by = ? WHERE approver = ? AND voided_at IS NULL AND superseded_at IS NULL AND NOT EXISTS (SELECT 1 FROM gen_jobs j WHERE j.quote_id = gen_quotes.id)').run(createdAt, id, approver);
       this.db.prepare('INSERT INTO gen_quotes (id, provider, approver, prompt_sha256, image_sha256, estimated_usd, max_usd, simulated, sends_data_out, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(id, descriptor.id, approver, sha256Hex(text), imageSha256, cost, cost, isSimulated(provider) ? 1 : 0, descriptor.sendsDataOut ? 1 : 0, createdAt, expiresAt);
       this.db.exec('COMMIT');
@@ -288,7 +290,8 @@ export class GenJobs {
 
   /**
    * 承認（approval.quoteId）が指す見積もりが、この依頼にそのまま使えるかを確かめる（読むだけ）。使えなければ何も書かずに AppError。
-   * 順序: 存在しない → 期限切れ → 使用済み → 内容の食い違い（方式・指示・参考画像・上限額・承認した主体・模擬か実か）。
+   * 順序: 存在しない → 期限切れ → 使用済み → 取り消し済み（quote_voided）→ 置き換え済み（quote_superseded）→ 内容の食い違い（方式・指示・参考画像・上限額・承認した主体・模擬か実か）。
+   * 主体の確認は最後なので、他人の見積もりでも期限切れ・使用済み・取り消し済み・置き換え済みの別は返る（認証を入れる前に直す: docs/architecture.md）。
    * 開始前の確認と、予約のトランザクションの中（within）の両方で呼ぶ（後者が確定の判定。同時に来たもう 1 つの承認に負けたら使用済みになる）。
    */
   #checkQuote(approval, { provider, descriptor, text, imageSha256, approver }) {
@@ -298,6 +301,7 @@ export class GenJobs {
     if (!(Date.parse(row.expires_at) > this.now().getTime())) throw new AppError(403, 'quote_expired', '見積もりの有効期限が切れました。費用を確かめ直してください。');
     if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE quote_id = ?').get(row.id)) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
     if (row.voided_at !== null && row.voided_at !== undefined) throw new AppError(409, 'quote_voided', 'この見積もりは取り消されています。費用を確かめ直してください。');
+    if (row.superseded_at !== null && row.superseded_at !== undefined) throw new AppError(409, 'quote_superseded', 'この見積もりは、あとから出した別の見積もりに置き換えられました。費用を確かめ直してください。');
     const sound = Number.isFinite(row.estimated_usd) && row.estimated_usd > 0 && Number.isFinite(row.max_usd) && row.max_usd >= row.estimated_usd;
     if (!sound || row.provider !== descriptor.id || row.approver !== approver || row.prompt_sha256 !== sha256Hex(text) || (row.image_sha256 ?? null) !== imageSha256
       || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(provider) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {

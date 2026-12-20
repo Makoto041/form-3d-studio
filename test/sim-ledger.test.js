@@ -148,13 +148,64 @@ test('同時の予約: 上限を超えて予約されない（Budget の層・HT
     assert.ok(results.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'budget_exceeded'));
     assert.equal(ledger(app).status().spentUsd, 0.8);
   } finally { await app.close(); }
+  // HTTP の層（主体は 1 つ = owner）: 主体ごとに生きている見積もりは 1 件。5 件の見積もりを先に出すと、生きているのは最後に発行された 1 件だけなので、
+  // 5 件を同時に開始しても 201 は 1 件まで、残りは 409 quote_superseded（呼び出しも予約も無い）。使用は月の上限を超えない。
+  // 月の上限そのもの（成功ちょうど 2 件・残りは 402）は、主体を分けた次の試験が別接続で確かめる。
   const http = await startTestApp({ env: { ...SIM, FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' } });
   try {
-    const rs = await Promise.all([1, 2, 3, 4, 5].map((n) => go(http, n)));
-    assert.ok(rs.filter((r) => r.status === 201).length <= 2);
-    assert.ok(rs.every((r) => [201, 429, 402].includes(r.status)));
+    const approvals = [];
+    for (let i = 0; i < 5; i += 1) approvals.push((await approve(http, { providerId: 'mock-ultra' })).approval);
+    const rs = await Promise.all(approvals.map((approval, i) => http.call('POST', '/api/gen/jobs', { prompt: '猫の置物', providerId: 'mock-ultra', idempotencyKey: key(i + 1), approval })));
+    assert.equal(rs.filter((r) => r.status === 201).length, 1, JSON.stringify(rs.map((r) => r.status)));
+    assert.deepEqual(rs.filter((r) => r.status !== 201).map((r) => [r.status, r.data.error.code]), Array(4).fill([409, 'quote_superseded']));
+    assert.equal(approvals.findIndex((_, i) => rs[i].status === 201), 4, '生きている見積もりは最後に発行した 1 件');
     assert.ok(http.simBudget.status().spentUsd <= 0.8);
+    assert.deepEqual([rows(http, 'sim_usage').length, http.simBudget.status().spentUsd, rowCount(http, 'gen_jobs')], [1, 0.4, 1]);
   } finally { await http.close(); }
+});
+
+test('同時の予約（別接続の GenJobs 5 つ・別々の主体）: 月の上限 $0.80・1 回 $0.40 なら、成功はちょうど 2 件で、残り 3 件は 402 over_budget。使用はちょうど $0.80', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'form-sim-multi-'));
+  const file = path.join(dir, 'multi.sqlite');
+  const releases = [];
+  let calls = 0;
+  // 遅い偽物: 呼ばれたら、試験が放すまで終わらない（予約を持ったまま同時に並ぶ）。通信しない
+  const slow = fakeSim({ costUsd: 0.4, generate: () => { calls += 1; return new Promise((resolve) => { releases.push(() => resolve({ bytes: new Uint8Array(toGlb(blobMesh(3))), model: 'slow-1' })); }); } });
+  const config = loadConfig({ FORM_GEN_SIM_MONTHLY_BUDGET_USD: '0.8' });
+  const dbs = [1, 2, 3, 4, 5].map(() => openDb(file)); // 同じ DB ファイルへの別接続（接続ごとに Budget・GenJobs。running の直列化は接続の中だけ）
+  let pending = [];
+  try {
+    const jobs = dbs.map((db) => new GenJobs({
+      db, budget: new Budget(db, config.ai),
+      simBudget: new Budget(db, { monthlyBudgetUsd: config.gen.simMonthlyBudgetUsd, dailyRequestLimit: config.gen.simDailyLimit }, undefined, { table: LEDGER_TABLES.simulated }),
+      gen: config.gen, printer: config.printer, providers: createGenProviders(config.gen, [slow]), tasks: inlineTasks({}),
+    }));
+    // 主体を分けるので、見積もりは互いを置き換えない。5 件とも、発行の時点では月の残りに収まる
+    const quotes = jobs.map((j, i) => j.quote({ prompt: '猫の置物', providerId: 'fake-sim', approver: `p${i + 1}` }));
+    assert.equal(dbs[0].prepare('SELECT COUNT(*) AS n FROM gen_quotes WHERE superseded_at IS NULL').get().n, 5);
+    const outcomes = [];
+    pending = jobs.map((j, i) => j.start({ prompt: '猫の置物', image: null, providerId: 'fake-sim', approval: { quoteId: quotes[i].id, providerId: 'fake-sim', maxUsd: quotes[i].maxUsd }, idempotencyKey: key(i + 1), approver: `p${i + 1}` })
+      .then((r) => outcomes.push({ ok: true, r }), (e) => outcomes.push({ ok: false, status: e.status, code: e.code })));
+    // 上限で拒まれた 3 件が決着し、予約を取った 2 件が呼び出しの途中で待つまで待つ（固定の待ち時間にしない）
+    const deadline = Date.now() + 5000;
+    while ((outcomes.length < 3 || releases.length < 2) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual([outcomes.length, releases.length], [3, 2], '拒否 3・呼び出し中 2');
+    assert.deepEqual(outcomes.map((o) => [o.ok, o.status, o.code]), Array(3).fill([false, 402, 'over_budget']));
+    assert.deepEqual([dbs[0].prepare('SELECT COUNT(*) AS n FROM sim_usage').get().n, dbs[0].prepare('SELECT COALESCE(SUM(cost_usd), 0) AS s FROM sim_usage').get().s], [2, 0.8], '予約は 2 件・$0.80（呼び出しの途中でも上限まで）');
+    releases.forEach((release) => release());
+    await Promise.all(pending);
+    assert.deepEqual([outcomes.filter((o) => o.ok).length, outcomes.filter((o) => !o.ok && o.status === 402 && o.code === 'over_budget').length], [2, 3]);
+    assert.ok(outcomes.filter((o) => o.ok).every((o) => o.r.job.status === 'succeeded'));
+    assert.equal(calls, 2, '拒否された 3 件は呼び出さない');
+    const used = dbs[0].prepare('SELECT COUNT(*) AS n, SUM(cost_usd) AS s FROM sim_usage').get();
+    assert.deepEqual([used.n, used.s, dbs[0].prepare('SELECT COUNT(*) AS n FROM gen_jobs').get().n], [2, 0.8, 2]);
+    assert.equal(new Budget(dbs[0], { monthlyBudgetUsd: 0.8, dailyRequestLimit: 10 }, undefined, { table: LEDGER_TABLES.simulated }).status().spentUsd, 0.8);
+  } finally {
+    releases.forEach((release) => release()); // 途中で落ちても、待っている呼び出しを残さない
+    await Promise.allSettled(pending);
+    dbs.forEach((db) => db.close());
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('失敗・取消: 課金なしと明示された失敗は予約が戻る。不明な失敗・時間切れは最大額のまま（過小に数えない）', async () => {

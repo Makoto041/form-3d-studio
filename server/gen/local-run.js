@@ -4,14 +4,17 @@
 // （コンテナでは init が要る。無ければ unconfirmed になる見込み。実 Docker では未検証）。
 // unconfirmed のあとは、裏で確認を続け、確認できるまで次の run を起動しない（gen_unconfirmed）。
 // 3a: 未結線（製品のどこからも import しない）。
-// 3b: 入力ファイルの受け渡し（in/）、出力の読み取り（out/<outputName>）、メモリの補助監視、作業ディレクトリの削除、残骸の一覧。
+// 3b: 入力ファイルの受け渡し（in/）、出力の読み取り（out/<outputName>）、メモリの補助監視、残骸の一覧。
+//   - 作業ディレクトリは消さない（自動の削除の機能は持たない）。残ったものは listLeftovers() で見え、消すかは呼び出し側が決める。
+//   - ジョブのディレクトリ・out/・in/ と入力ファイルは、workRoot を開いた fd を起点に /proc/self/fd/<fd>/<name> で 1 要素ずつ作る
+//     （パスを起点に書かない）。/proc/self/fd が働くこと・開いたものの同一性を確かめられなければ、何も書かずに起動しない。
 //   - 出力は不信入力のまま返す（bytes）。中身（GLB として正しいか）は検査しない。呼び出し側の既存の不信入力の検査に渡すこと。
-//   - 出力の読み取りは outputReadMs（既定 10 秒）の期限つき。ジョブのディレクトリと out/ は作成直後の (dev, ino) と照合してから読む・消す。
+//   - 出力の読み取りは outputReadMs（既定 10 秒）の期限つき。ジョブのディレクトリと out/ は作成直後の (dev, ino) と照合してから読む。
 //   - メモリ監視（maxRssMb）は補助であって強制の上限ではない。定期の測定のあいだの急な確保・グループを抜けた子孫・/proc を読めない環境では
 //     効かない。本当の上限は cgroup など外側の仕組みで掛ける（実 Docker・cgroup は未検証）。
 import { spawn as nodeSpawn } from 'node:child_process';
-import { mkdir, lstat, open, rm, readdir } from 'node:fs/promises';
-import { readdirSync, readFileSync, existsSync, constants as fsc } from 'node:fs';
+import { mkdir, lstat, stat, open, readdir } from 'node:fs/promises';
+import { readdirSync, readFileSync, constants as fsc } from 'node:fs';
 import path from 'node:path';
 import { types } from 'node:util';
 import { AppError } from '../errors.js';
@@ -32,6 +35,7 @@ const FILE_NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/; // 先頭は . に�
 const INPUT_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/; // 入力の名前は先頭を . と - にしない（オプションに読まれない）
 const DEFAULT_OUTPUT_READ_MS = 10000;
 const MAX_LEFTOVERS = 1000;
+const DIR_FLAGS = fsc.O_RDONLY | fsc.O_DIRECTORY | fsc.O_NOFOLLOW;
 
 // message は固定の日本語。command・パス・子の stderr・例外の文は入れない。
 const ERRORS = {
@@ -49,7 +53,9 @@ const CONFIG_ERROR = 'ローカル生成ランナーの設定が正しくあり�
 function checkConfig(config) {
   const bad = () => { throw new Error(CONFIG_ERROR); };
   if (!config || typeof config !== 'object' || Array.isArray(config)) bad();
-  const { command, args, workRoot, env = {}, timeoutMs, stopConfirmMs, outputName, maxRssMb, removeWorkDir = false, requireRssMonitor = false } = config;
+  // 作業ディレクトリの自動の削除は機能ごと外した。古い設定（true でも false でも）を黙って無視せず拒否する。
+  if ('removeWorkDir' in config) bad();
+  const { command, args, workRoot, env = {}, timeoutMs, stopConfirmMs, outputName, maxRssMb, requireRssMonitor = false } = config;
   const { maxInputBytes = DEFAULT_MAX_INPUT_BYTES, maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES, rssPollMs = DEFAULT_RSS_POLL_MS, outputReadMs = DEFAULT_OUTPUT_READ_MS } = config;
   if (typeof command !== 'string' || !path.isAbsolute(command) || command.includes('\0')) bad();
   if (!Array.isArray(args) || args.some((a) => typeof a !== 'string' || a.includes('\0'))) bad();
@@ -69,8 +75,7 @@ function checkConfig(config) {
   if (!Number.isInteger(rssPollMs) || rssPollMs < 10 || rssPollMs > 60000) bad();
   if (!Number.isInteger(outputReadMs) || outputReadMs < 10 || outputReadMs > 600000) bad();
   if (typeof requireRssMonitor !== 'boolean') bad();
-  if (typeof removeWorkDir !== 'boolean') bad(); // 既定 false（作業ディレクトリを残す）。true で、確認済みの停止のあとに消す
-  return { command, args: [...args], workRoot: path.resolve(workRoot), env: { ...env }, timeoutMs, stopConfirmMs, outputName, maxInputBytes, maxOutputBytes, maxRssMb, rssPollMs, outputReadMs, requireRssMonitor, removeWorkDir };
+  return { command, args: [...args], workRoot: path.resolve(workRoot), env: { ...env }, timeoutMs, stopConfirmMs, outputName, maxInputBytes, maxOutputBytes, maxRssMb, rssPollMs, outputReadMs, requireRssMonitor };
 }
 
 function defaultSignalGroup(pgid, sig) { process.kill(-pgid, sig); }
@@ -140,15 +145,19 @@ function checkFiles(files, maxInputBytes) {
 const isSignal = (s) => !!s && typeof s === 'object' && typeof s.aborted === 'boolean'
   && typeof s.addEventListener === 'function' && typeof s.removeEventListener === 'function';
 
-/** 試験専用の入口（spawn・signalGroup・now・readGroupRss・procAvailable・openOutput を差し替える）。製品から import しない。 */
-export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGroup = defaultSignalGroup, now = Date.now, readGroupRss = procGroupRss, procAvailable = procAvailableDefault, openOutput = (f, flags) => open(f, flags) } = {}) {
+const defaultFdPath = (fd) => `/proc/self/fd/${fd}`;
+
+/**
+ * 試験専用の入口（spawn・signalGroup・now・readGroupRss・procAvailable・openOutput・fdPath・prepareStep を差し替える）。製品から import しない。
+ * fdPath: 開いたディレクトリの fd を起点にするパス（既定 /proc/self/fd/<fd>）。prepareStep: 作業場所の準備の各段の直後に呼ぶ（差し替えの競合を決定論的に作る）。
+ */
+export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGroup = defaultSignalGroup, now = Date.now, readGroupRss = procGroupRss, procAvailable = procAvailableDefault, openOutput = (f, flags) => open(f, flags), fdPath = defaultFdPath, prepareStep = () => {} } = {}) {
   const cfg = checkConfig(config);
-  // 読み取り専用の能力。rssMonitor は「maxRssMb を設定し、かつ /proc を読める」ときだけ true（Linux 以外では監視なしで動く）。
+  // 読み取り専用の能力。rssMonitor は「maxRssMb を設定し、かつ /proc を読める」ときだけ true（読めなければ監視なし。なお /proc/self/fd が無ければ run は起動しない）。
   const capabilities = Object.freeze({ rssMonitor: cfg.maxRssMb !== undefined && !!procAvailable() });
   // maxRssMb を設定したのに監視できない環境を、設定で拒否できる（結線のときは true を勧める）。
   if (cfg.requireRssMonitor && cfg.maxRssMb !== undefined && !capabilities.rssMonitor) throw new Error(CONFIG_ERROR);
-  const procFd = existsSync('/proc/self/fd'); // あれば、出力は記録した out/ の fd を起点に開く
-  let cleanupFailures = 0;
+  let rootId = null; // 最初に確かめた workRoot の (dev, ino)。以後の run は同じものでなければ起動しない
   let active = null; // { stop(reason), disposition, unconfirmed?, bg? }。unconfirmed のあいだは確認できるまで解放しない
   let closed = false;
 
@@ -164,12 +173,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     try { signalGroup(pid, 'SIGKILL'); } catch { /* すでに空、または権限なし（あとの確認で判定する） */ }
   }
 
-  /** ディレクトリの (dev, ino) を lstat で記録する（リンクは拒否）。 */
-  async function recordDir(p) {
-    const st = await lstat(p, { bigint: true });
-    if (!st.isDirectory()) throw new Error('not a directory');
-    return { dev: st.dev, ino: st.ino };
-  }
   /** ジョブのディレクトリと out/（と in/）が、リンクでないディレクトリで、作成直後に記録したものと同じか。 */
   async function sameDirs(dir, ids) {
     if (!ids.job) return false;
@@ -184,23 +187,72 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     return true;
   }
 
+  const at = (fh, name) => `${fdPath(fh.fd)}/${name}`; // name は検証済み（区切りを含まない）
+  const sameId = (a, b) => a.dev === b.dev && a.ino === b.ino;
+  const changed = () => new Error('changed');
+
   /**
-   * 作業ディレクトリの削除。消す前に、記録した (dev, ino) と同じディレクトリか確かめ、違えば消さず cleanupFailures に数える。
-   * rm recursive はリンクを辿らない（リンク自体を消す）。失敗は計数に残す（握りつぶさない）。
-   * 限界: 確認と rm の間の差し替えは、別セッションへ抜けた子孫がいると防げない（コンテナ単位の停止に置き換えるまで）。
+   * 開いたディレクトリ parent の直下に name を 0700 で新規に作り（既存は EEXIST で失敗）、リンクを辿らずに開く。
+   * 開いたものがディレクトリで、いまその名前が指すもの（lstat。リンクならディレクトリでない）と同じ (dev, ino) であることを確かめる。
+   * 開いた fd は opened に入れる（呼び出し側が必ず閉じる）。
    */
-  async function removeDir(dir, ids) {
-    if (!cfg.removeWorkDir || !dir) return;
+  async function makeChildDir(parent, name, step, opened) {
+    await mkdir(at(parent, name), { mode: 0o700 });
+    await prepareStep(`${step}-created`);
+    const fh = await open(at(parent, name), DIR_FLAGS);
+    opened.push(fh);
+    await prepareStep(`${step}-opened`);
+    const st = await fh.stat({ bigint: true });
+    const named = await lstat(at(parent, name), { bigint: true });
+    if (!st.isDirectory() || !named.isDirectory() || !sameId(named, st)) throw changed();
+    await prepareStep(`${step}-checked`);
+    return { fh, st };
+  }
+
+  /**
+   * 作業場所の準備。workRoot を O_DIRECTORY|O_NOFOLLOW で開いた fd を起点に、ジョブのディレクトリ・out/・in/・入力ファイルを作る。
+   * /proc/self/fd/<fd> が開いた workRoot と同じものを指すと確かめられなければ、何も作らずに失敗する。
+   * 成功なら null、失敗なら not_started の reason を返す（ids に作成直後の (dev, ino) を記録する）。fd はすべての経路で閉じる。
+   */
+  async function prepare(jobId, files, ids) {
+    const opened = [];
+    let reason = 'workdir_failed';
     try {
-      if (!(await sameDirs(dir, ids))) throw new Error('changed');
-      await rm(dir, { recursive: true });
-    } catch { cleanupFailures++; }
+      await mkdir(cfg.workRoot, { recursive: true, mode: 0o700 }); // workRoot（設定の場所）だけはパスで作る
+      const root = await open(cfg.workRoot, DIR_FLAGS);
+      opened.push(root);
+      const rootSt = await root.stat({ bigint: true });
+      if (!rootSt.isDirectory() || (rootId && !sameId(rootSt, rootId))) throw changed();
+      const viaFd = await stat(fdPath(root.fd), { bigint: true }); // fd 起点のパスが働くことの確証
+      if (!viaFd.isDirectory() || !sameId(viaFd, rootSt)) throw changed();
+      rootId ??= { dev: rootSt.dev, ino: rootSt.ino };
+      await prepareStep('root-opened');
+      const job = await makeChildDir(root, jobId, 'job', opened);
+      ids.job = { dev: job.st.dev, ino: job.st.ino };
+      reason = 'input_failed';
+      const out = await makeChildDir(job.fh, 'out', 'out', opened);
+      ids.out = { dev: out.st.dev, ino: out.st.ino };
+      if (files.length > 0) {
+        const inDir = await makeChildDir(job.fh, 'in', 'in', opened);
+        ids.in = { dev: inDir.st.dev, ino: inDir.st.ino };
+        for (const f of files) {
+          const fh = await open(at(inDir.fh, f.name), fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
+          opened.push(fh);
+          await fh.writeFile(f.data); // O_CREAT|O_EXCL: 新しく作った通常のファイルだけ（既存・リンクは EEXIST）
+        }
+      }
+      return null;
+    } catch {
+      return reason;
+    } finally {
+      for (const fh of opened.reverse()) await fh.close().catch(() => {});
+    }
   }
 
   /**
    * out/<outputName> を読む。全体（lstat から読み終わりまで）に outputReadMs の期限を置き、超えたら gen_invalid_output。
    * 読む前にジョブのディレクトリと out/ の同一性を確かめ、out/ は記録と同じものを fd で開いて、その fd を起点にファイルを開く
-   * （/proc が無ければパスで開き、開いたあとの fstat と、読み終えたあとの同一性の再確認で補う）。
+   * （/proc/self/fd が働くことは準備のときに確かめ済み。働かなければ起動していない）。
    * ファイルは O_NONBLOCK で開き（FIFO で止まらない）、開いたあとの fstat で通常ファイル・nlink 1・大きさの範囲を確かめる。中身は検査しない。
    */
   async function readOutput(dir, ids) {
@@ -218,7 +270,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         const dst = await dh.stat({ bigint: true });
         if (!dst.isDirectory() || dst.dev !== ids.out.dev || dst.ino !== ids.out.ino) throw bad();
         live();
-        const file = path.join(procFd ? `/proc/self/fd/${dh.fd}` : outDir, cfg.outputName);
+        const file = at(dh, cfg.outputName);
         const before = await lstat(file);
         if (!okStat(before)) throw bad();
         live();
@@ -234,7 +286,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
           if (bytesRead === 0) throw bad();
           got += bytesRead;
         }
-        if (!procFd && !(await sameDirs(dir, ids))) throw bad();
         return bytes;
       } finally {
         await fh?.close().catch(() => {});
@@ -307,7 +358,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
     let timer = null;
     let rssTimer = null;
     let cwd = null;
-    let created = false; // 自分が作ったジョブのディレクトリか（既存のものは消さない）
     const ids = {}; // 作成直後に記録した job・out・in の (dev, ino)
 
     /** 確認できなかった。枠は持ったまま、裏で 'exit' とグループが空の両方を確かめ、確かめられたら枠を解放する。 */
@@ -320,7 +370,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       bg.done = (async () => {
         while (!stopped) {
           if (exitInfo && groupEmpty(pid)) {
-            if (created) await removeDir(cwd, ids); // 裏の確認ができたあとに消す（枠の解放より前）
             if (active === entry) active = null;
             return;
           }
@@ -333,36 +382,14 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
 
     (async () => {
       cwd = path.join(cfg.workRoot, jobId);
-      try {
-        await mkdir(cfg.workRoot, { recursive: true, mode: 0o700 });
-        await mkdir(cwd, { mode: 0o700 }); // 既存（ディレクトリ・リンクを含む）は EEXIST で失敗させる
-        created = true;
-        ids.job = await recordDir(cwd); // 作成直後に記録（リンク・ディレクトリでないものは拒否）
-      } catch {
+      // 作業場所は消さない（失敗しても残し、listLeftovers で見える）。
+      const prepFailed = await prepare(jobId, files, ids);
+      if (prepFailed) {
         cleanupSignal();
-        if (created) await removeDir(cwd, ids);
-        return notStarted('workdir_failed', ERRORS.failed());
-      }
-      try {
-        await mkdir(path.join(cwd, 'out'), { mode: 0o700 });
-        ids.out = await recordDir(path.join(cwd, 'out'));
-        if (files.length > 0) {
-          const inDir = path.join(cwd, 'in');
-          await mkdir(inDir, { mode: 0o700 });
-          ids.in = await recordDir(inDir);
-          for (const f of files) {
-            const fh = await open(path.join(inDir, f.name), 'wx', 0o600);
-            try { await fh.writeFile(f.data); } finally { await fh.close(); }
-          }
-        }
-      } catch {
-        cleanupSignal();
-        await removeDir(cwd, ids);
-        return notStarted('input_failed', ERRORS.failed());
+        return notStarted(prepFailed, ERRORS.failed());
       }
       if (earlyStop) {
         cleanupSignal();
-        await removeDir(cwd, ids);
         return notStarted('aborted_before_start', earlyStop === 'closed' ? ERRORS.closed() : ERRORS.cancelled());
       }
 
@@ -371,7 +398,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         child = spawn(cfg.command, cfg.args, { shell: false, detached: true, env: cfg.env, cwd, stdio: ['ignore', 'ignore', 'ignore'] });
       } catch {
         cleanupSignal();
-        await removeDir(cwd, ids);
         return notStarted('spawn_failed', ERRORS.failed());
       }
 
@@ -382,7 +408,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         if (pid !== null) return;
         cleanupSignal();
         onExitWaiter();
-        removeDir(cwd, ids).then(() => notStarted('spawn_failed', ERRORS.failed()));
+        notStarted('spawn_failed', ERRORS.failed());
       });
       if (pid === null) return; // 'error' を待つ（ENOENT など）
       child.once('exit', (code, sig) => { exitInfo = { code, signal: sig }; onExitWaiter(); });
@@ -435,7 +461,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         await (exitInfo ? sleep(POLL_MS) : Promise.race([exited, sleep(POLL_MS)]));
       }
 
-      // グループが空だと確かめた後は、pid が再利用されうる。以後（出力の読み取り・削除の間）の close や中断で、このグループへ信号を送らない。
+      // グループが空だと確かめた後は、pid が再利用されうる。以後（出力の読み取りの間）の close や中断で、このグループへ信号を送らない。
       if (confirmed) { stopping = true; entry.stop = () => {}; }
       const disp = { kind: confirmed ? 'exited' : 'unconfirmed', stopped: confirmed, pid, exit: exitInfo, reason: stopReason };
       let error = null;
@@ -450,7 +476,6 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         try { value = { exit: exitInfo, bytes: await readOutput(cwd, ids) }; } catch (e) { error = e; }
       }
       if (!confirmed) startBackground();
-      else await removeDir(cwd, ids); // 確認済みのときだけ、読み終えたあとに消す。unconfirmed は裏の確認のあと
       if (error) finish(disp, { ok: false, error }, !confirmed);
       else finish(disp, { ok: true, value });
     })().catch(() => {
@@ -459,7 +484,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       if (timer) clearTimeout(timer);
       if (rssTimer) clearInterval(rssTimer);
       if (finished) return;
-      if (pid === null) { (created ? removeDir(cwd, ids) : Promise.resolve()).then(() => notStarted('internal', ERRORS.failed())); return; }
+      if (pid === null) { notStarted('internal', ERRORS.failed()); return; }
       killGroup(pid);
       startBackground();
       finish({ kind: 'unconfirmed', stopped: false, pid, exit: exitInfo, reason: 'internal' }, { ok: false, error: ERRORS.failed() }, true);
@@ -491,9 +516,8 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       return { names: fit.slice(0, MAX_LEFTOVERS), skipped: all.length - fit.length, truncated: fit.length > MAX_LEFTOVERS };
     } catch { return { names: [], skipped: 0, truncated: false }; }
   }
-  const stats = () => Object.freeze({ cleanupFailures });
 
-  return { run, close, listLeftovers, stats, capabilities };
+  return { run, close, listLeftovers, capabilities };
 }
 
 export function createLocalRunner(config) {

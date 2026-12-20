@@ -1,7 +1,7 @@
 import { open as fsOpenFile } from 'node:fs/promises';
 import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, renameSync, readlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
+import { constants as fsc, mkdtempSync, mkdirSync, symlinkSync, linkSync, writeFileSync, renameSync, readlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -532,78 +532,40 @@ test('3b メモリ: /proc を読めない環境では監視なしで動き、cap
   assert.equal((await rejection(g.r.run({ jobId: 'm5' }).result)).code, 'gen_timeout');
 });
 
-test('3b 削除: removeWorkDir は既定で無効（既存の挙動）', async () => {
-  const { r } = make('ok');
-  await r.run({ jobId: 'd0' }).result;
-  assert.equal(existsSync(job('d0')), true);
-});
-
-test('3b 削除: 成功・失敗・時間切れ（確認済み）で消える。出力を読んだあとに消す', async () => {
-  const a = make('echo', { ...OUT, removeWorkDir: true });
-  const res = await a.r.run({ jobId: 'd1', files: [{ name: 'a', data: U8('xyz') }] }).result;
-  assert.equal(Buffer.from(res.bytes).toString(), 'xyz');
-  assert.equal(existsSync(job('d1')), false);
-  const b = make('fail', { removeWorkDir: true });
-  await rejection(b.r.run({ jobId: 'd2' }).result);
-  assert.equal(existsSync(job('d2')), false);
-  const c = make('hang', { removeWorkDir: true, timeoutMs: 200 });
-  const hc = c.r.run({ jobId: 'd3' });
+test('3b 残す: 作業ディレクトリは成功・失敗・時間切れ・起動の失敗・unconfirmed のどれでも残り、listLeftovers で見える', async () => {
+  const work = path.join(root, 'keep-all');
+  const a = make('echo', { ...OUT, workRoot: work });
+  assert.equal(Buffer.from((await a.r.run({ jobId: 'k1', files: [{ name: 'a', data: U8('xyz') }] }).result).bytes).toString(), 'xyz');
+  assert.equal(readFileSync(path.join(work, 'k1', 'in', 'a'), 'utf8'), 'xyz');
+  const b = make('fail', { workRoot: work });
+  await rejection(b.r.run({ jobId: 'k2' }).result);
+  const c = make('hang', { workRoot: work, timeoutMs: 200 });
+  const hc = c.r.run({ jobId: 'k3' });
   await rejection(hc.result);
   assert.equal((await hc.disposition).stopped, true);
-  assert.equal(existsSync(job('d3')), false);
-  const e = make('ok', { removeWorkDir: true }, { spawn: () => { throw new Error('x'); } });
-  await rejection(e.r.run({ jobId: 'd4' }).result);
-  assert.equal(existsSync(job('d4')), false);
-  assert.equal(a.r.stats().cleanupFailures, 0);
-});
-
-test('3b 削除: 既存のディレクトリ（自分が作っていない）は消さない。リンクは辿らない', async () => {
-  const work = path.join(root, 'work');
-  mkdirSync(path.join(work, 'keep'), { recursive: true });
-  writeFileSync(path.join(work, 'keep', 'f'), 'x');
-  const { r } = make('ok', { removeWorkDir: true });
-  await rejection(r.run({ jobId: 'keep' }).result);
-  assert.equal(readFileSync(path.join(work, 'keep', 'f'), 'utf8'), 'x');
-  // 作業ディレクトリの中のリンクは、先を消さずリンクだけ消える
-  const target = path.join(root, 'link-target');
-  mkdirSync(target, { recursive: true });
-  writeFileSync(path.join(target, 'precious'), 'p');
-  const l = make('ok', { removeWorkDir: true }, {
-    spawn: (cmd, args, o) => { symlinkSync(target, path.join(o.cwd, 'lnk')); return nodeSpawn(cmd, args, o); },
-  });
-  await l.r.run({ jobId: 'd5' }).result;
-  assert.equal(existsSync(job('d5')), false);
-  assert.equal(readFileSync(path.join(target, 'precious'), 'utf8'), 'p');
-});
-
-test('3b 削除: unconfirmed の間は残り、裏の確認のあと消える', async () => {
+  const e = make('ok', { workRoot: work }, { spawn: () => { throw new Error('x'); } });
+  await rejection(e.r.run({ jobId: 'k4' }).result);
   const g = gate();
-  const { r, out } = make('hang', { removeWorkDir: true, timeoutMs: 200, stopConfirmMs: 300 }, { signalGroup: g.fn });
-  const h = r.run({ jobId: 'd6' });
-  pids.add(Number(await waitFile(out + '.pid')));
-  await rejection(h.result);
-  assert.equal((await h.disposition).kind, 'unconfirmed');
-  assert.equal(existsSync(job('d6')), true);
-  await sleep(400);
-  assert.equal(existsSync(job('d6')), true);
+  const u = make('hang', { workRoot: work, timeoutMs: 200, stopConfirmMs: 300 }, { signalGroup: g.fn });
+  const hu = u.r.run({ jobId: 'k5' });
+  pids.add(Number(await waitFile(u.out + '.pid')));
+  await rejection(hu.result);
+  assert.equal((await hu.disposition).kind, 'unconfirmed');
   g.real = true;
-  assert.equal(await waitGone(job('d6')), true);
+  await u.r.close();
+  for (const id of ['k1', 'k2', 'k3', 'k4', 'k5']) assert.ok(statSync(path.join(work, id)).isDirectory(), id);
+  assert.deepEqual((await a.r.listLeftovers()).names, ['k1', 'k2', 'k3', 'k4', 'k5']);
+  assert.equal('stats' in a.r, false); // 削除の失敗の計数（stats）も削除とともに外した
 });
 
-test('3b 削除: 失敗は計数に残り、result・disposition は変わらない', async () => {
-  const { r } = make('ok', { removeWorkDir: true }, {
-    spawn: (cmd, args, o) => { // 作業ディレクトリをファイルに差し替えて、消す前の確認で失敗させる
-      const c = nodeSpawn(cmd, args, o);
-      c.on('exit', () => { rmSyncQuiet(o.cwd); writeFileSync(o.cwd, 'x'); });
-      return c;
-    },
-  });
-  assert.equal(r.stats().cleanupFailures, 0);
-  const h = r.run({ jobId: 'd7' });
-  assert.deepEqual(await h.result, { exit: { code: 0, signal: null } });
-  assert.equal((await h.disposition).kind, 'exited');
-  assert.equal(r.stats().cleanupFailures, 1);
-  assert.ok(Object.isFrozen(r.stats()));
+test('3b 設定: removeWorkDir は true でも false でも構成エラー（黙って無視しない）', () => {
+  const ok = { command: process.execPath, args: [], workRoot: root, timeoutMs: 100, stopConfirmMs: 100 };
+  for (const v of [true, false, undefined, 'yes']) {
+    assert.throws(() => createLocalRunner({ ...ok, removeWorkDir: v }), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
+    assert.throws(() => createLocalRunnerForTest({ ...ok, removeWorkDir: v }, {}), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
+  }
+  assert.throws(() => createLocalRunner(Object.assign(Object.create({ removeWorkDir: false }), ok)), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
+  assert.doesNotThrow(() => createLocalRunner(ok));
 });
 
 test('3b 残骸: listLeftovers は名前を返すだけで、作成時にも何も消さない', async () => {
@@ -611,10 +573,10 @@ test('3b 残骸: listLeftovers は名前を返すだけで、作成時にも何�
   mkdirSync(path.join(work, 'old-1'), { recursive: true });
   writeFileSync(path.join(work, 'old-1', 'f'), 'x');
   mkdirSync(path.join(work, 'old-0'));
-  const { r } = make('ok', { workRoot: work, removeWorkDir: true });
+  const { r } = make('ok', { workRoot: work });
   assert.deepEqual(await r.listLeftovers(), { names: ['old-0', 'old-1'], skipped: 0, truncated: false });
   await r.run({ jobId: 'new-1' }).result;
-  assert.deepEqual(await r.listLeftovers(), { names: ['old-0', 'old-1'], skipped: 0, truncated: false }); // 自分のものは消え、残骸はそのまま
+  assert.deepEqual(await r.listLeftovers(), { names: ['new-1', 'old-0', 'old-1'], skipped: 0, truncated: false }); // 自分のものも残骸もそのまま
   assert.equal(existsSync(path.join(work, 'old-1', 'f')), true);
   const none = make('ok', { workRoot: path.join(root, 'nonexistent') });
   assert.deepEqual(await none.r.listLeftovers(), { names: [], skipped: 0, truncated: false });
@@ -633,8 +595,8 @@ test('P3-4: listLeftovers は jobId の形の名前だけを最大 1000 件返�
 
 test('3b 設定: 新しい項目の誤りは固定の文言で投げる', () => {
   const ok = { command: process.execPath, args: [], workRoot: root, timeoutMs: 100, stopConfirmMs: 100 };
-  assert.doesNotThrow(() => createLocalRunner({ ...ok, outputName: 'model.glb', maxRssMb: 64, rssPollMs: 10, maxInputBytes: 1, maxOutputBytes: 1, removeWorkDir: true }));
-  for (const bad of [{ outputName: '../x' }, { outputName: '.x' }, { outputName: 5 }, { maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { maxInputBytes: 0 }, { maxOutputBytes: 2 ** 40 }, { removeWorkDir: 'yes' }, { outputReadMs: 9 }, { outputReadMs: 1.5 }, { requireRssMonitor: 'yes' }]) {
+  assert.doesNotThrow(() => createLocalRunner({ ...ok, outputName: 'model.glb', maxRssMb: 64, rssPollMs: 10, maxInputBytes: 1, maxOutputBytes: 1 }));
+  for (const bad of [{ outputName: '../x' }, { outputName: '.x' }, { outputName: 5 }, { maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { maxInputBytes: 0 }, { maxOutputBytes: 2 ** 40 }, { outputReadMs: 9 }, { outputReadMs: 1.5 }, { requireRssMonitor: 'yes' }]) {
     assert.throws(() => createLocalRunner({ ...ok, ...bad }), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
   }
 });
@@ -651,7 +613,7 @@ test('P3-2: requireRssMonitor は、maxRssMb を設定したのに監視でき�
 // ---- 独立レビューの修正: FIFO・ディレクトリの同一性・入力のすり替え ----
 const mkfifo = (p) => execFileSync('mkfifo', [p]);
 
-test('P1-1: 出力が FIFO でも期限内に gen_invalid_output。次の run が通る（lstat で弾く経路）', async () => {
+test('P1-1: 出力が FIFO でも期限内に gen_invalid_output。次の run が通る（lstat で弾く経路）', { timeout: 15000 }, async () => {
   const { r } = make('ok', { ...OUT, outputReadMs: 2000 }, {
     spawn: (cmd, args, o) => { mkfifo(path.join(o.cwd, 'out', 'model.glb')); return nodeSpawn(cmd, args, o); },
   });
@@ -662,21 +624,26 @@ test('P1-1: 出力が FIFO でも期限内に gen_invalid_output。次の run �
   assert.equal(Buffer.from((await n.r.run({ jobId: 'fifo-1b', files: [{ name: 'a', data: U8('z') }] }).result).bytes).toString(), 'z');
 });
 
-test('P1-1: lstat のあと open の直前に FIFO へ差し替えられても、O_NONBLOCK で止まらず gen_invalid_output（mkfifo を使う）', async () => {
+test('P1-1: lstat のあと open の直前に FIFO へ差し替えられても、O_NONBLOCK で止まらず gen_invalid_output（mkfifo を使う）', { timeout: 15000 }, async () => {
   const t0 = Date.now();
+  let real = null;
   const { r } = make('echo', { ...OUT, outputReadMs: 5000 }, {
     openOutput: async (f, flags) => { // /proc/self/fd/<n>/ は mkfifo の子から見えないので、実パスに直す
-      const real = path.join(readlinkSync(path.dirname(f)), path.basename(f));
+      real = path.join(readlinkSync(path.dirname(f)), path.basename(f));
       rmSync(real); mkfifo(real); return (await import('node:fs/promises')).open(f, flags); },
   });
   const h = r.run({ jobId: 'fifo-2', files: [{ name: 'a', data: U8('x') }] });
-  assert.equal((await rejection(h.result)).code, 'gen_invalid_output');
+  const e = await rejection(h.result);
+  // 安全弁: O_NONBLOCK が外れて open が止まっていたら、書き手を一度開いて解放する（試験が終わらなくなるのでなく、下の検査で失敗して終わる）。
+  // 正しい実装では読み手がいないので ENXIO になり何もしない。
+  if (real) await fsOpenFile(real, fsc.O_WRONLY | fsc.O_NONBLOCK).then((w) => w.close(), () => {});
+  assert.equal(e.code, 'gen_invalid_output');
   assert.equal((await h.disposition).kind, 'exited');
   assert.ok(Date.now() - t0 < 4000, '期限より前に拒否される（open で止まらない）');
   assert.ok(existsSync(path.join(job('fifo-2'), 'out', 'model.glb')));
 });
 
-test('P1-1: open が終わらなくても（差し替え）outputReadMs で gen_invalid_output。枠は残らず次の run が通る。タイマー・fd は片付く', async () => {
+test('P1-1: open が終わらなくても（差し替え）outputReadMs で gen_invalid_output。枠は残らず次の run が通る。タイマー・fd は片付く', { timeout: 15000 }, async () => {
   let release;
   const never = new Promise((_, rej) => { release = rej; });
   const { r } = make('echo', { ...OUT, outputReadMs: 150 }, { openOutput: () => never });
@@ -727,31 +694,30 @@ test('onStarted が拒否する Promise を返しても、未処理の拒否に�
 
 test('P2-1: ジョブのディレクトリが外へのリンクに差し替えられても、外を読まない（gen_invalid_output）', async () => {
   const outside = path.join(root, 'swap-outside');
-  const { r } = make('swap-read', { ...OUT, extra: outside, removeWorkDir: true });
+  const { r } = make('swap-read', { ...OUT, extra: outside });
   const h = r.run({ jobId: 'sw-1' });
   const e = await rejection(h.result);
   assert.equal(e.code, 'gen_invalid_output');
   assert.ok(!JSON.stringify(e).includes('OUTSIDE-SECRET'));
   assert.equal((await h.disposition).kind, 'exited');
   assert.equal(readFileSync(path.join(outside, 'out', 'model.glb'), 'utf8'), 'OUTSIDE-SECRET'); // 外は消えない
-  assert.equal(r.stats().cleanupFailures, 1); // 差し替えられたので消さない
-  assert.ok(existsSync(job('sw-1')));
+  assert.ok(existsSync(job('sw-1') + '-moved'));
 });
 
-test('P2-2: 別のディレクトリを自分の名前へ rename されても、消さない（cleanupFailures に数える）', async () => {
+test('P2-2: 別のディレクトリを自分の名前へ rename されても、消さない（削除の機能は無い）', async () => {
   const victim = path.join(root, 'work', 'old-1');
   mkdirSync(victim, { recursive: true });
   writeFileSync(path.join(victim, 'precious'), 'p');
-  const { r } = make('swap-dir', { extra: victim, removeWorkDir: true });
+  const { r } = make('swap-dir', { extra: victim });
   const h = r.run({ jobId: 'sw-2' });
   await h.result;
   assert.equal((await h.disposition).kind, 'exited');
   assert.equal(readFileSync(path.join(job('sw-2'), 'precious'), 'utf8'), 'p'); // 入れ替わったディレクトリは残る
-  assert.equal(r.stats().cleanupFailures, 1);
+  assert.ok(existsSync(job('sw-2') + '-moved'));
 });
 
 test('P2-1: out/ だけ別のディレクトリ（同じ名前）に差し替えられても読まない・消さない', async () => {
-  const { r } = make('ok', { ...OUT, removeWorkDir: true }, {
+  const { r } = make('ok', { ...OUT }, {
     spawn: (cmd, args, o) => {
       const c = nodeSpawn(cmd, args, o);
       c.on('exit', () => { // 新しいものを先に作ってから入れ替える（古いものが残るので inode は再利用されない）
@@ -762,7 +728,7 @@ test('P2-1: out/ だけ別のディレクトリ（同じ名前）に差し替え
     },
   });
   assert.equal((await rejection(r.run({ jobId: 'sw-3' }).result)).code, 'gen_invalid_output');
-  assert.equal(r.stats().cleanupFailures, 1);
+  assert.ok(existsSync(path.join(job('sw-3'), 'out-old')));
   assert.ok(existsSync(job('sw-3')));
 });
 
@@ -817,4 +783,168 @@ test('製品のコードから local-run.js が import されていない', () =
   };
   for (const d of ['server', 'shared', 'web']) walk(path.join(base, d));
   assert.deepEqual(hits, []);
+});
+
+// ---- 書き込みの境界: 作業場所の準備は workRoot を開いた fd を起点にし、確かめられなければ書かずに拒否する ----
+// 各試験は専用の場所（root/<名前>/）で完結する。outside は workRoot の外の番兵（中身が変わらないことを確かめる）。
+function boundary(name) {
+  const base = path.join(root, name);
+  const work = path.join(base, 'work');
+  const outside = path.join(base, 'outside');
+  mkdirSync(work, { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(path.join(outside, 'sentinel'), 'S');
+  const intact = () => {
+    assert.deepEqual(readdirSync(outside), ['sentinel']);
+    assert.equal(readFileSync(path.join(outside, 'sentinel'), 'utf8'), 'S');
+  };
+  return { base, work, outside, intact };
+}
+// step で差し替える（その段の直後に一度だけ）。spawn は数えるだけで、実際の起動は 'ok' の擬似ランナー。
+function racer(b, mode, step, swap, extraHooks = {}) {
+  const spawned = [];
+  const hooks = {
+    prepareStep: (s) => { if (s === step) swap(); },
+    spawn: (cmd, args, o) => { spawned.push(o.cwd); return nodeSpawn(cmd, args, o); },
+    ...extraHooks,
+  };
+  const { r } = make(mode, { workRoot: b.work }, hooks);
+  return { r, spawned };
+}
+const toLink = (p, target) => { renameSync(p, p + '-old'); symlinkSync(target, p); };
+const IN = [{ name: 'a', data: U8('A') }];
+
+test('境界: 準備の途中で workRoot が外へのリンクに差し替えられても、外に何も作らない', { timeout: 10000 }, async () => {
+  const b = boundary('bd-root');
+  const { r } = racer(b, 'ok', 'root-opened', () => toLink(b.work, b.outside));
+  const h = r.run({ jobId: 'j1', files: IN });
+  await h.result.catch(() => {});
+  await h.disposition;
+  b.intact();
+  // 書いたのは開いた fd の先（元の workRoot）だけ
+  assert.equal(readFileSync(path.join(b.work + '-old', 'j1', 'in', 'a'), 'utf8'), 'A');
+});
+
+test('境界: workRoot そのものが外へのリンクなら起動せず、外に何も作らない', { timeout: 10000 }, async () => {
+  const b = boundary('bd-rootlink');
+  const link = path.join(b.base, 'work-link');
+  symlinkSync(b.outside, link);
+  const spawned = [];
+  const { r } = make('ok', { workRoot: link }, { spawn: (...a) => { spawned.push(1); return nodeSpawn(...a); } });
+  const h = r.run({ jobId: 'j1', files: IN });
+  assert.equal((await rejection(h.result)).code, 'gen_failed');
+  assert.deepEqual(await h.disposition, { kind: 'not_started', stopped: true, reason: 'workdir_failed', pid: null, exit: null });
+  assert.equal(spawned.length, 0);
+  b.intact();
+});
+
+test('境界: 作ったジョブのディレクトリ・out/・in/ が外へのリンクに差し替えられたら、書かずに起動しない', { timeout: 10000 }, async () => {
+  for (const [step, sub, reason] of [['job-created', '', 'workdir_failed'], ['out-created', 'out', 'input_failed'], ['in-created', 'in', 'input_failed']]) {
+    const b = boundary(`bd-${step}`);
+    const target = () => path.join(b.work, 'j1', sub);
+    const { r, spawned } = racer(b, 'ok', step, () => toLink(target(), b.outside));
+    const h = r.run({ jobId: 'j1', files: IN });
+    const e = await rejection(h.result);
+    assert.equal(e.code, 'gen_failed', step);
+    assert.ok(!e.message.includes(b.base), step); // 文にパスを含めない
+    const d = await h.disposition;
+    assert.equal(d.kind, 'not_started', step); assert.equal(d.reason, reason, step);
+    assert.equal(spawned.length, 0, step);
+    b.intact();
+  }
+});
+
+test('境界: 開いた直後に名前が別のディレクトリへ入れ替えられたら（同一性の不一致）、起動しない', { timeout: 10000 }, async () => {
+  for (const step of ['job-opened', 'in-opened']) {
+    const b = boundary(`bd-${step}`);
+    const p = () => path.join(b.work, 'j1', step === 'in-opened' ? 'in' : '');
+    const { r, spawned } = racer(b, 'ok', step, () => { renameSync(p(), p().replace(/\/?$/, '-old')); mkdirSync(p()); });
+    const h = r.run({ jobId: 'j1', files: IN });
+    assert.equal((await rejection(h.result)).code, 'gen_failed', step);
+    assert.equal((await h.disposition).kind, 'not_started', step);
+    assert.equal(spawned.length, 0, step);
+    b.intact();
+  }
+});
+
+test('境界: 確かめた後に in/ が外へのリンクへ差し替えられても、入力は開いた in/ の fd の先にだけ書かれる', { timeout: 10000 }, async () => {
+  const b = boundary('bd-in-checked');
+  const inDir = path.join(b.work, 'j1', 'in');
+  const { r } = racer(b, 'ok', 'in-checked', () => toLink(inDir, b.outside));
+  const h = r.run({ jobId: 'j1', files: IN });
+  await h.result.catch(() => {});
+  await h.disposition;
+  b.intact();
+  assert.equal(readFileSync(path.join(inDir + '-old', 'a'), 'utf8'), 'A');
+});
+
+test('境界: in/ に外のファイルへのハードリンク・リンクを先に置かれても、上書きせず起動しない', { timeout: 10000 }, async () => {
+  for (const kind of ['hard', 'sym']) {
+    const b = boundary(`bd-plant-${kind}`);
+    const planted = () => path.join(b.work, 'j1', 'in', 'a');
+    const sentinel = path.join(b.outside, 'sentinel');
+    const { r, spawned } = racer(b, 'ok', 'in-checked', () => (kind === 'hard' ? linkSync(sentinel, planted()) : symlinkSync(sentinel, planted())));
+    const h = r.run({ jobId: 'j1', files: IN });
+    assert.equal((await rejection(h.result)).code, 'gen_failed', kind);
+    assert.equal((await h.disposition).reason, 'input_failed', kind);
+    assert.equal(spawned.length, 0, kind);
+    b.intact();
+  }
+});
+
+test('境界: 確かめた後にジョブのディレクトリが外へのリンクへ差し替えられても、out/・in/ は外に作られない', { timeout: 10000 }, async () => {
+  const b = boundary('bd-job-checked');
+  const jobDir = path.join(b.work, 'j1');
+  const { r } = racer(b, 'ok', 'job-checked', () => toLink(jobDir, b.outside));
+  const h = r.run({ jobId: 'j1', files: IN });
+  await h.result.catch(() => {});
+  await h.disposition;
+  b.intact();
+  assert.deepEqual(readdirSync(jobDir + '-old').sort(), ['in', 'out']);
+});
+
+test('境界: /proc/self/fd が使えない・別の場所を指す模擬では、入力の有無によらず何も書かずに起動しない', { timeout: 10000 }, async () => {
+  const cases = [['none', () => path.join(root, 'no-such-proc', 'fd')], ['other', null]];
+  for (const [kind, fdPathFixed] of cases) {
+    for (const files of [IN, undefined]) {
+      const b = boundary(`bd-proc-${kind}-${files ? 'in' : 'noin'}`);
+      const fdPath = fdPathFixed ?? (() => b.outside); // other: fd 起点のパスが workRoot でない場所（外）を指す
+      const spawned = [];
+      const { r } = make('ok', { workRoot: b.work }, { fdPath, spawn: (...a) => { spawned.push(1); return nodeSpawn(...a); } });
+      const h = r.run({ jobId: 'j1', ...(files ? { files } : {}) });
+      assert.equal((await rejection(h.result)).code, 'gen_failed');
+      const d = await h.disposition;
+      assert.equal(d.kind, 'not_started'); assert.equal(d.reason, 'workdir_failed');
+      assert.equal(spawned.length, 0);
+      assert.deepEqual(readdirSync(b.work), []);
+      b.intact();
+    }
+  }
+});
+
+test('境界: 最初に確かめた workRoot が別のディレクトリに入れ替えられたら、以後は起動しない', { timeout: 10000 }, async () => {
+  const b = boundary('bd-pin');
+  const { r } = make('ok', { workRoot: b.work });
+  await r.run({ jobId: 'j1' }).result;
+  renameSync(b.work, b.work + '-old');
+  mkdirSync(b.work);
+  const h = r.run({ jobId: 'j2' });
+  assert.equal((await rejection(h.result)).code, 'gen_failed');
+  assert.equal((await h.disposition).reason, 'workdir_failed');
+  assert.deepEqual(readdirSync(b.work), []);
+});
+
+test('境界: 準備の fd は成功・拒否・例外のどの経路でも閉じる', { timeout: 10000 }, async () => {
+  const count = () => readdirSync('/proc/self/fd').length;
+  const b = boundary('bd-fd');
+  const before = count();
+  const ok = make('echo', { ...OUT, workRoot: b.work });
+  await ok.r.run({ jobId: 'f1', files: [...IN, { name: 'b', data: U8('B') }] }).result;
+  const swapped = racer(b, 'ok', 'in-created', () => toLink(path.join(b.work, 'f2', 'in'), b.outside));
+  await rejection(swapped.r.run({ jobId: 'f2', files: IN }).result);
+  const thrower = racer(b, 'ok', 'out-opened', () => { throw new Error('x'); });
+  await rejection(thrower.r.run({ jobId: 'f3', files: IN }).result);
+  await rejection(ok.r.run({ jobId: 'f1', files: IN }).result); // 既存（EEXIST）
+  assert.equal(count(), before);
+  b.intact();
 });

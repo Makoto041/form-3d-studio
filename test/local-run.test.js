@@ -51,6 +51,33 @@ test('onStarted の例外は監督を壊さない', async () => {
   assert.equal((await h.disposition).kind, 'exited');
 });
 
+test('onStarted が拒否する Promise を返しても、未処理の拒否にならない', async () => {
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const { r } = make('ok');
+    await r.run({ jobId: 'async-cb' }, { onStarted: async () => { throw new Error('x'); } }).result;
+    await sleep(50);
+    assert.equal(unhandled, 0);
+  } finally { process.off('unhandledRejection', onUnhandled); }
+});
+
+test('確認の後に届いた中断（外れなかった listener）は、空だと確かめたグループへ信号を送らない', async () => {
+  // removeEventListener が効かない signal。監督が外したつもりでも listener が残り、終了後に呼べる。
+  let listener = null;
+  const sticky = { aborted: false, addEventListener: (_t, fn) => { listener = fn; }, removeEventListener: () => {} };
+  const sent = [];
+  const { r } = make('ok', {}, { signalGroup: (pid, sig) => { sent.push(sig); process.kill(-pid, sig); } });
+  const h = r.run({ jobId: 'late-abort' }, { signal: sticky });
+  await h.result;
+  assert.equal((await h.disposition).stopped, true);
+  assert.equal(typeof listener, 'function');
+  sent.length = 0;
+  listener();
+  assert.deepEqual(sent, []);
+});
+
 test('env は空で渡る', async () => {
   const { r, out } = make('ok');
   const h = r.run({ jobId: 'e1' });

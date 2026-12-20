@@ -170,7 +170,7 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
       if (pid === null) return; // 'error' を待つ（ENOENT など）
       child.once('exit', (code, sig) => { exitInfo = { code, signal: sig }; onExitWaiter(); });
 
-      try { onStarted?.({ pid }); } catch { /* 監督を壊さない */ }
+      try { Promise.resolve(onStarted?.({ pid })).catch(() => {}); } catch { /* 監督を壊さない（非同期の拒否も握りつぶす） */ }
 
       let stopping = false;
       const stop = (reason) => {
@@ -206,6 +206,8 @@ export function createLocalRunnerForTest(config, { spawn = nodeSpawn, signalGrou
         await (exitInfo ? sleep(POLL_MS) : Promise.race([exited, sleep(POLL_MS)]));
       }
 
+      // グループが空だと確かめた後は、pid が再利用されうる。以後の中断（外さずに残った listener など）で、このグループへ信号を送らない。
+      if (confirmed) { stopping = true; entry.stop = () => {}; }
       const disp = { kind: confirmed ? 'exited' : 'unconfirmed', stopped: confirmed, pid, exit: exitInfo, reason: stopReason };
       let error = null;
       if (stopReason === 'timeout') error = ERRORS.timeout();

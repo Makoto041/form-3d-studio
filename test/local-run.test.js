@@ -1,6 +1,6 @@
-import { test, afterEach } from 'node:test';
+import { test, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync, readdirSync, readFileSync as rf, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,8 @@ let seq = 0;
 
 function make(mode, over = {}, hooks) {
   const out = path.join(root, `o${++seq}`);
-  const config = { command: process.execPath, args: [FIXTURE, mode, out], workRoot: path.join(root, 'work'), timeoutMs: 5000, stopConfirmMs: 2000, ...over };
+  const { extra, ...rest } = over;
+  const config = { command: process.execPath, args: [FIXTURE, mode, out, ...(extra ? [String(extra)] : [])], workRoot: path.join(root, 'work'), timeoutMs: 5000, stopConfirmMs: 2000, ...rest };
   const r = hooks ? createLocalRunnerForTest(config, hooks) : createLocalRunner(config);
   runners.push(r);
   return { r, out };
@@ -24,6 +25,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFile(f) { for (let i = 0; i < 300 && !existsSync(f); i++) await sleep(20); return readFileSync(f, 'utf8'); }
 async function rejection(p) { try { await p; } catch (e) { return e; } assert.fail('拒否されるはず'); }
+
+after(() => { try { rmSync(root, { recursive: true, force: true }); } catch { /* 試験用の一時ディレクトリ */ } });
 
 afterEach(async () => {
   for (const r of runners.splice(0)) await r.close();
@@ -367,6 +370,242 @@ test('result を誰も待たなくても未処理の拒否にならない', asyn
     await sleep(50);
   } finally { process.off('unhandledRejection', f); }
   assert.equal(seen.length, 0);
+});
+
+// ---- 3b: 入力・出力・メモリ・削除・残骸 ----
+const U8 = (s) => new Uint8Array(Buffer.from(s));
+const job = (id) => path.join(root, 'work', id);
+const OUT = { outputName: 'model.glb' };
+async function waitGone(f, ms = 5000) { for (let t = Date.now(); Date.now() - t < ms && existsSync(f); ) await sleep(20); return !existsSync(f); }
+
+test('3b 入力: files が in/ に 0600 で書かれ、擬似ランナーが読める。引数・env には入らない', async () => {
+  const { r, out } = make('echo', OUT);
+  const h = r.run({ jobId: 'in-ok', files: [{ name: 'a.txt', data: U8('AB') }, { name: 'b_2-x', data: U8('CD') }] });
+  const res = await h.result;
+  assert.equal(Buffer.from(res.bytes).toString(), 'ABCD');
+  assert.deepEqual(res.exit, { code: 0, signal: null });
+  assert.equal(readFileSync(out + '.modes', 'utf8'), 'a.txt:600,b_2-x:600');
+  assert.equal(readFileSync(out + '.env', 'utf8'), '0');
+  assert.equal(statSync(path.join(job('in-ok'), 'in')).mode & 0o777, 0o700);
+});
+
+test('3b 入力: 不正な name・重複・上限超過・型違いは起動しない（not_started・gen_failed、ディレクトリも作らない）', async () => {
+  const { r } = make('echo', { ...OUT, maxInputBytes: 4 });
+  const d = (n, x = 'a') => ({ name: n, data: U8(x) });
+  const cases = [
+    [d('../x')], [d('.hidden')], [d('a/b')], [d('')], [d('a b')], [d('x'.repeat(65))], [d('a\0b')],
+    [d('a'), d('a')], [d('A'), d('a')], [d('a', 'abc'), d('b', 'de')],
+    [{ name: 'a', data: 'str' }], [{ name: 'a', data: [1] }], [{ name: 5, data: U8('a') }], [{ name: 'a' }],
+    [{ name: 'a', data: U8('a'), extra: 1 }], [null], 'x', {}, [d('a')].concat(Array.from({ length: 64 }, (_, i) => d('f' + i, ''))),
+  ];
+  let i = 0;
+  for (const files of cases) {
+    let started = 0;
+    const id = `in-bad${i++}`;
+    const h = r.run({ jobId: id, files }, { onStarted: () => { started++; } });
+    assert.equal((await rejection(h.result)).code, 'gen_failed', `case ${i}`);
+    const disp = await h.disposition;
+    assert.equal(disp.kind, 'not_started'); assert.equal(disp.reason, 'invalid_input');
+    assert.equal(started, 0);
+    assert.equal(existsSync(job(id)), false);
+  }
+  // 上限ちょうどは通る
+  assert.ok((await r.run({ jobId: 'in-edge', files: [d('a', 'abcd')] }).result).bytes.length === 4);
+});
+
+test('3b 出力: outputName が無ければ読まない（result は { exit } のまま）', async () => {
+  const { r } = make('ok');
+  assert.deepEqual(await r.run({ jobId: 'o-none' }).result, { exit: { code: 0, signal: null } });
+});
+
+test('3b 出力: 無い・空・上限超過・リンク・ディレクトリ・ハードリンクは拒否（disposition は exited）', async () => {
+  const cases = [['ok', {}], ['out-empty', {}], ['out-big', { maxOutputBytes: 100 }], ['out-link', {}], ['out-dir', {}], ['out-hard', {}]];
+  for (const [mode, over] of cases) {
+    const { r, out } = make(mode, { ...OUT, ...over });
+    const h = r.run({ jobId: `o-${mode}` });
+    const e = await rejection(h.result);
+    assert.equal(e.code, 'gen_invalid_output', mode); assert.equal(e.status, 502);
+    assert.ok(!e.message.includes(root));
+    const d = await h.disposition;
+    assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true);
+    if (mode === 'out-link') assert.equal(readFileSync(out + '.secret', 'utf8'), 'secret');
+  }
+  // 上限ちょうどは通る
+  const { r } = make('out-big', { ...OUT, maxOutputBytes: 150 });
+  assert.equal((await r.run({ jobId: 'o-edge' }).result).bytes.length, 150);
+});
+
+test('3b 出力: out/ 自体がリンクなら拒否', async () => {
+  const outside = path.join(root, 'outdir-target');
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(path.join(outside, 'model.glb'), 'abc');
+  const { r } = make('ok', OUT, {
+    spawn: (cmd, args, o) => { // 起動の直前に out/ をリンクへ差し替える代役
+      rmSyncQuiet(path.join(o.cwd, 'out')); symlinkSync(outside, path.join(o.cwd, 'out'));
+      return nodeSpawn(cmd, args, o);
+    },
+  });
+  assert.equal((await rejection(r.run({ jobId: 'o-outlink' }).result)).code, 'gen_invalid_output');
+});
+function rmSyncQuiet(p) { try { rmSync(p, { recursive: true }); } catch {} }
+
+test('3b 出力: 確認できない・residue・時間切れ・失敗では、出力があっても読まない', async () => {
+  const a = make('ok', OUT, { signalGroup: () => {} }); // 確認できない
+  const ha = a.r.run({ jobId: 'n-unc' });
+  assert.equal((await rejection(ha.result)).code, 'gen_failed');
+  assert.equal((await ha.disposition).kind, 'unconfirmed');
+  const b = make('out-leave', { ...OUT, stopConfirmMs: 10000 });
+  const hb = b.r.run({ jobId: 'n-res' });
+  assert.equal((await rejection(hb.result)).code, 'gen_failed');
+  assert.equal((await hb.disposition).reason, 'residue');
+  pids.add(Number(readFileSync(b.out + '.gpid', 'utf8')));
+  const c = make('out-hang', { ...OUT, timeoutMs: 300 });
+  const hc = c.r.run({ jobId: 'n-to' });
+  assert.equal((await rejection(hc.result)).code, 'gen_timeout');
+  assert.equal((await hc.disposition).stopped, true);
+  const d = make('fail', OUT);
+  assert.equal((await rejection(d.r.run({ jobId: 'n-fail' }).result)).code, 'gen_failed');
+});
+
+test('3b メモリ: 上限を超えると止めて gen_out_of_memory、stopped:true、子は残らない', async () => {
+  const { r, out } = make('mem', { extra: 150, maxRssMb: 64, rssPollMs: 50, timeoutMs: 20000, stopConfirmMs: 5000 });
+  assert.equal(r.capabilities.rssMonitor, true);
+  const h = r.run({ jobId: 'm1' });
+  const e = await rejection(h.result);
+  assert.equal(e.code, 'gen_out_of_memory'); assert.equal(e.status, 502);
+  const d = await h.disposition;
+  assert.equal(d.kind, 'exited'); assert.equal(d.stopped, true); assert.equal(d.reason, 'oom');
+  const pid = Number(await waitFile(out + '.pid'));
+  pids.add(pid);
+  assert.equal(alive(pid), false);
+});
+
+test('3b メモリ: 孫の分も合計に入る（子は小さく、孫が大きい）', async () => {
+  const { r, out } = make('mem-grandchild', { extra: 150, maxRssMb: 64, rssPollMs: 50, timeoutMs: 20000, stopConfirmMs: 10000 });
+  const h = r.run({ jobId: 'm2' });
+  assert.equal((await rejection(h.result)).code, 'gen_out_of_memory');
+  const d = await h.disposition;
+  assert.equal(d.stopped, true);
+  const gpid = Number(readFileSync(out + '.gpid', 'utf8'));
+  pids.add(gpid);
+  assert.equal(alive(gpid), false);
+});
+
+test('3b メモリ: 上限内なら止めない。maxRssMb 未指定なら監視なし', async () => {
+  const a = make('ok', { maxRssMb: 4096, rssPollMs: 20 });
+  assert.equal(a.r.capabilities.rssMonitor, true);
+  await a.r.run({ jobId: 'm3' }).result;
+  const b = make('ok');
+  assert.equal(b.r.capabilities.rssMonitor, false);
+  assert.ok(Object.isFrozen(b.r.capabilities));
+});
+
+test('3b メモリ: /proc を読めない環境では監視なしで動き、capabilities に出る', async () => {
+  let reads = 0;
+  const { r } = make('mem', { extra: 100, maxRssMb: 64, rssPollMs: 20, timeoutMs: 600, stopConfirmMs: 5000 }, { procAvailable: () => false, readGroupRss: () => { reads++; return null; } });
+  assert.equal(r.capabilities.rssMonitor, false);
+  const h = r.run({ jobId: 'm4' });
+  assert.equal((await rejection(h.result)).code, 'gen_timeout'); // メモリでは止まらず、時間切れで止まる
+  assert.equal(reads, 0);
+  // 測定できない回（null）は無視する
+  const g = make('hang', { maxRssMb: 64, rssPollMs: 20, timeoutMs: 400 }, { procAvailable: () => true, readGroupRss: () => null });
+  assert.equal((await rejection(g.r.run({ jobId: 'm5' }).result)).code, 'gen_timeout');
+});
+
+test('3b 削除: removeWorkDir は既定で無効（既存の挙動）', async () => {
+  const { r } = make('ok');
+  await r.run({ jobId: 'd0' }).result;
+  assert.equal(existsSync(job('d0')), true);
+});
+
+test('3b 削除: 成功・失敗・時間切れ（確認済み）で消える。出力を読んだあとに消す', async () => {
+  const a = make('echo', { ...OUT, removeWorkDir: true });
+  const res = await a.r.run({ jobId: 'd1', files: [{ name: 'a', data: U8('xyz') }] }).result;
+  assert.equal(Buffer.from(res.bytes).toString(), 'xyz');
+  assert.equal(existsSync(job('d1')), false);
+  const b = make('fail', { removeWorkDir: true });
+  await rejection(b.r.run({ jobId: 'd2' }).result);
+  assert.equal(existsSync(job('d2')), false);
+  const c = make('hang', { removeWorkDir: true, timeoutMs: 200 });
+  const hc = c.r.run({ jobId: 'd3' });
+  await rejection(hc.result);
+  assert.equal((await hc.disposition).stopped, true);
+  assert.equal(existsSync(job('d3')), false);
+  const e = make('ok', { removeWorkDir: true }, { spawn: () => { throw new Error('x'); } });
+  await rejection(e.r.run({ jobId: 'd4' }).result);
+  assert.equal(existsSync(job('d4')), false);
+  assert.equal(a.r.stats().cleanupFailures, 0);
+});
+
+test('3b 削除: 既存のディレクトリ（自分が作っていない）は消さない。リンクは辿らない', async () => {
+  const work = path.join(root, 'work');
+  mkdirSync(path.join(work, 'keep'), { recursive: true });
+  writeFileSync(path.join(work, 'keep', 'f'), 'x');
+  const { r } = make('ok', { removeWorkDir: true });
+  await rejection(r.run({ jobId: 'keep' }).result);
+  assert.equal(readFileSync(path.join(work, 'keep', 'f'), 'utf8'), 'x');
+  // 作業ディレクトリの中のリンクは、先を消さずリンクだけ消える
+  const target = path.join(root, 'link-target');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'precious'), 'p');
+  const l = make('ok', { removeWorkDir: true }, {
+    spawn: (cmd, args, o) => { symlinkSync(target, path.join(o.cwd, 'lnk')); return nodeSpawn(cmd, args, o); },
+  });
+  await l.r.run({ jobId: 'd5' }).result;
+  assert.equal(existsSync(job('d5')), false);
+  assert.equal(readFileSync(path.join(target, 'precious'), 'utf8'), 'p');
+});
+
+test('3b 削除: unconfirmed の間は残り、裏の確認のあと消える', async () => {
+  const g = gate();
+  const { r, out } = make('hang', { removeWorkDir: true, timeoutMs: 200, stopConfirmMs: 300 }, { signalGroup: g.fn });
+  const h = r.run({ jobId: 'd6' });
+  pids.add(Number(await waitFile(out + '.pid')));
+  await rejection(h.result);
+  assert.equal((await h.disposition).kind, 'unconfirmed');
+  assert.equal(existsSync(job('d6')), true);
+  await sleep(400);
+  assert.equal(existsSync(job('d6')), true);
+  g.real = true;
+  assert.equal(await waitGone(job('d6')), true);
+});
+
+test('3b 削除: 失敗は計数に残り、result・disposition は変わらない', async () => {
+  const { r } = make('ok', { removeWorkDir: true }, {
+    spawn: (cmd, args, o) => { // 作業ディレクトリをファイルに差し替えて、消す前の確認で失敗させる
+      const c = nodeSpawn(cmd, args, o);
+      c.on('exit', () => { rmSyncQuiet(o.cwd); writeFileSync(o.cwd, 'x'); });
+      return c;
+    },
+  });
+  assert.equal(r.stats().cleanupFailures, 0);
+  const h = r.run({ jobId: 'd7' });
+  assert.deepEqual(await h.result, { exit: { code: 0, signal: null } });
+  assert.equal((await h.disposition).kind, 'exited');
+  assert.equal(r.stats().cleanupFailures, 1);
+  assert.ok(Object.isFrozen(r.stats()));
+});
+
+test('3b 残骸: listLeftovers は名前を返すだけで、作成時にも何も消さない', async () => {
+  const work = path.join(root, 'left');
+  mkdirSync(path.join(work, 'old-1'), { recursive: true });
+  writeFileSync(path.join(work, 'old-1', 'f'), 'x');
+  mkdirSync(path.join(work, 'old-0'));
+  const { r } = make('ok', { workRoot: work, removeWorkDir: true });
+  assert.deepEqual(await r.listLeftovers(), ['old-0', 'old-1']);
+  await r.run({ jobId: 'new-1' }).result;
+  assert.deepEqual(await r.listLeftovers(), ['old-0', 'old-1']); // 自分のものは消え、残骸はそのまま
+  assert.equal(existsSync(path.join(work, 'old-1', 'f')), true);
+  const none = make('ok', { workRoot: path.join(root, 'nonexistent') });
+  assert.deepEqual(await none.r.listLeftovers(), []);
+});
+
+test('3b 設定: 新しい項目の誤りは固定の文言で投げる', () => {
+  const ok = { command: process.execPath, args: [], workRoot: root, timeoutMs: 100, stopConfirmMs: 100 };
+  assert.doesNotThrow(() => createLocalRunner({ ...ok, outputName: 'model.glb', maxRssMb: 64, rssPollMs: 10, maxInputBytes: 1, maxOutputBytes: 1, removeWorkDir: true }));
+  for (const bad of [{ outputName: '../x' }, { outputName: '.x' }, { outputName: 5 }, { maxRssMb: 63 }, { maxRssMb: 1.5 }, { rssPollMs: 9 }, { maxInputBytes: 0 }, { maxOutputBytes: 2 ** 40 }, { removeWorkDir: 'yes' }]) {
+    assert.throws(() => createLocalRunner({ ...ok, ...bad }), (e) => e.message === 'ローカル生成ランナーの設定が正しくありません。');
+  }
 });
 
 test('製品のコードから local-run.js が import されていない', () => {

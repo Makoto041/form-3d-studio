@@ -795,7 +795,14 @@ version 1 の作品・エンジン・保存データはそのまま残してあ�
 - 確かめられないこと: セッションから抜けた子孫（別のグループ・セッションに移ったもの）は止められず、検知もできない（`stopped: true` のまま。試験で既知の限界として固定）。実 Docker・GPU の上での挙動は未検証。
 - **結線のときの未実施**: web 側の語の対応表へ `gen_closed`・`gen_unconfirmed`・`gen_busy`・`gen_cancelled` を足す。
 - 次の段（3b 以降）に残す: pid の再利用への備え、cgroup による子孫全体の停止への置き換え。
-- 次の段（3b）: 資源の上限、出力の読み取りと検証、作業ディレクトリの削除。それまで配線しない。
+- **3b で加わったもの**（未結線のまま）:
+  - 入力: `run(input)` の `files`（任意。`[{ name, data: Uint8Array }]`）をジョブのディレクトリの `in/` へ `wx`・0o600 で書く。name は英数・`.`・`-`・`_`（先頭は `.` にしない・64 文字まで）、数は 64 まで、大文字小文字を区別せず重複を拒否、合計は `maxInputBytes`（既定 64MiB）まで。違反は起動せず `not_started`（reason `invalid_input`）+ `gen_failed`。引数・env には入れない。`out/` は起動前に作る。
+  - 出力: `outputName` を設定したときだけ、**確認済み・code 0・残りなし**の成功のあとに `out/<outputName>` を読み `{ exit, bytes }` を返す。読む前に `lstat`（通常ファイル・nlink 1・1 以上 `maxOutputBytes` 以下。既定 256MiB）、`O_NOFOLLOW` で開いたあとの `fstat` でも同じ条件と同一性を確かめる。`out/` がリンク・満たさない・読めない場合は 502 `gen_invalid_output`（固定の文言）。**出力は不信入力のまま**で、中身（GLB として正しいか）はここでは検査しない。呼び出し側の既存の不信入力の検査（取り込みの検証）に渡すこと。`outputName` 未設定なら読まず、result は `{ exit }`。
+  - メモリの補助監視: `maxRssMb`（64〜65536。未設定なら監視なし）と `rssPollMs`（既定 250ms）で、プロセスグループ（`/proc/<pid>/stat` の pgrp が一致するもの）の RSS（`procmem.js` の `readProcMemory`）の合計を定期的に測り、超えたらグループを止めて 502 `gen_out_of_memory`（disposition は確認できれば `stopped: true`、reason `oom`）。**補助であって強制の上限ではない**（測定の間隔のあいだの急な確保・グループを抜けた子孫・測れない環境では効かない。本当の上限は cgroup など外側で掛ける）。/proc を読めない環境（Linux 以外）では監視なしで動き、`runner.capabilities.rssMonitor`（読み取り専用）が `false` になる。タイマーは unref で、停止時に必ず止める。
+  - 作業ディレクトリの削除: `removeWorkDir: true`（既定 `false`＝残す）のとき、`stopped: true` の確認済みのあと、結果を読み終えてから `rm` の recursive で消す（Node の `fs.rm` はリンクを辿らず、リンク自体を消す。試験で確認）。自分が作ったディレクトリだけで、既存のものは消さない。`unconfirmed` の間は消さず、裏の確認ができたあとに消す。削除の失敗は握りつぶさず `runner.stats().cleanupFailures` に数え、result・disposition は変えない。
+  - 残骸: 作成時に何も消さない。`listLeftovers()` が `workRoot` 直下の名前の一覧を返すだけ。消すかどうかは呼び出し側（後の段の recover）が決める。
+  - 未検証: 実 Docker・cgroup・GPU の上での挙動、メモリ監視の精度（試験は 64MB 上限に対し 150MB 程度の確保で、時間・環境に依存する測定ではなく超過の検知だけを確かめる）。
+- 次の段: 配線（結線時の語の対応表に `gen_invalid_output`・`gen_out_of_memory` も足す）、recover、pid の再利用への備え、cgroup による停止。
 
 ### タスクのプールの配線（B2-2）
 

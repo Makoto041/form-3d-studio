@@ -23,10 +23,22 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+// 【互換用・CI では使わない】段階 2 以降、CI が走らせるのは下の SHARDS だけ。GROUPS は、手元の `node scripts/e2e-group.js a|b|c` と
+// 過去の記録（所要の見積もり）のために残す。SHARDS と同じ集合（test/e2e-groups.test.js が確かめる）。
 export const GROUPS = Object.freeze({
   a: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-approval-2.test.js', 'e2e/save-race.test.js', 'e2e/compare.test.js', 'e2e/static.test.js', 'e2e/discard-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/gen-mesh-restate-3.test.js']),
   b: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-mesh-save-2.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-assets-list.test.js', 'e2e/gen-accept.test.js']),
   c: Object.freeze(['e2e/gen-approval.test.js', 'e2e/gen-mesh-restate-2.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/model.test.js', 'e2e/open-race.test.js']),
+});
+
+// 【段階 2・CI の実体】4 分割。ジョブ e2e-shard (s1〜s4) が全件を 4 つに分けて走らせる（必須の e2e (a|b|c) はこの結果を集約するだけ）。割り当ては 4 組案（claude/e2e-group-d-prep。ファイルごとの所要は手元の記録から求めた推定。
+// s1 推定 235 秒 / s2 243 秒 / s3 225 秒 / s4 216 秒、3 組は 301 / 372 / 313 秒）をそのまま使う。どのファイルも一時ポート・メモリ上の DB で、同じ組に置く必要のある資源はない。
+// GROUPS と SHARDS は同じ集合（欠け・重複なし）。test/e2e-groups.test.js が確かめる。
+export const SHARDS = Object.freeze({
+  s1: Object.freeze(['e2e/gen-ops.test.js', 'e2e/gen-ops-conflict.test.js', 'e2e/gen.test.js', 'e2e/gen-mesh-restate-3.test.js', 'e2e/open-race.test.js', 'e2e/gen-accept.test.js']),
+  s2: Object.freeze(['e2e/gen-mesh-restate-2.test.js', 'e2e/save-race-server.test.js', 'e2e/gen-approval-2.test.js', 'e2e/static.test.js']),
+  s3: Object.freeze(['e2e/flow.test.js', 'e2e/gen-mesh-restate.test.js', 'e2e/gen-mesh-works.test.js', 'e2e/gen-restore-conflict.test.js', 'e2e/save-race.test.js', 'e2e/gen-provenance.test.js', 'e2e/discard-race.test.js']),
+  s4: Object.freeze(['e2e/gen-mesh-save-2.test.js', 'e2e/gen-approval.test.js', 'e2e/gen-mesh-save.test.js', 'e2e/model.test.js', 'e2e/compare.test.js', 'e2e/gen-assets-list.test.js']),
 });
 
 // npm run e2e（package.json）と同じ指定。食い違いは test/e2e-groups.test.js が落として知らせる
@@ -34,9 +46,9 @@ export const NODE_ARGS = Object.freeze(['--disable-warning=ExperimentalWarning',
 
 function main(argv) {
   const name = argv[0];
-  const files = Object.hasOwn(GROUPS, name) ? GROUPS[name] : null;
+  const files = Object.hasOwn(GROUPS, name) ? GROUPS[name] : Object.hasOwn(SHARDS, name) ? SHARDS[name] : null;
   if (argv.length !== 1 || !files || files.length === 0) {
-    console.error(`使い方: node scripts/e2e-group.js <${Object.keys(GROUPS).join('|')}>`);
+    console.error(`使い方: node scripts/e2e-group.js <${[...Object.keys(GROUPS), ...Object.keys(SHARDS)].join('|')}>`);
     return 1;
   }
   const root = fileURLToPath(new URL('..', import.meta.url));

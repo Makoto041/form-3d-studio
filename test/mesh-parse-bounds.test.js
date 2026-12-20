@@ -1,7 +1,8 @@
 // 外部のメッシュの読み取り（不信入力）で、読む量そのものに上限を置くこと。
 // - GLB: 同じデータを多くのプリミティブ・ノードから参照しても、読む量（頂点のデータ・面の頂点の指定・モーフの差分）を数え、
 //   上限を超えるものは、そのプリミティブを読み始める前に拒否する。プリミティブの延べの数・モーフの重みの数にも上限を置く。
-//   1 つの頂点のデータを多数のノードが添字の範囲だけ分けて使う正当なものは、ノードの数によらず読む（形はすべて変換したときと同じ）。
+//   1 つの頂点のデータを多数のノードが添字の範囲だけ分けて使う正当なものは、ノードの数によらず読む（形・拒否・通知は、共有をなくして
+//   すべて変換したもの〔unshare〕と同じ）。頂点の変換は、すべて変換するものと参照された頂点だけを変換するものを合わせて 1 つの延べで数える。
 //   三角形の上限を超えると分かるもの（読まずに数が分かる三角形。読む量の上限に当たったときはファイル全体のまだ読んでいない分も足す）は、
 //   読む量の上限より先に、三角形の上限で断る。
 // - OBJ: 行末の \ による継続行が多くても、読む手間は行の数に比例する（結果は継続しない書き方と同じ）。
@@ -45,12 +46,13 @@ function glb(json, bin) {
 }
 
 /**
- * 位置のデータ 1 つ（vertices 個。先頭の 3 つは三角形、残りは 0）と、添字のデータ 1 つ（Uint16）を持つ GLB。
+ * 位置のデータ 1 つ（vertices 個。先頭の 3 つは三角形、残りは 0。distinct なら残りも互いに違う位置）と、添字のデータ 1 つ（Uint16）を持つ GLB。
  * アクセサ: 0 = 位置（vertices 個）、1 = 添字（indices 全部）、2 = 添字（0 個）。
  * primitives は、すべてのプリミティブが同じアクセサを参照する並び。nodes を渡さなければ、ノード 1 つ・メッシュ 1 つ。
  */
-function sharedGlb({ vertices = 3, indices = [0, 1, 2], primitives, nodes = null, meshes = null }) {
+function sharedGlb({ vertices = 3, indices = [0, 1, 2], primitives, nodes = null, meshes = null, distinct = false }) {
   const positions = new Float32Array(vertices * 3);
+  if (distinct) for (let i = 3; i < vertices; i++) positions.set([i, 2, i % 7], i * 3);
   positions.set([0, 0, 0, 1, 0, 0, 0, 1, 0].slice(0, Math.min(9, vertices * 3)));
   const pos = new Uint8Array(positions.buffer);
   const idx = new Uint8Array(new Uint16Array(indices).buffer);
@@ -90,6 +92,44 @@ function countReads(name, fn) {
   }
 }
 
+/**
+ * 共有をなくした GLB（比べるための基準）: ノードごと・プリミティブごとに、位置のアクセサを別のアクセサ（同じバイト列を指す写し）にする。
+ * どの位置のアクセサも 1 か所だけで使われるので、すべての頂点を変換する（共有を数えない以前の読み方・main と同じ読み方）。
+ * 形・拒否・「使われない頂点」の数（変換した位置が重ならないとき）は、共有したままのものと同じになるはず。
+ */
+function unshare(bytes) {
+  return rewrite(bytes, (json) => {
+    const meshes = [];
+    json.nodes = json.nodes.map((node) => {
+      if (node.mesh === undefined) return node;
+      const primitives = json.meshes[node.mesh].primitives.map((primitive) => {
+        json.accessors.push({ ...json.accessors[primitive.attributes.POSITION] });
+        return { ...primitive, attributes: { ...primitive.attributes, POSITION: json.accessors.length - 1 } };
+      });
+      meshes.push({ ...json.meshes[node.mesh], primitives });
+      return { ...node, mesh: meshes.length - 1 };
+    });
+    json.meshes = meshes;
+  });
+}
+
+/** fn の間に、読み取りが作った出力前の頂点（位置でまとめる表に新しく入れた頂点）の数。変換の延べの上界を確かめる。 */
+function countVertices(fn) {
+  const original = Map.prototype.set;
+  let created = 0;
+  // まとめる表の鍵は "x,y,z" の文字列（変換の使い回しの鍵は "|" を含む。他の表の鍵は数）
+  Map.prototype.set = function counted(key, value) {
+    if (typeof key === 'string' && !key.includes('|') && key.split(',').length === 3) created += 1;
+    return original.call(this, key, value);
+  };
+  try {
+    const result = fn();
+    return { created, result };
+  } finally {
+    Map.prototype.set = original;
+  }
+}
+
 /** 同じメッシュ（mesh 0）を置くノード n 個と、最後に三角形 1 枚のメッシュ（mesh 1）を置くノード 1 つ。 */
 const placed = (n, last = true) => [...Array.from({ length: n }, () => ({ mesh: 0 })), ...(last ? [{ mesh: 1 }] : [])];
 
@@ -102,16 +142,23 @@ function rewrite(bytes, edit) {
 }
 const withAccessor = (bytes, extra) => rewrite(bytes, (json) => { json.accessors.push(extra); });
 
-test('上限（GLB）: 位置のデータは 1 回だけ数える。すべての頂点の変換が延べの上限を超えたノードは、面が参照する頂点だけを変換する（形は同じ）', () => {
-  // 三角形の上限 4 → 延べの上限は 3 × 4 = 12。位置 6 個のメッシュを 2 つのノードに置くと、すべて変換して延べ 12。
+test('上限（GLB）: 位置のデータは 1 回だけ数える。複数のノードが使う位置のデータは、最初から面が参照する頂点だけを変換する（形・通知はすべて変換したときと同じ）', () => {
+  // 三角形の上限 4 → 延べの上限は 3 × 4 = 12。位置 6 個（互いに違う位置）のメッシュを、変換の違う 3 つのノードに置く。
   const limits = { maxTriangles: 4 };
-  const ok = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 6, primitives: [triangle], nodes: placed(2, false) }), { limits }));
-  assert.equal(ok.result.mesh.f.length, 2);
-  assert.equal(ok.calls, 2 * 6 * 3);
-  // 3 つ目のノード（すべて変換すると延べ 18）は、面が参照する 3 頂点だけを変換する。結果は、すべて変換したときと同じ。
-  const third = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 6, primitives: [triangle], nodes: placed(3, false) }), { limits }));
-  assert.equal(third.calls, 2 * 6 * 3 + 3 * 3);
-  assert.deepEqual(third.result, parseMesh(sharedGlb({ vertices: 6, primitives: [triangle], nodes: placed(3, false) }), { limits: { maxTriangles: 100 } }));
+  const nodes = [{ mesh: 0 }, { mesh: 0, translation: [10, 0, 0] }, { mesh: 0, translation: [20, 0, 0] }];
+  const bytes = sharedGlb({ vertices: 6, primitives: [triangle], nodes, distinct: true });
+  // 生の値を 1 回だけ走査し（6 頂点）、ノードごとに面が参照する 3 頂点だけを変換する（すべて変換すると延べ 18 で、上限 12 を超える）
+  const lazy = countReads('getFloat32', () => parseMesh(bytes, { limits }));
+  assert.equal(lazy.result.mesh.f.length, 3);
+  assert.equal(lazy.calls, 6 * 3 + 3 * 3 * 3);
+  // 共有をなくしたもの（すべて変換する。以前の読み方）と、形も「使われない頂点」の数（ノードごとに 3 個）も同じ
+  const reference = parseMesh(unshare(bytes), { limits: { maxTriangles: 100 } });
+  assert.deepEqual(lazy.result, reference);
+  assert.deepEqual(reference.notes, ['どの面にも使われていない頂点 9 個は読み込みませんでした。']);
+  // 1 つのノードだけが使う位置のデータは、従来どおりすべて変換する（使われない頂点も変換して数える）
+  const single = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 6, primitives: [triangle], distinct: true }), { limits }));
+  assert.equal(single.calls, 6 * 3);
+  assert.deepEqual(single.result.notes, ['どの面にも使われていない頂点 3 個は読み込みませんでした。']);
   // 1 つのアクセサの頂点の数そのものが延べの上限を超えるもの（面に使われない頂点を大量に含む）は、何も読まずに拒否する
   const first = countReads('getFloat32', () => failure(() => parseMesh(sharedGlb({ vertices: 13, primitives: [triangle] }), { limits })));
   assert.deepEqual([first.result, first.calls], [{ code: 'too_complex', message: '頂点のデータが多すぎます（どの面にも使われない頂点を大量に含むものは読みません）。' }, 0]);
@@ -127,21 +174,67 @@ test('上限（GLB）: 同じ位置のデータを、1 つのノードの多数�
   const one = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 100, primitives: [...Array(10_000).fill(empty), triangle] }), { limits }));
   assert.equal(one.result.mesh.f.length, 1);
   assert.equal(one.calls, 100 * 3);
-  // 多数のノード: 3 つ目のノードまではすべて変換し（延べ 300）、その後のノードは面が参照する頂点だけを変換する。
-  // 上限がなければ 4,000 × 100 × 3 回より多く読む。結果は、すべて変換したとき（上限を大きくしたとき）と同じ。
+  // 多数のノード: 生の値を 1 回だけ走査し、面が参照する頂点だけを変換する（変換の値が同じノードは、変換も使い回す）。
+  // 上限がなければ 4,000 × 100 × 3 回より多く読む。結果は、共有をなくしたもの（すべて変換する）と、使われない頂点の数まで同じ。
   const meshes = [{ primitives: [empty] }, { primitives: [triangle] }];
-  const many = countReads('getFloat32', () => parseMesh(sharedGlb({ vertices: 100, meshes, nodes: placed(4000) }), { limits }));
-  assert.equal(many.calls, 3 * 100 * 3 + 3 * 3);
-  assert.deepEqual(many.result, parseMesh(sharedGlb({ vertices: 100, meshes, nodes: placed(4000) }), { limits: { maxTriangles: 200_000 } }));
+  const bytes = sharedGlb({ vertices: 100, meshes, nodes: placed(4000), distinct: true });
+  const many = countReads('getFloat32', () => parseMesh(bytes, { limits }));
+  assert.equal(many.calls, 100 * 3 + 3 * 3);
+  assert.deepEqual(many.result, parseMesh(unshare(bytes), { limits: { maxTriangles: 200_000 } }));
+  assert.deepEqual(many.result.notes, ['どの面にも使われていない頂点 97 個は読み込みませんでした。']);
 });
 
-test('上限（GLB）: 既定の上限（三角形 40 万 → 延べ 120 万頂点）でも、すべての頂点を変換するのは延べ 120 万まで（ノードを増やしても読む量は増えない）', () => {
+test('上限（GLB）: 既定の上限（三角形 40 万 → 延べ 120 万頂点）でも、多数のノードが使う位置のデータは、ノードの数によらない読む量で読む', () => {
   assert.equal(MESH_LIMITS.maxTriangles, 400_000);
   const meshes = [{ primitives: [empty] }, { primitives: [triangle] }];
   const bytes = sharedGlb({ vertices: 600_000, meshes, nodes: placed(4000) });
   const { calls, result } = countReads('getFloat32', () => parseMesh(bytes));
   assert.equal(result.mesh.f.length, 1);
-  assert.equal(calls, 2 * 600_000 * 3 + 3 * 3); // 2 つ目のノードまではすべて、残りは面が参照する頂点だけ
+  assert.equal(calls, 600_000 * 3 + 3 * 3); // 生の値の走査 1 回と、面が参照する 3 頂点
+});
+
+test('上限（GLB）: 出力前の頂点（変換の延べ）は、すべて変換するものと参照された頂点だけを変換するものを合わせて 3 × 三角形の上限まで', () => {
+  // 位置 300 個（互いに違う位置）を、変換の違う 100 個のノードが 3 頂点ずつ分けて使う（三角形 100 枚。上限ちょうど・延べの上限 300）。
+  // 以前は最初のノードがすべての頂点を変換し（300）、残りのノードも参照する頂点を変換して、出力前の頂点が約 2 倍（597）になった。
+  const limits = { maxTriangles: 100 };
+  const indices = Array.from({ length: 300 }, (_, i) => i);
+  const parts = Array.from({ length: 100 }, (_, p) => ({ bufferView: 1, byteOffset: p * 6, componentType: 5123, count: 3, type: 'SCALAR' }));
+  const bytes = rewrite(sharedGlb({ vertices: 300, indices, primitives: [triangle], distinct: true }), (json) => {
+    json.accessors.push(...parts);
+    json.meshes = parts.map((_, p) => ({ primitives: [{ attributes: { POSITION: 0 }, indices: 3 + p }] }));
+    json.nodes = parts.map((_, p) => ({ mesh: p, translation: [0, 0, p * 100] }));
+  });
+  const { created, result } = countVertices(() => parseMesh(bytes, { limits }));
+  assert.equal(result.mesh.f.length, 100);
+  assert.equal(created, 300);
+  assert.ok(created <= 3 * limits.maxTriangles);
+  // 1 つのノードが全部を使うもの（単独。すべて変換する）も同じ数
+  const whole = countVertices(() => parseMesh(sharedGlb({ vertices: 300, indices, primitives: [triangle], distinct: true }), { limits }));
+  assert.deepEqual([whole.result.mesh.f.length, whole.created], [100, 300]);
+});
+
+test('上限（GLB）: 変換の延べは 1 つ。すべて変換すると収まらない単独の位置のデータは参照する頂点だけを変換し、参照する頂点も収まらなければ too_complex', () => {
+  // 三角形の上限 4 → 延べ 12。A = 位置 9 個（互いに違う位置、面は 1 枚）で単独、B = 位置 3 個（面 1 枚）を 2 つのノードで共有。
+  const build = (order) => packGlb({
+    arrays: [new Float32Array(Array.from({ length: 27 }, (_, i) => (i < 9 ? [0, 0, 0, 1, 0, 0, 0, 1, 0][i] : i))), new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Uint16Array([0, 1, 2, 0])],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 9, type: 'VEC3' },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+      { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 2 }] }, { primitives: [{ attributes: { POSITION: 1 }, indices: 2 }] }],
+    nodes: order.map((mesh, n) => ({ mesh, translation: [n * 100, 0, 0] })),
+  });
+  const limits = { maxTriangles: 4 };
+  // A を先に読むと、すべて変換して 9。B の 2 つのノードで 3 ＋ 3 を足すと 15 で、延べを超える（使われない頂点を多く含むもの）。
+  assert.deepEqual(failure(() => parseMesh(build([0, 1, 1]), { limits })), {
+    code: 'too_complex', message: '読み取る頂点が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。',
+  });
+  // B を先に読むと 6。A はすべて変換すると 15 で収まらないので、参照する 3 頂点だけを変換する（延べ 9）。形も通知も、すべて変換したものと同じ。
+  const late = countVertices(() => parseMesh(build([1, 1, 0]), { limits }));
+  assert.equal(late.created, 9);
+  assert.deepEqual(late.result, parseMesh(unshare(build([1, 1, 0]))));
+  assert.deepEqual(late.result.notes, ['どの面にも使われていない頂点 6 個は読み込みませんでした。']);
 });
 
 /**
@@ -191,24 +284,23 @@ test('上限（GLB）: 位置を共有し添字だけを分ける正当なファ
     assert.deepEqual(split.result, whole, `${parts} 個`);
     assert.equal(split.calls, 100_489 * 3, `${parts} 個: 位置は 1 回だけ読む`);
   }
-  // 同じメッシュを別のノードに置けば、ノードごとに読み直し、延べに数える（変換が違うので使い回さない）
+  // 同じメッシュを別のノード（変換が違う）に置けば、共有される位置のデータとして、生の値を 1 回だけ走査し、
+  // ノードごとに面が参照する頂点を変換する（ここでは全頂点が面に使われるので、ノードごとに全頂点）
   const twice = countReads('getFloat32', () => parseMesh(materialSplitGlb(317, 12, 2)));
-  assert.deepEqual([twice.result.mesh.f.length, twice.calls], [2 * 199_712, 2 * 100_489 * 3]);
+  assert.deepEqual([twice.result.mesh.f.length, twice.calls], [2 * 199_712, 100_489 * 3 + 2 * 100_489 * 3]);
   // 頂点 12,100 のうち先頭の 100 枚だけを 4 つのプリミティブで面にしたメッシュ。三角形の上限 12,100 → 延べ 36,300 頂点。
-  // 1 つのノードの中では 1 回だけ数える（4 回数えると 48,400 で超える）。3 ノードまではすべての頂点を変換する（ちょうど 36,300）。
+  // 1 つのノードの中では 1 回だけ数える（4 回数えると 48,400 で超える）。
   const limits = { maxTriangles: 12_100 };
-  const large = { maxTriangles: 100_000 }; // すべてのノードで、すべての頂点を変換する
+  const large = { maxTriangles: 100_000 }; // 共有をなくしたもの（unshare）を、すべての頂点を変換して読む
   assert.equal(parseMesh(materialSplitGlb(110, 4, 1, 100), { limits }).mesh.f.length, 100);
-  assert.deepEqual(parseMesh(materialSplitGlb(110, 4, 3, 100), { limits }), parseMesh(materialSplitGlb(110, 4, 3, 100), { limits: large }));
-  // 4 つ目のノードは、面が参照する頂点だけを変換する。形（面と頂点の並び）は、すべて変換したときと同じ。
-  // 違うのは「使われない頂点」の数だけ: すべて変換すると、4 つ目のノードの変換で置いた使われない頂点も数える。
+  // 4 つのノード: すべて変換すると延べ 48,400 で上限を超えるが、面が参照する頂点だけを変換するので読む。
+  // 形も「使われない頂点」の数（ノードごとの、頂点の数 − そのノードの面が使う頂点の数）も、共有をなくしてすべて変換したものと同じ。
   const lazy = parseMesh(materialSplitGlb(110, 4, 4, 100), { limits });
-  const full = parseMesh(materialSplitGlb(110, 4, 4, 100), { limits: large });
-  assert.deepEqual(lazy.mesh, full.mesh);
+  const full = parseMesh(unshare(materialSplitGlb(110, 4, 4, 100)), { limits: large });
+  assert.deepEqual(lazy, full);
   assert.equal(lazy.mesh.f.length, 400);
   const used = lazy.mesh.v.length / 4; // ノードは 1,000 ずつ離して置くので、重ならない
-  assert.deepEqual(lazy.notes, [`どの面にも使われていない頂点 ${3 * (12_100 - used)} 個は読み込みませんでした。`]);
-  assert.deepEqual(full.notes, [`どの面にも使われていない頂点 ${4 * (12_100 - used)} 個は読み込みませんでした。`]);
+  assert.deepEqual(lazy.notes, [`どの面にも使われていない頂点 ${4 * (12_100 - used)} 個は読み込みませんでした。`]);
 });
 
 test('上限（GLB）: 面の頂点の指定（添字）も延べで数える。帯をつなぐ面積の無い三角形も含め、超えたら（三角形の数を確かめる 1 回を除き）添字を読まずに拒否する', () => {
@@ -462,25 +554,25 @@ test('上限（GLB）: 1 つの頂点のデータを多数のノードが添字�
   const bytes = splitNodesGlb(200, 64);
   const read = countReads('getFloat32', () => parseMesh(bytes));
   assert.equal(read.result.mesh.f.length, 79_202);
-  // すべての頂点を変換するのは延べ 120 万（30 ノード）まで。残りのノードは面が参照する頂点だけ（多くても面の頂点の指定の数）。
-  assert.ok(read.calls <= 3 * (1_200_000 + 3 * 79_202), `読んだ数 ${read.calls}`);
-  // 変換が恒等なので、すべて変換したとき（上限を大きくしたとき）と、使われない頂点の数の通知まで含めて同じ
-  assert.deepEqual(read.result, parseMesh(bytes, { limits: { maxTriangles: 1_000_000 } }));
-  // ノードごとに違う変換（平行移動・鏡映）: 形は、すべて変換したときと同じ（使われない頂点の数の通知だけが違う）
+  // 生の値の走査 1 回（4 万頂点）と、面が参照する頂点（変換が恒等で同じなので、ノードをまたいで使い回す。合わせて 4 万）
+  assert.equal(read.calls, 2 * 40_000 * 3);
+  // 共有をなくしてすべて変換したもの（上限を大きくして読む）と、使われない頂点の数の通知まで含めて同じ（恒等なので重なってまとまる）
+  assert.deepEqual(read.result, parseMesh(unshare(bytes), { limits: { maxTriangles: 1_000_000 } }));
+  // ノードごとに違う変換（平行移動・鏡映）: 形も通知も、共有をなくしてすべて変換したものと同じ
   const placed = splitNodesGlb(30, 12, (n) => ({ translation: [n * 100, 0, 0], ...(n % 2 ? { scale: [1, 1, -1] } : {}) }));
-  const limits = { maxTriangles: 2 * 29 * 29 }; // 延べ 5,046 頂点: すべて変換するのは 5 ノードまで
+  const limits = { maxTriangles: 2 * 29 * 29 }; // 延べ 5,046 頂点（すべて変換すると 12 × 900 = 10,800）
   const lazy = parseMesh(placed, { limits });
-  const full = parseMesh(placed, { limits: { maxTriangles: 100_000 } });
+  const full = parseMesh(unshare(placed), { limits: { maxTriangles: 100_000 } });
   assert.equal(lazy.mesh.f.length, 2 * 29 * 29);
-  assert.deepEqual(lazy.mesh, full.mesh);
-  assert.notDeepEqual(lazy.notes, full.notes);
+  assert.deepEqual(lazy, full);
+  assert.ok(lazy.notes.length === 1 && lazy.notes[0].includes('使われていない頂点'), JSON.stringify(lazy.notes));
 });
 
-test('上限（GLB）: 面が参照する頂点だけを変換するノードでも、使われない頂点の NaN・無限大（位置・モーフの差分）は拒否する', () => {
-  // ノード 3 つで 6 頂点のメッシュをすべて変換し（延べ 18 = 3 × 三角形の上限 6）、4 つ目のノードのメッシュは参照する頂点だけを変換する。
-  // そのメッシュの位置（または差分）の、面が使わない 4 つ目の頂点が NaN・無限大。
+test('上限（GLB）: 面が参照する頂点だけを変換する（共有される）位置のデータでも、使われない頂点の NaN・無限大（位置・モーフの差分）は拒否する', () => {
+  // mesh 0（位置 6 個、単独）は 1 つのノードに、mesh 1（位置 4 個）は変換の違う 2 つのノードに置く（共有 → 参照する頂点だけを変換）。
+  // mesh 1 の位置（または差分）の、面が使わない 4 つ目の頂点が NaN・無限大。
   const build = (value, where) => {
-    const other = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]);
+    const other = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3]);
     const delta = new Float32Array(12);
     if (where === 'position') other[9] = value;
     if (where === 'delta') delta[11] = value;
@@ -497,7 +589,7 @@ test('上限（GLB）: 面が参照する頂点だけを変換するノードで
         { primitives: [{ attributes: { POSITION: 0 }, indices: 3 }] },
         { primitives: [{ attributes: { POSITION: 1 }, indices: 3, ...morph }], ...(where === 'delta' ? { weights: [1] } : {}) },
       ],
-      nodes: [{ mesh: 0 }, { mesh: 0, translation: [5, 0, 0] }, { mesh: 0, translation: [10, 0, 0] }, { mesh: 1, translation: [15, 0, 0] }],
+      nodes: [{ mesh: 0 }, { mesh: 1, translation: [15, 0, 0] }, { mesh: 1, translation: [20, 0, 0] }],
     });
   };
   const limits = { maxTriangles: 6 };
@@ -505,29 +597,90 @@ test('上限（GLB）: 面が参照する頂点だけを変換するノードで
   for (const where of ['position', 'delta']) {
     // 有限なら読める（使われない頂点は読み込まない）。面が参照する頂点だけを変換したことは、読んだ数で確かめる。
     const ok = countReads('getFloat32', () => parseMesh(build(0, where), { limits }));
-    assert.equal(ok.result.mesh.f.length, 4, where);
-    const scanned = where === 'delta' ? 2 * 4 * 3 : 4 * 3; // 4 つ目のノードのアクセサの、生の値の確認（1 回）
-    const converted = where === 'delta' ? 3 * 6 : 3 * 3; // 参照された 3 頂点の変換（差分があれば差分も読む）
-    assert.equal(ok.calls, 3 * 6 * 3 + scanned + converted, where);
+    assert.equal(ok.result.mesh.f.length, 3, where);
+    const scanned = where === 'delta' ? 2 * 4 * 3 : 4 * 3; // mesh 1 のアクセサ（位置・差分）の、生の値の走査（1 回）
+    const converted = where === 'delta' ? 3 * 6 : 3 * 3; // ノードごとに、参照された 3 頂点の変換（差分があれば差分も読む）
+    assert.equal(ok.calls, 6 * 3 + scanned + 2 * converted, where);
+    assert.deepEqual(ok.result, parseMesh(unshare(build(0, where)), { limits: { maxTriangles: 100 } }), where);
     for (const value of [NaN, Infinity, -Infinity]) {
       assert.deepEqual(failure(() => parseMesh(build(value, where), { limits })), notFinite, `${where} ${value}`);
-      // すべて変換するとき（上限を大きくしたとき）も同じ文で拒否する
-      assert.deepEqual(failure(() => parseMesh(build(value, where), { limits: { maxTriangles: 100 } })), notFinite, `${where} ${value}`);
+      // 共有をなくしてすべて変換したものも同じ文で拒否する
+      assert.deepEqual(failure(() => parseMesh(unshare(build(value, where)), { limits: { maxTriangles: 100 } })), notFinite, `${where} ${value}`);
     }
   }
 });
 
-test('上限（GLB）: 面が参照する頂点だけを変換するとき、同じ頂点は 1 回だけ変換し、すべて変換したアクセサ（位置・差分）の有限性は確かめ直さない', () => {
-  // 位置 12 個・三角形の上限 12（延べ 36）: 3 ノードまではすべて変換し、4 つ目は参照する頂点だけ。
-  // 4 つ目のノードの面は同じ 3 頂点を 9 回参照する。変換するのは 3 頂点（9 回変換すると 27 回読む）。
+/**
+ * 座標の範囲の検査（共有される位置のデータ）。位置は三角形 1 枚の 3 頂点と、面が使わない頂点 far（[x, y, z] の並び）。
+ * nodes はノードの並び（どれも mesh 0 を置く）。delta を渡すと、モーフの差分（far の頂点だけに足す [x, y, z]）と重み 1 を付ける。
+ */
+function rangeGlb(far, nodes, delta = null) {
+  const count = 3 + far.length;
+  const arrays = [new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, ...far.flat()]), new Uint16Array([0, 1, 2, 0])];
+  const accessors = [{ bufferView: 0, componentType: 5126, count, type: 'VEC3' }, { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' }];
+  const primitive = { attributes: { POSITION: 0 }, indices: 1 };
+  const mesh = { primitives: [primitive] };
+  if (delta) {
+    arrays.push(new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, ...far.flatMap(() => delta)]));
+    accessors.push({ bufferView: 2, componentType: 5126, count, type: 'VEC3' });
+    primitive.targets = [{ POSITION: 2 }];
+    mesh.weights = [1];
+  }
+  return packGlb({ arrays, accessors, meshes: [mesh], nodes: nodes.map((node) => ({ mesh: 0, ...node })) });
+}
+
+test('上限（GLB）: 面が参照する頂点だけを変換する位置のデータでも、使われない頂点がノードの変換で座標の範囲を超えるものは、すべて変換したときと同じく拒否する', () => {
+  const outOfRange = { code: 'out_of_range', message: '座標が大きすぎます（壊れたデータの可能性があります）。' };
+  // 使われない頂点 x = 900,000 は、1 つ目のノードでは範囲内、2 つ目のノード（x へ 200,000 移す）では範囲外（1e6 を超える）
+  const bytes = rangeGlb([[900_000, 0, 0]], [{}, { translation: [200_000, 0, 0] }]);
+  assert.deepEqual(failure(() => parseMesh(bytes)), outOfRange);
+  assert.deepEqual(failure(() => parseMesh(unshare(bytes))), outOfRange);
+  // 2 つ目のノードを逆向きに移せば範囲内で読む（箱の隅が範囲内なので、すべての頂点を検査し直さない: 走査 4 頂点 ＋ 変換 3 頂点 × 2）
+  const inside = rangeGlb([[900_000, 0, 0]], [{}, { translation: [-200_000, 0, 0] }]);
+  const ok = countReads('getFloat32', () => parseMesh(inside));
+  assert.equal(ok.result.mesh.f.length, 2);
+  assert.equal(ok.calls, 4 * 3 + 2 * 3 * 3);
+  assert.deepEqual(ok.result, parseMesh(unshare(inside)));
+  // モーフの差分で、使われない頂点だけが範囲外になるもの（位置 900,000 ＋ 差分 200,000）。差分が負なら範囲内で読む。
+  const morph = (dx) => rangeGlb([[900_000, 0, 0]], [{}, { translation: [0, 0, 5] }], [dx, 0, 0]);
+  assert.deepEqual(failure(() => parseMesh(morph(200_000))), outOfRange);
+  assert.deepEqual(failure(() => parseMesh(unshare(morph(200_000)))), outOfRange);
+  assert.deepEqual(parseMesh(morph(-200_000)), parseMesh(unshare(morph(-200_000))));
+});
+
+test('上限（GLB）: 座標の範囲を箱の隅で言えないときだけ、すべての頂点を検査する（頂点は作らない）。その延べが上限を超えるものは too_complex', () => {
+  // 位置 (900,000, 0, 0) と (0, 900,000, 0)（どちらも面が使わない）は、z 軸まわりに 45 度回すと範囲内（約 636,396）だが、
+  // 箱の隅 (900,000, 900,000, 0) は範囲外（約 1,272,792）。そのノードでは、すべての頂点（5 個）を変換して検査する。
+  const far = [[900_000, 0, 0], [0, 900_000, 0]];
+  const turn = (k) => ({ rotation: [0, 0, Math.sin(Math.PI / 8 + k / 100), Math.cos(Math.PI / 8 + k / 100)] }); // 約 45 度（ノードごとに少しずつ違う）
+  const bytes = rangeGlb(far, [{}, turn(0)]);
+  // 1 つ目のノード（恒等）は箱の隅が範囲内 → 検査しない。2 つ目のノードは 5 頂点を検査する。
+  const read = countReads('getFloat32', () => parseMesh(bytes));
+  assert.equal(read.result.mesh.f.length, 2);
+  assert.equal(read.calls, 5 * 3 + 5 * 3 + 2 * 3 * 3);
+  assert.deepEqual(read.result, parseMesh(unshare(bytes)));
+  // 検査は頂点を作らない変換として、変換の延べ（3 × 三角形の上限）に数える。恒等のノードの変換 3 ＋ 回したノードごとに検査 5 ＋ 変換 3。
+  // 三角形の上限 10 → 30: 回したノード 3 つ（27）は読み、4 つ目は変換 3 なら収まる（30）が、検査 5 を足すと超えるので、検査の前に断る。
+  const many = (n) => rangeGlb(far, [{}, ...Array.from({ length: n }, (_, k) => turn(k))]);
+  assert.equal(parseMesh(many(3), { limits: { maxTriangles: 10 } }).mesh.f.length, 4);
+  assert.deepEqual(failure(() => parseMesh(many(4), { limits: { maxTriangles: 10 } })), {
+    code: 'too_complex', message: '座標の範囲を確かめる頂点が多すぎます（同じデータを複数の箇所から参照するものは、参照ごとに数えます）。',
+  });
+  // 上限を大きくすれば、共有をなくしてすべて変換したものと同じに読む
+  assert.deepEqual(parseMesh(many(4)), parseMesh(unshare(many(4))));
+});
+
+test('上限（GLB）: 面が参照する頂点だけを変換するとき、同じ頂点は 1 回だけ変換し、変換の値が同じノードは変換を使い回す', () => {
+  // 位置 12 個・三角形の上限 12（延べ 36）。4 つのノード（すべて恒等）の面は、同じ 3 頂点を 9 回参照する。
+  // 生の値を 1 回だけ走査し、変換するのは 3 頂点だけ（ノードごと・参照ごとに変換すると 4 × 9 × 3 回読む）。
   const indices = [0, 1, 2, 1, 2, 0, 2, 0, 1];
-  const repeated = sharedGlb({ vertices: 12, indices, primitives: [triangle], nodes: placed(4, false) });
+  const repeated = sharedGlb({ vertices: 12, indices, primitives: [triangle], nodes: placed(4, false), distinct: true });
   const once = countReads('getFloat32', () => parseMesh(repeated, { limits: { maxTriangles: 12 } }));
   assert.equal(once.result.mesh.f.length, 12);
-  assert.equal(once.calls, 3 * 12 * 3 + 3 * 3); // 位置は 3 ノードで有限と分かっているので、生の値は確かめ直さない
-  assert.deepEqual(once.result, parseMesh(repeated, { limits: { maxTriangles: 100 } }));
-  // モーフの差分も同じ: 位置 6 個・差分 6 個（重み 1）・三角形の上限 4（延べ 12）。2 ノードまではすべて変換し（位置と差分を読む）、
-  // 3 つ目のノードは参照する 3 頂点だけ。差分のアクセサは、すべて変換したときに有限と分かっているので、生の値を確かめ直さない。
+  assert.equal(once.calls, 12 * 3 + 3 * 3);
+  assert.deepEqual(once.result, parseMesh(unshare(repeated), { limits: { maxTriangles: 100 } }));
+  // モーフの差分も同じ: 位置 6 個・差分 6 個（重み 1）・三角形の上限 4（延べ 12）。3 つのノード（変換が違う）で共有するので、
+  // 位置と差分の生の値を 1 回ずつ走査し、ノードごとに参照する 3 頂点だけを変換する（位置と差分を読む）。
   const morph = packGlb({
     arrays: [new Float32Array(18).map((_, i) => i % 5), new Float32Array(18).fill(0.5), new Uint16Array([0, 1, 2, 0])],
     accessors: [
@@ -539,8 +692,14 @@ test('上限（GLB）: 面が参照する頂点だけを変換するとき、同
     nodes: [{ mesh: 0 }, { mesh: 0, translation: [10, 0, 0] }, { mesh: 0, translation: [20, 0, 0] }],
   });
   const lazy = countReads('getFloat32', () => parseMesh(morph, { limits: { maxTriangles: 4 } }));
-  assert.equal(lazy.calls, 2 * 6 * 6 + 3 * 6);
-  assert.deepEqual(lazy.result.mesh, parseMesh(morph, { limits: { maxTriangles: 100 } }).mesh);
+  assert.equal(lazy.calls, 2 * 6 * 3 + 3 * 3 * 6);
+  assert.deepEqual(lazy.result.mesh, parseMesh(unshare(morph), { limits: { maxTriangles: 100 } }).mesh);
+  // 同じノードで重みが違えば（node.weights）、変換の値が同じでも使い回さない
+  const weighted = rewrite(morph, (json) => { json.nodes = [{ mesh: 0 }, { mesh: 0, weights: [2] }]; });
+  const corners = (r) => r.mesh.f.map((face) => face.map((i) => r.mesh.v[i]));
+  const both = corners(parseMesh(weighted));
+  assert.notDeepEqual(both[0], both[1]);
+  assert.deepEqual(parseMesh(weighted).mesh, parseMesh(unshare(weighted)).mesh);
 });
 
 test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使うプリミティブでも、モーフのターゲットが違えば、それぞれのモーフをかける', () => {
@@ -568,6 +727,12 @@ test('上限（GLB）: 1 つのノードの中で同じ位置のデータを使�
     [[10, -100, 0], [11, -100, 0], [10, -100, 1]], // c: 0 番目、重み 1
     [[5, -100, 0], [6, -100, 0], [5, -100, 1]], // d: 1 番目、重み 0.5
   ]);
+  // 1 つのノードだけに置いたもの（位置のデータは単独。c はすべて変換し、組の違う d は参照する頂点だけを変換する）も、
+  // 共有をなくしてすべて変換したものと同じ
+  const single = rewrite(bytes, (json) => { json.nodes = [{ mesh: 1 }]; });
+  const read = countReads('getFloat32', () => parseMesh(single));
+  assert.deepEqual(read.result, parseMesh(unshare(single)));
+  assert.equal(read.calls, 3 * 6 + (3 * 3 + 3 * 3) + 3 * 6); // c の変換・位置と差分の走査（d の範囲の確認）・d の変換
 });
 
 test('上限（GLB）: ノードの数・入れ子の深さは、上限ちょうどは読み、超えたら固定の文で拒否する。循環・重複の参照も拒否する', () => {

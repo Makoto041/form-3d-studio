@@ -297,6 +297,7 @@ export class GenJobs {
     if (!row) throw new AppError(403, 'quote_invalid', '見積もりが見つかりません。費用を確かめ直してください。');
     if (!(Date.parse(row.expires_at) > this.now().getTime())) throw new AppError(403, 'quote_expired', '見積もりの有効期限が切れました。費用を確かめ直してください。');
     if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE quote_id = ?').get(row.id)) throw new AppError(409, 'quote_used', 'この見積もりは使用済みです。見積もりは 1 回だけ使えます。費用を確かめ直してください。');
+    if (row.voided_at !== null && row.voided_at !== undefined) throw new AppError(409, 'quote_voided', 'この見積もりは取り消されています。費用を確かめ直してください。');
     const sound = Number.isFinite(row.estimated_usd) && row.estimated_usd > 0 && Number.isFinite(row.max_usd) && row.max_usd >= row.estimated_usd;
     if (!sound || row.provider !== descriptor.id || row.approver !== approver || row.prompt_sha256 !== sha256Hex(text) || (row.image_sha256 ?? null) !== imageSha256
       || row.max_usd !== approval.maxUsd || (row.simulated === 1) !== isSimulated(provider) || (row.sends_data_out === 1) !== (descriptor.sendsDataOut === true)) {
@@ -323,6 +324,49 @@ export class GenJobs {
     }
     if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
     return this.#job(this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId));
+  }
+
+  /**
+   * 見積もりの取り消し（void）。利用者の明示的な書き込み（POST /api/gen/quotes/void）だけが呼ぶ。読むだけの照合（findApproved）は状態を変えない。
+   * 冪等キー・見積もり ID・主体の 3 つが、記録されたものと一致するときだけ、BEGIN IMMEDIATE の中で、ジョブの有無の確認と取り消しの印の書き込みを行う
+   * （start の予約も同じ BEGIN IMMEDIATE の中で見積もりを再確認するので、取り消しと開始はどちらか一方だけが成立する）。
+   * 取り消しは費用の予約・帳簿（usage / sim_usage）に触れない（予約はジョブの行と同じトランザクションでしか書かれないので、ジョブが無ければ予約も無い）。
+   *   - すでにジョブがある（同じ冪等キー・同じ見積もり）: 取り消さず、409 job_exists でそのジョブを extra.job に付けて返す（取り消しで隠さない）。
+   *   - 冪等キーと見積もりの組が合わないジョブがある（別のキーで使われた見積もり・別の見積もりで使われたキー）: 何も書かず 409 idempotency_conflict。
+   *   - 見積もりの行が無い（期限切れで消えた・存在しない）: 何も書かず 404 quote_invalid。「未実行」とは断定しない。
+   *   - 主体が違う: 何も書かず 403 quote_mismatch。
+   *   - すでに同じキーで取り消し済み: 何も書かず replayed: true（冪等）。別のキーでは 409 idempotency_conflict。
+   * 期限切れ（時計の上）でも、行が残っていれば取り消せる（時計の巻き戻しで再び有効に見えても使えないようにするため）。
+   * @returns {{voided: true, replayed: boolean}}
+   */
+  voidQuote({ idempotencyKey, quoteId, approver }) {
+    if (typeof idempotencyKey !== 'string' || !KEY.test(idempotencyKey) || typeof quoteId !== 'string' || !QUOTE_ID.test(quoteId)) {
+      throw new AppError(400, 'invalid_request', '取り消しには idempotencyKey（8〜64 文字の英数字・ハイフン・下線）と quoteId（見積もりの ID）が必要です。');
+    }
+    if (typeof approver !== 'string' || !APPROVER.test(approver)) throw new AppError(400, 'invalid_request', '承認した主体が不正です。');
+    const conflict = () => new AppError(409, 'idempotency_conflict', '冪等キーと見積もりの組み合わせが、記録と一致しません。何も変更していません。');
+    try { this.db.exec('BEGIN IMMEDIATE'); } catch (error) { throw busyDb(error); }
+    try {
+      const quote = this.db.prepare('SELECT * FROM gen_quotes WHERE id = ?').get(quoteId);
+      if (quote && quote.approver !== approver) throw new AppError(403, 'quote_mismatch', '見積もりを承認した主体と一致しません。何も変更していません。');
+      const job = this.db.prepare('SELECT * FROM gen_jobs WHERE idempotency_key = ? AND quote_id = ?').get(idempotencyKey, quoteId);
+      if (job) throw new AppError(409, 'job_exists', 'この見積もりではすでに実行が記録されているため、取り消せません。記録されている実行を示します。', { job: this.#job(job) });
+      if (this.db.prepare('SELECT 1 FROM gen_jobs WHERE idempotency_key = ? OR quote_id = ?').get(idempotencyKey, quoteId)) throw conflict();
+      if (!quote) throw new AppError(404, 'quote_invalid', '見積もりが見つかりません。実行されたかどうかは、この応答からは分かりません。');
+      let replayed = false;
+      if (quote.voided_at !== null) {
+        if (quote.voided_key !== idempotencyKey) throw conflict();
+        replayed = true;
+      } else {
+        const { changes } = this.db.prepare('UPDATE gen_quotes SET voided_at = ?, voided_key = ? WHERE id = ? AND voided_at IS NULL').run(this.now().toISOString(), idempotencyKey, quoteId);
+        if (changes !== 1) throw new AppError(500, 'internal', '取り消しを記録できませんでした。何も変更していません。');
+      }
+      this.db.exec('COMMIT');
+      return { voided: true, replayed };
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 開始できていなければ何もしない */ }
+      throw error;
+    }
   }
 
   /**

@@ -6,6 +6,7 @@
 // - GLB は「既定の形」（アニメーションを再生しない静止した形）を読む。基底の POSITION と違う形になる機能は、反映するか拒否する:
 //   モーフは既定の重みで反映し、スキン・GPU インスタンス化・必須の拡張（圧縮・量子化など）・疎なアクセサは拒否する。
 // - 大きさ・頂点数・面数・座標の範囲・入れ子の深さに上限を置き、超えたら全体を拒否する（一部だけ読んで続けない）。
+//   GLB は同じデータを何度も参照できるので、読む量（頂点のデータ・面の頂点の指定・モーフの差分・プリミティブ）そのものに上限を置く。
 // - 数値はすべて有限であること。オフセットと長さは、読む前に必ずバッファの範囲と照合する。
 // - 出力はアプリ共通のメッシュ {v: [[x,y,z]], f: [[a,b,c]]}（同じ位置の頂点は 1 つにまとめる。Z が上）。
 // 単位は分からない（生成モデルの出力は、たいてい 1 前後に正規化された無次元の大きさ）。mm への換算は asset.js の操作で行う。
@@ -26,6 +27,12 @@ export const MESH_LIMITS = Object.freeze({
   maxJsonBytes: 2 * 1024 * 1024,
   maxNodes: 4096,
   maxDepth: 32,
+  // GLB のプリミティブ（面の集まり）の数。同じメッシュを置くノードごとに数える（延べ）。ふつうのファイルは材質ごとに 1 つで、
+  // ノード 1 つあたり数個。ノードの上限 4,096 に対して 1 ノードあたり 4 つまでの余裕をとる。読み取り以外の手間（検査・ループ）を抑える。
+  maxPrimitives: 16_384,
+  // GLB のモーフターゲット（＝既定の重み）の数。表情などの変形でも数十〜数百（スキンのあるものはそもそも読まない）。
+  // ターゲットはプリミティブごとに確かめるので、手間はプリミティブの延べ × この数で抑えられる。
+  maxMorphTargets: 1024,
   maxAbs: 1e6, // 座標の絶対値の上限（単位は不明だが、これを超える値は壊れたデータとみなす）
   // OBJ の面 1 つの頂点数の上限。多角形の分割（耳切り法）は頂点数の 2〜3 乗に比例するので、ここで計算量を抑える。
   maxFaceVertices: 64,
@@ -50,9 +57,13 @@ function builder(limits) {
   const v = [];
   const f = [];
   const index = new Map();
-  const point = (x, y, z) => {
+  /** 頂点の検査だけ（頂点は作らない）。point と同じ順・同じ文で断る。 */
+  const check = (x, y, z) => {
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) bad('not_finite', '座標に数値でない値（NaN・無限大）が含まれています。');
     if (Math.abs(x) > limits.maxAbs || Math.abs(y) > limits.maxAbs || Math.abs(z) > limits.maxAbs) bad('out_of_range', '座標が大きすぎます（壊れたデータの可能性があります）。');
+  };
+  const point = (x, y, z) => {
+    check(x, y, z);
     // -0 と 0 を同じ頂点として扱う
     const key = `${x + 0},${y + 0},${z + 0}`;
     let i = index.get(key);
@@ -67,7 +78,7 @@ function builder(limits) {
     if (f.length >= limits.maxTriangles) bad('too_many_triangles', `三角形が多すぎます（上限 ${limits.maxTriangles.toLocaleString('en-US')}）。`);
     f.push([a, b, c]);
   };
-  return { v, f, point, triangle };
+  return { v, f, point, check, triangle };
 }
 
 // ---------------------------------------------------------------- STL
@@ -247,14 +258,21 @@ function parseObj(text, limits) {
     // 継続行は v / f で始まる行（読む行）だけに効かせる。コメントなどの行末の \（Windows のパスなど）が、次の行を飲み込まない。
     if (head !== 118 && head !== 102) continue;
     let continued = false;
-    while (row.endsWith('\\')) {
+    if (row.endsWith('\\')) {
+      // 継続した行は、物理的な行（行末の \ を除く）を集めて最後に 1 回だけつなぐ。つなぎながら末尾を調べ直すと、
+      // 継続行の数の 2 乗の手間になる。つないだ文字列の末尾は、最後に読んだ行の末尾と同じなので、調べるのは最後の行だけでよい。
       continued = true;
-      row = row.slice(0, -1);
-      // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
-      if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
-      row = `${row} ${nextRow()}`;
+      const pieces = [];
+      let piece = row;
+      while (piece.endsWith('\\')) {
+        pieces.push(piece.slice(0, -1));
+        // 続く行が無いまま終わる（ファイルが途中で切れた跡）。読めた分だけで読まない。
+        if (start >= text.length) bad('malformed', `OBJ の ${line} 行目から続く行（行末の \\）が、続く行の無いままファイルの終わりになっています。`);
+        piece = nextRow();
+      }
+      pieces.push(piece);
+      row = pieces.join(' ').trim();
     }
-    if (continued) row = row.trim();
     if (row.length === 1) bad('malformed', `OBJ の ${line} 行目に値がありません。`);
     // v / f の後に空白（タブなど）が続く行だけを読む。vn・vt・vp・fo などは 2 文字目が空白でないので読まない。
     const second = row.charCodeAt(1);
@@ -407,11 +425,63 @@ function parseGlb(bytes, limits) {
   // 既定の重みは node.weights、無ければ mesh.weights、どちらも無ければすべて 0（基底の形のまま）。
   // 重みがすべて 0 なら、ターゲットは読まない（読めない形式のターゲットがあっても、基底の形を読めばよい）。
   // 0 でない重みがあるのに差分を読めない（疎なアクセサ・float 以外の量子化など）ときは、accessor() が全体を拒否する。
+  // 読む量の上限。同じアクセサ・同じメッシュを多数のプリミティブ・ノードから参照できるので、読む量そのものを数える。
+  // 上限はどれも 3 × 三角形の上限（maxTriangles）から決める（新しい定数を足さない）。超えたら、そのプリミティブの配列を
+  // 読み始める前に全体を拒否する。ただし三角形の上限も超えると分かるもの（読み終えた三角形 ＋ ファイル全体のまだ読んでいない
+  // プリミティブの読まずに分かる三角形。下の triangles）は、従来どおり「三角形が多すぎます」で断る（overflow）。
+  // - 頂点のデータ（positions。位置のアクセサ）: 初めて使うアクセサの頂点数を 1 回だけ数える（同じアクセサは何度使っても 1 回）。
+  //   どの頂点も面に使われるなら、頂点の数は（ファイル全体の）面の数の 3 倍以下。三角形の上限内で超えるのは、
+  //   面に使われない頂点を大量に含むもの。
+  // - 面の頂点の指定（corners。添字。添字の無いものは頂点の並び）: 参照ごとに数える（延べ）。三角形の並び（mode 4）で
+  //   ちょうど 3 × 面の数。帯・扇のつなぎ目（面積の無い三角形）は三角形の上限に数えないので、ここで数えないと上限なく読める。
+  // - モーフの差分（deltas）: 初めて使う差分のアクセサの頂点数（1 回だけ）＋ 0 でない重みのターゲットの照合（プリミティブごと）。
+  // - 頂点の変換（converted。位置＋モーフ＋ノードの変換で、出力の頂点を作る）: 下の full と lazy を合わせた 1 つの延べ。
+  //   変換で足すモーフの差分（convertedDeltas）も、変換 1 回につき重みが 0 でないターゲットの数で、同じく 1 つの延べにする。
+  //   出力前の頂点の数は変換の延べ以下なので、正当な上限ちょうどのファイル（どの頂点も面に使う 40 万三角形 = 120 万頂点）と同じ水準で止まる。
+  // 頂点の変換は、位置のアクセサ・重みが 0 でないターゲットの組・ノードの変換（の値）ごとに次のどちらかで行う:
+  // - すべて変換する（full）: 従来どおり、アクセサのすべての頂点を変換する（使われない頂点も範囲を検査し、
+  //   「使われない頂点」の数に入る）。1 つのノードだけが面に使う位置のアクセサ（単独）で、変換の延べに収まるとき。
+  //   すべて変換するのはアクセサごとに 1 回まで（その延べは頂点のデータの延べ以下）。
+  // - 参照された頂点だけ変換する（lazy）: 複数のノードが面に使う位置のアクセサ（共有。ファイル全体を先に 1 回だけ走査して決める）は、
+  //   最初のノードからこちら。1 つの頂点のデータを多数のノード・メッシュが添字の範囲だけを分けて使う書き出し（正当）で、
+  //   ノードごとに全頂点を変換すると「頂点数 × ノード数」の手間になるため。単独のアクセサでも、2 回目の変換（同じノードで
+  //   モーフのターゲットの組が違うもの）と、すべて変換すると延べに収まらないものはこちら。
+  //   変換するのは面が使う頂点だけ（同じ組・同じ変換の値で 1 回。変換の値が同じノードは使い回す）で、プリミティブを読む前に、
+  //   その面の頂点の指定の数（その組と変換の値でまだ変換していない頂点の数が少なければそちら）が延べに収まることを確かめる
+  //   （使い回すときに、変換済みの頂点を二重に数えない）。
+  //   検査は full と同じに保つ（使われない頂点も、そのノードの変換をかけた座標で、有限であることと範囲を確かめる）:
+  //   アクセサの生の値を 1 回だけ走査して、有限か・各座標の最小と最大（箱）を覚える。組ごと・変換の値ごとに、箱（モーフは差分の箱を
+  //   重みで足した、安全側の箱）の 8 隅を変換し、丸めの余裕を見ても範囲内なら、すべての頂点が範囲内（アフィン変換の各座標の最大・最小は
+  //   箱の隅でとる）。言えないとき（有限でない値がある・隅が範囲を超える）だけ、すべての頂点を変換して検査する（頂点は作らない。
+  //   full と同じ順に調べるので、同じ文で断る）。この検査は頂点を作らない変換として、変換の延べ（converted）に数える。
+  //   形（面と、面が使う頂点の位置）と、拒否する入力（読む量の上限による too_complex を除く）は full と同じ。
+  //   違うのは「使われない頂点」の通知だけ（参照されない頂点が残ると数を示さない。下の unreferenced と parseMesh）。
+  const maxReads = 3 * limits.maxTriangles;
+  const reads = { positions: 0, corners: 0, deltas: 0, primitives: 0, converted: 0, convertedDeltas: 0 };
+  const REPEATED = '（同じデータを複数の箇所から参照するものは、参照ごとに数えます）';
+  const tooManyTriangles = () => bad('too_many_triangles', `三角形が多すぎます（上限 ${limits.maxTriangles.toLocaleString('en-US')}）。`);
+  /** 読む量の上限を超えたとき。三角形の上限も超えるもの（triangles() が、まだ out.f に入っていない三角形の数を返す）は、三角形の上限で断る。 */
+  const overflow = (message, triangles) => {
+    if (out.f.length + triangles() > limits.maxTriangles) tooManyTriangles();
+    bad('too_complex', message);
+  };
+  const spend = (key, amount, message, triangles) => {
+    reads[key] += amount;
+    if (reads[key] > maxReads) overflow(message, triangles);
+  };
+  const seenPositions = new Set(); // 頂点の数を数えた位置のアクセサ
+  const seenDeltas = new Set(); // 頂点の数を数えた差分のアクセサ
+  const fullyConverted = new Set(); // すべての頂点を変換した位置のアクセサ（すべて変換するのは 1 回まで）
+  const scans = new Map(); // 生の値を走査したアクセサ → { finite, min, max }（アクセサごとに 1 回）
+
   let morphed = 0;
   const morphWeights = (node, mesh) => {
     const weights = node.weights ?? mesh.weights;
     if (weights === undefined) return null;
-    if (!Array.isArray(weights) || weights.some((w) => typeof w !== 'number' || !Number.isFinite(w))) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
+    if (!Array.isArray(weights)) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
+    // 重みの並びはノードごとに調べるので、長さを先に抑える（同じ mesh.weights を多数のノードが使う）
+    if (weights.length > limits.maxMorphTargets) bad('too_complex', 'モーフターゲット（形の変形）が多すぎます。');
+    if (weights.some((w) => typeof w !== 'number' || !Number.isFinite(w))) bad('malformed', 'glTF のモーフの重み（weights）が不正です。');
     return weights.some((w) => w !== 0) ? weights : null;
   };
   const morphDeltas = (primitive, weights, count) => {
@@ -424,16 +494,199 @@ function parseGlb(bytes, limits) {
       if (weights[k] === 0 || target.POSITION === undefined) return;
       const delta = accessor(target.POSITION, 'VEC3', [5126]);
       if (delta.count !== count) bad('malformed', 'glTF のモーフターゲットの頂点数が、元の頂点数と合いません。');
-      deltas.push([weights[k], delta]);
+      // 3 つ目は、同じ読み取りを使い回すための目印（何番目のターゲットが、どのアクセサを使うか）。4 つ目はアクセサの番号。
+      deltas.push([weights[k], delta, `${k}:${target.POSITION}`, target.POSITION]);
     });
+    // ここまでは範囲の照合だけで、差分はまだ読んでいない（数えるのは呼び出し側。読むかどうかで数え方が変わる）
     if (deltas.length) morphed += 1;
     return deltas;
   };
 
   const out = builder(limits);
+  /** 頂点 i の位置を読み、モーフとノードの変換をかけて、まとめた後の頂点の番号を返す。 */
+  const convert = (position, deltas, world, i) => {
+    let x = position.read(i, 0);
+    let y = position.read(i, 1);
+    let z = position.read(i, 2);
+    for (const [w, delta] of deltas) {
+      x += w * delta.read(i, 0);
+      y += w * delta.read(i, 1);
+      z += w * delta.read(i, 2);
+    }
+    const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+    const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
+    const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+    // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
+    return out.point(wx, -wz, wy);
+  };
+  /** convert と同じ計算で頂点 i を検査するだけ（頂点は作らない。point と同じ順・同じ文で断る）。計算は convert と必ず同じに保つ。 */
+  const inspect = (position, deltas, world, i) => {
+    let x = position.read(i, 0);
+    let y = position.read(i, 1);
+    let z = position.read(i, 2);
+    for (const [w, delta] of deltas) {
+      x += w * delta.read(i, 0);
+      y += w * delta.read(i, 1);
+      z += w * delta.read(i, 2);
+    }
+    const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+    const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
+    const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+    out.check(wx, -wz, wy);
+  };
+  /** アクセサの生の値を 1 回だけ走査する（有限か・各座標の最小と最大）。手間は頂点のデータ・差分の延べに数えてある。 */
+  const scan = (index, data) => {
+    let result = scans.get(index);
+    if (result) return result;
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    let finite = true;
+    for (let i = 0; i < data.count && finite; i++) {
+      for (let k = 0; k < 3; k++) {
+        const value = data.read(i, k);
+        if (!Number.isFinite(value)) finite = false;
+        else {
+          if (value < min[k]) min[k] = value;
+          if (value > max[k]) max[k] = value;
+        }
+      }
+    }
+    result = { finite, min, max };
+    scans.set(index, result);
+    return result;
+  };
+  /**
+   * 組（位置＋重みが 0 でない差分）にノードの変換をかけたすべての頂点が、有限で座標の範囲（maxAbs）に収まると、生の値の箱から言えるか。
+   * モーフをかけた頂点は、位置の箱に「重み × 差分の箱」を足した箱に入る。変換の各座標は頂点のアフィン関数なので、箱の中での最大・最小は
+   * 8 隅のどれかでとる。計算の丸め（足し算の数に比例し、項の絶対値の和 size に対して 1e-13 程度）に対して、size の 1e-9 の余裕をとる。
+   * 安全側である根拠は、隅の計算を convert と同じ順・同じ演算で行うこと（丸めは単調なので、頂点の計算値は隅の計算値の間に入る）。
+   * 計算は convert と必ず同じに保つ。余裕は、順を変えてしまったときの保険。
+   */
+  const withinRange = (source, position, deltas, world) => {
+    if (position.count === 0) return true;
+    const base = scan(source, position);
+    if (!base.finite) return false;
+    const lo = [...base.min];
+    const hi = [...base.max];
+    const magnitude = [0, 1, 2].map((k) => Math.max(Math.abs(lo[k]), Math.abs(hi[k])));
+    for (const [w, delta, , target] of deltas) {
+      const box = scan(target, delta);
+      if (!box.finite) return false;
+      for (let k = 0; k < 3; k++) {
+        const a = w * box.min[k];
+        const b = w * box.max[k];
+        lo[k] += Math.min(a, b);
+        hi[k] += Math.max(a, b);
+        magnitude[k] += Math.abs(w) * Math.max(Math.abs(box.min[k]), Math.abs(box.max[k]));
+      }
+    }
+    for (let r = 0; r < 3; r++) {
+      const size = Math.abs(world[r]) * magnitude[0] + Math.abs(world[4 + r]) * magnitude[1] + Math.abs(world[8 + r]) * magnitude[2] + Math.abs(world[12 + r]);
+      let peak = 0;
+      for (let c = 0; c < 8; c++) {
+        const x = c & 1 ? hi[0] : lo[0];
+        const y = c & 2 ? hi[1] : lo[1];
+        const z = c & 4 ? hi[2] : lo[2];
+        peak = Math.max(peak, Math.abs(world[r] * x + world[4 + r] * y + world[8 + r] * z + world[12 + r]));
+      }
+      if (!(peak + 1e-9 * size <= limits.maxAbs)) return false; // 有限でない値（NaN を含む）も、ここで false
+    }
+    return true;
+  };
+  /**
+   * 読まずに分かる三角形の数（三角形の並びは添字の数の 1/3、添字の無い帯・扇は頂点の数 − 2）。分からないものは 0。
+   * 添字のある帯・扇は、つなぎ目（同じ頂点を 2 回使う面積の無い三角形）を数えないので、添字を読まないと分からない。
+   */
+  const knownTriangles = (mode, indices, count) => (mode === 4 ? (count % 3 === 0 ? count / 3 : 0) : indices ? 0 : Math.max(count - 2, 0));
+  /** 添字のある帯・扇の三角形の数（つなぎ目を除く）。読む量の上限を超えて断るときに 1 回だけ使う（手間はこの添字の数まで）。 */
+  const stripTriangles = (indices, count, strip) => {
+    if (count < 3) return 0;
+    let n = 0;
+    const first = indices.read(0, 0); // 扇の中心
+    let a = first;
+    let b = indices.read(1, 0);
+    for (let t = 0; t + 2 < count; t++) {
+      const c = indices.read(t + 2, 0);
+      const p = strip ? a : first; // 帯は (t, t+1, t+2)、扇は (t+1, t+2, 0)。並びの入れ替えは、面積が無いかの判定に関係しない
+      if (p !== b && b !== c && c !== p) n += 1;
+      a = b;
+      b = c;
+    }
+    return n;
+  };
+  /** 添字のアクセサ（無ければ null）。形式が不正なら undefined（拒否は従来どおりの順で、下の本来の呼び出しが行う）。 */
+  const peekIndices = (primitive) => {
+    if (primitive.indices === undefined) return null;
+    try { return accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]); } catch (error) {
+      if (error instanceof MeshInputError) return undefined;
+      throw error;
+    }
+  };
+  /** プリミティブの読まずに分かる三角形の数（点・線、読めない・不正なものは 0。拒否は従来どおりの順で、本来の読み取りが行う）。 */
+  const knownOf = (primitive) => {
+    try {
+      const mode = uint(primitive.mode, 4);
+      if (mode < 4 || mode > 6) return 0;
+      const indices = peekIndices(primitive);
+      if (indices === undefined) return 0;
+      return knownTriangles(mode, indices, indices ? indices.count : accessor(primitive.attributes.POSITION, 'VEC3', [5126]).count);
+    } catch (error) {
+      if (error instanceof MeshInputError || error instanceof TypeError) return 0;
+      throw error;
+    }
+  };
+  /**
+   * 読む前に、ファイル全体（シーンから辿る各ノードのメッシュの各プリミティブ。同じメッシュはノードごと）を 1 回だけ走査する。配列は読まない。
+   * - known: 読まずに分かる三角形の合計。読む量の上限で断るときに使う（位置のアクセサ 1 つを多数のプリミティブ・ノードが添字の範囲で
+   *   分けて使うものは、位置の上限に当たった時点では、三角形の多くがまだ読んでいないプリミティブにある）。辿れないもの・不正なものは数えない（下界）。
+   * - shared: 複数のノードが面（三角形・帯・扇）に使う位置のアクセサ。1 つのノードの中の複数のプリミティブは数えない
+   *   （同じ組なら変換を使い回すので手間が増えない。モーフの組が違うものは、変換するときに lazy にする）。
+   *   ここで分類を誤っても（不正なファイル）、上界は変わらない（すべて変換するのはアクセサごとに 1 回まで・変換の延べは常に数える）。
+   * 手間はノードの数（各ノード 1 回）と、プリミティブの延べの上限（超えた分は数えない）と、JSON の大きさで抑える。
+   */
+  const survey = () => {
+    let known = 0;
+    let counted = 0;
+    const seen = new Set();
+    const owner = new Map(); // 位置のアクセサ → 最初に面に使ったノード
+    const shared = new Set();
+    const visit = (index, depth) => {
+      if (depth > limits.maxDepth || counted > limits.maxPrimitives || !Number.isInteger(index) || seen.has(index)) return;
+      seen.add(index);
+      const node = nodes[index];
+      if (!isObject(node)) return;
+      const mesh = Number.isInteger(node.mesh) ? meshes[node.mesh] : undefined;
+      if (isObject(mesh) && Array.isArray(mesh.primitives)) {
+        for (const primitive of mesh.primitives) {
+          if (++counted > limits.maxPrimitives) return;
+          known += knownOf(primitive);
+          if (!isObject(primitive) || !isObject(primitive.attributes)) continue;
+          const mode = primitive.mode === undefined ? 4 : primitive.mode;
+          const position = primitive.attributes.POSITION;
+          if (!Number.isInteger(mode) || mode < 4 || mode > 6 || !Number.isInteger(position)) continue; // 点・線は変換しない
+          const first = owner.get(position);
+          if (first === undefined) owner.set(position, index);
+          else if (first !== index) shared.add(position);
+        }
+      }
+      if (Array.isArray(node.children)) for (const child of node.children) visit(child, depth + 1);
+    };
+    for (const root of roots) visit(root, 0);
+    return { known, shared };
+  };
+  let fileKnown = 0; // survey の known
+  let sharedPositions = new Set(); // survey の shared
+  let processedKnown = 0; // 読み終えた（out.f に入れた）プリミティブの、読まずに分かる三角形の合計（survey と同じ数え方）
   let skipped = 0;
   let stitches = 0;
   const visited = new Set();
+  // 読み取りの使い回し: 材質ごとにプリミティブを分けるファイルは、位置のアクセサ 1 つを共有し、添字だけを分ける。
+  // 位置のアクセサと重みが 0 でないターゲットの組と、ノードの変換（行列の値）が同じなら、変換した結果（まとめた後の頂点の番号）は
+  // 同じになるので、変換するのも延べに数えるのも 1 回にする（同じノードの中、または変換の値が同じ別のノード）。
+  // 結果は変換し直したときと同じ（同じ位置は builder が同じ番号にまとめ、新しい頂点は増えない）。
+  // 変換が違えば変換し直す（すべて変換するか、参照された頂点だけを変換するかは、上の full / lazy）。
+  // 同じノードの中で、同じ位置のアクセサをモーフのターゲットの組を変えて使うものは、組ごとに変換し直す（2 つ目の組からは lazy）。
+  const cache = new Map(); // 組と変換の値 → { ids }（full）または { slots / map: 変換した頂点 → 番号, size: その数, count }（lazy）
   const walk = (index, parent, depth) => {
     if (depth > limits.maxDepth) bad('too_complex', 'ノードの入れ子が深すぎます。');
     const node = nodes[uint(index)];
@@ -452,6 +705,13 @@ function parseGlb(bytes, limits) {
       if (!isObject(mesh) || !Array.isArray(mesh.primitives)) bad('malformed', 'glTF のメッシュが不正です。');
       const weights = morphWeights(node, mesh);
       const mirrored = determinant3(world) < 0; // 鏡映の変換では、面の向きを保つために頂点の並びを入れ替える
+      const placement = world.join(',');
+      // 点・線（読まずに通知するもの）も数える。並びを 1 つも調べる前に断る。
+      // このメッシュの読まずに分かる三角形だけで三角形の上限を超えるなら、三角形の上限で断る（手間はこのメッシュのプリミティブの数まで）。
+      reads.primitives += mesh.primitives.length;
+      if (reads.primitives > limits.maxPrimitives) {
+        overflow('プリミティブ（面の集まり）が多すぎます。', () => mesh.primitives.reduce((sum, primitive) => sum + knownOf(primitive), 0));
+      }
       for (const primitive of mesh.primitives) {
         if (!isObject(primitive) || !isObject(primitive.attributes)) bad('malformed', 'glTF のプリミティブが不正です。');
         // 0〜3 は点・線（面でないので読まない）、4 は三角形、5 は三角形の帯、6 は三角形の扇。それ以外は glTF に無い。
@@ -460,22 +720,108 @@ function parseGlb(bytes, limits) {
         if (mode < 4) { skipped += 1; continue; }
         const position = accessor(primitive.attributes.POSITION, 'VEC3', [5126]);
         const deltas = morphDeltas(primitive, weights, position.count);
-        const ids = new Array(position.count);
-        for (let i = 0; i < position.count; i++) {
-          let x = position.read(i, 0);
-          let y = position.read(i, 1);
-          let z = position.read(i, 2);
-          for (const [w, delta] of deltas) {
-            x += w * delta.read(i, 0);
-            y += w * delta.read(i, 1);
-            z += w * delta.read(i, 2);
-          }
-          const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
-          const wy = world[1] * x + world[5] * y + world[9] * z + world[13];
-          const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
-          // glTF は Y が上。アプリは Z が上（回転なので、面の向きは変わらない）。
-          ids[i] = out.point(wx, -wz, wy);
+        // ここから下で配列を読む前に、三角形の数と読む量を確かめる。添字の形式が不正なものは、従来どおり位置を変換した後に断る。
+        const peeked = peekIndices(primitive);
+        const corners = peeked === undefined ? 0 : peeked ? peeked.count : position.count;
+        // 1. 三角形の上限（読まずに数が分かるもの）。読む量の上限より先に確かめる（どちらも超えるなら、三角形の上限の文で断る）。
+        const known = peeked === undefined ? 0 : knownTriangles(mode, peeked, corners);
+        if (out.f.length + known > limits.maxTriangles) tooManyTriangles();
+        // 読む量の上限で断るときの三角形の数: 読み終えたもの（out.f）＋ このプリミティブ（添字のある帯・扇は添字を 1 回読んで数える）
+        // ＋ まだ読んでいない他のプリミティブの読まずに分かる数（ファイル全体の合計から、読み終えた分とこのプリミティブの分を除く）。
+        const triangles = () => {
+          const rest = Math.max(fileKnown - processedKnown - known, 0);
+          if (out.f.length + rest > limits.maxTriangles) return rest; // 他だけで超える（このプリミティブの添字は読まない）
+          return rest + (peeked !== undefined && peeked && mode !== 4 ? stripTriangles(peeked, corners, mode === 5) : known);
+        };
+        // 2. 読む量の上限
+        const source = primitive.attributes.POSITION;
+        const key = `${[source, ...deltas.map(([w, , target]) => `${target}*${w}`)].join(',')}|${placement}`; // 重みも変換の一部
+        let entry = cache.get(key);
+        const DELTAS = `読み取るモーフの差分が多すぎます${REPEATED}。`;
+        spend('deltas', deltas.length, DELTAS, triangles); // ターゲットの照合（上の morphDeltas）は、使い回すときも毎回する
+        if (!seenPositions.has(source)) {
+          seenPositions.add(source);
+          spend('positions', position.count, '頂点のデータが多すぎます（どの面にも使われない頂点を大量に含むものは読みません）。', triangles);
         }
+        for (const [, delta, , target] of deltas) {
+          if (seenDeltas.has(target)) continue;
+          seenDeltas.add(target);
+          spend('deltas', delta.count, DELTAS, triangles);
+        }
+        // 頂点の変換の延べ（full と lazy で 1 つ）。full は単独のアクセサの最初の変換で、すべて変換しても延べに収まるときだけ。
+        // lazy で新しく変換する頂点は、このプリミティブの面の頂点の指定の数と、この組と変換の値でまだ変換していない頂点の数
+        // （アクセサの頂点の数 − 使い回す表で変換済みの数 entry.size）の小さい方まで。変換済みの頂点は表から引くだけで変換しないので、
+        // 同じ組と変換の値を使い回すノード・プリミティブで、変換済みの頂点を二重に予約しない（予約は実際に行う変換の上界のまま）。
+        // ここでは収まることを確かめるだけで、延べに足すのは実際に変換した数（同じ頂点を参照する面が多くても 1 回）。
+        const full = !entry && !sharedPositions.has(source) && !fullyConverted.has(source)
+          && reads.converted + position.count <= maxReads && reads.convertedDeltas + position.count * deltas.length <= maxReads;
+        // 座標の範囲: lazy で新しく変換する組は、生の値の箱で範囲内と言えなければ、すべての頂点を検査する。検査は頂点を作らない変換なので、
+        // 頂点の変換と同じ延べに数える（検査と変換を合わせて 3 × maxTriangles）。生の値の走査は、頂点のデータ・差分の延べ（上）で数えてある。
+        // 生の値の走査（と検査）は、変換する頂点が延べに収まると分かってから行う。
+        let checking = 0;
+        if (entry ? !entry.ids : !full) {
+          const reserve = Math.min(corners, position.count - (entry ? entry.size : 0));
+          if (reads.converted + reserve > maxReads) overflow(`読み取る頂点が多すぎます${REPEATED}。`, triangles);
+          if (reads.convertedDeltas + reserve * deltas.length > maxReads) overflow(DELTAS, triangles);
+          if (!entry && !withinRange(source, position, deltas, world)) {
+            checking = position.count;
+            if (reads.converted + checking + reserve > maxReads || reads.convertedDeltas + (checking + reserve) * deltas.length > maxReads) {
+              overflow(`座標の範囲を確かめる頂点が多すぎます${REPEATED}。`, triangles);
+            }
+          }
+        }
+        const exact = checking > 0;
+        spend('corners', corners, `読み取る面の頂点の指定が多すぎます${REPEATED}。`, triangles);
+        processedKnown += known; // ここから下は読む量の上限で断らない（このプリミティブの三角形は out.f に入る）
+        // 3. 頂点の変換
+        if (!entry) {
+          if (full) {
+            reads.converted += position.count;
+            reads.convertedDeltas += position.count * deltas.length;
+            fullyConverted.add(source);
+            const ids = new Array(position.count);
+            for (let i = 0; i < position.count; i++) ids[i] = convert(position, deltas, world, i);
+            entry = { ids };
+          } else {
+            // full と同じ順に、すべての頂点を検査する（頂点は作らない）。有限でない値・範囲外の値があれば、full と同じ文で断る。
+            if (exact) {
+              reads.converted += checking;
+              reads.convertedDeltas += checking * deltas.length;
+              for (let i = 0; i < position.count; i++) inspect(position, deltas, world, i);
+            }
+            // 変換した頂点の番号の表。アクセサの頂点の数が、このプリミティブで変換しうる数の 4 倍以下なら配列（速い）、それより大きければ
+            // Map（多数のノードが小さな範囲だけを使うもの）。配列の大きさの合計は、面の頂点の指定の延べの 4 倍以下。
+            const slots = position.count <= 4 * Math.min(corners, position.count) ? new Int32Array(position.count).fill(-1) : null;
+            entry = { slots, map: slots ? null : new Map(), size: 0, count: position.count };
+          }
+          cache.set(key, entry);
+        }
+        const { ids } = entry;
+        const lazyId = (i) => {
+          reads.converted += 1;
+          reads.convertedDeltas += deltas.length;
+          entry.size += 1;
+          return convert(position, deltas, world, i);
+        };
+        // Map の表は、変換した頂点が頂点の数の 1/4 に達したら配列に移す（変換の値が同じ多数のノードで使い回すもの。配列の大きさは変換の延べの 4 倍以下）
+        const promote = () => {
+          entry.slots = new Int32Array(entry.count).fill(-1);
+          for (const [i, id] of entry.map) entry.slots[i] = id;
+          entry.map = null;
+        };
+        const idOf = ids ? (i) => ids[i] : (i) => {
+          if (entry.slots) {
+            let id = entry.slots[i];
+            if (id < 0) entry.slots[i] = id = lazyId(i);
+            return id;
+          }
+          let id = entry.map.get(i);
+          if (id === undefined) {
+            entry.map.set(i, id = lazyId(i));
+            if (4 * entry.size >= entry.count) promote();
+          }
+          return id;
+        };
         const indices = primitive.indices === undefined ? null : accessor(primitive.indices, 'SCALAR', [5121, 5123, 5125]);
         const count = indices ? indices.count : position.count;
         const vertex = (i) => {
@@ -486,8 +832,8 @@ function parseGlb(bytes, limits) {
         if (mode === 4) {
           if (count % 3 !== 0) bad('malformed', '三角形の頂点の数が 3 の倍数ではありません。');
           for (let i = 0; i < count; i += 3) {
-            if (mirrored) out.triangle(ids[vertex(i)], ids[vertex(i + 2)], ids[vertex(i + 1)]);
-            else out.triangle(ids[vertex(i)], ids[vertex(i + 1)], ids[vertex(i + 2)]);
+            if (mirrored) out.triangle(idOf(vertex(i)), idOf(vertex(i + 2)), idOf(vertex(i + 1)));
+            else out.triangle(idOf(vertex(i)), idOf(vertex(i + 1)), idOf(vertex(i + 2)));
           }
           continue;
         }
@@ -511,8 +857,8 @@ function parseGlb(bytes, limits) {
           }
           y = z;
           if (p === q || q === r || r === p) stitches += 1;
-          else if (mirrored) out.triangle(ids[p], ids[r], ids[q]);
-          else out.triangle(ids[p], ids[q], ids[r]);
+          else if (mirrored) out.triangle(idOf(p), idOf(r), idOf(q));
+          else out.triangle(idOf(p), idOf(q), idOf(r));
         }
       }
     }
@@ -532,8 +878,14 @@ function parseGlb(bytes, limits) {
     const children = new Set(nodes.flatMap((node) => (isObject(node) && Array.isArray(node.children) ? node.children : [])));
     roots = nodes.map((_, i) => i).filter((i) => !children.has(i));
   }
+  ({ known: fileKnown, shared: sharedPositions } = survey());
   for (const root of roots) walk(root, IDENTITY, 0);
-  return { ...out, skipped, stitches, morphed };
+  // lazy で参照されなかった頂点: 組と変換の値ごとの（頂点の数 − 面が参照した相異なる頂点の数）の合計。0 でなければ、作らなかった
+  // 使われない頂点がある（作っていないので、他の頂点とまとめた後の数は分からない。組と変換ごとの延べで、ファイルにある頂点の数を超えうる）。
+  // parseMesh は、これが 0 でないとき「使われない頂点」の通知に数を示さない。手間は組の数（プリミティブの延べ以下）。
+  let unreferenced = 0;
+  for (const entry of cache.values()) if (!entry.ids) unreferenced += entry.count - entry.size;
+  return { ...out, skipped, stitches, morphed, unreferenced };
 }
 
 // ---------------------------------------------------------------- 入口
@@ -550,6 +902,9 @@ export function detectMeshFormat(bytes) {
   if (/^(?:\s*#[^\n]*\n|\s*\n)*\s*(?:v|vn|vt|o|g|mtllib|usemtl|s)\s/.test(head)) return 'obj';
   return null;
 }
+
+/** 使われていない頂点の数を正確に数えられないとき（GLB で面が参照する頂点だけを読んだもの）の通知。 */
+export const UNUSED_VERTICES_UNCOUNTED = 'どの面にも使われていない頂点は読み込みませんでした（面が使う頂点だけを読んだため、数は示しません）。';
 
 /** 面が参照していない頂点を除き、面の添字を詰め直す（面の順序と向きは変えない）。 */
 function dropUnusedVertices(v, f) {
@@ -598,7 +953,12 @@ export function parseMesh(bytes, { limits: overrides = {} } = {}) {
   if (built.morphed) notes.push(`モーフ（形の変形）を、ファイルに書かれた既定の重みで反映して読み込みました（${built.morphed} 個の面の集まり）。`);
   if (built.stitches) notes.push(`三角形の帯・扇の中の、同じ頂点を 2 回使う面積の無い三角形 ${built.stitches} 個（帯をつなぐためのもの）は読み込みませんでした。`);
   // どの面にも使われていない頂点は捨てる。残すと外寸に数えられ、大きさ・置き方・加工の位置が実際の形とずれる。
+  // 数は、すべての頂点を変換して作り、まとめてから面に使われない頂点を数えたもの（mesh.dropped）だけが正確（main と同じ数）。
+  // GLB で面が参照する頂点だけを変換したもの（lazy）に参照されない頂点が残ると（built.unreferenced > 0）、その頂点は作っていないので
+  // まとめられず、組と変換ごとの延べになる（ファイルにある頂点の数を超えうる）。そのときは数を示さない文にする。
+  // lazy でもすべての頂点が参照されたなら（unreferenced = 0）、作った頂点の集まりはすべて変換したときと同じなので、数は正確。
   const mesh = dropUnusedVertices(built.v, built.f);
-  if (mesh.dropped) notes.push(`どの面にも使われていない頂点 ${mesh.dropped} 個は読み込みませんでした。`);
+  if (built.unreferenced) notes.push(UNUSED_VERTICES_UNCOUNTED);
+  else if (mesh.dropped) notes.push(`どの面にも使われていない頂点 ${mesh.dropped} 個は読み込みませんでした。`);
   return { mesh: { v: mesh.v, f: mesh.f }, format: detected === 'stl-ascii' ? 'stl' : detected, notes };
 }

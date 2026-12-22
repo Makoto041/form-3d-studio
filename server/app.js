@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { AppError } from './errors.js';
-import { costUsd } from './budget.js';
+import { costUsd, settleFailure } from './budget.js';
 import { readImage } from './image.js';
 import { NAME_MAX, PROMPT_MAX } from '../shared/spec.js';
 import { composeReply } from '../shared/assistant.js';
@@ -199,7 +199,15 @@ export async function createApp({ config, works, budget, provider, providerReaso
       // 課金される呼び出しは、送信する前に最大コストを予約として書き込む（上限の確認と同じトランザクション）。
       // 応答を待つ間にプロセスが止まっても、予約は最大コストのまま残り、再起動後の上限判定に効く。
       const reservation = provider.billable ? budget.reserve({ ...base, worstCaseUsd: worstCase }) : null;
-      const settle = (entry) => (reservation === null ? budget.record({ ...base, ...entry }) : budget.settle(reservation, entry));
+      const settle = (entry) => {
+        if (reservation === null) return budget.record({ ...base, ...entry });
+        try {
+          return budget.settle(reservation, entry);
+        } catch {
+          // 精算できなかった（未精算の印は Budget が立てる）。生の例外の文（SQLite の内部）は応答に出さない。
+          throw settleFailure();
+        }
+      };
       let result;
       try {
         result = await provider.generate({ prompt: body.prompt.trim(), spec: current, image });

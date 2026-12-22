@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestApp } from './helpers.js';
-import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, reconcileOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT } from '../web/js/gen.js';
+import { readPlan, planView, quoteOffers, readQuote, expiryText, quoteExpired, quoteView, paidJobRequest, readJobCost, paidFailureView, unreceivedView, paidOutcome, reconcileOutcome, unknownView, notRunView, pendingLine, releaseView, RELEASE_TEXT, resultCostLine, usdUp, usdDown, retryKind, keyAfterFailure, runFailureView, resultDetail, QUOTE_NOTE, QUOTE_SIM_LINE, QUOTE_FREE_HINT, STOP_TEXT, HALT_TEXT } from '../web/js/gen.js';
 
 const PROMPT = '猫の置物を作って';
 const AT = new Date('2026-12-12T10:00:00.000Z');
@@ -340,4 +340,18 @@ test('照合の分け方（reconcileOutcome）: 404 no_job だけが未実行。
   assert.equal(reconcileOutcome({ code: 'no_job', status: 404, stage: 'preview' }), 'unknown', 'プレビューの失敗は、no_job でも未実行にしない');
   assert.equal(reconcileOutcome({ code: 'gen_failed', status: 0, fromJob: true }), 'resolved', '失敗したジョブを受け取った');
   assert.equal(reconcileOutcome(), 'unknown');
+});
+
+test('停止の分類: budget_halted・budget_unsettled は stop（再試行なし）で、ジョブを書く前に断られた 402 として決着する。文は「上限に達した」と言わない', () => {
+  for (const code of ['budget_halted', 'budget_unsettled']) {
+    assert.equal(retryKind(code), 'stop', code);
+    assert.equal(retryKind(code, { paid: true }), 'stop', code);
+    assert.equal(keyAfterFailure(code, 'g-key12345'), null, code);
+    assert.equal(paidOutcome({ code, status: 402 }), 'resolved', `${code}: REFUSED_BEFORE_JOB に入っている`);
+    const view = paidFailureView(code, 'サーバーの文');
+    assert.deepEqual([view.stop, view.run, view.state], [true, null, 'unavailable-stop'], code);
+    assert.equal(view.stopLine, `${HALT_TEXT}サーバーの文`, code);
+    assert.equal(paidFailureView(code, '').text, `${HALT_TEXT}\n${QUOTE_FREE_HINT}`, code);
+    assert.doesNotMatch(view.stopLine + paidFailureView(code, '').text + HALT_TEXT, /上限に達/, `${code}: 上限に達したとは言わない`);
+  }
 });
